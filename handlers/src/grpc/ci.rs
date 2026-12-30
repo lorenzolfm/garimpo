@@ -2911,11 +2911,6 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     |error| tonic::Status::invalid_argument(format!("summary_markdown: {error}")),
                 )
             };
-            let ran_out_of_memory = matches!(
-                &request.outcome,
-                crate::grpc::whole::public::complete_job_request::Outcome::InfraFailed(failed)
-                    if failed.out_of_memory
-            );
             let completion = match request.outcome {
                 crate::grpc::whole::public::complete_job_request::Outcome::Succeeded(succeeded) => {
                     database::queries::ci_runs::JobCompletion::Succeeded {
@@ -2966,6 +2961,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                             return Err(tonic::Status::invalid_argument(
                                 "a network failure needs a summary_markdown",
                             ));
+                        },
+                        summary_markdown if infra_failed.out_of_memory => {
+                            database::queries::ci_runs::JobCompletion::OutOfMemory {
+                                summary_markdown,
+                            }
                         },
                         summary_markdown => {
                             database::queries::ci_runs::JobCompletion::InfraFailed {
@@ -3025,7 +3025,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::PartialRecorded { job, run } => {
-                    if ran_out_of_memory {
+                    if matches!(
+                        completion,
+                        database::queries::ci_runs::JobCompletion::OutOfMemory { .. }
+                    ) {
                         features::metrics::record_job_out_of_memory(&worker.name, &job.name);
                     }
                     if job.lifecycle.is_terminal() {

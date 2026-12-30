@@ -1823,6 +1823,27 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::JobName;
+    use super::sql_types::WorkerArch;
+    use super::sql_types::CiWorkerName;
+    use super::sql_types::PositiveInteger;
+
+    job_daemon_leases (job_id, lease_id) {
+        job_id -> Int8,
+        lease_id -> NonNegativeBigint,
+        project_id -> Int8,
+        job_name -> JobName,
+        required_arch -> WorkerArch,
+        worker_name -> CiWorkerName,
+        limit_mib -> PositiveInteger,
+        shared -> Bool,
+        killed_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
 
     job_failed_tests (job_id, attempt) {
@@ -2097,6 +2118,14 @@ diesel::table! {
         revoked_at -> Nullable<Timestamptz>,
         project_id -> Nullable<Int8>,
         analysis_id -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    mutation_survivors (target_id) {
+        target_id -> Int8,
+        job_id -> Int8,
+        survivors -> Jsonb,
     }
 }
 
@@ -3200,6 +3229,8 @@ diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_attempt_resources -> jobs (job_id));
 diesel::joinable!(job_attempt_resources -> projects (project_id));
 diesel::joinable!(job_attempt_resources -> workers (worker_id));
+diesel::joinable!(job_daemon_leases -> jobs (job_id));
+diesel::joinable!(job_daemon_leases -> projects (project_id));
 diesel::joinable!(job_failed_tests -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_log_reads -> jobs (job_id));
@@ -3219,6 +3250,8 @@ diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_tokens -> projects (project_id));
+diesel::joinable!(mutation_survivors -> jobs (job_id));
+diesel::joinable!(mutation_survivors -> targets (target_id));
 diesel::joinable!(nix_cache_access -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
 diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));

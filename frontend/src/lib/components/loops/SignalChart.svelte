@@ -1,7 +1,7 @@
 <script lang="ts">
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { DataTable } from "$lib/components/ui";
+  import DataTable from "$lib/components/ui/DataTable.svelte";
   import { formatTimestamp, utcTitle } from "$lib/format";
   import {
     chartOf,
@@ -11,7 +11,7 @@
     stepChartPointIndex,
     type ChartPointView,
   } from "$lib/loops";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { viewerZone } from "$lib/viewer-zone.svelte";
 
   interface Props {
     label: string;
@@ -43,7 +43,7 @@
       : formatChartAxisBounds(
           chart.placed[0].at,
           chart.placed[chart.placed.length - 1].at,
-          $viewerZone,
+          viewerZone.current,
         ),
   );
 
@@ -165,7 +165,7 @@
   {@const marked = chart.placed[markedIndex]}
   {@const shown = scrubbedIndex === null ? null : marked}
   {@const pointNumber = markedIndex + 1}
-  {@const markedTime = formatTimestamp(marked.at, $viewerZone)}
+  {@const markedTime = formatTimestamp(marked.at, viewerZone.current)}
   <figure class="space-y-2">
     <figcaption
       class="flex flex-wrap items-baseline justify-between gap-2 text-xs text-fg-secondary"

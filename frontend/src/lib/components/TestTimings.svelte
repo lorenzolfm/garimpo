@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { DataTable, type DataTableColumns } from "$lib/components/ui";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import type { NextestSuite } from "$lib/proto/garimpo/v1/control";
 
   let { suites }: { suites: NextestSuite[] } = $props();

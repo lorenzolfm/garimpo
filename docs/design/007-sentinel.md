@@ -189,8 +189,16 @@ issue or a copied marker before retrying.
   newest input in each group supplies the reproducer and regression test from `artifacts::report`.
   Small inputs can appear inline in the issue. Larger or unavailable inputs use a file path.
   Acknowledge the group in Garimpo to clear the signal.
-- **Mutants** (warning). The latest successful mutation job per target supplies the survivors.
-  Incomplete jobs leave the previous completed result in effect. Each file and function gets
+- **Mutants** (warning). Sentinel reads the latest successful job of each shard, using the
+  shard count of the target's newest success. It skips pull requests. Garimpo saves the open
+  survivors for each target when a job succeeds, so a second pass over a shard or expiry of
+  the report cannot hide a survivor that moved. It matches the file, function and replacement
+  across runs and shows the location from the latest miss. A catch or absence from the full
+  inventory clears it. When the same replacement occurs several times in a function, a catch
+  at one location leaves the others open. Without an inventory, a catch clears only the exact
+  location and a clean shard alone cannot prove removal.
+  Incomplete jobs leave the previous result in effect.
+  Each file and function gets
   one finding with the surviving replacements and a `cargo mutants` command for the file.
   When the report omits a function name, the source location identifies the finding.
   Each finding lists up to 8 KiB of whole replacements and counts any omitted ones.

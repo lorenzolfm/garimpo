@@ -199,10 +199,11 @@ pub(crate) struct ProcessGroupGuard {
 }
 
 impl ProcessGroupGuard {
-    pub(crate) fn from_child(child: &tokio::process::Child) -> Self {
+    pub(crate) fn from_child(child: &crate::local_work::TrackedChild) -> Self {
         let group = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 0)
             .and_then(rustix::process::Pid::from_raw);
         assert!(group.is_some(), "a new process group has a positive pid");
         Self { group }
@@ -447,7 +448,8 @@ async fn run_inner(
     let Some((program, arguments)) = step.argv.split_first() else {
         unreachable!("a step has a program to run");
     };
-    let spawned = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    command
         .args(arguments)
         .current_dir(step.cwd)
         .env_clear()
@@ -456,9 +458,8 @@ async fn run_inner(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn();
-    let mut child = match spawned {
+        .kill_on_drop(true);
+    let mut child = match crate::local_work::TrackedChild::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => return (TimedStepEnd::Step(StepEnd::SpawnFailed(error)), None),
     };
@@ -605,7 +606,7 @@ pub async fn run_with_timeout(
 
 #[derive(Debug)]
 pub(crate) struct PipedChild {
-    pub(crate) child: tokio::process::Child,
+    pub(crate) child: crate::local_work::TrackedChild,
     pub(crate) stdout: tokio::process::ChildStdout,
     pub(crate) stderr: tokio::process::ChildStderr,
 }
@@ -643,8 +644,8 @@ where
     }
     env.apply_to_tokio_command(&mut command);
 
-    let mut child =
-        command.spawn().map_err(|error| format!("failed to spawn {program}: {error}"))?;
+    let mut child = crate::local_work::TrackedChild::spawn(&mut command)
+        .map_err(|error| format!("failed to spawn {program}: {error}"))?;
     assert!(child.id().is_some(), "newly spawned child must have a pid");
     let Some(stdout) = child.stdout.take() else {
         unreachable!("spawn_scrubbed_piped configured piped stdout");

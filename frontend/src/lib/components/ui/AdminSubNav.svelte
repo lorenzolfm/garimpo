@@ -44,7 +44,17 @@
 </script>
 
 <script lang="ts">
+  import { assertInvariant } from "$lib/invariant";
+
   let { current }: { current: (typeof adminSections)[number]["href"] } = $props();
+
+  const currentHref = $derived.by(() => {
+    assertInvariant(
+      adminSections.some((section) => section.href === current),
+      `unknown AdminSubNav section ${String(current)}`,
+    );
+    return current;
+  });
 </script>
 
 <nav
@@ -55,11 +65,12 @@
   {#each adminSections as section (section.href)}
     <a
       href={section.href}
-      aria-current={current === section.href ? "page" : undefined}
-      class="rounded-control border border-transparent px-3 py-1.5 font-mono text-xs
-             font-medium text-fg-secondary transition-colors hover:text-fg-primary
-             aria-[current=page]:border-fg-primary aria-[current=page]:bg-surface-elevated
-             aria-[current=page]:font-semibold aria-[current=page]:text-fg-primary"
+      aria-current={currentHref === section.href ? "page" : undefined}
+      class="inline-flex items-center min-h-11 sm:min-h-9 rounded-control border border-transparent
+             px-3 py-1.5 font-mono text-xs font-medium text-fg-secondary transition-colors
+             hover:text-fg-primary aria-[current=page]:border-fg-primary
+             aria-[current=page]:bg-surface-elevated aria-[current=page]:font-semibold
+             aria-[current=page]:text-fg-primary"
     >
       {section.label}
     </a>

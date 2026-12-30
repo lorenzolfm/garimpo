@@ -183,6 +183,7 @@ fn the_mutation_rule_reads_well() {
         (None, 12, "Tests of acme miss 12 changes in parser/src/header.rs"),
     ] {
         inputs.mutation_clusters = vec![crate::insights::suggest::MutationClusterSignal {
+            tool: project_config::MutationTool::CargoMutants,
             package: "parser".to_owned(),
             file: "parser/src/header.rs".to_owned(),
             function_name: function.map(str::to_owned),
@@ -196,7 +197,7 @@ fn the_mutation_rule_reads_well() {
             }],
             sample_survivors: vec!["12:4 replace == with !=".to_owned()],
             sample_diffs: Vec::new(),
-            exclude_re: r"parser/src/header\.rs:.*parse_header".to_owned(),
+            exclude_re: Some(r"parser/src/header\.rs:.*parse_header".to_owned()),
             run_id: None,
         }];
         let card = only(&inputs);

@@ -1,15 +1,13 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick, untrack } from "svelte";
-  import {
-    Button,
-    CheckboxInput,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    TextInput,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     addTourRowTo,
     canAddTourRow,

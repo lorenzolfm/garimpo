@@ -5,7 +5,8 @@
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
   import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
-  import { AlertBanner, Button } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
   import { itemHref, kindHref } from "$lib/inbox";
   import {
     buildClusterInsightDraft,

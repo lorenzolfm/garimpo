@@ -50,6 +50,8 @@ segment **before** touching `/data` or spawning the target executable.
 | `GARIMPO_DATA_DIR` | No | `/data` | Abs path (`<=4096` B), not `/`, disjoint from `TMPDIR`. |
 | `GARIMPO_TIME_BUDGET_SECONDS` | Fuzz only | - | Positive integer (`^[1-9][0-9]*$`, <= 9 digits). |
 | `GARIMPO_SEED_CORPUS_DIR` | No | - | Optional baked-in seed corpus dir; normalized abs path. |
+| `GARIMPO_MUTATION_TOOL` | No | `cargo_mutants` | Mutation only: `cargo_mutants` or `stryker`. |
+| `GARIMPO_MUTATION_DIR` | No | - | Stryker only: relative dir (`<= 256` B, no leading `/` or `..`). |
 | `GARIMPO_WORKER_UID` | Kubernetes only | - | Worker UID in decimal, 1 through 4294967294. |
 | `TMPDIR` | No | `/tmp` | Writable ephemeral abs path, disjoint from data dir. |
 
@@ -117,6 +119,11 @@ garimpo-job-run [--] <target-command> [target-args...]
 
 ### Mutation Mode (`GARIMPO_KIND=mutation`)
 
+`GARIMPO_MUTATION_TOOL` selects the mutation runner (defaults to `cargo_mutants` when unset so
+existing images require no changes):
+
+#### `cargo_mutants` (default)
+
 1. Rejects any caller-supplied `-o` / `--output` flag (before `--`) so report routing cannot be
    redirected away from the wrapper.
 2. Creates `/data/projects/<project>/reports/<run_id>` and an isolated per-run scratch directory
@@ -124,6 +131,12 @@ garimpo-job-run [--] <target-command> [target-args...]
 3. Runs the configured mutation command with `--output <mutants-out>` inserted right after
    `cargo mutants` (for `cargo` or `*/cargo` followed by `mutants`) or right after the executable
    name (when invoked as `cargo-mutants ...`), so any `-- <cargo-test-args>` remain intact.
+   For sharded `cargo mutants` runs outside diff mode, the wrapper first lists the target
+   without the shard filter and saves the file, function, span and replacement of each mutant
+   in `inventory.json`. The worker uploads this list alongside the report so Sentinel can tell
+   whether a survivor moved to another shard or disappeared. If listing fails or the compact
+   inventory exceeds the 16 MiB artifact limit, the wrapper logs a warning and runs the shard
+   without the inventory.
 4. After the child exits (normally, with surviving mutants, or after `SIGTERM`), rejects any
    symlinked output files/directories, locates `outcomes.json` under `<mutants-out>/mutants.out/`
    (standard `cargo-mutants` layout) or `<mutants-out>/`, and atomically copies the candidate
@@ -134,6 +147,29 @@ While the child runs, the wrapper also copies `mutants.json`, new diffs and `out
 report directory: after 1 second, then 2, 4, 8 and 16 later, then every 32 seconds. It skips a JSON
 file that `cargo-mutants` is still writing. A run that dies without a signal, for example because it is
 out of memory or its machine loses power, thus keeps what it tested up to the last copy.
+
+#### `stryker`
+
+1. Rejects positional config files, `--`, and caller-supplied overrides that alter reporting,
+   sandbox/temp paths, commands, plugins, timeouts, or logging (`--reporters`, `--jsonReporter*`,
+   `--reportFileName`, `--inPlace`, `--tempDirName`, `--cleanTempDir`, `--configFile`,
+   `-b`/`--buildCommand`, `--commandRunner*`, `--testRunner*`, `--checkerNodeArgs`,
+   `--plugins`/`--appendPlugins`, `--timeout*`/`--dryRunTimeoutMinutes`, `--incremental*`,
+   `--fileLogLevel`, `--dashboard*`).
+2. Creates `/data/projects/<project>/reports/<run_id>` and isolated per-run scratch directories
+   under `$TMPDIR/garimpo-run.XXXXXX` (`mutants-out` for the report and `stryker-tmp` for the
+   sandbox) so Stryker runs cleanly on a read-only container root filesystem. If
+   `GARIMPO_MUTATION_DIR` is set, verifies no symlink ancestors and enters that relative directory
+   before invoking Stryker.
+3. Generates an ESM wrapper config (`$TMPDIR/garimpo-run.XXXXXX/garimpo-stryker.config.mjs`) that
+   loads any existing project Stryker config in the working directory and forces
+   `reporters: ["json"]`, `jsonReporter.fileName` into `mutants-out/mutation-report.json`,
+   `tempDirName` into `stryker-tmp`, `inPlace: false`, and `fileLogLevel: "off"`. Runs
+   `stryker run <wrapper-config> --reporters json --tempDirName <stryker-tmp> --fileLogLevel off`
+   followed by the allowed scope args, forwarding `SIGTERM` and `SIGINT` to the child.
+4. After the child exits, rejects symlinked report outputs and atomically copies the generated JSON
+   report to `/data/projects/<project>/reports/<run_id>/mutation-report.json` with the worker read
+   ACL.
 
 ## 4. Graceful Stop Protocol
 

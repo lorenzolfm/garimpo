@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, type Snippet } from "svelte";
-  import { StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { runStateLabel } from "$lib/labels";
   import { stateTone } from "$lib/runs";
   import {

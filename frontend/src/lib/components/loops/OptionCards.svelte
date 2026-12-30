@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { ChoiceInput, SectionHeading, StatusBadge } from "$lib/components/ui";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
   import { optionOfKey, type SuggestionOptionView } from "$lib/loops";
 

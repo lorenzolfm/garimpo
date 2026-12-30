@@ -3,7 +3,11 @@
   import { navigating, page } from "$app/state";
   import FailureCauseChart from "$lib/components/performance/FailureCauseChart.svelte";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
-  import { AlertBanner, Button, PageHeader, SelectInput, SurfaceCard } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { writeFailureTrendFilter, type FailureTrendFilter } from "$lib/failures";
   import {
     PERFORMANCE_DEPENDENCY,

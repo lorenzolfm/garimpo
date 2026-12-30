@@ -3,17 +3,21 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
-    AlertBanner,
-    Button,
-    FormField,
-    SectionHeading,
-    SelectInput,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
-  import { resolvePasskeyRemoveState, type RemoveDisclosureOverride } from "$lib/auth-ui";
+    canDismissPasskeyRemove,
+    resolvePasskeyRemoveState,
+    type RemoveDisclosureOverride,
+  } from "$lib/auth-ui";
+  import { createGuardedEnhance } from "$lib/form-submit";
   import { shortId } from "$lib/format";
+  import { assertInvariant } from "$lib/invariant";
   import type { WebAuthnSupport } from "$lib/step-up";
   import {
     createPasskeyCredential,
@@ -61,40 +65,69 @@
   );
   let removing = $state(false);
 
+  const removeEnhance = createGuardedEnhance({
+    isPending: () => removing,
+    onStart: () => {
+      removing = true;
+    },
+    onFinish: () => {
+      assertInvariant(removing, "removeEnhance must own removing state");
+      removing = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
+
   onMount(() => {
     webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function openRemovePanel(credentialId: string) {
+    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
+    if (removing) {
+      return;
+    }
     removeOverride = { forForm: form, state: "open", credentialId };
     await tick();
-    document.getElementById(`rm-pwd-${credentialId}`)?.focus();
+    if (activeRemoveId === credentialId && !removing && typeof document !== "undefined") {
+      document.getElementById(`rm-pwd-${credentialId}`)?.focus();
+    }
   }
 
   async function closeRemovePanel(credentialId: string) {
+    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
+    if (activeRemoveId !== credentialId || !canDismissPasskeyRemove(activeRemoveId, removing)) {
+      return;
+    }
     removeOverride = { forForm: form, state: "closed" };
     await tick();
-    document.getElementById(`rm-trigger-${credentialId}`)?.focus();
+    if (activeRemoveId === null && typeof document !== "undefined") {
+      document.getElementById(`rm-trigger-${credentialId}`)?.focus();
+    }
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    const targetId = activeRemoveId;
     if (
-      activeRemoveId === null ||
+      targetId === null ||
+      !canDismissPasskeyRemove(targetId, removing) ||
       event.key !== "Escape" ||
       event.isComposing ||
       event.defaultPrevented
     ) {
       return;
     }
-    const row = document.getElementById(`rm-row-${activeRemoveId}`);
+    const row = document.getElementById(`rm-row-${targetId}`);
     if (row?.contains(document.activeElement)) {
       event.preventDefault();
-      void closeRemovePanel(activeRemoveId);
+      void closeRemovePanel(targetId);
     }
   }
 
   async function handleAddPasskey(event: SubmitEvent) {
     event.preventDefault();
+    if (adding) {
+      return;
+    }
     addError = null;
     addSuccess = null;
 
@@ -164,8 +197,15 @@
     } catch (caught) {
       addError = caught instanceof Error ? caught.message : String(caught);
     } finally {
-      adding = false;
-      await invalidateAll();
+      try {
+        await invalidateAll();
+      } catch {
+        if (addSuccess !== null) {
+          addSuccess = `${addSuccess} Reload the page to see the updated list.`;
+        }
+      } finally {
+        adding = false;
+      }
     }
   }
 </script>
@@ -214,6 +254,7 @@
                   type="button"
                   variant={isRemoveOpen ? "secondary" : "danger"}
                   size="sm"
+                  disabled={removing}
                   aria-expanded={isRemoveOpen}
                   aria-controls={removeFormId}
                   aria-label={isRemoveOpen
@@ -236,13 +277,7 @@
                   id={removeFormId}
                   method="POST"
                   action="?/remove"
-                  use:enhance={() => {
-                    removing = true;
-                    return async ({ update }) => {
-                      removing = false;
-                      await update({ refreshAll: true });
-                    };
-                  }}
+                  use:enhance={removeEnhance}
                   class="space-y-3 rounded-control border border-border-subtle bg-surface-header/70
                          p-4"
                 >

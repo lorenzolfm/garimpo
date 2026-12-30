@@ -9,18 +9,15 @@
   import InboxIcon from "$lib/components/inbox/InboxIcon.svelte";
   import InboxRow from "$lib/components/inbox/InboxRow.svelte";
   import StoppedGroup from "$lib/components/inbox/StoppedGroup.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    PageHeader,
-    SelectInput,
-    Skeleton,
-    StateIcon,
-    SurfaceCard,
-    TextInput,
-    type AlertTone,
-  } from "$lib/components/ui";
+  import AlertBanner, { type AlertTone } from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import Skeleton from "$lib/components/ui/Skeleton.svelte";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
     CHECKED_SOURCES,
     CHECKS_HREF,

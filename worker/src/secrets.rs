@@ -935,8 +935,9 @@ impl GitCloneAuth {
         ]
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub const fn token_secret(&self) -> &SecretValue {
+    pub(crate) const fn token_secret(&self) -> &SecretValue {
         &self.token
     }
 

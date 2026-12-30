@@ -20,7 +20,8 @@
 
 <script lang="ts">
   import { tick } from "svelte";
-  import { Button, StatusBadge } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     SLOT_STATE_VISUALS,
     batchKindLabel,

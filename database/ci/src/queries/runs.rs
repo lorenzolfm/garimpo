@@ -1380,17 +1380,38 @@ pub async fn recent_target_runs(
         .await
 }
 
-type MutationReportEligibleFilter = diesel::dsl::Or<
+type SummaryJsonField = database_schema::sql_functions::jsonb_extract_path_text<
+    crate::schema::jobs::summary_json,
+    &'static str,
+>;
+
+type PositiveTestedFilter = diesel::dsl::Eq<
+    database_schema::sql_functions::regexp_like_nullable<SummaryJsonField, &'static str>,
+    Option<bool>,
+>;
+
+type StoppedWithReportFilter = diesel::dsl::And<
     diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+    diesel::dsl::IsNotNull<SummaryJsonField>,
+>;
+
+type FailedWithTestedReportFilter = diesel::dsl::And<
     diesel::dsl::And<
-        diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
-        diesel::dsl::IsNotNull<
-            database_schema::sql_functions::jsonb_extract_path_text<
-                crate::schema::jobs::summary_json,
-                &'static str,
-            >,
+        diesel::dsl::And<
+            diesel::dsl::Eq<crate::schema::jobs::state, crate::types::JobState>,
+            diesel::dsl::IsNotNull<SummaryJsonField>,
         >,
+        diesel::dsl::NotEq<SummaryJsonField, &'static str>,
     >,
+    PositiveTestedFilter,
+>;
+
+type MutationReportEligibleFilter = diesel::dsl::Or<
+    diesel::dsl::Or<
+        diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+        StoppedWithReportFilter,
+    >,
+    FailedWithTestedReportFilter,
 >;
 
 fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
@@ -1403,9 +1424,36 @@ fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
             )
             .is_not_null(),
         );
+    let failed_with_tested_report = crate::schema::jobs::state
+        .eq(crate::types::JobState::Failed)
+        .and(
+            database_schema::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .is_not_null(),
+        )
+        .and(
+            database_schema::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .ne(""),
+        )
+        .and(
+            database_schema::sql_functions::regexp_like_nullable(
+                database_schema::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::summary_json,
+                    "tested",
+                ),
+                "^[1-9][0-9]*$",
+            )
+            .eq(Some(true)),
+        );
     crate::schema::jobs::state
         .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
         .or(stopped_with_report)
+        .or(failed_with_tested_report)
 }
 
 pub async fn latest_mutation_jobs(
@@ -1437,7 +1485,29 @@ pub async fn latest_completed_mutation_jobs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<crate::Page<JobRow>, crate::Error> {
-    mutation_jobs_by_state(connection, project_id, &[crate::types::JobState::Succeeded]).await
+    latest_mutation_shards(connection, project_id, None).await
+}
+
+pub async fn latest_mutation_shards(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    target: Option<crate::types::TargetId>,
+) -> Result<crate::Page<JobRow>, crate::Error> {
+    let ids = diesel::select(database_schema::sql_functions::latest_mutation_shards(
+        project_id,
+        target,
+        i32::from(JOBS_PER_RUN_MAX) + 1,
+    ));
+    crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq_any(ids))
+        .order((
+            crate::schema::jobs::target_id.desc(),
+            crate::schema::jobs::run_id.asc(),
+            crate::schema::jobs::id.asc(),
+        ))
+        .select(JobRow::as_select())
+        .load_page(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .await
 }
 
 pub async fn completed_mutation_jobs_in_window(
@@ -1461,28 +1531,59 @@ pub async fn completed_mutation_jobs_in_window(
         .await
 }
 
-async fn mutation_jobs_by_state(
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::mutation_survivors)]
+pub struct SurvivorSnapshot {
+    #[diesel(select_expression = crate::schema::jobs::run_id)]
+    pub run_id: crate::types::RunId,
+    pub job_id: crate::types::JobId,
+    pub survivors: serde_json::Value,
+}
+
+pub async fn survivor_snapshot(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
-    states: &[crate::types::JobState],
-) -> Result<crate::Page<JobRow>, crate::Error> {
-    let fallback_name =
-        diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
-    crate::schema::jobs::table
-        .inner_join(crate::schema::runs::table)
-        .filter(crate::schema::runs::project_id.eq(project_id))
-        .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
-        .filter(crate::schema::jobs::state.eq_any(states))
-        .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
-        .distinct_on((crate::schema::jobs::target_id, fallback_name))
-        .order((
-            crate::schema::jobs::target_id.asc(),
-            fallback_name.asc(),
-            crate::schema::jobs::run_id.desc(),
-            crate::schema::jobs::id.desc(),
+    target: crate::types::TargetId,
+) -> Result<Option<SurvivorSnapshot>, crate::Error> {
+    crate::schema::mutation_survivors::table
+        .find(target)
+        .inner_join(crate::schema::jobs::table)
+        .select(SurvivorSnapshot::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn lock_mutation_target(
+    connection: &mut crate::WriteConnection<'_>,
+    target: crate::types::TargetId,
+) -> Result<(), crate::Error> {
+    crate::schema::targets::table
+        .find(target)
+        .select(crate::schema::targets::id)
+        .for_update()
+        .load_one::<crate::types::TargetId>(connection)
+        .await
+        .map(drop)
+}
+
+pub async fn save_survivors(
+    connection: &mut crate::WriteConnection<'_>,
+    target: crate::types::TargetId,
+    job: crate::types::JobId,
+    survivors: &serde_json::Value,
+) -> Result<(), crate::Error> {
+    diesel::insert_into(crate::schema::mutation_survivors::table)
+        .values((
+            crate::schema::mutation_survivors::target_id.eq(target),
+            crate::schema::mutation_survivors::job_id.eq(job),
+            crate::schema::mutation_survivors::survivors.eq(survivors),
         ))
-        .select(JobRow::as_select())
-        .load_page(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .on_conflict(crate::schema::mutation_survivors::target_id)
+        .do_update()
+        .set((
+            crate::schema::mutation_survivors::job_id.eq(job),
+            crate::schema::mutation_survivors::survivors.eq(survivors),
+        ))
+        .execute_one(connection)
         .await
 }
 

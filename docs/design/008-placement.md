@@ -711,7 +711,7 @@ The worker reads these signals every 5 seconds:
 | `diskUsedPercent` | 80 | 85 | 78 | The fuller disk of the store and the state directory |
 | `cpuStallPercent` | 50 | 80 | 40 | `some avg10` of the slices that hold no CI (Linux) |
 | `memoryStallPercent` | 5 | 10 | 4 | `full avg10` of `/proc/pressure/memory`; the kernel's level on macOS |
-| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of `/proc/pressure/io` (Linux) |
+| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of CI cgroups, else `/proc/pressure/io` (Linux) |
 | `loadPercent` | 150 | 250 | 120 | Load of 1 minute as a percent of the cores (macOS) |
 
 1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. Each signal has a
@@ -975,6 +975,17 @@ during the same job can be the wrong reason when the daemon restarts for another
 The attempt runs again like after any [infrastructure failure](../worker.md#automatic-retries).
 `garimpo.jobs.out_of_memory` counts it for the worker and the check, and the Sentinel probe
 `garimpo-out-of-memory` opens one inbox item per worker.
+
+For a build on a limited daemon, the server saves the limit and worker name at lease time.
+If the worker reports a memory kill, the limit becomes a floor on the job's expected memory
+for 30 days. Even after the retry avoidance expires, a daemon with the same or a smaller limit
+has too little room. A step measures its command and descendants. A separate Nix daemon builds
+outside that process tree, so a small peak on a successful retry cannot rule out a large build.
+
+If the lease overlapped another build lease, either build might have caused the kill. The floor
+then applies only to retries and reruns of that job. The server marks both leases when they
+overlap, since the other build may finish before the kill report arrives. For a solo build the
+floor also applies to later runs of the same project, job name and architecture on any branch.
 
 ### 5. What You Can See
 
