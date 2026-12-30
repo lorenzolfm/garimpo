@@ -539,6 +539,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "expire-passkey-challenges",
         "expire-totp-enrolments",
         "prune-cron-runs",
+        "prune-job-log-chunks",
         "prune-webhook-payloads",
         "reflect-insights",
         "sentinel-sweep",

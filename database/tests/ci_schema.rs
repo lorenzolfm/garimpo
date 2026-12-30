@@ -803,3 +803,163 @@ async fn the_firings_migration_names_earlier_runs_only_when_one_schedule_can_hav
     assert_eq!(texts(guard).await?, ["O"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn job_log_chunks_retention_allows_only_expired_terminal_deletes_in_batches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (test_database, client) = setup().await?;
+    let worker_id: i64 = client.query_one("SELECT id FROM workers LIMIT 1", &[]).await?.get(0);
+    let run_id: i64 = client.query_one("SELECT id FROM runs LIMIT 1", &[]).await?.get(0);
+
+    let expired_job_id: i64 = client
+        .query_one(
+            "INSERT INTO jobs (
+               public_id, run_id, target_id, name, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
+               lease_expires_at, github_check_run_id, summary_markdown, summary_json, exit_code,
+               created_at, started_at, stopping_at, finished_at, updated_at
+             )
+             VALUES (
+               uuidv7(), $1, NULL, 'expired-job', 'nix_build', ARRAY[]::text[], 'x86_64',
+               ARRAY['nix'], '{}'::jsonb, 'succeeded', 1, 3, $2, 1, NULL, NULL, NULL, '{}'::jsonb,
+               0, now() - INTERVAL '20 days', now() - INTERVAL '20 days', NULL,
+               now() - INTERVAL '15 days', now() - INTERVAL '15 days'
+             )
+             RETURNING id",
+            &[&run_id, &worker_id],
+        )
+        .await?
+        .get(0);
+
+    let recent_job_id: i64 = client
+        .query_one(
+            "INSERT INTO jobs (
+               public_id, run_id, target_id, name, kind, depends_on, required_arch,
+               required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
+               lease_expires_at, github_check_run_id, summary_markdown, summary_json, exit_code,
+               created_at, started_at, stopping_at, finished_at, updated_at
+             )
+             VALUES (
+               uuidv7(), $1, NULL, 'recent-job', 'nix_build', ARRAY[]::text[], 'x86_64',
+               ARRAY['nix'], '{}'::jsonb, 'succeeded', 1, 3, $2, 1, NULL, NULL, NULL, '{}'::jsonb,
+               0, now() - INTERVAL '5 days', now() - INTERVAL '5 days', NULL,
+               now() - INTERVAL '1 day', now() - INTERVAL '1 day'
+             )
+             RETURNING id",
+            &[&run_id, &worker_id],
+        )
+        .await?
+        .get(0);
+
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             VALUES
+               ($1, 0, 'stdout', convert_to('chunk0', 'UTF8'), 0, now() - INTERVAL '16 days'),
+               ($1, 1, 'stdout', convert_to('chunk1', 'UTF8'), 6, now() - INTERVAL '16 days'),
+               ($1, 2, 'stdout', convert_to('chunk2', 'UTF8'), 12, now() - INTERVAL '16 days'),
+               ($2, 0, 'stdout', convert_to('recent', 'UTF8'), 0, now() - INTERVAL '2 days')",
+            &[&expired_job_id, &recent_job_id],
+        )
+        .await?;
+
+    let update_err = client
+        .execute(
+            "UPDATE job_log_chunks SET data = convert_to('tampered', 'UTF8') WHERE job_id = $1",
+            &[&expired_job_id],
+        )
+        .await
+        .expect_err("UPDATE on expired job log chunks must fail");
+    assert_eq!(update_err.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+
+    let recent_delete_err = client
+        .execute("DELETE FROM job_log_chunks WHERE job_id = $1", &[&recent_job_id])
+        .await
+        .expect_err("DELETE on recent terminal job log chunks must fail");
+    assert_eq!(recent_delete_err.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+
+    let pool = database::testing::pool(
+        test_database.url(),
+        std::num::NonZeroU16::new(2).unwrap(),
+        database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+    )?;
+    let retention = std::time::Duration::from_hours(14 * 24);
+    let batch = std::num::NonZeroU16::new(2).unwrap();
+
+    let first = database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            let before = connection.now().get() - retention;
+            database::queries::ci_runs::prune_expired_log_chunks(connection, before, batch).await
+        }),
+    )
+    .await?;
+    assert_eq!(first, 2);
+
+    let second = database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            let before = connection.now().get() - retention;
+            database::queries::ci_runs::prune_expired_log_chunks(connection, before, batch).await
+        }),
+    )
+    .await?;
+    assert_eq!(second, 1);
+
+    let third = database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            let before = connection.now().get() - retention;
+            database::queries::ci_runs::prune_expired_log_chunks(connection, before, batch).await
+        }),
+    )
+    .await?;
+    assert_eq!(third, 0);
+
+    let remaining_expired: i64 = client
+        .query_one("SELECT count(*) FROM job_log_chunks WHERE job_id = $1", &[&expired_job_id])
+        .await?
+        .get(0);
+    assert_eq!(remaining_expired, 0);
+
+    let remaining_recent: i64 = client
+        .query_one("SELECT count(*) FROM job_log_chunks WHERE job_id = $1", &[&recent_job_id])
+        .await?
+        .get(0);
+    assert_eq!(remaining_recent, 1);
+
+    let expired_typed = database::types::JobId::try_from(expired_job_id)?;
+    let page_limit = std::num::NonZeroU16::new(10).unwrap();
+    let (chunks, tail, total_bytes, range_chunks) = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            let chunks = database::queries::ci_runs::read_log_chunks(
+                connection,
+                expired_typed,
+                None,
+                page_limit,
+            )
+            .await?;
+            let tail =
+                database::queries::ci_runs::read_log_tail(connection, expired_typed, 1024).await?;
+            let total_bytes =
+                database::queries::mcp_read::get_job_log_total_bytes(connection, expired_typed)
+                    .await?;
+            let range_chunks = database::queries::mcp_read::read_job_log_chunks_for_range(
+                connection,
+                expired_typed,
+                0,
+                1024,
+            )
+            .await?;
+            Ok((chunks, tail, total_bytes, range_chunks))
+        }),
+    )
+    .await?;
+    assert_eq!(chunks.len(), 0);
+    assert_eq!(tail.bytes, b"");
+    assert!(!tail.truncated);
+    assert_eq!(total_bytes, 0);
+    assert_eq!(range_chunks.len(), 0);
+    Ok(())
+}

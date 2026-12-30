@@ -10066,6 +10066,67 @@ pub async fn read_log_chunks(
     read_log_page(connection, job_id, after_seq, limit, None).await
 }
 
+#[derive(diesel::Queryable, diesel::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks)]
+struct ExpiredLogChunkKey {
+    job_id: crate::types::JobId,
+    seq: crate::types::NonNegativeBigint,
+}
+
+const TERMINAL_JOB_STATES: &[crate::types::JobState] = &[
+    crate::types::JobState::Succeeded,
+    crate::types::JobState::Failed,
+    crate::types::JobState::Cancelled,
+    crate::types::JobState::TimedOut,
+    crate::types::JobState::WorkerLost,
+    crate::types::JobState::Crashed,
+    crate::types::JobState::Incomplete,
+    crate::types::JobState::Preempted,
+];
+
+pub async fn prune_expired_log_chunks(
+    connection: &mut crate::WriteConnection<'_>,
+    before: time::OffsetDateTime,
+    batch: std::num::NonZeroU16,
+) -> Result<usize, crate::Error> {
+    let keys: Vec<ExpiredLogChunkKey> = crate::schema::job_log_chunks::table
+        .inner_join(crate::schema::jobs::table)
+        .filter(crate::schema::job_log_chunks::created_at.lt(before))
+        .filter(crate::schema::jobs::finished_at.lt(before))
+        .filter(crate::schema::jobs::state.eq_any(TERMINAL_JOB_STATES))
+        .order((
+            crate::schema::job_log_chunks::created_at.asc(),
+            crate::schema::job_log_chunks::job_id.asc(),
+            crate::schema::job_log_chunks::seq.asc(),
+        ))
+        .select(ExpiredLogChunkKey::as_select())
+        .load_up_to(connection, batch)
+        .await?;
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let mut seqs_by_job: std::collections::BTreeMap<
+        crate::types::JobId,
+        Vec<crate::types::NonNegativeBigint>,
+    > = std::collections::BTreeMap::new();
+    for key in keys {
+        seqs_by_job.entry(key.job_id).or_default().push(key.seq);
+    }
+    let mut deleted: usize = 0;
+    for (job_id, seqs) in seqs_by_job {
+        let removed = diesel::delete(
+            crate::schema::job_log_chunks::table
+                .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+                .filter(crate::schema::job_log_chunks::seq.eq_any(&seqs)),
+        )
+        .execute_at_most(connection, seqs.len())
+        .await?;
+        deleted += removed;
+    }
+    assert!(deleted <= usize::from(batch.get()));
+    Ok(deleted)
+}
+
 async fn read_log_page(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,

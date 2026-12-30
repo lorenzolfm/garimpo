@@ -221,6 +221,45 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
+pub const JOB_LOG_CHUNKS_RETENTION: std::time::Duration = std::time::Duration::from_hours(14 * 24);
+
+pub const PRUNE_JOB_LOG_CHUNKS_BATCH_ROWS_MAX: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(1000).unwrap();
+
+pub const PRUNE_JOB_LOG_CHUNKS_BATCHES_MAX: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(200).unwrap();
+
+pub const PRUNE_JOB_LOG_CHUNKS: crate::cron::Cron = crate::cron::Cron::new(
+    "prune-job-log-chunks",
+    std::time::Duration::from_hours(1),
+    std::time::Duration::from_mins(5),
+    database::Budget::of(PRUNE_JOB_LOG_CHUNKS_BATCHES_MAX.get()),
+    |context, stop| {
+        Box::pin(async move {
+            let batch = || {
+                context.database.write(async |connection| {
+                    let before = connection.now().get() - JOB_LOG_CHUNKS_RETENTION;
+                    database::queries::ci_runs::prune_expired_log_chunks(
+                        connection,
+                        before,
+                        PRUNE_JOB_LOG_CHUNKS_BATCH_ROWS_MAX,
+                    )
+                    .await
+                })
+            };
+            let deleted = crate::cron::delete_in_batches(
+                &stop,
+                PRUNE_JOB_LOG_CHUNKS_BATCH_ROWS_MAX,
+                PRUNE_JOB_LOG_CHUNKS_BATCHES_MAX,
+                batch,
+            )
+            .await?;
+            tracing::info!(pruned = deleted.rows, "pruned expired job log chunks");
+            Ok(deleted.end)
+        })
+    },
+);
+
 pub const PRUNE_WEBHOOK_PAYLOADS: crate::cron::Cron = crate::cron::Cron::new(
     "prune-webhook-payloads",
     std::time::Duration::from_hours(1),
@@ -351,7 +390,7 @@ pub const CHECK_FIXES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 11] {
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 12] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -360,6 +399,7 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 11] {
         ARTIFACT_RETENTION,
         REFLECT_INSIGHTS,
         SENTINEL_SWEEP,
+        PRUNE_JOB_LOG_CHUNKS,
         PRUNE_WEBHOOK_PAYLOADS,
         ENQUEUE_ANALYSES,
         TRACK_SUGGESTIONS,
