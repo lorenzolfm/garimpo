@@ -11,6 +11,7 @@ const SCANNED_EXTENSIONS = new Set([".svelte", ".ts", ".js"]);
 const DIRS_MAX = 256;
 const ENTRIES_PER_DIR_MAX = 512;
 const FILES_MAX = 1024;
+const MATCHES_PER_FILE_MAX = 64;
 const FAKE_TIMER_STEPS_MAX = 10_000;
 
 const SVELTE_STORE_SPECIFIER = "[\"'](svelte/store(?:/[^\"']*)?)[\"']";
@@ -77,6 +78,7 @@ function createFakeTimers() {
      * @returns {number}
      */
     setTimer(callback, ms) {
+      assert.ok(Number.isFinite(ms) && ms >= 0, `expected non-negative finite delay, got ${ms}`);
       const id = nextId++;
       timers.set(id, { due: now + ms, callback });
       return id;
@@ -128,6 +130,7 @@ async function flushMicrotasks() {
  * @returns {Promise<string[]>}
  */
 async function listSourceFiles(rootDir) {
+  assert.ok(path.isAbsolute(rootDir), `expected absolute rootDir, got: ${rootDir}`);
   /** @type {string[]} */
   const pendingDirs = [rootDir];
   /** @type {string[]} */
@@ -149,6 +152,10 @@ async function listSourceFiles(rootDir) {
       }
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
+        assert.ok(
+          pendingDirs.length < DIRS_MAX,
+          `pending directory queue exceeded DIRS_MAX (${DIRS_MAX})`,
+        );
         pendingDirs.push(fullPath);
       } else if (entry.isFile() && SCANNED_EXTENSIONS.has(path.extname(entry.name))) {
         assert.ok(files.length < FILES_MAX, `source file count exceeded FILES_MAX (${FILES_MAX})`);
@@ -167,6 +174,7 @@ async function listSourceFiles(rootDir) {
  * @returns {number}
  */
 function lineNumberAt(content, index) {
+  assert.ok(index >= 0 && index <= content.length, `index ${index} out of bounds`);
   let line = 1;
   for (let i = 0; i < index; i += 1) {
     if (content.charCodeAt(i) === 10) {
@@ -182,10 +190,15 @@ function lineNumberAt(content, index) {
  * @returns {string[]}
  */
 function findSvelteStoreImports(relativePath, content) {
+  assert.ok(relativePath.length > 0, "relativePath must be non-empty");
   /** @type {RegExpExecArray[]} */
   const matches = [];
   for (const pattern of SVELTE_STORE_PATTERNS) {
     for (const match of content.matchAll(pattern)) {
+      assert.ok(
+        matches.length < MATCHES_PER_FILE_MAX,
+        `${relativePath} exceeded ${MATCHES_PER_FILE_MAX} svelte/store import matches`,
+      );
       matches.push(match);
     }
   }
@@ -195,7 +208,7 @@ function findSvelteStoreImports(relativePath, content) {
 }
 
 describe("Svelte 5 rune state modules (SSR)", () => {
-  /** @type {import("vite").ViteDevServer} */
+  /** @type {import("vite").ViteDevServer | undefined} */
   let ssrVite;
   /** @type {typeof import("svelte/server").render} */
   let render;
@@ -211,7 +224,7 @@ describe("Svelte 5 rune state modules (SSR)", () => {
   before(async () => {
     ssrVite = await createServer({
       logLevel: "error",
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: "custom",
     });
     ({ render } = await ssrVite.ssrLoadModule("svelte/server"));
@@ -226,7 +239,9 @@ describe("Svelte 5 rune state modules (SSR)", () => {
   });
 
   after(async () => {
-    await ssrVite.close();
+    if (ssrVite !== undefined) {
+      await ssrVite.close();
+    }
   });
 
   it("returns Date.now() for clock.current and UTC for viewerZone.current during SSR", () => {
@@ -256,7 +271,7 @@ describe("Svelte 5 rune state modules (SSR)", () => {
 });
 
 describe("Svelte 5 rune state modules (client reactivity)", () => {
-  /** @type {import("vite").ViteDevServer} */
+  /** @type {import("vite").ViteDevServer | undefined} */
   let clientVite;
   /** @type {typeof import("svelte").flushSync} */
   let flushSync;
@@ -271,7 +286,7 @@ describe("Svelte 5 rune state modules (client reactivity)", () => {
     clientVite = await createServer({
       configFile: false,
       logLevel: "error",
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: "custom",
       resolve: { conditions: ["browser", "development"] },
       ssr: {
@@ -318,7 +333,9 @@ describe("Svelte 5 rune state modules (client reactivity)", () => {
   });
 
   after(async () => {
-    await clientVite.close();
+    if (clientVite !== undefined) {
+      await clientVite.close();
+    }
   });
 
   it("keeps viewerZone at UTC during hydration and resolves once after tick()", async () => {
@@ -491,13 +508,16 @@ describe("Svelte 5 rune state modules (client reactivity)", () => {
       clearTimer: (handle) => timers.clearTimer(handle),
     });
 
+    /** @type {number[]} */
+    const seenDisabled = [];
     const cleanupDisabled = svelteInternal.effect_root(() => {
       svelteInternal.effect(() => {
-        assert.equal(disabledClock.current, 42_000);
+        seenDisabled.push(disabledClock.current);
       });
     });
     try {
       flushSync();
+      assert.deepEqual(seenDisabled, [42_000]);
       assert.equal(doc.listenerCount(), 0);
       assert.equal(timers.pendingCount(), 0);
     } finally {
@@ -508,16 +528,169 @@ describe("Svelte 5 rune state modules (client reactivity)", () => {
       enabled: true,
       now: () => 77_000,
     });
+    /** @type {number[]} */
+    const seenNoDoc = [];
     const cleanupNoDoc = svelteInternal.effect_root(() => {
       svelteInternal.effect(() => {
-        assert.equal(noDocClock.current, 77_000);
+        seenNoDoc.push(noDocClock.current);
       });
     });
     try {
       flushSync();
+      assert.deepEqual(seenNoDoc, [77_000]);
     } finally {
       cleanupNoDoc();
     }
+  });
+
+  it("rejects invalid createClock options and non-finite clock readings fail-fast", () => {
+    const timers = createFakeTimers();
+
+    for (const badInterval of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 86_400_001]) {
+      assert.throws(
+        () =>
+          clientClockMod.createClock({
+            enabled: false,
+            intervalMs: badInterval,
+          }),
+        /Invariant violation: intervalMs/,
+      );
+    }
+
+    assert.throws(
+      () =>
+        clientClockMod.createClock(
+          /** @type {any} */ ({
+            enabled: false,
+            setTimer: timers.setTimer,
+          }),
+        ),
+      /Invariant violation: setTimer and clearTimer/,
+    );
+
+    assert.throws(
+      () =>
+        clientClockMod.createClock(
+          /** @type {any} */ ({
+            enabled: true,
+            clearTimer: timers.clearTimer,
+          }),
+        ),
+      /Invariant violation: setTimer and clearTimer/,
+    );
+
+    assert.throws(
+      () =>
+        clientClockMod.createClock(
+          /** @type {any} */ ({
+            enabled: false,
+            now: null,
+          }),
+        ),
+      /Invariant violation: now must be a function/,
+    );
+
+    const brokenClock = clientClockMod.createClock({
+      enabled: false,
+      now: () => Number.NaN,
+    });
+    assert.throws(() => brokenClock.current, /Invariant violation: clock now\(\) must return/);
+  });
+
+  it("keeps viewerZone at UTC and reports errors on failed or invalid resolution", async () => {
+    assert.throws(
+      () => clientViewerZoneMod.createViewerZone(/** @type {any} */ ({ schedule: "bad" })),
+      /Invariant violation: schedule must be a function/,
+    );
+    assert.throws(
+      () => clientViewerZoneMod.createViewerZone(/** @type {any} */ ({ resolveTimeZone: null })),
+      /Invariant violation: resolveTimeZone must be a function/,
+    );
+
+    /** @type {unknown[]} */
+    const syncErrors = [];
+    let syncScheduleCalls = 0;
+    const syncThrowZone = clientViewerZoneMod.createViewerZone({
+      enabled: true,
+      schedule: () => {
+        syncScheduleCalls += 1;
+        throw new Error("sync tick boom");
+      },
+      onError: (err) => syncErrors.push(err),
+    });
+    assert.equal(syncThrowZone.current, "UTC");
+    assert.equal(syncThrowZone.current, "UTC");
+    assert.equal(syncScheduleCalls, 1);
+    assert.equal(syncErrors.length, 1);
+    assert.match(String(syncErrors[0]), /sync tick boom/);
+
+    /** @type {unknown[]} */
+    const rejectErrors = [];
+    const rejectZone = clientViewerZoneMod.createViewerZone({
+      enabled: true,
+      schedule: () => Promise.reject(new Error("async tick boom")),
+      onError: (err) => rejectErrors.push(err),
+    });
+    assert.equal(rejectZone.current, "UTC");
+    await flushMicrotasks();
+    assert.equal(rejectZone.current, "UTC");
+    assert.equal(rejectErrors.length, 1);
+    assert.match(String(rejectErrors[0]), /async tick boom/);
+
+    /** @type {unknown[]} */
+    const resolveThrowErrors = [];
+    const resolveThrowZone = clientViewerZoneMod.createViewerZone({
+      enabled: true,
+      schedule: () => Promise.resolve(),
+      resolveTimeZone: () => {
+        throw new Error("intl boom");
+      },
+      onError: (err) => resolveThrowErrors.push(err),
+    });
+    assert.equal(resolveThrowZone.current, "UTC");
+    await flushMicrotasks();
+    assert.equal(resolveThrowZone.current, "UTC");
+    assert.equal(resolveThrowErrors.length, 1);
+    assert.match(String(resolveThrowErrors[0]), /intl boom/);
+
+    /** @type {unknown[]} */
+    const invalidErrors = [];
+    const invalidZone = clientViewerZoneMod.createViewerZone({
+      enabled: true,
+      schedule: () => Promise.resolve(),
+      resolveTimeZone: () => "Not/A_Real_Zone",
+      onError: (err) => invalidErrors.push(err),
+    });
+    assert.equal(invalidZone.current, "UTC");
+    await flushMicrotasks();
+    assert.equal(invalidZone.current, "UTC");
+    assert.equal(invalidErrors.length, 1);
+
+    /** @type {unknown[]} */
+    const whitespaceErrors = [];
+    const whitespaceZone = clientViewerZoneMod.createViewerZone({
+      enabled: true,
+      schedule: () => Promise.resolve(),
+      resolveTimeZone: () => "   ",
+      onError: (err) => whitespaceErrors.push(err),
+    });
+    assert.equal(whitespaceZone.current, "UTC");
+    await flushMicrotasks();
+    assert.equal(whitespaceZone.current, "UTC");
+    assert.equal(whitespaceErrors.length, 0);
+
+    /** @type {unknown[]} */
+    const undefinedErrors = [];
+    const undefinedZone = clientViewerZoneMod.createViewerZone({
+      enabled: true,
+      schedule: () => Promise.resolve(),
+      resolveTimeZone: /** @type {any} */ (() => undefined),
+      onError: (err) => undefinedErrors.push(err),
+    });
+    assert.equal(undefinedZone.current, "UTC");
+    await flushMicrotasks();
+    assert.equal(undefinedZone.current, "UTC");
+    assert.equal(undefinedErrors.length, 0);
   });
 });
 
