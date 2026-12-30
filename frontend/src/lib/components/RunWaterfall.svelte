@@ -3,6 +3,7 @@
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { assertInvariant } from "$lib/invariant";
   import {
     formatEmbeddedWaterfallDuration,
     nextWaterfallIndex,
@@ -167,14 +168,17 @@
   }
 
   function focusRowAt(targetIndex: number) {
+    assertInvariant(
+      Number.isInteger(targetIndex) && targetIndex >= 0 && targetIndex < visibleItems.length,
+      `waterfall row index ${targetIndex} out of bounds for ${visibleItems.length}`,
+    );
     activeIndex = targetIndex;
     const rows = listEl?.querySelectorAll<HTMLButtonElement>("button[data-waterfall-row]");
     rows?.[targetIndex]?.focus();
     const item = visibleItems[targetIndex];
-    if (item) {
-      onHoverJob?.(item.kind === "group" ? null : item.row.job.id);
-      announceItem(item);
-    }
+    assertInvariant(item !== undefined, `missing visible waterfall item at ${targetIndex}`);
+    onHoverJob?.(item.kind === "group" ? null : item.row.job.id);
+    announceItem(item);
   }
 
   function handleRowKeydown(event: KeyboardEvent, index: number) {
@@ -194,10 +198,12 @@
     }
     if (current?.kind === "child" && event.key === "ArrowLeft") {
       const parentIndex = rowIndexByKey.get(waterfallParentGroupKey(current.family));
-      if (parentIndex !== undefined) {
-        event.preventDefault();
-        focusRowAt(parentIndex);
-      }
+      assertInvariant(
+        parentIndex !== undefined,
+        `missing parent group row for waterfall family ${current.family}`,
+      );
+      event.preventDefault();
+      focusRowAt(parentIndex);
       return;
     }
     const nextIndex = nextWaterfallIndex(index, event.key, visibleItems.length);
@@ -349,8 +355,8 @@
             ]}
           >
             {formatEmbeddedWaterfallDuration(
-              rowOverlay?.wait,
-              rowOverlay?.exec,
+              rowOverlay?.wait ?? null,
+              rowOverlay?.exec ?? null,
               isSkipped,
               stateLabel,
             )}

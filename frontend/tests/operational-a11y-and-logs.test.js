@@ -545,5 +545,8 @@ describe("run detail live log and cancel controls state machine", () => {
       RUN_DETAIL_SHORTCUTS.map((entry) => entry.keys),
       ["f", "j", "k", "/", "n", "N", "e", "E"],
     );
+    for (const entry of RUN_DETAIL_SHORTCUTS) {
+      assert.equal(matchRunDetailShortcut({ key: entry.keys, target: divTarget }), entry.action);
+    }
   });
 });

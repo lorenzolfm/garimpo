@@ -477,6 +477,34 @@ describe("paged live logs", () => {
     assert.equal(search.totalMatches, count);
     assert.equal(pages.read(2).at(-1)?.number, count);
   });
+
+  it("counts all error lines while bounding navigable errorLines and stepping cleanly", () => {
+    const totalErrors = logPages.LOG_ERROR_LINES_MAX + 250;
+    const pages = new logPages.LogPages([
+      { stream: "stderr", text: "error: boom\n".repeat(totalErrors) },
+    ]);
+    const summary = pages.update();
+    assert.equal(summary.errorCount, totalErrors);
+    assert.equal(summary.errorLines.length, logPages.LOG_ERROR_LINES_MAX);
+    assert.equal(summary.firstError, 1);
+    assert.equal(summary.errorLines.at(-1), logPages.LOG_ERROR_LINES_MAX);
+
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], null), null);
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], 1), null);
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], 5), 1);
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], 9), 2);
+    assert.equal(logPages.stepErrorIndex(null, 0, 1), null);
+    assert.equal(logPages.stepErrorIndex(null, 3, 1), 0);
+    assert.equal(logPages.stepErrorIndex(null, 3, -1), 2);
+    assert.equal(logPages.stepErrorIndex(2, 3, 1), 0);
+    assert.equal(logPages.stepErrorIndex(0, 3, -1), 2);
+    assert.equal(logPages.formatErrorStepperLabel(null, 1, 1), "1 error");
+    assert.equal(logPages.formatErrorStepperLabel(0, 2, 2), "1 of 2 errors");
+    assert.equal(
+      logPages.formatErrorStepperLabel(0, totalErrors, logPages.LOG_ERROR_LINES_MAX),
+      `1 of ${totalErrors} errors (first ${logPages.LOG_ERROR_LINES_MAX})`,
+    );
+  });
 });
 
 describe("collapsible log groups", () => {

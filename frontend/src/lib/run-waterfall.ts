@@ -140,7 +140,7 @@ export function buildWaterfallStaticModel(
     }
     return {
       kind: "group",
-      key: `group:${entry.family}`,
+      key: waterfallParentGroupKey(entry.family),
       family: entry.family,
       children: entry.items.map((item) => ({
         row: requireRow(item.job.id),
@@ -212,21 +212,31 @@ function unionSpan(a: TimeSpan | null, b: TimeSpan | null): TimeSpan | null {
 }
 
 export function formatEmbeddedWaterfallDuration(
-  wait: WaterfallSegment | null | undefined,
-  exec: WaterfallSegment | null | undefined,
+  wait: WaterfallSegment | null,
+  exec: WaterfallSegment | null,
   isSkipped: boolean,
   stateLabel: string,
 ): string {
+  assertInvariant(stateLabel.trim().length > 0, "stateLabel must be non-empty");
   if (isSkipped) {
     return stateLabel;
   }
-  if (wait != null) {
+  if (wait !== null) {
+    assertInvariant(wait.label.trim().length > 0, "wait.label must be non-empty");
+    if (exec !== null) {
+      assertInvariant(exec.label.trim().length > 0, "exec.label must be non-empty");
+    }
     return `wait ${wait.label} · exec ${exec?.label ?? "—"}`;
   }
-  return exec?.label ?? "—";
+  if (exec !== null) {
+    assertInvariant(exec.label.trim().length > 0, "exec.label must be non-empty");
+    return exec.label;
+  }
+  return "—";
 }
 
 export function waterfallParentGroupKey(family: string): string {
+  assertInvariant(family.trim().length > 0, "matrix family must be non-empty");
   return `group:${family}`;
 }
 

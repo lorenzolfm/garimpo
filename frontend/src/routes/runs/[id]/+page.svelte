@@ -86,6 +86,8 @@
   } from "$lib/runs";
   import { buildRunSummaryItems } from "$lib/run-summary";
   import { stripAnsi } from "$lib/ansi";
+  import { assertNever } from "$lib/invariant";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
     appendSegment,
@@ -1162,39 +1164,61 @@
     if (cancelState !== "idle") {
       return;
     }
-    const shortcut = matchRunDetailShortcut(event);
-    if (shortcut === "first_failure") {
-      if (failedJob !== null) {
-        event.preventDefault();
-        void jumpToJob(failedJob, "failure");
-      }
+    if (typeof document !== "undefined" && hasExternalOpenDialog(document, null)) {
       return;
     }
+    const shortcut = matchRunDetailShortcut(event);
     if (shortcut === null) {
       return;
     }
-    if (shortcut === "next_job" || shortcut === "prev_job") {
-      const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
-      if (next !== null) {
-        event.preventDefault();
-        selectJob(next);
+    switch (shortcut) {
+      case "first_failure":
+        if (failedJob !== null) {
+          event.preventDefault();
+          void jumpToJob(failedJob, "failure");
+        }
+        return;
+      case "next_job":
+      case "prev_job": {
+        const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
+        if (next !== null) {
+          event.preventDefault();
+          selectJob(next);
+        }
+        return;
       }
-      return;
-    }
-    if (selectedJobEntry === null) {
-      return;
-    }
-    event.preventDefault();
-    if (shortcut === "focus_search") {
-      logViewer?.focusSearch();
-    } else if (shortcut === "next_match") {
-      logViewer?.nextMatch();
-    } else if (shortcut === "prev_match") {
-      logViewer?.prevMatch();
-    } else if (shortcut === "next_error") {
-      logViewer?.nextError();
-    } else {
-      logViewer?.prevError();
+      case "focus_search":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.focusSearch();
+        }
+        return;
+      case "next_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextMatch();
+        }
+        return;
+      case "prev_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevMatch();
+        }
+        return;
+      case "next_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextError();
+        }
+        return;
+      case "prev_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevError();
+        }
+        return;
+      default:
+        return assertNever(shortcut, "run detail shortcut");
     }
   }
 </script>

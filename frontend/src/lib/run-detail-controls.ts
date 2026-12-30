@@ -1,4 +1,4 @@
-import { assertNever } from "$lib/invariant";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { isEditableTarget, type EventTargetLike } from "$lib/keyboard-shortcuts";
 import { serializeStreamCursor } from "$lib/stream-cursor";
 
@@ -47,26 +47,44 @@ export function buildRunEventsUrl(runId: string, lastSeq: ReadonlyMap<string, bi
   return `/runs/${runId}/events?lastEventId=${encodeURIComponent(cursor)}`;
 }
 
-export type RunDetailShortcut =
-  | "focus_search"
-  | "next_match"
-  | "prev_match"
-  | "next_error"
-  | "prev_error"
-  | "next_job"
-  | "prev_job"
-  | "first_failure";
-
 export const RUN_DETAIL_SHORTCUTS = [
-  { keys: "f", label: "Jump to first failed job" },
-  { keys: "j", label: "Next job" },
-  { keys: "k", label: "Previous job" },
-  { keys: "/", label: "Search selected job logs" },
-  { keys: "n", label: "Next search match" },
-  { keys: "N", label: "Previous search match" },
-  { keys: "e", label: "Next error line in logs" },
-  { keys: "E", label: "Previous error line in logs" },
+  { keys: "f", action: "first_failure", label: "Jump to first failed job" },
+  { keys: "j", action: "next_job", label: "Next job" },
+  { keys: "k", action: "prev_job", label: "Previous job" },
+  { keys: "/", action: "focus_search", label: "Search selected job logs" },
+  { keys: "n", action: "next_match", label: "Next search match" },
+  { keys: "N", action: "prev_match", label: "Previous search match" },
+  { keys: "e", action: "next_error", label: "Next error line in logs" },
+  { keys: "E", action: "prev_error", label: "Previous error line in logs" },
 ] as const;
+
+export type RunDetailShortcut = (typeof RUN_DETAIL_SHORTCUTS)[number]["action"];
+
+function buildRunDetailShortcutMap(
+  shortcuts: typeof RUN_DETAIL_SHORTCUTS,
+): ReadonlyMap<string, RunDetailShortcut> {
+  assertInvariant(shortcuts.length > 0, "RUN_DETAIL_SHORTCUTS must not be empty");
+  const byKey = new Map<string, RunDetailShortcut>();
+  const seenActions = new Set<RunDetailShortcut>();
+  for (const entry of shortcuts) {
+    assertInvariant(entry.keys.length > 0, `empty shortcut key for ${entry.action}`);
+    assertInvariant(entry.label.trim().length > 0, `empty shortcut label for ${entry.action}`);
+    assertInvariant(!byKey.has(entry.keys), `duplicate run detail shortcut key: ${entry.keys}`);
+    assertInvariant(
+      !seenActions.has(entry.action),
+      `duplicate run detail shortcut action: ${entry.action}`,
+    );
+    byKey.set(entry.keys, entry.action);
+    seenActions.add(entry.action);
+  }
+  assertInvariant(
+    byKey.size === shortcuts.length,
+    "run detail shortcut map size must match RUN_DETAIL_SHORTCUTS",
+  );
+  return byKey;
+}
+
+const RUN_DETAIL_SHORTCUT_BY_KEY = buildRunDetailShortcutMap(RUN_DETAIL_SHORTCUTS);
 
 export interface ShortcutKeyEventLike {
   readonly key: string;
@@ -84,26 +102,7 @@ export function matchRunDetailShortcut(event: ShortcutKeyEventLike): RunDetailSh
   if (isEditableTarget(event.target)) {
     return null;
   }
-  switch (event.key) {
-    case "f":
-      return "first_failure";
-    case "/":
-      return "focus_search";
-    case "n":
-      return "next_match";
-    case "N":
-      return "prev_match";
-    case "e":
-      return "next_error";
-    case "E":
-      return "prev_error";
-    case "j":
-      return "next_job";
-    case "k":
-      return "prev_job";
-    default:
-      return null;
-  }
+  return RUN_DETAIL_SHORTCUT_BY_KEY.get(event.key) ?? null;
 }
 
 export type CancelFlowState = "idle" | "confirming" | "submitting";

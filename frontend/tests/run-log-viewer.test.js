@@ -310,11 +310,12 @@ cargo check -p worker -pshared
     assert.match(body, /aria-current="location"/);
     assert.match(body, /data-error-line="true"/);
     assert.match(body, /data-error-stepper/);
+    assert.doesNotMatch(body, /role="status"[^>]*data-error-stepper-status/);
     assert.match(body, /1 of 2 errors/);
     assert.match(body, /aria-keyshortcuts="\/"/);
-    assert.match(body, /aria-keyshortcuts="N"/);
+    assert.match(body, /aria-keyshortcuts="Shift\+N"/);
     assert.match(body, /aria-keyshortcuts="n"/);
-    assert.match(body, /aria-keyshortcuts="E"/);
+    assert.match(body, /aria-keyshortcuts="Shift\+E"/);
     assert.match(body, /aria-keyshortcuts="e"/);
     assert.match(body, /Previous error in build-and-test \(2 total, first at line 2\)/);
     assert.match(body, /Next error in build-and-test \(2 total, first at line 2\)/);

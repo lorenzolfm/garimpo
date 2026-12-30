@@ -1,4 +1,5 @@
 import { stripAnsi } from "$lib/ansi";
+import { assertInvariant } from "$lib/invariant";
 import { MAX_HIGHLIGHT_MATCHES, searchLogLines } from "$lib/log-search";
 import {
   appendSegment,
@@ -14,6 +15,104 @@ import {
 } from "$lib/run-log";
 
 export const LOG_PAGE_LINES = 1_000;
+export const LOG_ERROR_LINES_MAX = 1_000;
+
+export type LogPagesSummary = {
+  readonly lastPage: number;
+  readonly lineCount: number;
+  readonly firstError: number | null;
+  readonly errorLines: readonly number[];
+  readonly errorCount: number;
+};
+
+export function resolveActiveErrorIndex(
+  errorLines: readonly number[],
+  targetLine: number | null,
+): number | null {
+  assertInvariant(
+    errorLines.length <= LOG_ERROR_LINES_MAX,
+    `errorLines length ${errorLines.length} exceeds ${LOG_ERROR_LINES_MAX}`,
+  );
+  if (targetLine === null || errorLines.length === 0) {
+    return null;
+  }
+  assertInvariant(
+    Number.isSafeInteger(targetLine) && targetLine >= 1,
+    `targetLine must be a positive integer, got ${targetLine}`,
+  );
+  let low = 0;
+  let high = errorLines.length - 1;
+  while (low <= high) {
+    const mid = low + Math.floor((high - low) / 2);
+    const line = errorLines[mid];
+    if (line === targetLine) {
+      return mid;
+    }
+    if (line < targetLine) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return null;
+}
+
+export function stepErrorIndex(
+  activeIndex: number | null,
+  navigableCount: number,
+  direction: 1 | -1,
+): number | null {
+  assertInvariant(
+    Number.isInteger(navigableCount) && navigableCount >= 0,
+    `navigableCount must be a non-negative integer, got ${navigableCount}`,
+  );
+  assertInvariant(
+    navigableCount <= LOG_ERROR_LINES_MAX,
+    `navigableCount ${navigableCount} exceeds ${LOG_ERROR_LINES_MAX}`,
+  );
+  if (navigableCount === 0) {
+    return null;
+  }
+  if (activeIndex !== null) {
+    assertInvariant(
+      Number.isInteger(activeIndex) && activeIndex >= 0 && activeIndex < navigableCount,
+      `activeIndex ${activeIndex} out of bounds for ${navigableCount}`,
+    );
+  }
+  let next: number;
+  if (activeIndex === null) {
+    next = direction === 1 ? 0 : navigableCount - 1;
+  } else {
+    next = (activeIndex + direction + navigableCount) % navigableCount;
+  }
+  assertInvariant(next >= 0 && next < navigableCount, `next error index ${next} out of bounds`);
+  return next;
+}
+
+export function formatErrorStepperLabel(
+  activeIndex: number | null,
+  errorCount: number,
+  navigableCount: number,
+): string {
+  assertInvariant(
+    Number.isInteger(errorCount) && errorCount >= 0,
+    `errorCount must be a non-negative integer, got ${errorCount}`,
+  );
+  assertInvariant(
+    Number.isInteger(navigableCount) && navigableCount >= 0 && navigableCount <= errorCount,
+    `navigableCount ${navigableCount} must be in [0, ${errorCount}]`,
+  );
+  if (activeIndex !== null) {
+    assertInvariant(
+      Number.isInteger(activeIndex) && activeIndex >= 0 && activeIndex < navigableCount,
+      `activeIndex ${activeIndex} out of bounds for ${navigableCount}`,
+    );
+  }
+  const noun = errorCount === 1 ? "error" : "errors";
+  const base =
+    activeIndex === null ? `${errorCount} ${noun}` : `${activeIndex + 1} of ${errorCount} ${noun}`;
+  return errorCount > navigableCount ? `${base} (first ${navigableCount})` : base;
+}
 
 export function pageForLine(line: number): number {
   if (!Number.isSafeInteger(line) || line < 1) {
@@ -38,6 +137,7 @@ export class LogPages {
 
   #cursor: Position = { segment: 0, offset: 0 };
   #lineCount = 0;
+  #committedErrorCount = 0;
   #partial: LogSegment["stream"] | null = null;
   #tail: LogLine[] = [];
   #query = "";
@@ -47,7 +147,7 @@ export class LogPages {
     this.#segments = segments;
   }
 
-  update() {
+  update(): LogPagesSummary {
     for (let segment = this.#cursor.segment; segment < this.#segments.length; segment++) {
       const { stream, text } = this.#segments[segment];
       let offset = segment === this.#cursor.segment ? this.#cursor.offset : 0;
@@ -64,7 +164,15 @@ export class LogPages {
             this.#startGroupIds.push(this.#committedStack.open.map((group) => group.id));
             for (const line of lines) {
               if (line.isError) {
-                this.#committedErrors.push(line.number);
+                this.#committedErrorCount += 1;
+                if (this.#committedErrors.length < LOG_ERROR_LINES_MAX) {
+                  const prev = this.#committedErrors.at(-1) ?? 0;
+                  assertInvariant(
+                    line.number > prev,
+                    `committed error line ${line.number} must exceed previous ${prev}`,
+                  );
+                  this.#committedErrors.push(line.number);
+                }
               }
             }
           }
@@ -87,17 +195,39 @@ export class LogPages {
     const tailStack = { open, overflow: this.#committedStack.overflow };
     scanLogGroups(this.#tail, this.#tailGroups, tailStack, this.#tailEnds);
     const errorLines = [...this.#committedErrors];
+    let errorCount = this.#committedErrorCount;
     for (const line of this.#tail) {
       if (line.isError) {
-        errorLines.push(line.number);
+        errorCount += 1;
+        if (errorLines.length < LOG_ERROR_LINES_MAX) {
+          const prev = errorLines.at(-1) ?? 0;
+          assertInvariant(
+            line.number > prev,
+            `tail error line ${line.number} must exceed previous ${prev}`,
+          );
+          errorLines.push(line.number);
+        }
       }
     }
+    const firstError = errorLines[0] ?? null;
+    assertInvariant(
+      errorLines.length <= LOG_ERROR_LINES_MAX,
+      `errorLines length ${errorLines.length} exceeds ${LOG_ERROR_LINES_MAX}`,
+    );
+    assertInvariant(
+      errorCount >= errorLines.length,
+      `errorCount ${errorCount} smaller than navigable errorLines ${errorLines.length}`,
+    );
+    assertInvariant(
+      (errorCount === 0) === (firstError === null),
+      "firstError presence must agree with errorCount",
+    );
     return {
       lastPage,
       lineCount: this.#lineCount,
-      firstError: errorLines[0] ?? null,
+      firstError,
       errorLines,
-      errorCount: errorLines.length,
+      errorCount,
     };
   }
 

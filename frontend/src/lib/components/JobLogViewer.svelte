@@ -5,9 +5,16 @@
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
   import Button from "$lib/components/ui/Button.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { assertInvariant } from "$lib/invariant";
   import { resolveHorizontalLogNav, resolveRovingNavKey } from "$lib/log-keyboard-nav";
   import { isLineSelected, selectJobLine, type JobLineSelection } from "$lib/log-line-links";
-  import { LogPages, pageForLine } from "$lib/log-pages";
+  import {
+    formatErrorStepperLabel,
+    LogPages,
+    pageForLine,
+    resolveActiveErrorIndex,
+    stepErrorIndex,
+  } from "$lib/log-pages";
   import {
     applyLineHighlights,
     logDownloadFilename,
@@ -108,7 +115,7 @@
   let overrideJobId = $state<string | null>(null);
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
   let focusedNav = $state<{ jobId: string; key: string } | null>(null);
-  let activeErrorState = $state<{ jobId: string; index: number } | null>(null);
+  let uncontrolledErrorLine = $state<{ jobId: string; line: number } | null>(null);
 
   const firstTimedAt = $derived(
     log?.segments.find((segment) => segment.receivedAt)?.receivedAt ?? null,
@@ -207,29 +214,28 @@
     });
   });
   const errorLines = $derived(summary.errorLines);
+  const navigableErrorCount = $derived(errorLines.length);
   const errorCount = $derived(summary.errorCount);
   const firstErrorLine = $derived(summary.firstError);
   const activeErrorIndex = $derived.by<number | null>(() => {
-    if (errorCount === 0) {
+    if (navigableErrorCount === 0) {
       return null;
     }
     if (selectedLines !== null && selectedLines.jobId === job.id) {
-      const selectedIndex = errorLines.indexOf(selectedLines.startLine);
-      if (selectedIndex !== -1) {
-        return selectedIndex;
-      }
+      return resolveActiveErrorIndex(errorLines, selectedLines.startLine);
     }
-    if (activeErrorState !== null && activeErrorState.jobId === job.id) {
-      return Math.min(activeErrorState.index, errorCount - 1);
+    if (
+      onSelectLines === undefined &&
+      uncontrolledErrorLine !== null &&
+      uncontrolledErrorLine.jobId === job.id
+    ) {
+      return resolveActiveErrorIndex(errorLines, uncontrolledErrorLine.line);
     }
     return null;
   });
-  const errorStepperLabel = $derived.by(() => {
-    const noun = errorCount === 1 ? "error" : "errors";
-    return activeErrorIndex === null
-      ? `${errorCount} ${noun}`
-      : `${activeErrorIndex + 1} of ${errorCount} ${noun}`;
-  });
+  const errorStepperLabel = $derived(
+    formatErrorStepperLabel(activeErrorIndex, errorCount, navigableErrorCount),
+  );
   const search = $derived.by(() => {
     void summary;
     return query === "" ? null : pages.search(query);
@@ -254,8 +260,8 @@
     if (focusedNav?.jobId !== currentJobId) {
       focusedNav = null;
     }
-    if (activeErrorState?.jobId !== currentJobId) {
-      activeErrorState = null;
+    if (uncontrolledErrorLine?.jobId !== currentJobId) {
+      uncontrolledErrorLine = null;
     }
   });
 
@@ -399,37 +405,45 @@
   }
 
   function jumpToErrorIndex(index: number) {
+    assertInvariant(
+      Number.isInteger(index) && index >= 0 && index < navigableErrorCount,
+      `error index ${index} out of bounds for ${navigableErrorCount}`,
+    );
     const target = errorLines[index];
-    if (target === undefined) {
-      return;
+    assertInvariant(target !== undefined, `missing error line at index ${index}`);
+    const targetJobId = job.id;
+    if (onSelectLines === undefined) {
+      uncontrolledErrorLine = { jobId: targetJobId, line: target };
     }
-    activeErrorState = { jobId: job.id, index };
     expandGroupsForLine(target);
-    onSelectLines?.({ jobId: job.id, startLine: target, endLine: target });
+    onSelectLines?.({ jobId: targetJobId, startLine: target, endLine: target });
     onPinnedPageChange(pageForLine(target));
     onAnnounce?.(`Error ${index + 1} of ${errorCount}, line ${target} in ${job.name}.`);
-    void tick().then(() => revealLine(target, true));
+    void tick().then(() => {
+      if (job.id === targetJobId) {
+        revealLine(target, true);
+      }
+    });
   }
 
   export function nextError() {
-    if (errorCount === 0) {
+    const next = stepErrorIndex(activeErrorIndex, navigableErrorCount, 1);
+    if (next === null) {
       return;
     }
-    const next = activeErrorIndex === null ? 0 : (activeErrorIndex + 1) % errorCount;
     jumpToErrorIndex(next);
   }
 
   export function prevError() {
-    if (errorCount === 0) {
+    const prev = stepErrorIndex(activeErrorIndex, navigableErrorCount, -1);
+    if (prev === null) {
       return;
     }
-    const prev =
-      activeErrorIndex === null ? errorCount - 1 : (activeErrorIndex - 1 + errorCount) % errorCount;
     jumpToErrorIndex(prev);
   }
 
   export function jumpToFirstError() {
-    if (firstErrorLine === null) {
+    if (navigableErrorCount === 0) {
       return;
     }
     jumpToErrorIndex(0);
@@ -487,6 +501,7 @@
       return;
     }
     event.preventDefault();
+    uncontrolledErrorLine = null;
     onPinnedPageChange(pageIndex);
     const next = selectJobLine(selectedLines, anchorLine, job.id, lineNumber, event.shiftKey);
     anchorLine = next.anchorLine;
@@ -811,7 +826,7 @@
       class="min-h-9 gap-1.5"
       onclick={() => stepMatch(-1)}
       disabled={navigableCount === 0}
-      aria-keyshortcuts="N"
+      aria-keyshortcuts="Shift+N"
       aria-label={`Previous match in ${job.name}`}
       title="Previous match (N)"
     >
@@ -850,14 +865,14 @@
         {#if search.capped}(first {navigableCount} highlighted){/if}
       {/if}
     </span>
-    {#if errorCount > 0}
+    {#if firstErrorLine !== null && navigableErrorCount > 0}
       <div
         data-error-stepper
         class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
                border-status-error-border bg-status-error-bg px-2 font-mono text-xs
                text-status-error-text tabular-nums"
       >
-        <span role="status" data-error-stepper-status>{errorStepperLabel}</span>
+        <span data-error-stepper-status>{errorStepperLabel}</span>
         <div class="flex items-center gap-0.5">
           <Button
             type="button"
@@ -865,7 +880,7 @@
             class="inline-flex min-h-7 items-center gap-1 rounded-xs px-1.5 py-0.5
                    text-status-error-text hover:bg-surface/40"
             onclick={prevError}
-            aria-keyshortcuts="E"
+            aria-keyshortcuts="Shift+E"
             aria-label={`Previous error in ${job.name} (${errorCount} total, ` +
               `first at line ${firstErrorLine})`}
             title="Previous error (E)"

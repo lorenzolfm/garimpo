@@ -490,6 +490,11 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
       "24s",
     );
     assert.equal(waterfall.formatEmbeddedWaterfallDuration(null, null, true, "Skipped"), "Skipped");
+    assert.throws(() => waterfall.waterfallParentGroupKey("  "), /Invariant violation/);
+    assert.throws(
+      () => waterfall.formatEmbeddedWaterfallDuration(null, null, true, " "),
+      /Invariant violation/,
+    );
   });
 
   it("gives a critical waterfall track one strong border and no competing border color", () => {
