@@ -184,6 +184,26 @@ export function resolveStepUp(
   };
 }
 
+export function canTriggerStepUp(resolution: StepUpResolution): boolean {
+  invariant(resolution !== null, "StepUpResolution must not be null");
+  invariant(typeof resolution === "object", "StepUpResolution must be an object");
+  switch (resolution.kind) {
+    case "ready":
+      invariant(
+        resolution.passkeyEnabled || resolution.passwordEnabled,
+        "ready StepUpResolution must enable at least one method",
+      );
+      return true;
+    case "checking":
+    case "blocked":
+      invariant(!resolution.passkeyEnabled, "non-ready StepUpResolution must disable passkey");
+      invariant(!resolution.passwordEnabled, "non-ready StepUpResolution must disable password");
+      return false;
+    default:
+      return assertNever(resolution, "StepUpResolution");
+  }
+}
+
 export function isMethodEnabled(resolution: StepUpResolution, method: StepUpMethod): boolean {
   invariant(isStepUpMethod(method), `unknown StepUpMethod ${String(method)}`);
   return method === "passkey" ? resolution.passkeyEnabled : resolution.passwordEnabled;

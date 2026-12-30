@@ -6,6 +6,8 @@
   import FormField from "$lib/components/ui/FormField.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { createGuardedEnhance } from "$lib/form-submit";
+  import { assertInvariant } from "$lib/invariant";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -15,6 +17,18 @@
     form?.secondFactorKind === "recovery" ? "recovery" : "totp",
   );
   let submitting = $state(false);
+
+  const passwordEnhance = createGuardedEnhance({
+    isPending: () => submitting,
+    onStart: () => {
+      submitting = true;
+    },
+    onFinish: () => {
+      assertInvariant(submitting, "passwordEnhance must own submitting state");
+      submitting = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
 </script>
 
 <div class="mx-auto max-w-xl space-y-6">
@@ -39,17 +53,7 @@
   {/if}
 
   <SurfaceCard as="section" padding="md">
-    <form
-      method="POST"
-      use:enhance={() => {
-        submitting = true;
-        return async ({ update }) => {
-          submitting = false;
-          await update({ refreshAll: true });
-        };
-      }}
-      class="space-y-4"
-    >
+    <form method="POST" use:enhance={passwordEnhance} class="space-y-4">
       <FormField for="currentPassword" label="Current Password">
         <TextInput
           id="currentPassword"
