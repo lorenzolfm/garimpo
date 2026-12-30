@@ -39,6 +39,7 @@ pub mod cache_push;
 mod flake_inputs;
 mod job;
 pub mod machines;
+pub mod macos_power;
 pub mod network_fetch;
 pub mod nix_daemon;
 pub mod node;
@@ -122,6 +123,7 @@ options (run):
   --job-timeout-secs <n>      a job's time before it is killed as timed out (default: 10800)
   --nix-binary <bin>          path or name of nix binary (default: nix)
   --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary (default: nix-eval-jobs)
+  --caffeinate-per-job <path> run <path> -i [-s] while each job executes (macOS sleep inhibit)
   --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB for eval (default: 8192)
   --ci-slot-memory-mib <mib>  memory per CI slot in MiB for batch slot weight (default: 2048)
   --batch-backend <backend>   batch runner backend: k8s, podman, or local (enables fuzz jobs)

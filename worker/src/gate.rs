@@ -196,8 +196,25 @@ impl GateInner {
     }
 }
 
+enum PowerGateCheck {
+    MacosLive,
+    #[cfg(test)]
+    Custom(std::sync::Arc<dyn Fn() -> Option<GateVeto> + Send + Sync>),
+}
+
+impl PowerGateCheck {
+    async fn check(&self) -> Option<GateVeto> {
+        match self {
+            Self::MacosLive => crate::macos_power::check_power_state_veto().await,
+            #[cfg(test)]
+            Self::Custom(check) => check(),
+        }
+    }
+}
+
 pub struct GateController {
     config: Option<GateConfig>,
+    power_check: Option<PowerGateCheck>,
     inner: std::sync::Mutex<GateInner>,
     available_notify: tokio::sync::Notify,
 }
@@ -205,6 +222,20 @@ pub struct GateController {
 impl GateController {
     #[must_use]
     pub fn new(config: Option<GateConfig>) -> Self {
+        let power_check = cfg!(target_os = "macos").then_some(PowerGateCheck::MacosLive);
+        Self::with_power_gate(config, power_check)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_power_check(
+        config: Option<GateConfig>,
+        check: impl Fn() -> Option<GateVeto> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_power_gate(config, Some(PowerGateCheck::Custom(std::sync::Arc::new(check))))
+    }
+
+    fn with_power_gate(config: Option<GateConfig>, power_check: Option<PowerGateCheck>) -> Self {
         let inner = GateInner {
             state: GateState::Available,
             active_cancel: GateCancelToken::new(),
@@ -215,6 +246,7 @@ impl GateController {
         inner.assert_invariants();
         Self {
             config,
+            power_check,
             inner: std::sync::Mutex::new(inner),
             available_notify: tokio::sync::Notify::new(),
         }
@@ -332,7 +364,18 @@ impl GateController {
         }
     }
 
+    async fn check_power_veto(&self) -> Option<GateVeto> {
+        match &self.power_check {
+            Some(power) => power.check().await,
+            None => None,
+        }
+    }
+
     pub async fn check_initial(&self) {
+        if let Some(veto) = self.check_power_veto().await {
+            self.record_lease_veto(veto.kind, veto.reason);
+            return;
+        }
         let Some(config) = &self.config else {
             return;
         };
@@ -343,6 +386,12 @@ impl GateController {
 
     pub async fn check_before_lease(&self, heartbeat_wake: &tokio::sync::Notify) -> bool {
         if self.is_vetoed() {
+            return false;
+        }
+        if let Some(veto) = self.check_power_veto().await {
+            if self.record_lease_veto(veto.kind, veto.reason) {
+                heartbeat_wake.notify_one();
+            }
             return false;
         }
         let Some(config) = &self.config else {
@@ -360,15 +409,17 @@ impl GateController {
     }
 
     pub async fn poll_once(&self, has_active_jobs: bool) -> bool {
-        let Some(config) = &self.config else {
-            return false;
-        };
         if has_active_jobs {
+            let Some(config) = &self.config else {
+                return false;
+            };
             if let Err((kind, reason)) = run_gate_command(&config.command, GateMode::Running).await
             {
                 self.record_stop_veto(kind, reason)
             } else if !self.command_vetoes() {
                 false
+            } else if let Some(veto) = self.check_power_veto().await {
+                self.record_lease_veto(veto.kind, veto.reason)
             } else {
                 match run_gate_command(&config.command, GateMode::Lease).await {
                     Ok(()) => self.record_pass(config.hysteresis),
@@ -376,6 +427,12 @@ impl GateController {
                 }
             }
         } else {
+            if let Some(veto) = self.check_power_veto().await {
+                return self.record_lease_veto(veto.kind, veto.reason);
+            }
+            let Some(config) = &self.config else {
+                return self.power_check.is_some() && self.record_pass(std::time::Duration::ZERO);
+            };
             match run_gate_command(&config.command, GateMode::Lease).await {
                 Ok(()) => self.record_pass(config.hysteresis),
                 Err((kind, reason)) => self.record_lease_veto(kind, reason),
@@ -485,7 +542,10 @@ impl GateController {
 
     #[must_use]
     pub fn interval(&self) -> Option<std::time::Duration> {
-        self.config.as_ref().map(|config| config.interval)
+        self.config
+            .as_ref()
+            .map(|config| config.interval)
+            .or_else(|| self.power_check.as_ref().map(|_| GATE_INTERVAL_DEFAULT))
     }
 }
 
@@ -512,7 +572,12 @@ fn infer_gate_kind(reason: &str) -> crate::proto::WorkerGateKind {
         crate::proto::WorkerGateKind::Disk
     } else if lower.contains("inhibit") {
         crate::proto::WorkerGateKind::Inhibit
-    } else if lower.contains("battery") || lower.contains("ac power") {
+    } else if lower.contains("battery")
+        || lower.contains("ac power")
+        || lower.contains("dark wake")
+        || lower.contains("sleeping")
+        || lower.contains("power state")
+    {
         crate::proto::WorkerGateKind::Power
     } else if lower.contains("idle") {
         crate::proto::WorkerGateKind::Idle
@@ -847,5 +912,35 @@ mod tests {
         assert!(!controller.job_cancel_token().is_cancelled());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn power_gate_vetoes_dark_wake_with_power_kind_and_clears_on_full_wake() {
+        let sleeping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sleeping_check = std::sync::Arc::clone(&sleeping);
+        let controller = crate::gate::GateController::with_power_check(None, move || {
+            if sleeping_check.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::macos_power::MacosPowerState::DarkWake.veto()
+            } else {
+                crate::macos_power::MacosPowerState::FullWake.veto()
+            }
+        });
+
+        assert_eq!(controller.interval(), Some(crate::gate::GATE_INTERVAL_DEFAULT));
+        let wake = tokio::sync::Notify::new();
+        assert!(!controller.check_before_lease(&wake).await);
+        assert!(controller.is_vetoed());
+
+        let veto = controller.current_veto().expect("Dark Wake must surface a veto");
+        assert_eq!(veto.kind, crate::proto::WorkerGateKind::Power);
+        assert!(veto.reason.contains("Dark Wake"), "reason: {}", veto.reason);
+        let proto = veto.to_proto();
+        assert_eq!(proto.kind, i32::from(crate::proto::WorkerGateKind::Power));
+        assert!(proto.reason.contains("Dark Wake"));
+
+        sleeping.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(controller.poll_once(false).await);
+        assert!(!controller.is_vetoed());
+        assert!(controller.check_before_lease(&wake).await);
     }
 }

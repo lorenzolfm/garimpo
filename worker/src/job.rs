@@ -7815,6 +7815,57 @@ async fn check_origins(
     }
 }
 
+struct SleepInhibitGuard {
+    child: Option<tokio::process::Child>,
+}
+
+impl SleepInhibitGuard {
+    async fn start(caffeinate_path: Option<&std::path::Path>) -> Self {
+        let Some(path) = caffeinate_path else {
+            return Self { child: None };
+        };
+        let on_ac_power = if cfg!(target_os = "macos") {
+            crate::macos_power::check_ac_power().await != Some(false)
+        } else {
+            true
+        };
+        Self::start_with_ac_power(Some(path), on_ac_power)
+    }
+
+    fn start_with_ac_power(caffeinate_path: Option<&std::path::Path>, on_ac_power: bool) -> Self {
+        let Some(path) = caffeinate_path else {
+            return Self { child: None };
+        };
+        let mut cmd = tokio::process::Command::new(path);
+        cmd.arg("-i");
+        if on_ac_power {
+            cmd.arg("-s");
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match cmd.spawn() {
+            Ok(child) => Self { child: Some(child) },
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "could not start per-job caffeinate"
+                );
+                Self { child: None }
+            },
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.start_kill());
+            drop(child.wait().await);
+        }
+    }
+}
+
 #[cfg(test)]
 async fn run_with_backend<B: JobBackend>(
     context: &std::sync::Arc<crate::agent::Context>,
@@ -7856,6 +7907,8 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             }
             return RunOutcome::Finished;
         }
+        let sleep_inhibit =
+            SleepInhibitGuard::start(context.options.caffeinate_per_job.as_deref()).await;
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
         let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
         let (logs, uploaded) = backend.start_logs(job.id, lease_id, delivery);
@@ -7999,6 +8052,7 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             leave_alone(context, &turn).await;
             remove_scratch(scratch.clone()).await;
         }
+        sleep_inhibit.stop().await;
         drop(turn);
         drop(logs);
         let logs_wait = if matches!(
@@ -9344,6 +9398,7 @@ mod tests {
             job_timeout: std::time::Duration::from_secs(60),
             nix_binary,
             nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
+            caffeinate_per_job: None,
             memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
             ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
             batch: None,
@@ -9434,6 +9489,7 @@ mod tests {
                 job_timeout: std::time::Duration::from_secs(60),
                 nix_binary,
                 nix_eval_jobs_binary,
+                caffeinate_per_job: None,
                 memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
                 ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
                 batch: None,
@@ -16159,5 +16215,53 @@ image = "alpine:3.21"
         assert!(summary.contains("fuzz_parser"), "{summary}");
         assert!(summary.contains("4m 12s"), "{summary}");
         assert!(summary.contains("12 files, 1024 bytes"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn sleep_inhibit_guard_spawns_caffeinate_i_s_on_ac_and_stops_on_exit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-sleep-inhibit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("args");
+        let script = dir.join("fake-caffeinate");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s' \"$*\" > {}\nexec sleep 60\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let noop = crate::job::SleepInhibitGuard::start(None).await;
+        assert!(noop.child.is_none());
+        noop.stop().await;
+
+        let ac_guard = crate::job::SleepInhibitGuard::start_with_ac_power(Some(&script), true);
+        let ac_pid = ac_guard.child.as_ref().and_then(tokio::process::Child::id).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "-i -s");
+
+        ac_guard.stop().await;
+        if std::path::Path::new("/proc").exists() {
+            assert!(
+                !std::path::PathBuf::from(format!("/proc/{ac_pid}")).exists(),
+                "expected caffeinate child {ac_pid} to be stopped on job exit"
+            );
+        }
+
+        std::fs::remove_file(&marker).unwrap();
+        let batt_guard = crate::job::SleepInhibitGuard::start_with_ac_power(Some(&script), false);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "-i");
+        batt_guard.stop().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

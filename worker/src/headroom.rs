@@ -1051,6 +1051,10 @@ fn parse_macos_loadavg_cores_free(host_cores: u32, text: &str) -> Option<u32> {
 }
 
 async fn macos_owner_active() -> Option<bool> {
+    let power = crate::macos_power::check_power_state().await;
+    if !power.allows_admission() {
+        return None;
+    }
     let output = tokio::time::timeout(
         OWNER_CMD_TIMEOUT,
         tokio::process::Command::new("ioreg")
@@ -1065,7 +1069,15 @@ async fn macos_owner_active() -> Option<bool> {
     if !output.status.success() {
         return None;
     }
-    parse_macos_hid_owner_active(&String::from_utf8_lossy(&output.stdout))
+    let hid = parse_macos_hid_owner_active(&String::from_utf8_lossy(&output.stdout));
+    combine_macos_owner_active(power, hid)
+}
+
+fn combine_macos_owner_active(
+    power: crate::macos_power::MacosPowerState,
+    hid_owner_active: Option<bool>,
+) -> Option<bool> {
+    if power.allows_admission() { hid_owner_active } else { None }
 }
 
 fn parse_macos_hid_owner_active(text: &str) -> Option<bool> {
@@ -1714,5 +1726,42 @@ Pages speculative:                         2768.
         assert_eq!(user_readings[&crate::pressure::Signal::IoStall].value, 0);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn macos_owner_active_treats_dark_wake_as_unavailable_not_away() {
+        let idle_hid = "  |   \"HIDIdleTime\" = 900000000000\n";
+        let active_hid = "  |   \"HIDIdleTime\" = 10000000000\n";
+        let hid_away = super::parse_macos_hid_owner_active(idle_hid);
+        let hid_present = super::parse_macos_hid_owner_active(active_hid);
+        assert_eq!(hid_away, Some(false));
+        assert_eq!(hid_present, Some(true));
+
+        assert_eq!(
+            super::combine_macos_owner_active(
+                crate::macos_power::MacosPowerState::FullWake,
+                hid_away
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            super::combine_macos_owner_active(
+                crate::macos_power::MacosPowerState::FullWake,
+                hid_present
+            ),
+            Some(true)
+        );
+        for non_wake in [
+            crate::macos_power::MacosPowerState::DarkWake,
+            crate::macos_power::MacosPowerState::Sleeping,
+            crate::macos_power::MacosPowerState::Unknown,
+        ] {
+            assert_eq!(super::combine_macos_owner_active(non_wake, hid_away), None, "{non_wake:?}");
+            assert_eq!(
+                super::combine_macos_owner_active(non_wake, hid_present),
+                None,
+                "{non_wake:?}"
+            );
+        }
     }
 }

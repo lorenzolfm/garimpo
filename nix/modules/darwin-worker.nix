@@ -37,6 +37,7 @@ let
 
   launchdDomain = if cfg.mode == "daemon" then "system" else "gui/$(id -u)";
   launchdTarget = "${launchdDomain}/${cfg.label}";
+  usesCaffeinate = cfg.alwaysOn || cfg.caffeinatePerJob;
 
   ctlScript = common.mkCtlScript {
     inherit pkgs pauseFileExpr;
@@ -57,6 +58,7 @@ let
   hasBuiltinGateChecks =
     gate.inhibitFile != null
     || gate.requireAcPower
+    || gate.requireFullWake
     || gate.minIdleSeconds != null
     || gate.maxRootDiskPercent != null;
 
@@ -70,10 +72,56 @@ let
         if [ ! -x "$pmset_bin" ]; then
           veto power "AC power status unavailable"
         fi
-        batt="$("$pmset_bin" -g batt)" || veto power "AC power status unavailable"
+        batt="$(timeout 5 "$pmset_bin" -g batt)" || veto power "AC power status unavailable"
         if ! grep -qF -- "Now drawing from 'AC Power'" <<<"$batt"; then
           veto power "on battery power"
         fi
+      ''}
+
+      ${lib.optionalString gate.requireFullWake ''
+        ioreg_bin=${lib.escapeShellArg gate.ioregPath}
+        if [ ! -x "$ioreg_bin" ]; then
+          veto power "macOS power state unavailable"
+        fi
+        power_out="$(timeout 5 "$ioreg_bin" -r -c IOPMrootDomain -d 1)" \
+          || veto power "macOS power state unavailable"
+        power_state="$(awk '
+          BEGIN { in_root = 0; seen_node = 0; state = "unknown" }
+          /\+-o / {
+            seen_node = 1
+            in_root = ($0 ~ /\+-o IOPMrootDomain([[:space:]]|$)/)
+          }
+          (!seen_node || in_root) && /"IOPowerManagement"[[:space:]]*=[[:space:]]*\{/ {
+            if (match($0, /"CurrentPowerState"[[:space:]]*=[[:space:]]*([0-9]+)/, c)) {
+              cur = c[1] + 0
+              has_max = match($0, /"MaxPowerState"[[:space:]]*=[[:space:]]*([0-9]+)/, mx)
+              has_cap = match($0, /"CapabilityFlags"[[:space:]]*=[[:space:]]*([0-9]+)/, cap)
+              if (cur == 3) {
+                state = "dark_wake"
+              } else if (cur < 3 || (has_max && cur < (mx[1] + 0))) {
+                state = "sleeping"
+              } else if (has_cap && int((cap[1] + 0) / 32768) % 2 == 0) {
+                state = "dark_wake"
+              } else if (cur >= 4) {
+                state = "full_wake"
+              }
+              exit
+            }
+          }
+          END { print state }
+        ' <<<"$power_out")" || power_state="unknown"
+        case "$power_state" in
+          full_wake) ;;
+          dark_wake)
+            veto power "macOS host is sleeping (Dark Wake)"
+            ;;
+          sleeping)
+            veto power "macOS host is sleeping or transitioning to sleep"
+            ;;
+          *)
+            veto power "macOS power state unavailable"
+            ;;
+        esac
       ''}
 
       ${lib.optionalString (gate.minIdleSeconds != null) ''
@@ -81,7 +129,8 @@ let
         if [ ! -x "$ioreg_bin" ]; then
           veto idle "user idle time unavailable"
         fi
-        ioreg_out="$("$ioreg_bin" -c IOHIDSystem)" || veto idle "user idle time unavailable"
+        ioreg_out="$(timeout 5 "$ioreg_bin" -c IOHIDSystem)" \
+          || veto idle "user idle time unavailable"
         idle_secs="$(awk '
           match($0, /"HIDIdleTime"[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/, m) {
             print int(m[1] / 1000000000)
@@ -182,6 +231,10 @@ let
       "$caffeinate_bin" -s -i -w "$$" </dev/null >/dev/null &
     '';
     inherit pauseFileExpr;
+    extraWorkerArgs = lib.optionals cfg.caffeinatePerJob [
+      "--caffeinate-per-job"
+      cfg.caffeinatePath
+    ];
     extraExports =
       lib.optionalAttrs (res.nixCores != null) {
         GARIMPO_WORKER_NIX_CORES = toString res.nixCores;
@@ -340,10 +393,24 @@ in
         '';
       };
 
+      caffeinatePerJob = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Prevent macOS idle and AC system sleep only while a job is executing
+          by running caffeinate -i -s (or -i on battery) scoped to each active
+          job. Defaults to true when preset = "workstation"; leaves alwaysOn
+          unchanged.
+        '';
+      };
+
       caffeinatePath = lib.mkOption {
         type = lib.types.str;
         default = "/usr/bin/caffeinate";
-        description = "Absolute path to caffeinate used when alwaysOn is enabled.";
+        description = ''
+          Absolute path to caffeinate used when alwaysOn or caffeinatePerJob is
+          enabled.
+        '';
       };
 
       resources = {
@@ -449,6 +516,18 @@ in
             description = "Veto when running on battery power (pmset -g batt).";
           };
 
+          requireFullWake = lib.mkOption {
+            type = lib.types.bool;
+            default = gate.requireAcPower;
+            defaultText = lib.literalExpression ''
+              config.services.garimpo-worker.availabilityGate.requireAcPower
+            '';
+            description = ''
+              Veto during macOS Dark Wake or sleep transitions by inspecting
+              IOPMrootDomain power state (ioreg -r -c IOPMrootDomain -d 1).
+            '';
+          };
+
           pmsetPath = lib.mkOption {
             type = lib.types.str;
             default = "/usr/bin/pmset";
@@ -511,8 +590,10 @@ in
       (lib.mkIf (cfg.preset == "workstation") {
         mode = lib.mkDefault "agent";
         alwaysOn = lib.mkDefault false;
+        caffeinatePerJob = lib.mkDefault true;
         availabilityGate = {
           requireAcPower = lib.mkDefault true;
+          requireFullWake = lib.mkDefault true;
           minIdleSeconds = lib.mkIf (!budgeted) (lib.mkDefault 600);
         };
       })
@@ -520,10 +601,10 @@ in
 
     assertions = sharedAssertions ++ [
       {
-        assertion = !cfg.alwaysOn || common.isNonRootHostPath cfg.caffeinatePath;
+        assertion = !usesCaffeinate || common.isNonRootHostPath cfg.caffeinatePath;
         message = ''
           services.garimpo-worker.caffeinatePath must be a non-root absolute path
-          when alwaysOn is enabled.
+          when alwaysOn or caffeinatePerJob is enabled.
         '';
       }
       {
@@ -624,7 +705,8 @@ in
       {
         assertion =
           let
-            ok = gate.minIdleSeconds == null || common.isNonRootHostPath gate.ioregPath;
+            needsIoreg = gate.minIdleSeconds != null || gate.requireFullWake;
+            ok = !needsIoreg || common.isNonRootHostPath gate.ioregPath;
           in
           !gate.enable || ok;
         message = ''

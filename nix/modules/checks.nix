@@ -696,9 +696,11 @@ let
     assert lib.assertMsg (
       darwinWorkstationCfg.services.garimpo-worker.mode == "agent"
       && darwinWorkstationCfg.services.garimpo-worker.alwaysOn == false
+      && darwinWorkstationCfg.services.garimpo-worker.caffeinatePerJob == true
       && darwinWorkstationCfg.services.garimpo-worker.maxConcurrency == 1
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.enable == true
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.requireAcPower == true
+      && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.requireFullWake == true
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.minIdleSeconds == 600
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.maxRootDiskPercent == 85
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.leaseMaxRootDiskPercent == 80
@@ -833,10 +835,25 @@ let
   '';
 
   mockIoreg = pkgs.writeShellScript "mock-ioreg" ''
-    if [ -e "$GARIMPO_TEST_DIR/ioreg.fail" ]; then
-      exit 1
-    fi
-    cat "$GARIMPO_TEST_DIR/ioreg.out"
+    case " $* " in
+      *" IOPMrootDomain "*)
+        if [ -e "$GARIMPO_TEST_DIR/ioreg-power.fail" ]; then
+          exit 1
+        fi
+        if [ -e "$GARIMPO_TEST_DIR/ioreg-power.out" ]; then
+          cat "$GARIMPO_TEST_DIR/ioreg-power.out"
+        else
+          printf '  | "IOPowerManagement" = '
+          printf '{"CapabilityFlags"=32768,"MaxPowerState"=4,"CurrentPowerState"=4}\n'
+        fi
+        ;;
+      *)
+        if [ -e "$GARIMPO_TEST_DIR/ioreg.fail" ]; then
+          exit 1
+        fi
+        cat "$GARIMPO_TEST_DIR/ioreg.out"
+        ;;
+    esac
   '';
 
   mockDarwinCustomGate = pkgs.writeShellScript "mock-darwin-custom" ''
@@ -991,6 +1008,47 @@ let
         fi
         rm -f "$test_dir/pmset.fail"
 
+        echo "expect: AC power and high HIDIdleTime in Dark Wake returns structured power veto"
+        printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
+        printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
+        {
+          printf '+-o IOPMrootDomain  <class IOPMrootDomain>\n'
+          printf '  | "IOPowerManagement" = '
+          printf '{"CapabilityFlags"=0,"MaxPowerState"=4,"CurrentPowerState"=3}\n'
+        } > "$test_dir/ioreg-power.out"
+        if err="$(
+          GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_STRUCTURED=1 "$darwin_gate_cmd" 2>&1
+        )"; then
+          echo "expected Dark Wake veto on AC power with high HIDIdleTime" >&2
+          exit 1
+        fi
+        if [ "$err" != "$(printf 'power\tmacOS host is sleeping (Dark Wake)')" ]; then
+          echo "expected structured Dark Wake power veto, got: $err" >&2
+          exit 1
+        fi
+
+        {
+          printf '  | "IOPowerManagement" = '
+          printf '{"CapabilityFlags"=0,"MaxPowerState"=4,"CurrentPowerState"=4}\n'
+        } > "$test_dir/ioreg-power.out"
+        if err="$(
+          GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_STRUCTURED=1 "$darwin_gate_cmd" 2>&1
+        )"; then
+          echo "expected Dark Wake veto when CapabilityFlags lacks device-usable bit" >&2
+          exit 1
+        fi
+        if [ "$err" != "$(printf 'power\tmacOS host is sleeping (Dark Wake)')" ]; then
+          echo "expected structured Dark Wake power veto for CapabilityFlags=0, got: $err" >&2
+          exit 1
+        fi
+
+        touch "$test_dir/ioreg-power.fail"
+        if GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd" 2>/dev/null; then
+          echo "expected IOPMrootDomain ioreg failure to fail closed" >&2
+          exit 1
+        fi
+        rm -f "$test_dir/ioreg-power.fail" "$test_dir/ioreg-power.out"
+
         printf '1\n' > "$test_dir/custom.rc"
         if GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd" 2>/dev/null; then
           echo "expected custom gate hook veto" >&2
@@ -1038,6 +1096,8 @@ let
         done
 
         workstation_launcher=${builtins.head darwinWorkstationSvc.ProgramArguments}
+        grep -qF -- '--caffeinate-per-job' "$workstation_launcher"
+        grep -qF -- '/usr/bin/caffeinate' "$workstation_launcher"
         workstation_gate_cmd="$(
           awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$(
             HOME="$fake_home" "$workstation_launcher" 2>/dev/null || true

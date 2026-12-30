@@ -1881,4 +1881,123 @@ mod tests {
             crate::agent::FlakeProbeClaim::StartProbe(_)
         ));
     }
+
+    #[tokio::test]
+    async fn dark_wake_veto_reports_power_gate_state_and_skips_lease_job() {
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-dark-wake-slot-{}", uuid::Uuid::new_v4()));
+        let jobs_dir = dir.join("jobs");
+        let git_cache_dir = dir.join("git");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::create_dir_all(&git_cache_dir).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connections_task = std::sync::Arc::clone(&connections);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                connections_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+
+        let server = format!("http://{addr}");
+        let channel =
+            tonic::transport::Endpoint::from_shared(server.clone()).unwrap().connect_lazy();
+        let token = crate::agent::Token::parse("test-worker-token").unwrap();
+        let client = crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
+            channel,
+            crate::agent::bearer(&token),
+        );
+        let gate = std::sync::Arc::new(crate::gate::GateController::with_power_check(None, || {
+            crate::macos_power::MacosPowerState::DarkWake.veto()
+        }));
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let host = crate::HostInfo::detect().unwrap();
+        let headroom =
+            crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
+        let options = crate::options::RunOptions {
+            server,
+            name: "macbook-dark-wake".to_owned(),
+            state_dir: dir.clone(),
+            token_file: None,
+            github_token_file: None,
+            max_concurrency: std::num::NonZeroU16::MIN,
+            labels: Vec::new(),
+            command: vec!["true".to_owned()],
+            git_base_url: "https://github.com".to_owned(),
+            lease_ttl: std::time::Duration::from_secs(30),
+            job_timeout: std::time::Duration::from_secs(60),
+            nix_binary: "/nonexistent/nix".to_owned(),
+            nix_eval_jobs_binary: "/nonexistent/nix-eval-jobs".to_owned(),
+            caffeinate_per_job: None,
+            memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+            ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
+            batch: None,
+            gate: None,
+            nix_gc: None,
+            nix_daemon_cgroup: None,
+            nix_daemon_observer: None,
+            owner_active_cmd: None,
+            budget: None,
+            role: crate::options::Role::Server(crate::node::Config::default()),
+            pause_file: None,
+        };
+        let context = std::sync::Arc::new(crate::agent::Context {
+            machine_watch: crate::agent::MachineWatch::Nothing,
+            running_jobs: crate::workstation::RunningJobs::default(),
+            prepares: crate::prepare::Prepares::default(),
+            client,
+            options,
+            host,
+            runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+            nix_daemon: None,
+            nix_roots: tokio::sync::Mutex::default(),
+            heartbeat_wake: tokio::sync::Notify::new(),
+            nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
+            batch: None,
+            poll_every: std::time::Duration::from_millis(20),
+            jobs_dir,
+            git_cache_dir,
+            git_mirrors: crate::agent::GitMirrorLocks::default(),
+            flake_checks: crate::agent::FlakeChecksCache::default(),
+            flake_probe_permits: tokio::sync::Semaphore::new(
+                crate::agent::FLAKE_PROBE_CONCURRENCY_MAX,
+            ),
+            flake_probes: crate::agent::FlakeProbeTasks::default(),
+            local_work: crate::local_work::LocalWork::contain(),
+            github_token: None,
+            shutdown: shutdown.clone(),
+            draining: std::sync::atomic::AtomicBool::new(false),
+            dedicated_lanes: std::sync::atomic::AtomicBool::new(false),
+            dedicated_lanes_wake: tokio::sync::Notify::new(),
+            active_jobs: std::sync::atomic::AtomicU32::new(0),
+            slots: crate::slots::SlotPool::new(std::num::NonZeroU16::MIN, false),
+            gate: std::sync::Arc::clone(&gate),
+            headroom,
+            nix_gc: crate::nix_gc::NixGc::new(None),
+            has_nix: false,
+        });
+
+        let slot_task = tokio::spawn(crate::agent::slot(std::sync::Arc::clone(&context), 0));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        shutdown.cancel();
+        slot_task.await.unwrap().unwrap();
+        accept_task.abort();
+
+        let state = gate
+            .current_veto()
+            .map(|veto| veto.to_proto())
+            .expect("Dark Wake veto must be recorded in WorkerGateState");
+        assert_eq!(state.kind, i32::from(crate::proto::WorkerGateKind::Power));
+        assert!(state.reason.contains("Dark Wake"), "reason: {}", state.reason);
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "worker must not call LeaseJob while Dark Wake veto is active"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

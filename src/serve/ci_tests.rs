@@ -5035,6 +5035,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         job_timeout: std::time::Duration::from_secs(30),
         nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
         nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,

@@ -95,6 +95,7 @@ pub struct RunOptions {
     pub job_timeout: std::time::Duration,
     pub nix_binary: String,
     pub nix_eval_jobs_binary: String,
+    pub caffeinate_per_job: Option<std::path::PathBuf>,
     pub memory_ceiling_mib: std::num::NonZeroU32,
     pub ci_slot_memory_mib: std::num::NonZeroU32,
     pub batch: Option<BatchConfig>,
@@ -153,6 +154,7 @@ struct Given {
     job_timeout_secs: Option<String>,
     nix_binary: Option<String>,
     nix_eval_jobs_binary: Option<String>,
+    caffeinate_per_job: Option<String>,
     memory_ceiling_mib: Option<String>,
     ci_slot_memory_mib: Option<String>,
     batch_backend: Option<String>,
@@ -244,6 +246,7 @@ impl RunOptions {
                 "--job-timeout-secs" => "--job-timeout-secs",
                 "--nix-binary" => "--nix-binary",
                 "--nix-eval-jobs" => "--nix-eval-jobs",
+                "--caffeinate-per-job" => "--caffeinate-per-job",
                 "--memory-ceiling-mib" => "--memory-ceiling-mib",
                 "--ci-slot-memory-mib" => "--ci-slot-memory-mib",
                 "--batch-backend" => "--batch-backend",
@@ -291,6 +294,7 @@ impl RunOptions {
                 "--job-timeout-secs" => set_once(&mut given.job_timeout_secs, name, value)?,
                 "--nix-binary" => set_once(&mut given.nix_binary, name, value)?,
                 "--nix-eval-jobs" => set_once(&mut given.nix_eval_jobs_binary, name, value)?,
+                "--caffeinate-per-job" => set_once(&mut given.caffeinate_per_job, name, value)?,
                 "--memory-ceiling-mib" => set_once(&mut given.memory_ceiling_mib, name, value)?,
                 "--ci-slot-memory-mib" => set_once(&mut given.ci_slot_memory_mib, name, value)?,
                 "--batch-backend" => set_once(&mut given.batch_backend, name, value)?,
@@ -561,6 +565,10 @@ impl RunOptions {
         };
         let pause_file =
             given.pause_file.map(|raw| absolute_path("--pause-file", raw)).transpose()?;
+        let caffeinate_per_job = given
+            .caffeinate_per_job
+            .map(|raw| absolute_path("--caffeinate-per-job", raw))
+            .transpose()?;
         Ok(Self {
             server,
             name,
@@ -575,6 +583,7 @@ impl RunOptions {
             job_timeout,
             nix_binary,
             nix_eval_jobs_binary,
+            caffeinate_per_job,
             memory_ceiling_mib,
             ci_slot_memory_mib,
             batch,
@@ -1518,5 +1527,24 @@ mod tests {
             assert!(run(refused).is_err(), "{refused:?}");
         }
         assert!(run(&["--label", "deploy"]).unwrap().is_deploy_worker());
+    }
+
+    #[test]
+    fn parses_caffeinate_per_job_option() {
+        let run = |extra: &[&str]| parse(&[&REQUIRED[..], extra].concat());
+
+        let defaults = run(&[]).unwrap();
+        assert_eq!(defaults.caffeinate_per_job, None);
+
+        let configured = run(&["--caffeinate-per-job", "/usr/bin/caffeinate"]).unwrap();
+        assert_eq!(
+            configured.caffeinate_per_job,
+            Some(std::path::PathBuf::from("/usr/bin/caffeinate"))
+        );
+
+        assert!(matches!(
+            run(&["--caffeinate-per-job", "caffeinate"]),
+            Err(crate::options::OptionError::Invalid { flag: "--caffeinate-per-job", .. })
+        ));
     }
 }

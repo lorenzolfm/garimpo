@@ -190,6 +190,7 @@ async fn start_worker(
         job_timeout: std::time::Duration::from_secs(60),
         nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
         nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch,
@@ -2345,6 +2346,7 @@ esac
         job_timeout: std::time::Duration::from_secs(60),
         nix_binary: nix_eval_stub.to_string_lossy().into_owned(),
         nix_eval_jobs_binary: nix_eval_stub.to_string_lossy().into_owned(),
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: Some(garimpo_worker::options::BatchConfig {
@@ -3026,6 +3028,7 @@ ci_slot_weight = 3
         job_timeout: std::time::Duration::from_secs(60),
         nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
         nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: std::num::NonZeroU32::new(2_048).unwrap(),
         batch: Some(garimpo_worker::options::BatchConfig {
