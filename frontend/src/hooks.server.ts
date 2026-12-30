@@ -4,6 +4,7 @@ import {
   readSessionCookie,
   safeRedirectTarget,
   whoAmI,
+  whoAmICached,
 } from "$lib/server/auth";
 import { describeGrpcError } from "$lib/server/grpc";
 import {
@@ -39,6 +40,10 @@ function isAllowedDuringPasswordChange(routeId: RouteId): boolean {
   return routeId === "/healthz" || routeId === "/admin/password" || routeId === "/logout";
 }
 
+function isAdminRoute(routeId: RouteId): boolean {
+  return routeId === "/admin" || (routeId !== null && routeId.startsWith("/admin/"));
+}
+
 function isAdminApiRoute(routeId: RouteId): boolean {
   return (
     routeId === "/admin/passkeys/begin" ||
@@ -49,6 +54,16 @@ function isAdminApiRoute(routeId: RouteId): boolean {
     routeId === "/api/projects/[id]/dispatch-inputs" ||
     routeId === "/runs/[id]/events"
   );
+}
+
+export function canUseCachedSession(method: string, routeId: RouteId): boolean {
+  if (method !== "GET" && method !== "HEAD") {
+    return false;
+  }
+  if (isAdminRoute(routeId) || isAdminApiRoute(routeId) || isLoginRoute(routeId)) {
+    return false;
+  }
+  return true;
 }
 
 function isPasskeyApiRoute(routeId: RouteId): boolean {
@@ -107,7 +122,9 @@ const handleWithoutLogin: Handle = async ({ event, resolve }) => {
     redirect(303, safeRedirectTarget(event.url.searchParams.get("next")));
   }
   try {
-    event.locals.session = await sharedSession();
+    event.locals.session = await sharedSession({
+      useCache: canUseCachedSession(event.request.method, routeId),
+    });
   } catch (caught) {
     console.error("Opening the session without a login failed:", caught);
     const status = describeGrpcError(caught).isUnavailable ? 503 : 500;
@@ -160,7 +177,9 @@ export const handle: Handle = async ({ event, resolve }) => {
     clearSessionCookie(event.cookies, event.url, event.request);
   } else if (cookie.state === "valid") {
     try {
-      const identity = await whoAmI(cookie.token);
+      const identity = canUseCachedSession(event.request.method, routeId)
+        ? await whoAmICached(cookie.token)
+        : await whoAmI(cookie.token);
       if (identity.status === "authenticated") {
         event.locals.session = {
           status: "authenticated",

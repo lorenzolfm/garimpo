@@ -1,6 +1,6 @@
 import { dev } from "$app/env";
 import * as env from "$app/env/private";
-import { openNoLoginSession, whoAmI } from "$lib/server/auth";
+import { openNoLoginSession, whoAmI, whoAmICached } from "$lib/server/auth";
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const OPEN_ATTEMPTS_MAX = 2;
@@ -65,11 +65,14 @@ function forget(token: Promise<string>): void {
 }
 
 /** The one session that every browser shares. The server ends it after a while or a restart. */
-export async function sharedSession(): Promise<App.AdminSession> {
+export async function sharedSession(
+  options: { useCache?: boolean } = {},
+): Promise<App.AdminSession> {
+  const useCache = options.useCache ?? false;
   for (let attempt = 0; attempt < OPEN_ATTEMPTS_MAX; attempt++) {
     const pending = sharedToken();
     const token = await pending;
-    const identity = await whoAmI(token);
+    const identity = useCache ? await whoAmICached(token) : await whoAmI(token);
     if (identity.status === "authenticated") {
       return {
         status: "authenticated",

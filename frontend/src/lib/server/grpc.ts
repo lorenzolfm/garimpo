@@ -357,6 +357,31 @@ type UnaryMethod<Req, Res> = (
   callback: (err: ServiceError | null, res?: Res) => void,
 ) => ClientUnaryCall;
 
+type AuthenticatedCallErrorListener = (
+  token: string,
+  error: { code: grpcStatus; details?: string },
+) => void;
+
+const authErrorListeners = new Set<AuthenticatedCallErrorListener>();
+
+export function registerAuthenticatedCallErrorListener(
+  listener: AuthenticatedCallErrorListener,
+): () => void {
+  authErrorListeners.add(listener);
+  return () => {
+    authErrorListeners.delete(listener);
+  };
+}
+
+function extractBearerToken(metadata: Metadata): string | null {
+  const [value] = metadata.get("authorization");
+  if (typeof value !== "string" || !value.startsWith("Bearer ")) {
+    return null;
+  }
+  const token = value.slice("Bearer ".length);
+  return token.length > 0 ? token : null;
+}
+
 export function unary<Client, Req, Res>(
   client: Client,
   method: UnaryMethod<Req, Res>,
@@ -374,6 +399,18 @@ export function unary<Client, Req, Res>(
   return new Promise((resolve, reject) => {
     method.call(client, request, metadata, callOptions, (err, res) => {
       if (err) {
+        if (
+          authErrorListeners.size > 0 &&
+          isServiceError(err) &&
+          (err.code === grpcStatus.UNAUTHENTICATED || err.code === grpcStatus.PERMISSION_DENIED)
+        ) {
+          const token = extractBearerToken(metadata);
+          if (token !== null) {
+            for (const listener of authErrorListeners) {
+              listener(token, err);
+            }
+          }
+        }
         reject(err);
       } else if (res === undefined) {
         reject(new InvalidResponseError("gRPC call returned no response"));
