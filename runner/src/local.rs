@@ -871,13 +871,38 @@ mod tests {
         config.shared_data_dir = Some(shared_data_dir.clone());
         let local = crate::local::LocalRunner::new(config).unwrap();
 
+        #[expect(clippy::disallowed_methods, reason = "the sandbox provides coreutils on PATH")]
+        let path_env = std::env::var_os("PATH").unwrap();
+        let binary_path = std::env::split_paths(&path_env)
+            .filter(|dir| {
+                dir.is_absolute()
+                    && !dir.starts_with("/tmp")
+                    && dir.components().all(|component| {
+                        matches!(
+                            component,
+                            std::path::Component::RootDir | std::path::Component::Normal(_)
+                        )
+                    })
+            })
+            .map(|dir| dir.components().collect::<std::path::PathBuf>().join("echo"))
+            .find(|candidate| {
+                candidate.metadata().is_ok_and(|meta| {
+                    meta.is_file()
+                        && std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0
+                })
+            })
+            .expect("echo binary must be available on PATH")
+            .into_os_string()
+            .into_string()
+            .unwrap();
+
         let spec =
             crate::corpus_merge::build_merge_run_spec(&crate::corpus_merge::CorpusMergeRequest {
                 run_id,
                 project_slug: "demo".to_owned(),
                 target_name: "parser".to_owned(),
                 image: "ghcr.io/lorenzolfm/demo-fuzz:main".to_owned(),
-                binary_path: "/bin/echo".to_owned(),
+                binary_path,
                 commit_ref: "0123456789abcdef0123456789abcdef01234567".to_owned(),
                 cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
                 memory_mib: std::num::NonZeroU32::new(512).unwrap(),
