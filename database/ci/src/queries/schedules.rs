@@ -2,6 +2,7 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const SCHEDULES_LIMIT_MAX: u16 = 256;
@@ -1429,26 +1430,29 @@ pub async fn list_active_jobs_for_runs(
         .await
 }
 
+pub const IDLE_SPEC_CAPACITY_UNIT_KEY: &str = "idle_capacity_unit";
 pub const IDLE_WORKER_JOBS_LIMIT_MAX: u16 = 500;
 pub const QUEUED_CI_JOBS_LIMIT_MAX: u16 = 256;
+
+const _: () = assert!(IDLE_WORKER_JOBS_LIMIT_MAX > 0);
+const _: () = assert!(QUEUED_CI_JOBS_LIMIT_MAX > 0);
 
 const IDLE_WORKER_JOBS_LIMIT_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(IDLE_WORKER_JOBS_LIMIT_MAX);
 const QUEUED_CI_JOBS_LIMIT_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(QUEUED_CI_JOBS_LIMIT_MAX);
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    diesel::deserialize::Queryable,
-    diesel::expression::Selectable,
-)]
-#[diesel(table_name = crate::schema::jobs)]
-pub struct ActiveWorkerJobRow {
-    pub worker_id: Option<crate::types::WorkerId>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveWorkerJob {
+    pub worker_id: crate::types::WorkerId,
     pub run_id: crate::types::RunId,
     pub kind: crate::types::JobKind,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs)]
+struct ActiveWorkerJobDbRow {
+    worker_id: Option<crate::types::WorkerId>,
+    run_id: crate::types::RunId,
+    kind: crate::types::JobKind,
 }
 
 #[derive(
@@ -1458,7 +1462,9 @@ pub struct ActiveWorkerJobRow {
 pub struct QueuedCiJobRow {
     pub kind: crate::types::JobKind,
     pub required_arch: crate::types::WorkerArch,
-    pub required_labels: Vec<Option<String>>,
+    pub required_labels: crate::types::ci::Labels,
+    #[diesel(select_expression = crate::schema::projects::slug)]
+    pub project_slug: crate::types::ProjectSlug,
 }
 
 #[derive(
@@ -1473,7 +1479,7 @@ pub struct WorkerIdNameRow {
 pub async fn list_active_idle_runs(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<crate::queries::runs::RunRow>, crate::Error> {
-    crate::schema::runs::table
+    let rows = crate::schema::runs::table
         .filter(
             crate::schema::runs::trigger_event
                 .eq(crate::types::RunTriggerEvent::Idle)
@@ -1482,16 +1488,19 @@ pub async fn list_active_idle_runs(
         .order(crate::schema::runs::id.asc())
         .select(crate::queries::runs::RunRow::as_select())
         .load_up_to(connection, SLOT_TICK_LIMIT_MAX_NZ)
-        .await
+        .await?;
+    assert!(rows.len() <= usize::from(SLOT_TICK_LIMIT_MAX));
+    Ok(rows)
 }
 
 pub async fn list_active_worker_jobs_for_workers(
     connection: &mut crate::ReadConnection<'_>,
     worker_ids: &[crate::types::WorkerId],
-) -> Result<Vec<ActiveWorkerJobRow>, crate::Error> {
+) -> Result<Vec<ActiveWorkerJob>, crate::Error> {
     if worker_ids.is_empty() {
         return Ok(Vec::new());
     }
+    assert!(worker_ids.len() <= usize::from(crate::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX));
     let worker_opts: Vec<Option<crate::types::WorkerId>> =
         worker_ids.iter().copied().map(Some).collect();
     let active_states = [
@@ -1499,31 +1508,70 @@ pub async fn list_active_worker_jobs_for_workers(
         crate::types::JobState::Running,
         crate::types::JobState::Stopping,
     ];
-    crate::schema::jobs::table
+    let rows: Vec<ActiveWorkerJobDbRow> = crate::schema::jobs::table
         .filter(
             crate::schema::jobs::worker_id
                 .eq_any(worker_opts)
                 .and(crate::schema::jobs::state.eq_any(active_states)),
         )
         .order(crate::schema::jobs::id.asc())
-        .select(ActiveWorkerJobRow::as_select())
+        .select(ActiveWorkerJobDbRow::as_select())
         .load_up_to(connection, IDLE_WORKER_JOBS_LIMIT_MAX_NZ)
-        .await
+        .await?;
+    assert!(rows.len() <= usize::from(IDLE_WORKER_JOBS_LIMIT_MAX));
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(worker_id) = row.worker_id else {
+            unreachable!("filtered jobs.worker_id = ANY(non-null worker_ids)");
+        };
+        jobs.push(ActiveWorkerJob { worker_id, run_id: row.run_id, kind: row.kind });
+    }
+    Ok(jobs)
 }
 
 pub async fn list_queued_ci_jobs(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<QueuedCiJobRow>, crate::Error> {
-    crate::schema::jobs::table
+    let now = connection.now().get();
+    let rows = crate::schema::jobs::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
+        )
         .filter(
             crate::schema::jobs::state
                 .eq(crate::types::JobState::Queued)
-                .and(crate::schema::jobs::kind.eq_any(crate::types::JobKind::CI)),
+                .and(crate::schema::jobs::kind.eq_any(crate::types::JobKind::CI))
+                .and(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
+                .and(crate::queries::ci_runs::job_ready(now))
+                .and(crate::queries::ci_runs::declares_no_secrets()),
         )
         .order(crate::schema::jobs::id.asc())
         .select(QueuedCiJobRow::as_select())
         .load_up_to(connection, QUEUED_CI_JOBS_LIMIT_MAX_NZ)
-        .await
+        .await?;
+    assert!(rows.len() <= usize::from(QUEUED_CI_JOBS_LIMIT_MAX));
+    Ok(rows)
+}
+
+pub async fn is_commit_person_pushed(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    head_sha: &crate::types::Commit,
+) -> Result<bool, crate::Error> {
+    diesel::select(diesel::dsl::exists(
+        crate::schema::commit_pushes::table.filter(
+            crate::schema::commit_pushes::project_id
+                .eq(project_id)
+                .and(crate::schema::commit_pushes::head_sha.eq(head_sha))
+                .and(crate::schema::commit_pushes::pusher.eq(crate::types::CommitPusher::Person)),
+        ),
+    ))
+    .load_one(connection)
+    .await
 }
 
 pub async fn list_worker_names_by_ids(
@@ -1533,14 +1581,16 @@ pub async fn list_worker_names_by_ids(
     if worker_ids.is_empty() {
         return Ok(Vec::new());
     }
-    assert!(worker_ids.len() <= usize::from(SLOT_TICK_LIMIT_MAX));
+    assert!(worker_ids.len() <= usize::from(crate::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX));
     let count = u16::try_from(worker_ids.len())
-        .unwrap_or_else(|_| unreachable!("bounded by SLOT_TICK_LIMIT_MAX"));
-    crate::schema::workers::table
+        .unwrap_or_else(|_| unreachable!("bounded by ACTIVE_BATCH_WORKERS_MAX"));
+    let rows = crate::schema::workers::table
         .filter(crate::schema::workers::id.eq_any(worker_ids))
         .select(WorkerIdNameRow::as_select())
         .load_at_most(connection, count)
-        .await
+        .await?;
+    assert!(rows.len() <= worker_ids.len());
+    Ok(rows)
 }
 
 pub async fn notify_run_changed(

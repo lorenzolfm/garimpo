@@ -253,8 +253,8 @@ export interface IdleRunView {
   id: string;
   publicId: string | null;
   projectId: string;
-  projectSlug: string;
-  trigger: string;
+  projectSlug: string | null;
+  trigger: "idle";
   state: RunStateName;
   createdAt: string | null;
   startedAt: string | null;
@@ -277,10 +277,11 @@ export function filterIdleRuns(
   if (filters.kind === "mutation") {
     return [];
   }
-  if (!filters.project) {
+  const project = filters.project?.toLowerCase();
+  if (!project) {
     return [...runs];
   }
-  return runs.filter((run) => run.projectSlug === filters.project);
+  return runs.filter((run) => run.projectSlug?.toLowerCase() === project);
 }
 
 export type CiScheduleSkipReason = Exclude<CiScheduleReadiness, "ready">;

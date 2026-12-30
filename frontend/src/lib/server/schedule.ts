@@ -64,7 +64,7 @@ import {
   type TargetView,
   type WorkerOption,
 } from "$lib/schedule";
-import { listProjects, runView } from "$lib/server/ci";
+import { listProjects } from "$lib/server/ci";
 import {
   InvalidResponseError,
   authMetadata,
@@ -1151,27 +1151,24 @@ export async function listRecentIdleRuns(limit = IDLE_RUNS_LIMIT): Promise<IdleR
     listedProjects.map((project) => [project.id.toString(), project.slug]),
   );
   return response.runs.map((raw) => {
-    const view = runView(raw);
-    const state =
-      view.state === "held" ||
-      view.state === "pending" ||
-      view.state === "waiting" ||
-      view.state === "running" ||
-      view.state === "succeeded" ||
-      view.state === "failed" ||
-      view.state === "cancelled"
-        ? view.state
-        : "pending";
+    const id = requirePositiveId(raw.id, "Idle run");
+    const projectId = requirePositiveId(raw.projectId, `Idle run ${id} project`);
+    if (raw.triggerEvent !== RunTriggerEvent.IDLE) {
+      throw new InvalidResponseError(
+        `ListRuns(idle) returned run ${id} with non-idle trigger ${String(raw.triggerEvent)}`,
+      );
+    }
+    const state = runStateName(raw.state, `idle run ${id}`);
     return {
-      id: view.id,
-      publicId: view.publicId ?? null,
-      projectId: view.projectId,
-      projectSlug: slugById.get(view.projectId) ?? `#${view.projectId}`,
-      trigger: view.trigger,
+      id,
+      publicId: raw.publicId ?? null,
+      projectId,
+      projectSlug: slugById.get(projectId) ?? null,
+      trigger: "idle",
       state,
-      createdAt: view.createdAt,
-      startedAt: view.startedAt,
-      finishedAt: view.finishedAt,
+      createdAt: iso(raw.createdAt),
+      startedAt: iso(raw.startedAt),
+      finishedAt: iso(raw.finishedAt),
     };
   });
 }

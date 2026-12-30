@@ -7,13 +7,14 @@ pub const SCHEDULED_ACTOR: &str = "garimpo[bot]";
 const NULL_COMMIT_HEX: &str = "0000000000000000000000000000000000000000";
 const IDLE_WINDOW_MAX_SECONDS: u32 = 3_600;
 const IDLE_PROJECTS_SCAN_PAGES_MAX: usize = 20;
-const IDLE_SPEC_CAPACITY_UNIT_KEY: &str = "idle_capacity_unit";
 const IDLE_SPEC_WINDOW_STARTS_KEY: &str = "idle_window_starts_at";
 const IDLE_SPEC_WINDOW_ENDS_KEY: &str = "idle_window_ends_at";
 
 const _: () = assert!(MATERIALIZE_HORIZON_DAYS > 0);
 const _: () = assert!(IDLE_WINDOW_MAX_SECONDS > 0);
 const _: () = assert!(IDLE_PROJECTS_SCAN_PAGES_MAX > 0);
+const _: () = assert!(database::queries::schedules::SLOT_TICK_LIMIT_MAX <= 255);
+const _: () = assert!(scheduler::ACTIVE_RUNS_MAX >= 510);
 const _: () =
     assert!(MATERIALIZE_HORIZON_DAYS + 2 <= database::queries::schedules::MATERIALIZE_DATES_MAX);
 
@@ -1678,20 +1679,7 @@ async fn start_slot_run_in_tx(
     };
     assert_eq!(scheduled_targets.len(), enabled_targets.len());
 
-    let parsed_config =
-        project.config_override_toml.as_ref().or(project.synced_config_toml.as_ref()).and_then(
-            |toml| match project_config::parse(toml) {
-                Ok(config) => Some(config),
-                Err(error) => {
-                    tracing::warn!(
-                        project = %*project.slug,
-                        %error,
-                        "stored project config failed to parse while starting scheduled slot",
-                    );
-                    None
-                },
-            },
-        );
+    let parsed_config = parse_stored_project_config(&project, "starting scheduled slot");
 
     let ref_name = resolve_ref_name(&project);
     let head_sha =
@@ -2046,6 +2034,12 @@ fn run_overrun_policy(
     }
 }
 
+struct IdleResolvedHead {
+    ref_name: database::types::GitRefName,
+    head_sha: database::types::Commit,
+    person_pushed: bool,
+}
+
 struct IdleProjectCatalog {
     project: database::queries::projects::ProjectRow,
     parsed_config: project_config::ProjectConfig,
@@ -2055,19 +2049,29 @@ struct IdleProjectCatalog {
         database::queries::schedules::TargetLastRun,
     >,
     project_last_run_id: Option<scheduler::RunId>,
+    resolved_head: Option<IdleResolvedHead>,
 }
 
 struct IdleWorkerChoice {
-    project_idx: usize,
-    target_idx: usize,
+    project_index: usize,
+    target_index: usize,
+    target_in_flight: bool,
+    project_in_flight: bool,
     best_last_run_id: Option<scheduler::RunId>,
     best_elapsed_seconds: u32,
+}
+
+fn worker_name_to_scheduler_unit(name: &database::types::WorkerName) -> scheduler::CapacityUnitId {
+    scheduler::CapacityUnitId::new(name.as_str().to_owned()).unwrap_or_else(|error| {
+        unreachable!("validated WorkerName always converts to CapacityUnitId: {error}")
+    })
 }
 
 fn parse_stored_project_config(
     project: &database::queries::projects::ProjectRow,
     context: &str,
 ) -> Option<project_config::ProjectConfig> {
+    assert_ne!(context, "");
     project.config_override_toml.as_ref().or(project.synced_config_toml.as_ref()).and_then(|toml| {
         match project_config::parse(toml) {
             Ok(config) => Some(config),
@@ -2088,24 +2092,56 @@ fn queued_ci_job_matches_worker(
     job: &database::queries::schedules::QueuedCiJobRow,
     worker: &database::queries::ci_workers::IdleBatchWorker,
 ) -> bool {
+    assert!(!job.kind.is_batch());
+    assert!(!worker.labels.reserve_for_deploys());
     if job.required_arch != worker.arch {
         return false;
     }
-    if matches!(job.kind, database::types::JobKind::NixEval | database::types::JobKind::NixBuild)
-        && !worker.cap_nix
-    {
+    let capability_ok = match job.kind {
+        database::types::JobKind::NixEval => worker.cap_nix_eval_jobs,
+        database::types::JobKind::NixBuild => worker.cap_nix,
+        database::types::JobKind::Step => true,
+        database::types::JobKind::Fuzz | database::types::JobKind::Mutation => {
+            unreachable!("list_queued_ci_jobs filters JobKind::CI")
+        },
+    };
+    if !capability_ok {
         return false;
     }
-    job.required_labels
-        .iter()
-        .flatten()
-        .all(|req| worker.labels.as_slice().iter().any(|held| held.as_str() == req.as_str()))
+    if !worker.labels.contains_all(&job.required_labels) {
+        return false;
+    }
+    worker.code_rule.accepts(&job.project_slug, database::types::CommitPusher::Person, None)
+}
+
+fn worker_accepts_idle_catalog(
+    worker: &database::queries::ci_workers::IdleBatchWorker,
+    catalog: &IdleProjectCatalog,
+) -> bool {
+    assert!(!worker.labels.reserve_for_deploys());
+    let pusher = match worker.code_rule {
+        database::types::ci::CodeRule::PersonPushed => {
+            let Some(resolved) = catalog.resolved_head.as_ref() else {
+                unreachable!("PersonPushed workers require pre-resolved catalog heads");
+            };
+            if resolved.person_pushed {
+                database::types::CommitPusher::Person
+            } else {
+                database::types::CommitPusher::Unknown
+            }
+        },
+        database::types::ci::CodeRule::AnyRun | database::types::ci::CodeRule::NamedProjects(_) => {
+            database::types::CommitPusher::Unknown
+        },
+    };
+    worker.code_rule.accepts(&catalog.project.slug, pusher, None)
 }
 
 fn target_fits_worker_lane(
     target: &database::queries::projects::TargetRow,
     lane: Option<database::types::ci::BatchLaneCapacity>,
 ) -> bool {
+    assert_eq!(target.kind, database::types::JobKind::Fuzz);
     lane.is_none_or(|cap| {
         *target.cpu_millicores <= *cap.max_cpu_millicores
             && *target.memory_mib <= *cap.max_memory_mib
@@ -2121,19 +2157,19 @@ fn extract_idle_run_metadata(
     >,
     grace_period: scheduler::GracePeriod,
 ) -> Option<(scheduler::CapacityUnitId, scheduler::TimeWindow)> {
-    let first_job = jobs.and_then(|list| list.first().copied());
-    let spec = first_job.and_then(|job| job.spec_json.as_object());
+    assert_eq!(run.trigger_event, database::types::RunTriggerEvent::Idle);
+    let first_job = jobs.and_then(|list| list.first().copied())?;
+    let spec = first_job.spec_json.as_object();
 
+    let unit_from_worker = first_job
+        .worker_id
+        .and_then(|worker_id| worker_names.get(&worker_id))
+        .map(worker_name_to_scheduler_unit);
     let unit_from_spec = spec
-        .and_then(|obj| obj.get(IDLE_SPEC_CAPACITY_UNIT_KEY))
+        .and_then(|obj| obj.get(database::queries::schedules::IDLE_SPEC_CAPACITY_UNIT_KEY))
         .and_then(serde_json::Value::as_str)
         .and_then(|raw| scheduler::CapacityUnitId::new(raw.to_owned()).ok());
-    let unit = unit_from_spec.or_else(|| {
-        first_job
-            .and_then(|job| job.worker_id)
-            .and_then(|wid| worker_names.get(&wid))
-            .and_then(|name| scheduler::CapacityUnitId::new(name.as_str().to_owned()).ok())
-    })?;
+    let unit = unit_from_worker.or(unit_from_spec)?;
 
     let window_from_spec = spec.and_then(|obj| {
         let start_ts = obj.get(IDLE_SPEC_WINDOW_STARTS_KEY)?.as_i64()?;
@@ -2159,6 +2195,145 @@ fn extract_idle_run_metadata(
     Some((unit, window))
 }
 
+fn worker_has_immediate_booked_slot(
+    unit: &scheduler::CapacityUnitId,
+    booked_slots: &[scheduler::BookedSlot],
+    now: time::OffsetDateTime,
+    grace_period: scheduler::GracePeriod,
+) -> bool {
+    let grace = grace_period.as_duration();
+    booked_slots.iter().any(|slot| {
+        slot.status == scheduler::SlotStatus::Scheduled
+            && slot.capacity_unit_id == *unit
+            && slot.window.ends_at() > now
+            && slot.window.starts_at().checked_sub(grace).is_none_or(|stop_at| now >= stop_at)
+    })
+}
+
+type IdleSelectionMap =
+    std::collections::BTreeMap<(scheduler::CapacityUnitId, scheduler::ProjectId), (usize, usize)>;
+
+fn build_idle_candidates(
+    now: time::OffsetDateTime,
+    grace_period: scheduler::GracePeriod,
+    booked_slots: &[scheduler::BookedSlot],
+    free_idle_workers: &[(
+        scheduler::CapacityUnitId,
+        &database::queries::ci_workers::IdleBatchWorker,
+    )],
+    catalogs: &[IdleProjectCatalog],
+    initial_in_flight_targets: &std::collections::BTreeSet<database::types::TargetId>,
+    initial_in_flight_projects: &std::collections::BTreeSet<database::types::ProjectId>,
+) -> (Vec<scheduler::IdleCandidate>, IdleSelectionMap) {
+    let mut in_flight_targets = initial_in_flight_targets.clone();
+    let mut in_flight_projects = initial_in_flight_projects.clone();
+    let mut idle_candidates = Vec::new();
+    let mut idle_selection = std::collections::BTreeMap::new();
+
+    for (unit, worker) in free_idle_workers {
+        let mut choices: Vec<IdleWorkerChoice> = Vec::new();
+        for (project_index, catalog) in catalogs.iter().enumerate() {
+            if !worker_accepts_idle_catalog(worker, catalog) {
+                continue;
+            }
+            let fitting: Vec<(usize, &database::queries::projects::TargetRow)> = catalog
+                .idle_targets
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| target_fits_worker_lane(target, worker.lane))
+                .collect();
+            if fitting.is_empty() {
+                continue;
+            }
+            let unclaimed: Vec<(usize, &database::queries::projects::TargetRow)> = fitting
+                .iter()
+                .copied()
+                .filter(|(_, target)| !in_flight_targets.contains(&target.id))
+                .collect();
+            let pool = if unclaimed.is_empty() { &fitting } else { &unclaimed };
+            let history: Vec<scheduler::FuzzTargetHistory> = pool
+                .iter()
+                .map(|(_, target)| {
+                    let prior = catalog.latest_by_target.get(&target.id);
+                    scheduler::FuzzTargetHistory {
+                        target_id: scheduler::TargetId::new(*target.id),
+                        last_run_id: prior.map(|entry| scheduler::RunId::new(*entry.run_id)),
+                        last_elapsed_seconds: prior.map_or(0, |entry| entry.elapsed_seconds),
+                    }
+                })
+                .collect();
+            let ordered = scheduler::order_fuzz_targets_for_slot(&history);
+            let Some(&best_target_id) = ordered.first() else {
+                continue;
+            };
+            let Some(&(target_index, best_target)) = pool
+                .iter()
+                .find(|(_, target)| scheduler::TargetId::new(*target.id) == best_target_id)
+            else {
+                unreachable!("order_fuzz_targets_for_slot returns only input target IDs");
+            };
+            let prior = catalog.latest_by_target.get(&best_target.id);
+            choices.push(IdleWorkerChoice {
+                project_index,
+                target_index,
+                target_in_flight: in_flight_targets.contains(&best_target.id),
+                project_in_flight: in_flight_projects.contains(&catalog.project.id),
+                best_last_run_id: prior.map(|entry| scheduler::RunId::new(*entry.run_id)),
+                best_elapsed_seconds: prior.map_or(0, |entry| entry.elapsed_seconds),
+            });
+        }
+        choices.sort_by_key(|choice| {
+            let catalog = &catalogs[choice.project_index];
+            (
+                choice.target_in_flight,
+                choice.project_in_flight,
+                catalog.project_last_run_id,
+                choice.best_last_run_id,
+                choice.best_elapsed_seconds,
+                *catalog.project.id,
+            )
+        });
+        if let Some(top) = choices.first()
+            && !worker_has_immediate_booked_slot(unit, booked_slots, now, grace_period)
+        {
+            let top_catalog = &catalogs[top.project_index];
+            let top_target = &top_catalog.idle_targets[top.target_index];
+            in_flight_projects.insert(top_catalog.project.id);
+            in_flight_targets.insert(top_target.id);
+        }
+        let choice_count = choices.len();
+        for (rank, choice) in choices.into_iter().enumerate() {
+            if idle_candidates.len() >= scheduler::IDLE_CANDIDATES_MAX {
+                break;
+            }
+            let catalog = &catalogs[choice.project_index];
+            let target = &catalog.idle_targets[choice.target_index];
+            let target_seconds = u32::try_from(*target.default_duration_seconds)
+                .unwrap_or(IDLE_WINDOW_MAX_SECONDS)
+                .clamp(1, IDLE_WINDOW_MAX_SECONDS);
+            let ends_at = now
+                + time::Duration::seconds(i64::from(target_seconds))
+                + grace_period.as_duration();
+            let Ok(window) = scheduler::TimeWindow::new(now, ends_at) else {
+                continue;
+            };
+            let priority = u32::try_from(choice_count.saturating_sub(rank)).unwrap_or(1).max(1);
+            let project_id = scheduler::ProjectId::new(*catalog.project.id);
+            idle_selection
+                .insert((unit.clone(), project_id), (choice.project_index, choice.target_index));
+            idle_candidates.push(scheduler::IdleCandidate {
+                capacity_unit_id: unit.clone(),
+                project_id,
+                window,
+                priority,
+            });
+        }
+    }
+
+    assert!(idle_candidates.len() <= scheduler::IDLE_CANDIDATES_MAX);
+    (idle_candidates, idle_selection)
+}
+
 async fn load_enabled_projects_in_tx(
     connection: &mut database::ReadConnection<'_>,
 ) -> Result<Vec<database::queries::projects::ProjectRow>, database::Error> {
@@ -2172,15 +2347,29 @@ async fn load_enabled_projects_in_tx(
         let next_after = page.more_after().map(|project| *project.id);
         projects.extend(page.into_rows());
         let Some(cursor) = next_after else {
+            after = None;
             break;
         };
         after = Some(cursor);
     }
+    if after.is_some() {
+        tracing::warn!(
+            scanned = projects.len(),
+            pages_max = IDLE_PROJECTS_SCAN_PAGES_MAX,
+            "idle project discovery reached page limit; remaining projects were skipped",
+        );
+    }
+    assert!(
+        projects.len()
+            <= IDLE_PROJECTS_SCAN_PAGES_MAX
+                * usize::from(database::queries::projects::LIST_LIMIT_MAX)
+    );
     Ok(projects)
 }
 
 async fn build_idle_project_catalogs(
     connection: &mut database::ReadConnection<'_>,
+    resolve_person_pushed: bool,
 ) -> Result<Vec<IdleProjectCatalog>, database::Error> {
     let projects = load_enabled_projects_in_tx(connection).await?;
     let mut catalogs = Vec::new();
@@ -2224,12 +2413,32 @@ async fn build_idle_project_catalogs(
             latest_runs.iter().map(|entry| scheduler::RunId::new(*entry.run_id)).max();
         let latest_by_target =
             latest_runs.into_iter().map(|entry| (entry.target_id, entry)).collect();
+        let resolved_head = if resolve_person_pushed {
+            let ref_name = resolve_ref_name(&project);
+            let head_sha = database::queries::schedules::resolve_project_head_sha(
+                connection, project.id, &ref_name,
+            )
+            .await?
+            .unwrap_or_else(|| {
+                NULL_COMMIT_HEX
+                    .parse::<database::types::Commit>()
+                    .unwrap_or_else(|_| unreachable!("null OID is 40 lowercase hex digits"))
+            });
+            let person_pushed = database::queries::schedules::is_commit_person_pushed(
+                connection, project.id, &head_sha,
+            )
+            .await?;
+            Some(IdleResolvedHead { ref_name, head_sha, person_pushed })
+        } else {
+            None
+        };
         catalogs.push(IdleProjectCatalog {
             project,
             parsed_config,
             idle_targets,
             latest_by_target,
             project_last_run_id,
+            resolved_head,
         });
     }
     Ok(catalogs)
@@ -2242,26 +2451,38 @@ async fn start_idle_run_in_tx(
     worker: &database::queries::ci_workers::IdleBatchWorker,
     capacity_unit_id: &scheduler::CapacityUnitId,
     window: scheduler::TimeWindow,
-    grace_secs: u32,
+    grace_seconds: u32,
 ) -> Result<bool, database::Error> {
+    assert!(target.enabled);
+    assert_eq!(target.kind, database::types::JobKind::Fuzz);
+    assert_eq!(worker.name.as_str(), capacity_unit_id.as_str());
+    assert!(target_fits_worker_lane(target, worker.lane));
     let now = connection.now().get();
     let remaining_seconds = window.remaining_seconds_at(now);
     if remaining_seconds == 0 {
         return Ok(false);
     }
-    let duration_seconds = remaining_seconds.saturating_sub(grace_secs).max(1);
-    let ref_name = resolve_ref_name(&catalog.project);
-    let head_sha = database::queries::schedules::resolve_project_head_sha(
-        connection,
-        catalog.project.id,
-        &ref_name,
-    )
-    .await?
-    .unwrap_or_else(|| {
-        NULL_COMMIT_HEX
-            .parse::<database::types::Commit>()
-            .unwrap_or_else(|_| unreachable!("null OID is 40 lowercase hex digits"))
-    });
+    let duration_seconds =
+        remaining_seconds.saturating_sub(grace_seconds).clamp(1, IDLE_WINDOW_MAX_SECONDS);
+    assert!(duration_seconds >= 1);
+    assert!(duration_seconds <= IDLE_WINDOW_MAX_SECONDS);
+    let (ref_name, head_sha) = if let Some(resolved) = catalog.resolved_head.as_ref() {
+        (resolved.ref_name.clone(), resolved.head_sha)
+    } else {
+        let ref_name = resolve_ref_name(&catalog.project);
+        let head_sha = database::queries::schedules::resolve_project_head_sha(
+            connection,
+            catalog.project.id,
+            &ref_name,
+        )
+        .await?
+        .unwrap_or_else(|| {
+            NULL_COMMIT_HEX
+                .parse::<database::types::Commit>()
+                .unwrap_or_else(|_| unreachable!("null OID is 40 lowercase hex digits"))
+        });
+        (ref_name, head_sha)
+    };
     let actor = SCHEDULED_ACTOR
         .parse::<database::types::GithubActor>()
         .unwrap_or_else(|_| unreachable!("static actor is valid"));
@@ -2288,7 +2509,7 @@ async fn start_idle_run_in_tx(
         .unwrap_or_else(|_| unreachable!("fuzz:target_name is always a valid job_name"));
     let base = serde_json::json!({
         "duration_seconds": duration_seconds,
-        IDLE_SPEC_CAPACITY_UNIT_KEY: capacity_unit_id.as_str(),
+        database::queries::schedules::IDLE_SPEC_CAPACITY_UNIT_KEY: capacity_unit_id.as_str(),
         IDLE_SPEC_WINDOW_STARTS_KEY: window.starts_at().unix_timestamp(),
         IDLE_SPEC_WINDOW_ENDS_KEY: window.ends_at().unix_timestamp(),
     });
@@ -2367,7 +2588,7 @@ pub(crate) async fn tick_schedules_in_tx(
 
     let lookahead =
         time::Duration::seconds(i64::from(IDLE_WINDOW_MAX_SECONDS)) + grace_period.as_duration();
-    let due_before = now + std::cmp::max(grace_period.as_duration(), lookahead);
+    let due_before = now + lookahead;
     let slots =
         database::queries::schedules::list_due_and_active_slots(connection, due_before).await?;
 
@@ -2424,14 +2645,18 @@ pub(crate) async fn tick_schedules_in_tx(
         }
     }
     let idle_worker_id_list: Vec<database::types::WorkerId> = idle_worker_ids.into_iter().collect();
-    let idle_worker_names: std::collections::BTreeMap<
+    let mut idle_worker_names: std::collections::BTreeMap<
         database::types::WorkerId,
         database::types::WorkerName,
-    > = database::queries::schedules::list_worker_names_by_ids(connection, &idle_worker_id_list)
-        .await?
-        .into_iter()
-        .map(|row| (row.id, row.name))
-        .collect();
+    > = std::collections::BTreeMap::new();
+    for chunk in idle_worker_id_list
+        .chunks(usize::from(database::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX))
+    {
+        for row in database::queries::schedules::list_worker_names_by_ids(connection, chunk).await?
+        {
+            idle_worker_names.insert(row.id, row.name);
+        }
+    }
 
     let idle_workers = database::queries::ci_workers::list_idle_batch_workers(connection).await?;
     let online_worker_ids: Vec<database::types::WorkerId> =
@@ -2454,13 +2679,10 @@ pub(crate) async fn tick_schedules_in_tx(
         Vec<database::types::RunId>,
     > = std::collections::BTreeMap::new();
     for job in &worker_active_jobs {
-        let Some(worker_id) = job.worker_id else {
-            continue;
-        };
         if job.kind.is_batch() {
-            worker_batch_runs.entry(worker_id).or_default().push(job.run_id);
+            worker_batch_runs.entry(job.worker_id).or_default().push(job.run_id);
         } else {
-            worker_ci_active.insert(worker_id);
+            worker_ci_active.insert(job.worker_id);
         }
     }
 
@@ -2476,9 +2698,8 @@ pub(crate) async fn tick_schedules_in_tx(
         if has_pressure {
             worker_has_ci_pressure.insert(worker.id);
         }
-        if let Ok(unit) = scheduler::CapacityUnitId::new(worker.name.as_str().to_owned()) {
-            workers_by_unit.insert(unit, worker);
-        }
+        let unit = worker_name_to_scheduler_unit(&worker.name);
+        workers_by_unit.insert(unit, worker);
     }
 
     let mut active_runs = Vec::with_capacity(still_active_run_ids.len() + active_idle_runs.len());
@@ -2543,20 +2764,42 @@ pub(crate) async fn tick_schedules_in_tx(
         });
     }
 
-    let mut conflicting_idle_run_ids = Vec::new();
-    for run in &active_idle_runs {
-        if active_runs.len() >= scheduler::ACTIVE_RUNS_MAX {
-            break;
+    let mut force_kill_idle_run_ids = Vec::new();
+    let mut in_flight_targets = std::collections::BTreeSet::new();
+    let mut in_flight_projects = std::collections::BTreeSet::new();
+    for job in &active_jobs {
+        if let Some(target_id) = job.target_id {
+            in_flight_targets.insert(target_id);
         }
+    }
+    for run in still_active_runs.values() {
+        in_flight_projects.insert(run.project_id);
+    }
+
+    for run in &active_idle_runs {
         let jobs_slice = idle_jobs_by_run.get(&run.id).map(Vec::as_slice);
         let Some((unit, window)) =
             extract_idle_run_metadata(run, jobs_slice, &idle_worker_names, grace_period)
         else {
+            tracing::warn!(
+                run_id = *run.id,
+                active_job_count = jobs_slice.map_or(0, <[&database::queries::runs::JobRow]>::len),
+                "reconciling orphaned active idle run with missing unit or window metadata",
+            );
+            force_kill_idle_run_ids.push(run.id);
             continue;
         };
         if !seen_units.insert(unit.clone()) {
-            conflicting_idle_run_ids.push(run.id);
+            force_kill_idle_run_ids.push(run.id);
             continue;
+        }
+        in_flight_projects.insert(run.project_id);
+        if let Some(jobs) = jobs_slice {
+            for job in jobs {
+                if let Some(target_id) = job.target_id {
+                    in_flight_targets.insert(target_id);
+                }
+            }
         }
         let preemption_requested = match workers_by_unit.get(&unit) {
             None => true,
@@ -2600,6 +2843,7 @@ pub(crate) async fn tick_schedules_in_tx(
             overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
         });
     }
+    assert!(active_runs.len() <= scheduler::ACTIVE_RUNS_MAX);
 
     let free_idle_workers: Vec<(
         scheduler::CapacityUnitId,
@@ -2614,98 +2858,27 @@ pub(crate) async fn tick_schedules_in_tx(
         .map(|(unit, worker)| (unit.clone(), *worker))
         .collect();
 
+    let need_person_pushed = free_idle_workers
+        .iter()
+        .any(|(_, worker)| matches!(worker.code_rule, database::types::ci::CodeRule::PersonPushed));
     let catalogs = if free_idle_workers.is_empty() {
         Vec::new()
     } else {
-        build_idle_project_catalogs(connection).await?
+        build_idle_project_catalogs(connection, need_person_pushed).await?
     };
 
-    let mut idle_candidates = Vec::new();
-    let mut idle_selection: std::collections::BTreeMap<
-        (scheduler::CapacityUnitId, scheduler::ProjectId),
-        (usize, usize),
-    > = std::collections::BTreeMap::new();
-
-    for (unit, worker) in &free_idle_workers {
-        let mut choices: Vec<IdleWorkerChoice> = Vec::new();
-        for (project_idx, catalog) in catalogs.iter().enumerate() {
-            let fitting: Vec<(usize, &database::queries::projects::TargetRow)> = catalog
-                .idle_targets
-                .iter()
-                .enumerate()
-                .filter(|(_, target)| target_fits_worker_lane(target, worker.lane))
-                .collect();
-            if fitting.is_empty() {
-                continue;
-            }
-            let history: Vec<scheduler::FuzzTargetHistory> = fitting
-                .iter()
-                .map(|(_, target)| {
-                    let prior = catalog.latest_by_target.get(&target.id);
-                    scheduler::FuzzTargetHistory {
-                        target_id: scheduler::TargetId::new(*target.id),
-                        last_run_id: prior.map(|entry| scheduler::RunId::new(*entry.run_id)),
-                        last_elapsed_seconds: prior.map_or(0, |entry| entry.elapsed_seconds),
-                    }
-                })
-                .collect();
-            let ordered = scheduler::order_fuzz_targets_for_slot(&history);
-            let Some(&best_target_id) = ordered.first() else {
-                continue;
-            };
-            let Some(&(target_idx, best_target)) = fitting
-                .iter()
-                .find(|(_, target)| scheduler::TargetId::new(*target.id) == best_target_id)
-            else {
-                continue;
-            };
-            let prior = catalog.latest_by_target.get(&best_target.id);
-            choices.push(IdleWorkerChoice {
-                project_idx,
-                target_idx,
-                best_last_run_id: prior.map(|entry| scheduler::RunId::new(*entry.run_id)),
-                best_elapsed_seconds: prior.map_or(0, |entry| entry.elapsed_seconds),
-            });
-        }
-        choices.sort_by_key(|choice| {
-            let catalog = &catalogs[choice.project_idx];
-            (
-                catalog.project_last_run_id,
-                choice.best_last_run_id,
-                choice.best_elapsed_seconds,
-                *catalog.project.id,
-            )
-        });
-        let choice_count = choices.len();
-        for (rank, choice) in choices.into_iter().enumerate() {
-            if idle_candidates.len() >= scheduler::IDLE_CANDIDATES_MAX {
-                break;
-            }
-            let catalog = &catalogs[choice.project_idx];
-            let target = &catalog.idle_targets[choice.target_idx];
-            let target_secs = u32::try_from(*target.default_duration_seconds)
-                .unwrap_or(IDLE_WINDOW_MAX_SECONDS)
-                .clamp(1, IDLE_WINDOW_MAX_SECONDS);
-            let ends_at =
-                now + time::Duration::seconds(i64::from(target_secs)) + grace_period.as_duration();
-            let Ok(window) = scheduler::TimeWindow::new(now, ends_at) else {
-                continue;
-            };
-            let priority = u32::try_from(choice_count.saturating_sub(rank)).unwrap_or(1).max(1);
-            let project_id = scheduler::ProjectId::new(*catalog.project.id);
-            idle_selection
-                .insert((unit.clone(), project_id), (choice.project_idx, choice.target_idx));
-            idle_candidates.push(scheduler::IdleCandidate {
-                capacity_unit_id: unit.clone(),
-                project_id,
-                window,
-                priority,
-            });
-        }
-    }
+    let (idle_candidates, idle_selection) = build_idle_candidates(
+        now,
+        grace_period,
+        &booked_slots,
+        &free_idle_workers,
+        &catalogs,
+        &in_flight_targets,
+        &in_flight_projects,
+    );
 
     let mut concluded_run_ids = Vec::new();
-    for run_id in conflicting_idle_run_ids {
+    for run_id in force_kill_idle_run_ids {
         let outcome =
             database::queries::schedules::force_kill_run_for_slot(connection, run_id).await?;
         if outcome.run_concluded {
@@ -2800,7 +2973,7 @@ pub(crate) async fn tick_schedules_in_tx(
                 }
             },
             scheduler::ScheduleAction::StartIdle { capacity_unit_id, project_id, window } => {
-                let Some(&(project_idx, target_idx)) =
+                let Some(&(project_index, target_index)) =
                     idle_selection.get(&(capacity_unit_id.clone(), project_id))
                 else {
                     unreachable!("plan_tick_with_idle returns only input idle candidates");
@@ -2808,8 +2981,8 @@ pub(crate) async fn tick_schedules_in_tx(
                 let Some(&worker) = workers_by_unit.get(&capacity_unit_id) else {
                     unreachable!("every idle candidate belongs to an online batch worker");
                 };
-                let catalog = &catalogs[project_idx];
-                let target = &catalog.idle_targets[target_idx];
+                let catalog = &catalogs[project_index];
+                let target = &catalog.idle_targets[target_index];
                 if start_idle_run_in_tx(
                     connection,
                     catalog,
@@ -6381,5 +6554,343 @@ idle_eligible = true
 
         let too_small = harness.tick().await;
         assert_eq!(too_small.idle_started, 0);
+    }
+
+    #[tokio::test]
+    async fn idle_fuzzing_pins_jobs_to_planned_worker_and_spreads_targets_across_free_workers() {
+        let base = utc(2026, time::Month::December, 19, 14, 0, 0);
+        let harness = Harness::new(base).await;
+        let big_id = pair_fuzz_worker(&harness.pool, "homelab-big", 2).await;
+        let small_id = pair_fuzz_worker(&harness.pool, "homelab-small", 2).await;
+        harness
+            .client
+            .batch_execute(&format!(
+                "UPDATE workers SET batch_max_cpu_millicores = 2000, batch_max_memory_mib = 2048
+                 WHERE id = {};
+                 UPDATE workers SET batch_max_cpu_millicores = 500, batch_max_memory_mib = 512
+                 WHERE id = {};",
+                *big_id, *small_id
+            ))
+            .await
+            .unwrap();
+
+        let big_toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "big_target"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/usr/local/bin/fuzz_big"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), big_toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+        let first_tick = harness.tick().await;
+        assert_eq!(first_tick.idle_started, 1);
+
+        let steal_attempt = lease_fuzz_job(&harness.pool, small_id).await;
+        assert!(
+            matches!(steal_attempt, database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob),
+            "smaller worker must not steal an idle job pinned to homelab-big",
+        );
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(big_lease) =
+            lease_fuzz_job(&harness.pool, big_id).await
+        else {
+            panic!("planned worker homelab-big must lease its pinned idle job");
+        };
+        assert_eq!(big_lease.job.name.as_str(), "fuzz:big_target");
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            big_id,
+            &big_lease,
+            30,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+
+        let second_toml = r#"
+[project]
+slug = "idle-second"
+repo_url = "https://github.com/lorenzolfm/idle-second"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "small_target"
+image = "ghcr.io/lorenzolfm/idle-second:latest"
+binary = "/usr/local/bin/fuzz_small"
+default_duration_seconds = 1800
+cpu_millicores = 400
+memory_mib = 256
+idle_eligible = true
+"#;
+        let _second_project =
+            upsert_idle_project(&harness.pool, "idle-second", 266, second_toml).await;
+        harness
+            .client
+            .batch_execute(&format!(
+                "UPDATE workers SET batch_max_cpu_millicores = 2000, batch_max_memory_mib = 2048
+                 WHERE id = {};",
+                *small_id
+            ))
+            .await
+            .unwrap();
+
+        harness.set_now(base + time::Duration::minutes(10));
+        let spread_tick = harness.tick().await;
+        assert_eq!(spread_tick.idle_started, 2);
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(lease_a) =
+            lease_fuzz_job(&harness.pool, big_id).await
+        else {
+            panic!("expected idle job leased by homelab-big");
+        };
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(lease_b) =
+            lease_fuzz_job(&harness.pool, small_id).await
+        else {
+            panic!("expected idle job leased by homelab-small");
+        };
+        let names = std::collections::BTreeSet::from([
+            lease_a.job.name.as_str(),
+            lease_b.job.name.as_str(),
+        ]);
+        assert_eq!(
+            names,
+            std::collections::BTreeSet::from(["fuzz:big_target", "fuzz:small_target"])
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_fuzzing_ignores_held_ci_runs_and_respects_worker_code_rule() {
+        let base = utc(2026, time::Month::December, 19, 16, 0, 0);
+        let harness = Harness::new(base).await;
+
+        let scoped_rule = database::types::ci::CodeRule::NamedProjects(
+            database::types::ci::CodeProjects::parse(vec!["sched-fuzz".to_owned()]).unwrap(),
+        );
+        let scoped_token = crate::ci_workers::create_pairing_token(
+            &harness.pool,
+            &database::types::ci::Labels::empty(),
+            &scoped_rule,
+            None,
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let crate::ci_workers::PairOutcome::Paired { worker: scoped_worker, .. } =
+            crate::ci_workers::pair_worker(
+                &harness.pool,
+                &scoped_token.token,
+                database::types::WorkerName::try_from("scoped-box".to_owned()).unwrap(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                database::queries::ci_workers::WorkerHardware {
+                    cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                    memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+                    disk_free_mib: database::types::NonNegativeBigint::try_from(10_000).unwrap(),
+                },
+                database::types::ci::WorkerCapabilities::new(
+                    database::types::ci::NixCapability::Absent,
+                    true,
+                    false,
+                )
+                .with_fuzz(true),
+                database::types::ci::Labels::empty(),
+                database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+                true,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected scoped-box paired");
+        };
+
+        let deploy_labels = database::types::ci::Labels::parse(vec!["deploy".to_owned()]).unwrap();
+        let deploy_token = crate::ci_workers::create_pairing_token(
+            &harness.pool,
+            &deploy_labels,
+            &database::types::ci::CodeRule::AnyRun,
+            None,
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let crate::ci_workers::PairOutcome::Paired { .. } = crate::ci_workers::pair_worker(
+            &harness.pool,
+            &deploy_token.token,
+            database::types::WorkerName::try_from("deploy-box".to_owned()).unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(10_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Absent,
+                true,
+                false,
+            )
+            .with_fuzz(true),
+            deploy_labels,
+            database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+            true,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected deploy-box paired");
+        };
+
+        let other_toml = r#"
+[project]
+slug = "idle-other"
+repo_url = "https://github.com/lorenzolfm/idle-other"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "delta"
+image = "ghcr.io/lorenzolfm/idle-other:latest"
+binary = "/usr/local/bin/fuzz_delta"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+"#;
+        let other_project = upsert_idle_project(&harness.pool, "idle-other", 277, other_toml).await;
+
+        let main_toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "alpha"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/usr/local/bin/fuzz_alpha"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), main_toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+        let sched_project = harness
+            .pool
+            .read(async |connection| {
+                database::queries::projects::get_by_public_id(connection, harness.project_public_id)
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let sched_project_id = sched_project.id;
+        let other_project_id = other_project.id;
+        harness
+            .client
+            .batch_execute(&format!(
+                "UPDATE projects SET hold_bot_pull_requests = TRUE WHERE id = {};",
+                *sched_project_id
+            ))
+            .await
+            .unwrap();
+        harness
+            .pool
+            .write(async move |connection| {
+                let held = database::queries::ci_runs::create_webhook_run(
+                    connection,
+                    &database::queries::ci_runs::CreateRunInput {
+                        project_id: sched_project_id,
+                        trigger: database::queries::ci_runs::RunTrigger::PullRequest {
+                            base_sha: "3".repeat(40).parse().unwrap(),
+                            pr_number: database::types::PositiveInteger::try_from(1).unwrap(),
+                            sender_is_bot: Some(true),
+                        },
+                        ref_name: "refs/pull/1/head".parse().unwrap(),
+                        head_sha: "4".repeat(40).parse().unwrap(),
+                        actor: "dependabot".parse().unwrap(),
+                        jobs: vec![database::queries::ci_runs::NewJobSpec {
+                            name: "held-pr-check".parse().unwrap(),
+                            kind: database::types::JobKind::Step,
+                            depends_on: database::types::ci::JobDependencies::empty(),
+                            required_arch: database::types::WorkerArch::X86_64,
+                            required_labels: database::types::ci::Labels::empty(),
+                            spec_json: database::types::ci::JobSpecJson::try_new(
+                                serde_json::json!({}),
+                            )
+                            .unwrap(),
+                            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+                            reuse_key: None,
+                        }],
+                    },
+                )
+                .await?;
+                let database::queries::ci_runs::CreateRunOutcome::Created(held_run) = held else {
+                    panic!("expected held PR run created");
+                };
+                assert_eq!(held_run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
+
+                let other_ci = database::queries::runs::insert_run(
+                    connection,
+                    &database::queries::runs::NewRun {
+                        project_id: other_project_id,
+                        trigger_event: database::types::RunTriggerEvent::Manual,
+                        ref_name: "refs/heads/main".parse().unwrap(),
+                        head_sha: "5".repeat(40).parse().unwrap(),
+                        base_sha: None,
+                        pr_number: None,
+                        actor: "lorenzolfm".parse().unwrap(),
+                    },
+                )
+                .await?;
+                database::queries::runs::insert_jobs(
+                    connection,
+                    &[database::queries::runs::NewJob {
+                        run_id: other_ci.id,
+                        target_id: None,
+                        name: "other-project-ci".parse().unwrap(),
+                        kind: database::types::JobKind::Step,
+                        depends_on: Vec::new(),
+                        required_arch: database::types::WorkerArch::X86_64,
+                        required_labels: Vec::new(),
+                        spec_json: serde_json::json!({}),
+                        max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                    }],
+                )
+                .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let tick = harness.tick().await;
+        assert_eq!(tick.idle_started, 1);
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) =
+            lease_fuzz_job(&harness.pool, scoped_worker.id).await
+        else {
+            panic!("scoped-box must lease the idle fuzz job for sched-fuzz");
+        };
+        assert_eq!(leased.job.name.as_str(), "fuzz:alpha");
     }
 }

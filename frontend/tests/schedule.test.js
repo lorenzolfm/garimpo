@@ -4375,14 +4375,30 @@ describe("idle fuzzing runs on /schedule", () => {
     assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: null }).length, 2);
     assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "fuzz" }).length, 2);
     assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "mutation" }).length, 0);
-    const eloOnly = scheduleLib.filterIdleRuns(all, { project: "elo", kind: null });
+    const eloOnly = scheduleLib.filterIdleRuns(all, { project: "ELO", kind: null });
     assert.deepEqual(
       eloOnly.map((run) => run.id),
       ["901"],
     );
+    const missingSlugRun = { ...completedIdleRun, id: "902", projectId: "99", projectSlug: null };
+    assert.equal(
+      scheduleLib.filterIdleRuns([missingSlugRun], { project: null, kind: null }).length,
+      1,
+    );
+    assert.equal(
+      scheduleLib.filterIdleRuns([missingSlugRun], { project: "elo", kind: null }).length,
+      0,
+    );
   });
 
   it("renders active Idle badge in Next up and recent Idle fuzzing runs section", () => {
+    /** @type {import("../src/lib/schedule").IdleRunView} */
+    const unresolvedProjectRun = {
+      ...completedIdleRun,
+      id: "902",
+      projectId: "99",
+      projectSlug: null,
+    };
     const { body } = render(schedulePage, {
       props: {
         data: {
@@ -4392,11 +4408,11 @@ describe("idle fuzzing runs on /schedule", () => {
           ciSchedulesProblem: null,
           ciScheduleRuns: [],
           ciScheduleRunsProblem: null,
-          idleRuns: [activeIdleRun, completedIdleRun],
+          idleRuns: [activeIdleRun, completedIdleRun, unresolvedProjectRun],
           idleRunsProblem: null,
           loadedAt: "2026-12-27T12:00:00.000Z",
           weekStart: "2026-12-28",
-          machineFilter: null,
+          machineFilter: "homelab-2",
           projectFilter: null,
           kindFilter: null,
           selectedSlotId: null,
@@ -4416,5 +4432,11 @@ describe("idle fuzzing runs on /schedule", () => {
     assert.match(body, />Idle</);
     assert.match(body, /href="\/runs\/901"/);
     assert.match(body, /href="\/runs\?trigger=idle"/);
+    assert.match(body, />#99</);
+    assert.doesNotMatch(body, /\/projects\/%2399/);
+    const idleSectionStart = body.indexOf("Idle fuzzing runs");
+    assert.ok(idleSectionStart >= 0);
+    const idleSection = body.slice(idleSectionStart, idleSectionStart + 600);
+    assert.doesNotMatch(idleSection, /Filtered: homelab-2/);
   });
 });

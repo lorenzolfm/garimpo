@@ -547,13 +547,25 @@
   const idleRuns = $derived(data.idleRuns ?? []);
   const idleRunsProblem = $derived(data.idleRunsProblem ?? null);
 
+  const activeIdleFilterSummary = $derived.by(() => {
+    const parts: string[] = [];
+    if (activeFilters.project) {
+      parts.push(activeFilters.project);
+    }
+    if (activeFilters.kind) {
+      parts.push(batchKindLabel(activeFilters.kind));
+    }
+    return parts.join(" · ");
+  });
+  const hasActiveIdleFilters = $derived(activeIdleFilterSummary.length > 0);
+
   const projectChoices = $derived.by(() =>
     buildProjectChoices(data.projects, [
       ...data.slots.map((slot) => slot.projectSlug),
       ...data.schedules.map((schedule) => schedule.projectSlug),
       ...ciSchedules.map((schedule) => schedule.projectSlug),
       ...data.ciScheduleRuns.map((schedule) => schedule.projectSlug),
-      ...idleRuns.map((run) => run.projectSlug),
+      ...idleRuns.flatMap((run) => (run.projectSlug === null ? [] : [run.projectSlug])),
       ...(activeFilters.project ? [activeFilters.project] : []),
     ]),
   );
@@ -1056,7 +1068,7 @@
           <a
             href={`/runs/${idleRun.id}`}
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border border-dashed
-                   border-category-border bg-surface-subtle p-3.5 transition-colors
+                   border-border-control bg-surface-subtle p-3.5 transition-colors
                    hover:border-fg-secondary"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1077,7 +1089,7 @@
               <span class="font-mono text-xs text-fg-secondary">#{idleRun.id}</span>
             </div>
             <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
-              <span>{idleRun.projectSlug} · Fuzzing</span>
+              <span>{idleRun.projectSlug ?? `#${idleRun.projectId}`} · Fuzzing</span>
             </p>
             <p class="font-mono text-xs text-fg-secondary">
               Started <Timestamp iso={idleRun.startedAt ?? idleRun.createdAt} /> · preemptible
@@ -1625,9 +1637,9 @@
       <div class="space-y-1">
         <div class="flex flex-wrap items-baseline gap-3">
           <SectionHeading id="idle-runs-heading" title="Idle fuzzing runs" />
-          {#if hasActiveFilters}
+          {#if hasActiveIdleFilters}
             <span class="font-mono text-xs text-fg-secondary">
-              Filtered: {activeFilterSummary}
+              Filtered: {activeIdleFilterSummary}
             </span>
           {/if}
         </div>
@@ -1665,7 +1677,7 @@
     {:else if filteredIdleRuns.length === 0}
       <SurfaceCard as="div" class="flex flex-wrap items-center justify-between gap-3">
         <p class="text-sm text-fg-secondary">
-          No idle fuzzing runs match the current filters ({activeFilterSummary}).
+          No idle fuzzing runs match the current filters ({activeIdleFilterSummary}).
         </p>
         <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
       </SurfaceCard>
@@ -1691,12 +1703,16 @@
               </div>
             </td>
             <td class="whitespace-nowrap px-4 py-3 font-medium text-fg-primary">
-              <a
-                href={`/projects/${encodeURIComponent(run.projectSlug)}`}
-                class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
-              >
-                {run.projectSlug}
-              </a>
+              {#if run.projectSlug !== null}
+                <a
+                  href={`/projects/${encodeURIComponent(run.projectSlug)}`}
+                  class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
+                >
+                  {run.projectSlug}
+                </a>
+              {:else}
+                <span class="font-mono text-fg-secondary">#{run.projectId}</span>
+              {/if}
             </td>
             <td class="whitespace-nowrap px-4 py-3">
               <StatusBadge
