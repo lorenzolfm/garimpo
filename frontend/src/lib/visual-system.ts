@@ -24,27 +24,6 @@ export const PRIMARY_ACTION_RULE = {
   allowedSources: ["lib/components/BrandMark.svelte", "lib/components/ui/Button.svelte"] as const,
 };
 
-export const SURFACE_TOKENS = {
-  canvas: "var(--color-canvas)",
-  surface: "var(--color-surface)",
-  header: "var(--color-surface-header)",
-  elevated: "var(--color-surface-elevated)",
-  subtle: "var(--color-surface-subtle)",
-} as const;
-
-export const BORDER_TOKENS = {
-  subtle: "var(--color-border-subtle)",
-  default: "var(--color-border-default)",
-  strong: "var(--color-border-strong)",
-  control: "var(--color-border-control)",
-} as const;
-
-export const FOREGROUND_TOKENS = {
-  primary: "var(--color-fg-primary)",
-  secondary: "var(--color-fg-secondary)",
-  muted: "var(--color-fg-muted)",
-} as const;
-
 export const HEADING_CLASSES = {
   pageTitle: "text-[22px] leading-7 font-semibold tracking-tight text-fg-primary",
   sectionTitle: "text-sm font-semibold tracking-tight text-fg-primary",
@@ -155,13 +134,4 @@ export function isLifecycleState(value: string): value is LifecycleState {
 export function lifecycleVisual(state: LifecycleState): LifecycleVisual {
   assertInvariant(isLifecycleState(state), `unknown LifecycleState ${String(state)}`);
   return LIFECYCLE_VISUALS[state];
-}
-
-export function lifecycleTone(state: LifecycleState): StatusTone {
-  return lifecycleVisual(state).tone;
-}
-
-export function runLifecycleState(state: string): LifecycleState | null {
-  assertInvariant(typeof state === "string", "run lifecycle state must be a string");
-  return isLifecycleState(state) ? state : null;
 }
