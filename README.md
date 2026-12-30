@@ -2,34 +2,46 @@
 
 [![Build status](https://garimpo-hooks.lorenzo.sh/badges/garimpo.svg)](https://github.com/lorenzolfm/garimpo/commits/main)
 
-Self-hosted CI, continuous fuzzing and mutation testing for `lorenzolfm`'s repositories: `garimpo` (server), `garimpo-worker` and `garimpo-web`. This repo was called `ci`; it takes over the earlier standalone `garimpo` project (#29).
+Self-hosted CI, continuous fuzzing, and mutation testing for your repositories. Run `ci.toml` steps and Nix flake checks on your own Linux and macOS machines with a shared signed binary cache and an MCP server for agents.
 
-## Quick start
+Site: https://garimpo.lorenzo.sh · Docs: https://garimpo.lorenzo.sh/docs/ · Quick start: [docs/quickstart.md](docs/quickstart.md) · Agent guide: [llms.txt](llms.txt)
 
-To run garimpo yourself, follow [docs/quickstart.md](docs/quickstart.md), or give it to your AI agent.
-[llms.txt](llms.txt) points an agent to it and to the reference docs.
+## Try it locally
+
+Run `ci.toml` steps on a local checkout with no server, database, or GitHub App:
+
+```sh
+garimpo-worker run-local .
+```
+
+To deploy the full server and workers, follow [docs/quickstart.md](docs/quickstart.md) or point your AI agent to [llms.txt](llms.txt).
+
+## Running on garimpo itself
+
+Measured on this public repository (30-day window as of 2026-12-30):
+
+- **~44,867 succeeded jobs** with a **0.70s median** (4.1m p95) succeeded job duration over a 24-hour window.
+- **74.2% Nix build cache hit rate** (~39,668 cached vs. ~13,816 built) and **70.0% eval cache hit rate** before build.
+- **18 `libFuzzer` targets** and **1 `cargo-mutants` target** covering 17 workspace crates in `garimpo.toml`.
 
 ## Goals
 
-1. **Order-of-magnitude faster PR CI** (target: 1–3 min per PR instead of 10–90 min) at **$0/month** marginal infra cost.
-2. **Homelab-first self-hosted execution** on `homelab-2` with Garimpo's
-   [signed binary cache](docs/worker.md#binary-cache-uploads) and Tailscale/VPS networking,
-   keeping the `nixos` workstation free during work hours.
-3. **Nightly batch jobs on `garimpo`:** Move heavy `libFuzzer` and full `cargo-mutants` sweeps off GitHub Actions into `garimpo`'s nightly scheduler.
-4. **Zero DoS / untrusted-code exposure on self-hosted machines:** Never execute fork PRs on self-hosted runners (same-repo PRs, including trusted repo bots, run on `homelab-2` while only `lorenzolfm` writes code here; #203 tracks a multi-contributor trust policy).
-5. **Single source of truth for CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
+1. **Fast PR feedback:** Reuse Nix and local build caches so repeated checks finish in seconds instead of minutes.
+2. **Self-hosted execution on your hardware:** Run declarative `ci.toml` steps and Nix flake checks on Linux and macOS workers with a [signed binary cache](docs/worker.md#binary-cache-uploads).
+3. **Continuous fuzzing and mutation testing:** Run scheduled `libFuzzer` and `cargo-mutants` sweeps on your own workers instead of paying hosted CI minutes.
+4. **Safe defaults for public repositories:** Never run untrusted fork pull requests on self-hosted workers.
 
 ## Onboarding a Repository
 
 Adding a repository to `garimpo` takes two steps — and configuration always stays in git (`garimpo` never enrolls a repository on its own):
 
 1. **Give the GitHub App access once.** In GitHub (`Settings → Applications → Installed GitHub Apps → garimpo → Configure`), grant repository access to **All repositories** (recommended, so you never repeat this step — `garimpo` still refuses any repository not declared in `projects.toml`) or add the specific repository.
-2. **Add one entry in `projects.toml` in git** (`lorenzolfm/homelab` `apps/garimpo/`):
+2. **Add one entry in `projects.toml` in git** (in your own GitOps `projects.toml` repository):
 
    ```toml
    [[projects]]
    slug = "my-repo"
-   repo = "lorenzolfm/my-repo"
+   repo = "owner/my-repo"
    ```
 
    Both `github_repo_id` and `installation_id` are optional: when omitted, `garimpo` reads them from the GitHub App installation at startup/reload and logs them. Open `/projects` to:
@@ -84,7 +96,7 @@ Only `cron` is required. It takes five fields and must leave at least 5 minutes 
 clock change skips does not run, and one that it repeats runs twice. A `garimpo.toml` with a schedule
 needs no `[[fuzz_targets]]` or `[[mutation_targets]]`.
 
-**Upgrade the server and every worker, including the MacBook, before a repository adds a
+**Upgrade the server and all Linux and macOS workers before a repository adds a
 `garimpo.toml` that has schedules but no targets.** An older server doesn't store its schedules, and
 an older worker fails every run of a commit with that file, also on a push or pull request.
 
@@ -110,7 +122,7 @@ push or pull request, if the `garimpo.toml` in that commit has no schedule with 
 `when.branch` excludes the schedule's branch. `garimpo-worker validate-config` finds both mistakes.
 A step can read the name of the schedule in `GARIMPO_SCHEDULE`.
 
-**Upgrade every worker, including the MacBook, before using `when.schedule` in a repository.** Older
+**Upgrade all Linux and macOS workers before using `when.schedule` in a repository.** Older
 workers reject unknown keys in `ci.toml`, so every run that they take fails.
 
 The schedule page shows each run of these schedules in its week calendar, above the hours, because
@@ -147,7 +159,7 @@ many minutes the PR adds, and lists them per job:
   you built it on a machine that is also a worker. garimpo then doesn't know how long it takes.
 - It is not a part of `garimpo / all`. To block a merge on it, make it a required check on GitHub.
 
-**Upgrade the server and every worker, including the MacBook, before adding `[machine_minutes]`.**
+**Upgrade the server and all Linux and macOS workers before adding `[machine_minutes]`.**
 Older ones reject unknown keys in `garimpo.toml`.
 
 For manual steps, put a checklist in the pull request description:
@@ -176,10 +188,10 @@ wait. Cancelling the run or replacing a queued deploy stops its retries. Each at
 a numbered line in the job log. For local testing, `garimpo-worker run-local` uses the same
 attempt limit and retries immediately.
 
-Only retry steps that are safe to run twice, even after a partial failure. Garimpo's deploy
-checks what homelab already pins before changing it. Upgrade every worker, including the MacBook,
-before using `retries` or `safe_to_retry` in a repository. Older workers reject unknown keys in
-`ci.toml`.
+Only retry steps that are safe to run twice, even after a partial failure. For example, an
+idempotent deploy step checks what is already pinned before changing it. Upgrade all Linux and
+macOS workers before using `retries` or `safe_to_retry` in a repository. Older workers reject
+unknown keys in `ci.toml`.
 
 Without any setting, garimpo also retries a job that failed on
 [the infrastructure or the network](docs/worker.md#automatic-retries), and never one that failed
@@ -521,19 +533,7 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
 - [Merge queue](docs/design/013-merge-queue.md) — a proposal, of which only the rules are built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
-- [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
-
-## Execution Order
-
-See GitHub Issues for active tracking:
-
-1. **Unblock private repos** — fix GitHub Actions billing/spending limit.
-2. **Immediate workflow fixes** — fix `**/*.rs` cache-key busting, cache `mutants` builds, and
-   stop over-fragmenting VMs.
-3. **Move batch fuzzing & full mutants to `garimpo`** — immediately cut `scaffold` (~273 min/run fuzz) and `serialmint`/`garimpo`/`elo` (60–90m mutants).
-4. **Scale & harden `homelab-2` self-hosted runners** — persistent warm `/nix/store`, right-sized resources, multi-repo runner strategy (free GitHub Org vs. JIT webhook spawner), and strict fork-PR security guardrails.
-5. **Unify CI across all repos** — evaluate reusable workflows + shared Nix CI flake vs. `buildbot-nix` vs. custom Nix-native GitHub Checks daemon.
-6. **Optional desktop idle overflow & multi-arch (`lune`)** — keep workstation untouched during work hours; evaluate idle/off-hours `garimpo` capacity and MacBook remote builder for `aarch64-darwin`/`aarch64-linux`.
+- [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, Kubernetes pod manifest over a shared Nix daemon, and local verification runbook.
 
 ## License
 
