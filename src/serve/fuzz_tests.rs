@@ -213,6 +213,8 @@ async fn start_worker(
         options,
         local_worker_env(),
         std::time::Duration::from_millis(50),
+        garimpo_worker::agent::HEARTBEAT_EVERY,
+        None,
         worker_shutdown,
     ));
     (shutdown, handle)
@@ -2323,6 +2325,8 @@ esac
         options,
         local_worker_env(),
         std::time::Duration::from_millis(50),
+        garimpo_worker::agent::HEARTBEAT_EVERY,
+        None,
         shutdown.clone(),
     ));
     let (db, _close) = database_runtime::Database::build_with_budgeting(
@@ -3029,6 +3033,8 @@ ci_slot_weight = 3
         options,
         local_worker_env(),
         std::time::Duration::from_millis(50),
+        garimpo_worker::agent::HEARTBEAT_EVERY,
+        None,
         shutdown.clone(),
     ));
 

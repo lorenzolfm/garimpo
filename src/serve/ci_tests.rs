@@ -5073,6 +5073,8 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         options,
         garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
         std::time::Duration::from_millis(50),
+        garimpo_worker::agent::HEARTBEAT_EVERY,
+        None,
         shutdown.clone(),
     ));
 
@@ -5301,7 +5303,13 @@ pub(super) async fn wait_for_worker(
 
 #[tokio::test]
 async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spare() {
-    let served = crate::testing::Served::start().await.unwrap();
+    let served = crate::testing::Served::start_on(crate::testing::Base {
+        sql: "",
+        connections_max: std::num::NonZeroU16::new(4).unwrap(),
+        idle_max: crate::testing::IDLE_MAX,
+    })
+    .await
+    .unwrap();
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
@@ -5397,11 +5405,29 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
     ];
     let arguments = arguments.concat().into_iter().map(str::to_owned).collect();
     let options = garimpo_worker::options::RunOptions::parse(arguments).unwrap();
+    let proc_root = state_dir.join("proc");
+    let pressure_dir = proc_root.join("pressure");
+    std::fs::create_dir_all(&pressure_dir).unwrap();
+    std::fs::write(
+        proc_root.join("meminfo"),
+        "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n",
+    )
+    .unwrap();
+    std::fs::write(proc_root.join("stat"), "cpu  100 0 100 800 0 0 0 0 0 0\n").unwrap();
+    let calm_psi = concat!(
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    );
+    for signal in ["cpu", "memory", "io"] {
+        std::fs::write(pressure_dir.join(signal), calm_psi).unwrap();
+    }
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
         options,
         garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
         std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(50),
+        Some(proc_root),
         shutdown.clone(),
     ));
 

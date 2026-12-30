@@ -5,18 +5,61 @@ const TEMPLATE_HASH_LENGTH: usize = 32;
 
 const CLONE_PREFIX: &str = "test_clone_";
 
+const SWEEP_LOCK_KEY: i64 = 0;
+const SWEEP_DROPS_MAX: usize = 4;
+
 const SERVER_DATABASE: &str = "postgres";
 
 const EMPTY_TEMPLATE: &str = "template0";
+
+struct Owner {
+    clone: String,
+    server: tokio_postgres::Config,
+    client: Option<tokio_postgres::Client>,
+    connection: Option<
+        tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>,
+    >,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        if self.client.is_none() {
+            return;
+        }
+        let clone = std::mem::take(&mut self.clone);
+        let server = self.server.clone();
+        let drop_db = move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let Ok((client, mut connection)) = server.connect(tokio_postgres::NoTls).await
+                else {
+                    return;
+                };
+                let sql = format!("DROP DATABASE IF EXISTS {clone} WITH (FORCE)");
+                let _ = tokio::select! {
+                    result = client.batch_execute(&sql) => result.ok(),
+                    _ = &mut connection => None,
+                };
+            });
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = std::thread::spawn(drop_db).join();
+        } else {
+            drop_db();
+        }
+        self.client = None;
+        self.connection = None;
+    }
+}
 
 pub struct TestDatabase {
     url: String,
     parsed: crate::Url,
 
-    _owner: (
-        tokio_postgres::Client,
-        tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>,
-    ),
+    _owner: Owner,
 }
 
 impl TestDatabase {
@@ -28,6 +71,20 @@ impl TestDatabase {
     #[must_use]
     pub fn database_url(&self) -> &crate::Url {
         &self.parsed
+    }
+
+    #[cfg(test)]
+    fn into_owner(
+        mut self,
+    ) -> (
+        String,
+        tokio_postgres::Client,
+        tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>,
+    ) {
+        let client = self._owner.client.take().unwrap_or_else(|| unreachable!("owner client"));
+        let connection =
+            self._owner.connection.take().unwrap_or_else(|| unreachable!("owner connection"));
+        (self.url, client, connection)
     }
 }
 
@@ -229,7 +286,7 @@ async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error
         let id: i32 = owner.query_one("SELECT pg_backend_pid()", &[]).await?.try_get(0)?;
         owner.execute("SELECT pg_advisory_lock($1)", &[&i64::from(id)]).await?;
 
-        sweep(&owner).await?;
+        try_sweep(&owner).await?;
 
         let clone = clone_name(id);
         assert_eq!(clone_id(&clone), Some(id), "{clone}");
@@ -254,9 +311,9 @@ async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error
             "{clone}"
         );
 
-        Ok::<_, Error>(url)
+        Ok::<_, Error>((clone, url))
     };
-    let url = tokio::select! {
+    let (clone, url) = tokio::select! {
         made = made => made?,
         ended = &mut connection => {
             return Err(ended.map_or_else(Error::Postgres, |()| Error::OwnerEnded));
@@ -264,19 +321,47 @@ async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error
     };
 
     let parsed = url.parse().unwrap_or_else(|error| unreachable!("a test clone's URL: {error}"));
-    Ok(TestDatabase { url, parsed, _owner: (owner, connection) })
+    Ok(TestDatabase {
+        url,
+        parsed,
+        _owner: Owner {
+            clone,
+            server: template.server,
+            client: Some(owner),
+            connection: Some(connection),
+        },
+    })
+}
+
+async fn try_sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
+    let locked: bool =
+        owner.query_one("SELECT pg_try_advisory_lock($1)", &[&SWEEP_LOCK_KEY]).await?.try_get(0)?;
+    if !locked {
+        return Ok(());
+    }
+    let result = sweep(owner).await;
+    let unlocked = owner.query_one("SELECT pg_advisory_unlock($1)", &[&SWEEP_LOCK_KEY]).await;
+    result?;
+    let unlocked: bool = unlocked?.try_get(0)?;
+    assert!(unlocked, "sweep advisory lock");
+    Ok(())
 }
 
 async fn sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
     let clones = owner
         .query(
             "SELECT datname::text FROM pg_database WHERE starts_with(datname::text, $1)
+             ORDER BY oid DESC
              LIMIT 2 * current_setting('max_connections')::int",
             &[&CLONE_PREFIX],
         )
         .await?;
 
+    let mut dropped = 0_usize;
     for row in clones {
+        if dropped >= SWEEP_DROPS_MAX {
+            break;
+        }
         let name: &str = row.try_get(0)?;
         let Some(id) = clone_id(name) else {
             continue;
@@ -288,6 +373,7 @@ async fn sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
         if free {
             let clone = clone_name(id);
             owner.batch_execute(&format!("DROP DATABASE IF EXISTS {clone} WITH (FORCE)")).await?;
+            dropped += 1;
 
             let unlocked: bool =
                 owner.query_one("SELECT pg_advisory_unlock($1)", &[&key]).await?.try_get(0)?;
@@ -543,8 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sweep_removes_a_clone_that_it_can_lock() {
-        let crate::testing::TestDatabase { url, parsed: _, _owner: (owner, connection) } =
-            crate::testing::test_database().await;
+        let (url, owner, connection) = crate::testing::test_database().await.into_owner();
         tokio::spawn(connection);
 
         crate::testing::sweep(&owner).await.unwrap();

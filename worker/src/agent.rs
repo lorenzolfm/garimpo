@@ -333,6 +333,7 @@ pub struct Context {
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
     pub batch: Option<BatchRuntime>,
     pub poll_every: std::time::Duration,
+    pub heartbeat_every: std::time::Duration,
     pub host: crate::HostInfo,
     pub jobs_dir: std::path::PathBuf,
     pub git_cache_dir: std::path::PathBuf,
@@ -911,7 +912,7 @@ async fn heartbeats(context: std::sync::Arc<Context>, probe: Probe) -> Result<()
     loop {
         tokio::select! {
             () = context.shutdown.cancelled() => return Ok(()),
-            () = tokio::time::sleep(HEARTBEAT_EVERY) => {},
+            () = tokio::time::sleep(context.heartbeat_every) => {},
             () = context.slots.wait_heartbeat_requested() => {},
             () = context.heartbeat_wake.notified() => {},
         }
@@ -1405,16 +1406,19 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
     let shutdown = tokio_util::sync::CancellationToken::new();
     signals(shutdown.clone())?;
     let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
-    serve_with_runtime(options, runtime_env, POLL_EVERY, shutdown).await
+    serve_with_runtime(options, runtime_env, POLL_EVERY, HEARTBEAT_EVERY, None, shutdown).await
 }
 
 pub async fn serve_with_runtime(
     options: crate::options::RunOptions,
     runtime_env: crate::secrets::WorkerRuntimeEnv,
     poll_every: std::time::Duration,
+    heartbeat_every: std::time::Duration,
+    proc_root: Option<std::path::PathBuf>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Error> {
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
+    assert!(!heartbeat_every.is_zero(), "worker heartbeat_every must be positive");
     let has_deploy_label = options.labels.iter().any(|label| label == crate::options::DEPLOY_LABEL);
     assert_eq!(options.is_deploy_worker(), has_deploy_label, "the deploy label sets the role");
     let local_work = crate::local_work::LocalWork::contain();
@@ -1527,13 +1531,16 @@ pub async fn serve_with_runtime(
         options.bind_interface.clone(),
         options.bind_address,
     )?;
-    let headroom = crate::headroom::HeadroomSampler::new(
+    let mut headroom = crate::headroom::HeadroomSampler::new(
         host.cpu_cores().get(),
         probe.nix,
         options.nix_daemon_cgroup.clone(),
         options.owner_active_cmd.clone(),
     )
     .with_nix_daemon_observer(options.nix_daemon_observer.clone());
+    if let Some(proc_root) = proc_root {
+        headroom = headroom.with_proc_root(proc_root);
+    }
     let machine_watch = MachineWatch::start(&options.role, &headroom).await;
     let supports_budget_leasing = machine_watch.supports_budget_leasing();
     let bearer = credential(&options, &channel, probe, supports_budget_leasing).await?;
@@ -1571,6 +1578,7 @@ pub async fn serve_with_runtime(
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
         batch,
         poll_every,
+        heartbeat_every,
         host,
         jobs_dir,
         git_cache_dir,
