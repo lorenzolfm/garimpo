@@ -21,6 +21,8 @@ pub const DIR_ENTRIES_MAX: usize = 100_000;
 const LOG_READ_CHUNKS_MAX: usize = 1_024;
 const LOG_CHUNK_BYTES: usize = 65_536;
 const PARSED_LOG_BYTES_MAX: usize = 2 * 1024 * 1024;
+const PARSED_LOG_HEAD_BYTES_MAX: usize = 256 * 1024;
+const PARSED_LOG_TRUNCATION_MARKER: &[u8] = b"\n... [truncated] ...\n";
 const SPEC_FILE_BYTES_MAX: usize = 1024 * 1024;
 const CRASH_ARTIFACT_BYTES_MAX: usize = artifacts::report::CRASH_PAYLOAD_BYTES_MAX;
 const CRASH_ARTIFACTS_PER_JOB_MAX: usize = 60;
@@ -41,6 +43,8 @@ const _: () = assert!(
 const _: () = assert!(DIR_ENTRIES_MAX > 0);
 const _: () = assert!(LOG_READ_CHUNKS_MAX > 0);
 const _: () = assert!(PARSED_LOG_BYTES_MAX > 0);
+const _: () =
+    assert!(PARSED_LOG_HEAD_BYTES_MAX + PARSED_LOG_TRUNCATION_MARKER.len() < PARSED_LOG_BYTES_MAX);
 const _: () = assert!(SPEC_FILE_BYTES_MAX > 0);
 const _: () = assert!(CRASH_ARTIFACT_BYTES_MAX > 0);
 const _: () = assert!(CRASH_ARTIFACTS_PER_JOB_MAX > 0);
@@ -383,20 +387,123 @@ pub async fn execute_batch_job_with_schedule<R: runner::Runner>(
     collect_after_submit(backend, spec, handle, data_root, schedule).await
 }
 
-fn append_bounded_log(target: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.is_empty() || target.len() >= PARSED_LOG_BYTES_MAX {
-        return;
+struct BoundedLogBuffer {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    max_bytes: usize,
+    head_max_bytes: usize,
+    truncated: bool,
+}
+
+impl BoundedLogBuffer {
+    fn new() -> Self {
+        Self::with_limits(PARSED_LOG_BYTES_MAX, PARSED_LOG_HEAD_BYTES_MAX)
     }
-    let room = PARSED_LOG_BYTES_MAX - target.len();
-    let take = bytes.len().min(room);
-    target.extend_from_slice(&bytes[..take]);
+
+    fn with_limits(max_bytes: usize, head_max_bytes: usize) -> Self {
+        assert!(head_max_bytes.saturating_add(PARSED_LOG_TRUNCATION_MARKER.len()) < max_bytes);
+        Self {
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            max_bytes,
+            head_max_bytes,
+            truncated: false,
+        }
+    }
+
+    const fn tail_max_bytes(&self) -> usize {
+        self.max_bytes - self.head_max_bytes - PARSED_LOG_TRUNCATION_MARKER.len()
+    }
+
+    fn push_tail_bytes(tail: &mut std::collections::VecDeque<u8>, bytes: &[u8], tail_max: usize) {
+        if bytes.is_empty() || tail_max == 0 {
+            return;
+        }
+        if bytes.len() >= tail_max {
+            tail.clear();
+            tail.extend(&bytes[bytes.len() - tail_max..]);
+            assert_eq!(tail.len(), tail_max);
+            return;
+        }
+        let excess = tail.len().saturating_add(bytes.len()).saturating_sub(tail_max);
+        if excess > 0 {
+            tail.drain(..excess);
+        }
+        tail.extend(bytes);
+        assert!(tail.len() <= tail_max);
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if !self.truncated {
+            if self.head.len().saturating_add(bytes.len()) <= self.max_bytes {
+                self.head.extend_from_slice(bytes);
+                return;
+            }
+            self.truncated = true;
+            let tail_max = self.tail_max_bytes();
+            if self.head.len() >= self.head_max_bytes {
+                Self::push_tail_bytes(&mut self.tail, &self.head[self.head_max_bytes..], tail_max);
+                Self::push_tail_bytes(&mut self.tail, bytes, tail_max);
+                self.head.truncate(self.head_max_bytes);
+            } else {
+                let head_need = self.head_max_bytes - self.head.len();
+                assert!(bytes.len() > head_need);
+                self.head.extend_from_slice(&bytes[..head_need]);
+                Self::push_tail_bytes(&mut self.tail, &bytes[head_need..], tail_max);
+            }
+            assert_eq!(self.head.len(), self.head_max_bytes);
+            assert!(self.tail.len() <= tail_max);
+            return;
+        }
+
+        let tail_max = self.tail_max_bytes();
+        Self::push_tail_bytes(&mut self.tail, bytes, tail_max);
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        if !self.truncated {
+            assert!(self.head.len() <= self.max_bytes);
+            return self.head.clone();
+        }
+        let head_slice = match std::str::from_utf8(&self.head) {
+            Err(error) if error.error_len().is_none() => &self.head[..error.valid_up_to()],
+            Ok(_) | Err(_) => self.head.as_slice(),
+        };
+        let mut tail_skip = 0_usize;
+        while tail_skip < 3
+            && let Some(&byte) = self.tail.get(tail_skip)
+            && (byte & 0b1100_0000) == 0b1000_0000
+        {
+            tail_skip += 1;
+        }
+        let tail_len = self.tail.len().saturating_sub(tail_skip);
+        let mut out = Vec::with_capacity(
+            head_slice
+                .len()
+                .saturating_add(PARSED_LOG_TRUNCATION_MARKER.len())
+                .saturating_add(tail_len),
+        );
+        out.extend_from_slice(head_slice);
+        out.extend_from_slice(PARSED_LOG_TRUNCATION_MARKER);
+        out.extend(self.tail.iter().skip(tail_skip).copied());
+        assert!(out.len() <= self.max_bytes);
+        out
+    }
+
+    fn into_lossy_string(self) -> String {
+        let bytes = self.to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
 }
 
 async fn pump_available_logs<R: runner::Runner>(
     backend: &R,
     handle: &runner::JobHandle,
     offset: &mut u64,
-    captured: &mut Vec<u8>,
+    captured: &mut BoundedLogBuffer,
     logs: &crate::upload::Sender,
     max_chunks: usize,
 ) -> Result<(), BatchError> {
@@ -412,7 +519,7 @@ async fn pump_available_logs<R: runner::Runner>(
         assert!(chunk.next_offset >= previous_offset);
         let chunk_empty = chunk.bytes.is_empty();
         if !chunk_empty {
-            append_bounded_log(captured, &chunk.bytes);
+            captured.push(&chunk.bytes);
             logs.send(crate::upload::Stream::Stdout, chunk.bytes).await;
             *offset = chunk.next_offset;
         }
@@ -576,7 +683,7 @@ struct LeasedPollContext<'a> {
     logs: &'a crate::upload::Sender,
     stopper: &'a mut crate::process::Stopper,
     log_failures: &'a mut LogReadFailures,
-    log_bytes: &'a mut Vec<u8>,
+    log_bytes: &'a mut BoundedLogBuffer,
     log_offset: &'a mut u64,
 }
 
@@ -921,7 +1028,7 @@ pub async fn execute_merge_job<R: runner::Runner>(
         + std::time::Duration::from_secs(u64::from(spec.deadline_seconds.get()));
     let (handle, stopped_early) = submit_leased(backend, spec, logs, stopper).await?;
     let mut log_failures = LogReadFailures::new(handle.clone());
-    let mut log_bytes = Vec::new();
+    let mut log_bytes = BoundedLogBuffer::new();
     let mut log_offset = 0_u64;
     let mut leased = LeasedPollContext {
         logs,
@@ -947,7 +1054,7 @@ pub async fn execute_merge_job<R: runner::Runner>(
     }
     log_failures.emit();
 
-    let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
+    let logs_text = log_bytes.into_lossy_string();
     Ok(MergeExecutionOutcome {
         handle: handle.as_str().to_owned(),
         state,
@@ -969,7 +1076,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
 
     let (handle, stopped_early) = submit_leased(backend, spec, logs, stopper).await?;
     let mut log_failures = LogReadFailures::new(handle.clone());
-    let mut log_bytes = Vec::new();
+    let mut log_bytes = BoundedLogBuffer::new();
     let mut log_offset = 0_u64;
     let mut leased = LeasedPollContext {
         logs,
@@ -1002,7 +1109,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     }
     log_failures.emit();
 
-    let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
+    let logs_text = log_bytes.into_lossy_string();
     if abandoned || spec.kind == runner::RunKind::Mutation {
         return Ok(StreamedBatchReport {
             handle: handle.as_str().to_owned(),
@@ -1068,7 +1175,7 @@ async fn collect_after_submit<R: runner::Runner>(
 ) -> Result<BatchExecutionReport, BatchError> {
     let (state, _) = poll_until_terminal(backend, spec, &handle, schedule, None, None).await?;
 
-    let mut log_bytes = Vec::new();
+    let mut log_bytes = BoundedLogBuffer::new();
     let mut offset = 0_u64;
     for _ in 0..LOG_READ_CHUNKS_MAX {
         let chunk = backend
@@ -1078,14 +1185,14 @@ async fn collect_after_submit<R: runner::Runner>(
         assert!(chunk.bytes.len() <= LOG_CHUNK_BYTES);
         if !chunk.bytes.is_empty() {
             assert!(chunk.next_offset >= offset);
-            log_bytes.extend_from_slice(&chunk.bytes);
+            log_bytes.push(&chunk.bytes);
             offset = chunk.next_offset;
         }
         if chunk.complete || chunk.bytes.is_empty() {
             break;
         }
     }
-    let logs = String::from_utf8_lossy(&log_bytes).into_owned();
+    let logs = log_bytes.into_lossy_string();
 
     let dirs = validate_spec_layout(spec)?;
     verify_no_symlink_components(data_root, dirs.corpus.as_str())?;
@@ -2137,16 +2244,17 @@ mod tests {
             received
         });
         let mut offset = 0_u64;
-        let mut captured = Vec::new();
+        let mut captured = crate::batch::BoundedLogBuffer::new();
         crate::batch::pump_available_logs(&backend, &handle, &mut offset, &mut captured, &tx, 16)
             .await
             .unwrap();
         drop(tx);
         let received = drain_rx.await.unwrap();
         assert_eq!(received, big_log);
-        assert_eq!(captured, big_log);
+        let captured_bytes = captured.to_bytes();
+        assert_eq!(captured_bytes, big_log);
         assert_eq!(offset, u64::try_from(big_log.len()).unwrap());
-        let parsed = artifacts::libfuzzer::parse_log(&String::from_utf8_lossy(&captured));
+        let parsed = artifacts::libfuzzer::parse_log(&String::from_utf8_lossy(&captured_bytes));
         assert_eq!(parsed.stats.unwrap().executions, 4096);
 
         let dir = crate::nix::TempDirGuard::create("garimpo-worker-crash-cap").unwrap();
@@ -3174,5 +3282,105 @@ mod tests {
         let stats = report.libfuzzer_report.unwrap().stats.unwrap();
         assert_eq!(stats.executions, 4096);
         assert_eq!(stats.coverage_edges, 4594);
+    }
+
+    #[tokio::test]
+    async fn bounded_log_buffer_preserves_head_and_tail_beyond_two_mib() {
+        let head_banner = b"INFO: Seed: 12345\n";
+        let tail_summary =
+            b"\n#65536\tDONE   cov: 800 ft: 1600 corp: 12/4Kb exec/s: 2048 rss: 128Mb\n\
+              thread '<unnamed>' panicked at src/decoder.rs:88:5:\n\
+              unexpected end of input\n";
+        let mut big_log = Vec::with_capacity(crate::batch::PARSED_LOG_BYTES_MAX + 512 * 1024);
+        big_log.extend_from_slice(head_banner);
+        big_log.resize(crate::batch::PARSED_LOG_BYTES_MAX + 256 * 1024, b'x');
+        big_log.extend_from_slice(tail_summary);
+
+        let backend = MultiChunkLogRunner { payload: big_log.clone() };
+        let handle = runner::JobHandle::for_run(uuid::Uuid::new_v4());
+        let (tx, mut rx) = crate::upload::channel();
+        let drain_rx = tokio::spawn(async move {
+            let mut total = 0_usize;
+            while let Some((_stream, chunk, _)) = rx.recv().await {
+                total = total.saturating_add(chunk.len());
+            }
+            total
+        });
+
+        let mut offset = 0_u64;
+        let mut captured = crate::batch::BoundedLogBuffer::new();
+        crate::batch::pump_available_logs(&backend, &handle, &mut offset, &mut captured, &tx, 64)
+            .await
+            .unwrap();
+        drop(tx);
+        let streamed_total = drain_rx.await.unwrap();
+        assert_eq!(streamed_total, big_log.len());
+
+        let bounded_bytes = captured.to_bytes();
+        assert!(bounded_bytes.len() <= crate::batch::PARSED_LOG_BYTES_MAX);
+        assert!(bounded_bytes.starts_with(head_banner));
+        assert!(bounded_bytes.ends_with(tail_summary));
+
+        let logs_text = captured.into_lossy_string();
+        assert!(logs_text.contains("... [truncated] ..."));
+        let parsed = artifacts::libfuzzer::parse_log(&logs_text);
+        assert!(parsed.completed);
+        assert_eq!(parsed.stats.unwrap().executions, 65_536);
+        assert_eq!(parsed.crash_kind, Some(artifacts::libfuzzer::CrashKind::Panic));
+        assert_eq!(
+            parsed.error_summary.as_deref(),
+            Some("thread '<unnamed>' panicked at src/decoder.rs:88:5: unexpected end of input"),
+        );
+    }
+
+    #[test]
+    fn bounded_log_buffer_handles_split_utf8_across_head_and_tail_boundaries() {
+        let mut buffer = crate::batch::BoundedLogBuffer::with_limits(64, 10);
+        let head = "a".repeat(9) + "é";
+        let middle = "é".repeat(40);
+        let tail = "tail-ok\n";
+        buffer.push(head.as_bytes());
+        buffer.push(middle.as_bytes());
+        buffer.push(tail.as_bytes());
+
+        let bytes = buffer.to_bytes();
+        assert!(bytes.len() <= 64);
+        let text = buffer.into_lossy_string();
+        assert!(!text.contains('\u{FFFD}'), "{text:?}");
+        assert!(text.starts_with(&"a".repeat(9)));
+        assert!(text.contains("... [truncated] ..."));
+        assert!(text.ends_with(tail));
+    }
+
+    #[tokio::test]
+    async fn collect_after_submit_bounds_oversized_logs_and_keeps_tail_report() {
+        let dir = crate::nix::TempDirGuard::create("garimpo-worker-collect-bounded").unwrap();
+        let spec = sample_spec(31);
+        let handle = runner::JobHandle::for_run(spec.run_id);
+        let head_line = b"INFO: startup\n";
+        let tail_line = b"\n#8192\tDONE   cov: 320 ft: 640 corp: 8/1Kb exec/s: 1024 rss: 64Mb\n";
+        let mut big_log = Vec::with_capacity(crate::batch::PARSED_LOG_BYTES_MAX + 256 * 1024);
+        big_log.extend_from_slice(head_line);
+        big_log.resize(crate::batch::PARSED_LOG_BYTES_MAX + 128 * 1024, b'y');
+        big_log.extend_from_slice(tail_line);
+
+        let backend = MultiChunkLogRunner { payload: big_log };
+        crate::batch::prepare_batch_dirs(&spec, dir.path()).unwrap();
+        let report = crate::batch::collect_after_submit(
+            &backend,
+            &spec,
+            handle,
+            dir.path(),
+            crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(5)),
+        )
+        .await
+        .unwrap();
+
+        assert!(report.logs.len() <= crate::batch::PARSED_LOG_BYTES_MAX);
+        assert!(report.logs.starts_with("INFO: startup\n"));
+        assert!(report.logs.contains("... [truncated] ..."));
+        let parsed = report.libfuzzer_report.unwrap();
+        assert!(parsed.completed);
+        assert_eq!(parsed.stats.unwrap().executions, 8_192);
     }
 }

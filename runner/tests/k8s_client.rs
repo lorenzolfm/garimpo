@@ -1734,3 +1734,73 @@ async fn k8s_client_submit_distinguishes_cluster_refusals_from_server_errors() {
     let stats = server_task.await.unwrap().unwrap();
     assert_eq!(stats.recorded.len(), 8);
 }
+
+#[tokio::test]
+async fn k8s_client_read_logs_streams_past_eight_mib_and_skips_oversized_cache() {
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+    let pod_name = format!("{}-large", handle.as_str());
+
+    let oversized_len = 9 * 1024 * 1024;
+    let tail_marker = "TAIL-MARKER-END\n";
+    let mut oversized_body = String::with_capacity(oversized_len);
+    oversized_body.push_str("HEAD-MARKER-START\n");
+    while oversized_body.len() + tail_marker.len() < oversized_len {
+        oversized_body.push_str("0123456789abcdef");
+    }
+    oversized_body.truncate(oversized_len - tail_marker.len());
+    oversized_body.push_str(tail_marker);
+    assert_eq!(oversized_body.len(), oversized_len);
+
+    let pod_succeeded_reply = || MockReply {
+        status: 200,
+        content_type: "application/json",
+        body: serde_json::json!({
+            "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Succeeded" } }]
+        })
+        .to_string(),
+    };
+    let large_log_reply =
+        || MockReply { status: 200, content_type: "text/plain", body: oversized_body.clone() };
+
+    let replies = vec![
+        pod_succeeded_reply(),
+        large_log_reply(),
+        pod_succeeded_reply(),
+        large_log_reply(),
+        pod_succeeded_reply(),
+        large_log_reply(),
+    ];
+
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+
+    let first = client.read_logs(&handle, 0, usize::MAX).await.unwrap();
+    assert_eq!(first.bytes.len(), runner::spec::LOG_READ_MAX_BYTES);
+    assert!(first.bytes.starts_with(b"HEAD-MARKER-START\n"));
+    assert_eq!(first.next_offset, u64::try_from(runner::spec::LOG_READ_MAX_BYTES).unwrap());
+    assert!(!first.complete);
+
+    let tail_offset = u64::try_from(oversized_len - 1024).unwrap();
+    let tail = client.read_logs(&handle, tail_offset, 4096).await.unwrap();
+    assert_eq!(tail.bytes.len(), 1024);
+    assert!(tail.bytes.ends_with(tail_marker.as_bytes()));
+    assert_eq!(tail.next_offset, u64::try_from(oversized_len).unwrap());
+    assert!(tail.complete);
+
+    let past_eof =
+        client.read_logs(&handle, u64::try_from(oversized_len + 64).unwrap(), 4096).await.unwrap();
+    assert_eq!(past_eof.bytes, b"");
+    assert_eq!(past_eof.next_offset, u64::try_from(oversized_len + 64).unwrap());
+    assert!(past_eof.complete);
+
+    let stats = server.await.unwrap().unwrap();
+    assert_eq!(stats.recorded.len(), 6);
+    assert_eq!(stats.accepted_connections, 1);
+}

@@ -479,6 +479,73 @@ impl K8sClient {
         Ok((status, response_body))
     }
 
+    async fn send_log_request(
+        &self,
+        path_and_query: &str,
+        offset: u64,
+        max_bytes: usize,
+        pod_terminal: bool,
+    ) -> Result<LogResponse, crate::error::RunnerError> {
+        #[cfg(feature = "testing")]
+        let request_timeout = self.request_timeout;
+        #[cfg(not(feature = "testing"))]
+        let request_timeout = DEFAULT_REQUEST_TIMEOUT;
+        assert!(path_and_query.starts_with('/'));
+        assert!(!request_timeout.is_zero());
+
+        let authority = self.endpoint.authority();
+        tokio::time::timeout(
+            request_timeout,
+            self.execute_log_http1(authority, path_and_query, offset, max_bytes, pod_terminal),
+        )
+        .await
+        .map_err(|_elapsed| crate::error::RunnerError::Http {
+            context: "kubernetes api request",
+            message: format!("timed out after {request_timeout:?}"),
+        })?
+    }
+
+    async fn execute_log_http1(
+        &self,
+        authority: &str,
+        path_and_query: &str,
+        offset: u64,
+        max_bytes: usize,
+        pod_terminal: bool,
+    ) -> Result<LogResponse, crate::error::RunnerError> {
+        if let Some(pooled) = self.pool.checkout().await {
+            let request =
+                self.build_request(authority, &http::Method::GET, path_and_query, "*/*", None)?;
+            match stream_log_on_connection(pooled, request, offset, max_bytes, pod_terminal).await {
+                Ok((response, reusable)) => {
+                    if let Some(conn) = reusable {
+                        self.pool.checkin(conn, tokio::time::Instant::now()).await;
+                    }
+                    return Ok(response);
+                },
+                Err(SendFailure::StaleConnection(_)) => {
+                    tracing::debug!(
+                        path = path_and_query,
+                        "retrying idempotent GET on fresh kubernetes api connection",
+                    );
+                },
+                Err(failure) => return Err(failure.into_error()),
+            }
+        }
+
+        let fresh = self.connect_and_handshake(authority).await?;
+        let request =
+            self.build_request(authority, &http::Method::GET, path_and_query, "*/*", None)?;
+        let (response, reusable) =
+            stream_log_on_connection(fresh, request, offset, max_bytes, pod_terminal)
+                .await
+                .map_err(SendFailure::into_error)?;
+        if let Some(conn) = reusable {
+            self.pool.checkin(conn, tokio::time::Instant::now()).await;
+        }
+        Ok(response)
+    }
+
     async fn connect_and_handshake(
         &self,
         authority: &str,
@@ -758,26 +825,35 @@ impl crate::spec::Runner for K8sClient {
             self.config.namespace,
             crate::k8s_manifest::RUNNER_CONTAINER_NAME,
         );
-        let (status, body) = self.send_request(http::Method::GET, &path, "*/*", None).await?;
-        if status == http::StatusCode::BAD_REQUEST && !pod_terminal {
-            return Ok(crate::spec::LogChunk {
-                bytes: Vec::new(),
-                next_offset: offset,
-                complete: false,
-            });
+        match self.send_log_request(&path, offset, max_bytes, pod_terminal).await? {
+            LogResponse::Error { status, body } => {
+                if status == http::StatusCode::BAD_REQUEST && !pod_terminal {
+                    return Ok(crate::spec::LogChunk {
+                        bytes: Vec::new(),
+                        next_offset: offset,
+                        complete: false,
+                    });
+                }
+                if status == http::StatusCode::NOT_FOUND {
+                    return Err(crate::error::RunnerError::NotFound {
+                        handle: handle.as_str().to_owned(),
+                    });
+                }
+                Err(parse_api_error(status, &body))
+            },
+            LogResponse::Streamed { chunk, cacheable } => {
+                if let Some(payload) = cacheable {
+                    self.log_cache.insert(handle.clone(), payload);
+                }
+                Ok(chunk)
+            },
         }
-        if status == http::StatusCode::NOT_FOUND {
-            return Err(crate::error::RunnerError::NotFound { handle: handle.as_str().to_owned() });
-        }
-        if !status.is_success() {
-            return Err(parse_api_error(status, &body));
-        }
-
-        if pod_terminal {
-            self.log_cache.insert(handle.clone(), body.clone());
-        }
-        Ok(crate::spec::slice_log_buffer(&body, offset, max_bytes, pod_terminal))
     }
+}
+
+enum LogResponse {
+    Error { status: http::StatusCode, body: bytes::Bytes },
+    Streamed { chunk: crate::spec::LogChunk, cacheable: Option<bytes::Bytes> },
 }
 
 enum SendFailure {
@@ -860,6 +936,131 @@ async fn send_on_connection(
         None
     };
     Ok((status, body, reusable))
+}
+
+async fn stream_log_on_connection(
+    mut conn: PooledConnection,
+    request: http::Request<http_body_util::Full<bytes::Bytes>>,
+    offset: u64,
+    max_bytes: usize,
+    pod_terminal: bool,
+) -> Result<(LogResponse, Option<PooledConnection>), SendFailure> {
+    let response = conn.sender.send_request(request).await.map_err(|error| {
+        if error.is_parse() {
+            return SendFailure::Fatal(crate::error::RunnerError::Parse {
+                context: "kubernetes api response",
+                message: error.to_string(),
+            });
+        }
+        let runner_error = crate::error::RunnerError::Http {
+            context: "send kubernetes api request",
+            message: error.to_string(),
+        };
+        if is_stale_connection_error(&error) {
+            SendFailure::StaleConnection(runner_error)
+        } else {
+            SendFailure::Fatal(runner_error)
+        }
+    })?;
+    let status = response.status();
+    let keep_alive =
+        response.version() == http::Version::HTTP_11 && !has_connection_close(response.headers());
+    if !status.is_success() {
+        let limited = http_body_util::Limited::new(response.into_body(), RESPONSE_BODY_MAX_BYTES);
+        let collected = limited.collect().await.map_err(|error| {
+            let message = error.to_string();
+            SendFailure::Fatal(if error.is::<http_body_util::LengthLimitError>() {
+                crate::error::RunnerError::Parse {
+                    context: "kubernetes api response body",
+                    message,
+                }
+            } else {
+                crate::error::RunnerError::Http {
+                    context: "read kubernetes api response body",
+                    message,
+                }
+            })
+        })?;
+        let body = collected.to_bytes();
+        assert!(body.len() <= RESPONSE_BODY_MAX_BYTES);
+        let reusable = if keep_alive && conn.sender.ready().await.is_ok() && conn.sender.is_ready()
+        {
+            Some(conn)
+        } else {
+            None
+        };
+        return Ok((LogResponse::Error { status, body }, reusable));
+    }
+
+    let capped = max_bytes.min(crate::spec::LOG_READ_MAX_BYTES);
+    let capped_u64 = u64::try_from(capped).unwrap_or(u64::MAX);
+    let slice_end = offset.saturating_add(capped_u64);
+    let mut stream_pos = 0_u64;
+    let mut slice_bytes = Vec::new();
+    let mut has_more_after_slice = false;
+    let mut cache_buf = pod_terminal.then(Vec::new);
+    let mut incoming = response.into_body();
+
+    while let Some(frame_result) = incoming.frame().await {
+        let frame = frame_result.map_err(|error| {
+            SendFailure::Fatal(crate::error::RunnerError::Http {
+                context: "read kubernetes api response body",
+                message: error.to_string(),
+            })
+        })?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+
+        if let Some(buf) = cache_buf.as_mut() {
+            if buf.len().saturating_add(data.len()) <= RESPONSE_BODY_MAX_BYTES {
+                buf.extend_from_slice(data);
+            } else {
+                cache_buf = None;
+            }
+        }
+
+        let frame_start = stream_pos;
+        let frame_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        let frame_end = frame_start.saturating_add(frame_len);
+        if capped > 0 && frame_end > offset && frame_start < slice_end {
+            let copy_start = usize::try_from(offset.saturating_sub(frame_start)).unwrap_or(0);
+            let copy_end = usize::try_from(slice_end.min(frame_end).saturating_sub(frame_start))
+                .unwrap_or(data.len());
+            slice_bytes.extend_from_slice(&data[copy_start..copy_end]);
+        }
+        if frame_end > slice_end {
+            has_more_after_slice = true;
+        }
+        stream_pos = frame_end;
+    }
+
+    let bytes_len = u64::try_from(slice_bytes.len()).unwrap_or(u64::MAX);
+    let next_offset = offset.saturating_add(bytes_len);
+    assert!(slice_bytes.len() <= capped);
+    assert!(slice_bytes.len() <= crate::spec::LOG_READ_MAX_BYTES);
+    assert!(next_offset >= offset);
+    let complete = pod_terminal && !has_more_after_slice;
+    let cacheable = cache_buf.map(bytes::Bytes::from);
+    if let Some(payload) = cacheable.as_ref() {
+        assert!(payload.len() <= RESPONSE_BODY_MAX_BYTES);
+    }
+
+    let reusable = if keep_alive && conn.sender.ready().await.is_ok() && conn.sender.is_ready() {
+        Some(conn)
+    } else {
+        None
+    };
+    Ok((
+        LogResponse::Streamed {
+            chunk: crate::spec::LogChunk { bytes: slice_bytes, next_offset, complete },
+            cacheable,
+        },
+        reusable,
+    ))
 }
 
 fn has_connection_close(headers: &http::HeaderMap) -> bool {

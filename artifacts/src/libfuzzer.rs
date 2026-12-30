@@ -13,6 +13,8 @@ pub const CRASH_SIGNATURE_HASH_LEN: usize = 16;
 
 const ASCII_U64_DIGITS_MAX: usize = 20;
 const ERROR_DISPLAY_LINES_MAX: usize = 8;
+const LOG_HEAD_LINES_MAX: usize = LOG_LINES_MAX / 4;
+const LOG_TAIL_LINES_MAX: usize = LOG_LINES_MAX - LOG_HEAD_LINES_MAX;
 
 const _: () = assert!(CRASH_HASH_MIN_HEX_LEN <= CRASH_HASH_MAX_HEX_LEN);
 const _: () = assert!(CRASH_HASH_MAX_HEX_LEN == crate::layout::SHA256_HEX_LEN);
@@ -20,6 +22,9 @@ const _: () = assert!(ERROR_LINES_MAX > 0);
 const _: () = assert!(ARTIFACT_PATHS_MAX > 0);
 const _: () = assert!(STAT_LINE_TOKENS_MAX >= 16);
 const _: () = assert!(LOG_LINES_MAX > 0);
+const _: () = assert!(LOG_HEAD_LINES_MAX > 0);
+const _: () = assert!(LOG_TAIL_LINES_MAX > 0);
+const _: () = assert!(LOG_HEAD_LINES_MAX + LOG_TAIL_LINES_MAX == LOG_LINES_MAX);
 const _: () = assert!(ERROR_LINE_BYTES_MAX > 0);
 const _: () = assert!(ARTIFACT_PATH_BYTES_MAX > 0);
 const _: () = assert!(STACK_FRAMES_MAX > 0);
@@ -461,153 +466,184 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> &str {
     &value[..end]
 }
 
-#[must_use]
-pub fn parse_log(log: &str) -> LibFuzzerReport {
-    let mut lines = log.lines().peekable();
-    let mut stats = None;
-    let mut completed = false;
-    let mut crash_kind: Option<CrashKind> = None;
-    let mut inferred_artifact_kind: Option<CrashKind> = None;
-    let mut panic_summary: Option<String> = None;
-    let mut primary_error: Option<(CrashKind, String)> = None;
-    let mut summary_line: Option<(CrashKind, String)> = None;
-    let mut error_lines = Vec::new();
-    let mut artifact_paths = Vec::new();
-    let mut stack_frames = Vec::new();
-    let mut in_rust_backtrace = false;
-    let mut scanned_lines = 0_usize;
+#[derive(Default)]
+struct LogParserState {
+    stats: Option<LibFuzzerStats>,
+    completed: bool,
+    crash_kind: Option<CrashKind>,
+    inferred_artifact_kind: Option<CrashKind>,
+    panic_summary: Option<String>,
+    primary_error: Option<(CrashKind, String)>,
+    summary_line: Option<(CrashKind, String)>,
+    error_lines: Vec<String>,
+    artifact_paths: Vec<String>,
+    stack_frames: Vec<String>,
+    in_rust_backtrace: bool,
+    scanned_lines: usize,
+}
 
-    while scanned_lines < LOG_LINES_MAX
-        && let Some(raw_line) = lines.next()
+impl LogParserState {
+    fn scan_lines<'a, I>(&mut self, iter: I, line_budget: usize)
+    where
+        I: IntoIterator<Item = &'a str>,
     {
-        scanned_lines = scanned_lines.saturating_add(1);
-        let trimmed = raw_line.trim();
-        if let Some((parsed, is_done)) = parse_stat_line_with_event(trimmed) {
-            in_rust_backtrace = false;
-            stats = Some(parsed);
-            if is_done {
-                completed = true;
-            }
-            continue;
-        }
+        let mut lines = iter.into_iter().peekable();
+        let mut window_scanned = 0_usize;
 
-        if let Some((_, path)) = trimmed.split_once("Test unit written to ") {
-            in_rust_backtrace = false;
-            let candidate = truncate_utf8(path.trim(), ARTIFACT_PATH_BYTES_MAX);
-            if !candidate.is_empty() {
-                if let Some(inferred) = infer_kind_from_artifact_path(candidate) {
-                    update_crash_kind(&mut inferred_artifact_kind, inferred);
+        while window_scanned < line_budget
+            && let Some(raw_line) = lines.next()
+        {
+            window_scanned = window_scanned.saturating_add(1);
+            self.scanned_lines = self.scanned_lines.saturating_add(1);
+            let trimmed = raw_line.trim();
+            if let Some((parsed, is_done)) = parse_stat_line_with_event(trimmed) {
+                self.in_rust_backtrace = false;
+                self.stats = Some(parsed);
+                if is_done {
+                    self.completed = true;
                 }
-                if artifact_paths.len() < ARTIFACT_PATHS_MAX {
-                    artifact_paths.push(candidate.to_owned());
-                }
-            }
-            continue;
-        }
-
-        if trimmed == "stack backtrace:" {
-            in_rust_backtrace = true;
-            continue;
-        }
-
-        if in_rust_backtrace {
-            if is_rust_backtrace_frame(trimmed) {
-                let mut frame = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX).to_owned();
-                if scanned_lines < LOG_LINES_MAX
-                    && let Some(&next_line) = lines.peek()
-                {
-                    let next_trimmed = next_line.trim();
-                    if next_trimmed.starts_with("at ") {
-                        let consumed = lines.next();
-                        assert!(consumed.is_some());
-                        scanned_lines = scanned_lines.saturating_add(1);
-                        let suffix = format!(" ({next_trimmed})");
-                        if frame.len() < STACK_FRAME_BYTES_MAX {
-                            let remaining = STACK_FRAME_BYTES_MAX.saturating_sub(frame.len());
-                            frame.push_str(truncate_utf8(&suffix, remaining));
-                        }
-                    }
-                }
-                push_bounded(&mut stack_frames, frame, STACK_FRAMES_MAX);
                 continue;
             }
-            in_rust_backtrace = false;
-        }
 
-        if is_sanitizer_frame(trimmed) {
-            let bounded_frame = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX);
-            push_bounded(&mut stack_frames, bounded_frame.to_owned(), STACK_FRAMES_MAX);
-        }
+            if let Some((_, path)) = trimmed.split_once("Test unit written to ") {
+                self.in_rust_backtrace = false;
+                let candidate = truncate_utf8(path.trim(), ARTIFACT_PATH_BYTES_MAX);
+                if !candidate.is_empty() {
+                    if let Some(inferred) = infer_kind_from_artifact_path(candidate) {
+                        update_crash_kind(&mut self.inferred_artifact_kind, inferred);
+                    }
+                    if self.artifact_paths.len() < ARTIFACT_PATHS_MAX {
+                        self.artifact_paths.push(candidate.to_owned());
+                    }
+                }
+                continue;
+            }
 
-        if let Some((kind, role)) = classify_error_line(trimmed) {
-            let bounded_line = truncate_utf8(trimmed, ERROR_LINE_BYTES_MAX);
-            update_crash_kind(&mut crash_kind, kind);
-            push_bounded(&mut error_lines, bounded_line.to_owned(), ERROR_LINES_MAX);
+            if trimmed == "stack backtrace:" {
+                self.in_rust_backtrace = true;
+                continue;
+            }
 
-            match role {
-                ErrorLineRole::Panic => {
-                    let mut combined = bounded_line.to_owned();
-                    if trimmed.ends_with(':')
-                        && scanned_lines < LOG_LINES_MAX
+            if self.in_rust_backtrace {
+                if is_rust_backtrace_frame(trimmed) {
+                    let mut frame = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX).to_owned();
+                    if window_scanned < line_budget
                         && let Some(&next_line) = lines.peek()
                     {
                         let next_trimmed = next_line.trim();
-                        if is_panic_message_continuation(next_trimmed) {
+                        if next_trimmed.starts_with("at ") {
                             let consumed = lines.next();
                             assert!(consumed.is_some());
-                            scanned_lines = scanned_lines.saturating_add(1);
-                            let bounded_next = truncate_utf8(next_trimmed, ERROR_LINE_BYTES_MAX);
-                            push_bounded(
-                                &mut error_lines,
-                                bounded_next.to_owned(),
-                                ERROR_LINES_MAX,
-                            );
-                            if combined.len() < ERROR_LINE_BYTES_MAX {
-                                combined.push(' ');
-                                let remaining = ERROR_LINE_BYTES_MAX.saturating_sub(combined.len());
-                                combined.push_str(truncate_utf8(bounded_next, remaining));
+                            window_scanned = window_scanned.saturating_add(1);
+                            self.scanned_lines = self.scanned_lines.saturating_add(1);
+                            let suffix = format!(" ({next_trimmed})");
+                            if frame.len() < STACK_FRAME_BYTES_MAX {
+                                let remaining = STACK_FRAME_BYTES_MAX.saturating_sub(frame.len());
+                                frame.push_str(truncate_utf8(&suffix, remaining));
                             }
                         }
                     }
-                    if panic_summary.is_none() {
-                        panic_summary = Some(combined);
-                    }
-                },
-                ErrorLineRole::ErrorHeader => {
-                    update_prioritized_line(&mut primary_error, kind, bounded_line);
-                },
-                ErrorLineRole::Summary => {
-                    update_prioritized_line(&mut summary_line, kind, bounded_line);
-                },
-                ErrorLineRole::Detail => {},
+                    push_bounded(&mut self.stack_frames, frame, STACK_FRAMES_MAX);
+                    continue;
+                }
+                self.in_rust_backtrace = false;
+            }
+
+            if is_sanitizer_frame(trimmed) {
+                let bounded_frame = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX);
+                push_bounded(&mut self.stack_frames, bounded_frame.to_owned(), STACK_FRAMES_MAX);
+            }
+
+            if let Some((kind, role)) = classify_error_line(trimmed) {
+                let bounded_line = truncate_utf8(trimmed, ERROR_LINE_BYTES_MAX);
+                update_crash_kind(&mut self.crash_kind, kind);
+                push_bounded(&mut self.error_lines, bounded_line.to_owned(), ERROR_LINES_MAX);
+
+                match role {
+                    ErrorLineRole::Panic => {
+                        let mut combined = bounded_line.to_owned();
+                        if trimmed.ends_with(':')
+                            && window_scanned < line_budget
+                            && let Some(&next_line) = lines.peek()
+                        {
+                            let next_trimmed = next_line.trim();
+                            if is_panic_message_continuation(next_trimmed) {
+                                let consumed = lines.next();
+                                assert!(consumed.is_some());
+                                window_scanned = window_scanned.saturating_add(1);
+                                self.scanned_lines = self.scanned_lines.saturating_add(1);
+                                let bounded_next =
+                                    truncate_utf8(next_trimmed, ERROR_LINE_BYTES_MAX);
+                                push_bounded(
+                                    &mut self.error_lines,
+                                    bounded_next.to_owned(),
+                                    ERROR_LINES_MAX,
+                                );
+                                if combined.len() < ERROR_LINE_BYTES_MAX {
+                                    combined.push(' ');
+                                    let remaining =
+                                        ERROR_LINE_BYTES_MAX.saturating_sub(combined.len());
+                                    combined.push_str(truncate_utf8(bounded_next, remaining));
+                                }
+                            }
+                        }
+                        if self.panic_summary.is_none() {
+                            self.panic_summary = Some(combined);
+                        }
+                    },
+                    ErrorLineRole::ErrorHeader => {
+                        update_prioritized_line(&mut self.primary_error, kind, bounded_line);
+                    },
+                    ErrorLineRole::Summary => {
+                        update_prioritized_line(&mut self.summary_line, kind, bounded_line);
+                    },
+                    ErrorLineRole::Detail => {},
+                }
             }
         }
     }
+}
 
-    if crash_kind.is_none() {
-        crash_kind = inferred_artifact_kind;
+#[must_use]
+pub fn parse_log(log: &str) -> LibFuzzerReport {
+    let mut state = LogParserState::default();
+    let has_overflow = log.lines().nth(LOG_LINES_MAX).is_some();
+
+    if has_overflow {
+        state.scan_lines(log.lines().take(LOG_HEAD_LINES_MAX), LOG_HEAD_LINES_MAX);
+        state.in_rust_backtrace = false;
+        let mut tail_lines: Vec<&str> = log.lines().rev().take(LOG_TAIL_LINES_MAX).collect();
+        tail_lines.reverse();
+        state.scan_lines(tail_lines, LOG_TAIL_LINES_MAX);
+    } else {
+        state.scan_lines(log.lines(), LOG_LINES_MAX);
     }
 
-    let error_summary = panic_summary
-        .or_else(|| primary_error.map(|(_, line)| line))
-        .or_else(|| summary_line.map(|(_, line)| line))
-        .or_else(|| error_lines.first().cloned());
+    assert!(state.scanned_lines <= LOG_LINES_MAX);
 
-    assert!(error_lines.len() <= ERROR_LINES_MAX);
-    assert!(artifact_paths.len() <= ARTIFACT_PATHS_MAX);
-    assert!(stack_frames.len() <= STACK_FRAMES_MAX);
+    let crash_kind = state.crash_kind.or(state.inferred_artifact_kind);
+
+    let error_summary = state
+        .panic_summary
+        .or_else(|| state.primary_error.map(|(_, line)| line))
+        .or_else(|| state.summary_line.map(|(_, line)| line))
+        .or_else(|| state.error_lines.first().cloned());
+
+    assert!(state.error_lines.len() <= ERROR_LINES_MAX);
+    assert!(state.artifact_paths.len() <= ARTIFACT_PATHS_MAX);
+    assert!(state.stack_frames.len() <= STACK_FRAMES_MAX);
     if error_summary.is_some() {
         assert!(crash_kind.is_some());
     }
 
     LibFuzzerReport {
-        stats,
-        completed,
+        stats: state.stats,
+        completed: state.completed,
         crash_kind,
         error_summary,
-        error_lines,
-        artifact_paths,
-        stack_frames,
+        error_lines: state.error_lines,
+        artifact_paths: state.artifact_paths,
+        stack_frames: state.stack_frames,
     }
 }
 
@@ -931,4 +967,55 @@ fn infer_kind_from_artifact_path(path: &str) -> Option<CrashKind> {
         return Some(CrashKind::Crash);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parse_log_scans_head_and_tail_when_lines_exceed_limit() {
+        let mut log = String::new();
+        log.push_str("#2\tINITED cov: 12 ft: 24 corp: 2/16b lim: 4 exec/s: 0 rss: 32Mb\n");
+        for _ in 0..(super::LOG_LINES_MAX + 500) {
+            log.push_str("noise line\n");
+        }
+        log.push_str("#99999\tDONE   cov: 512 ft: 1024 corp: 40/8192b exec/s: 4096 rss: 96Mb\n");
+        log.push_str("thread '<unnamed>' panicked at src/parser.rs:42:9:\n");
+        log.push_str("index out of bounds\n");
+        log.push_str("stack backtrace:\n");
+        log.push_str("   0: demo::parse_frame\n");
+        log.push_str("             at src/parser.rs:42:9\n");
+        log.push_str("Test unit written to ./crash-1111111111111111111111111111111111111111\n");
+
+        let report = super::parse_log(&log);
+        assert!(report.completed);
+        let stats = report.stats.unwrap();
+        assert_eq!(stats.executions, 99_999);
+        assert_eq!(stats.coverage_edges, 512);
+        assert_eq!(report.crash_kind, Some(super::CrashKind::Panic));
+        assert_eq!(
+            report.error_summary.as_deref(),
+            Some("thread '<unnamed>' panicked at src/parser.rs:42:9: index out of bounds"),
+        );
+        assert_eq!(report.artifact_paths, vec!["./crash-1111111111111111111111111111111111111111"]);
+        assert_eq!(report.stack_frames, vec!["0: demo::parse_frame (at src/parser.rs:42:9)"]);
+    }
+
+    #[test]
+    fn parse_log_resets_rust_backtrace_across_skipped_middle() {
+        let mut log = String::new();
+        for _ in 0..(super::LOG_HEAD_LINES_MAX - 1) {
+            log.push_str("head filler\n");
+        }
+        log.push_str("stack backtrace:\n");
+        for _ in 0..500 {
+            log.push_str("skipped middle line\n");
+        }
+        log.push_str("0: not_a_real_backtrace_frame\n");
+        for _ in 1..super::LOG_TAIL_LINES_MAX {
+            log.push_str("tail filler\n");
+        }
+
+        let report = super::parse_log(&log);
+        assert!(report.stack_frames.is_empty(), "{:?}", report.stack_frames);
+    }
 }
