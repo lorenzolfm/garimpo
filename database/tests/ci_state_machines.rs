@@ -5707,7 +5707,7 @@ async fn leased_checks(
     worker_id: database::types::WorkerId,
     lane: database::queries::ci_runs::LeaseRequestLane,
 ) -> Result<Vec<(database::types::ProjectId, String)>, Box<dyn std::error::Error>> {
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
     let mut leased = Vec::new();
     while let database::queries::ci_runs::LeaseJobOutcome::Leased(lease) =
         lease_in_lane(pool, worker_id, ttl, lane).await?
@@ -5844,7 +5844,7 @@ async fn a_newer_run_of_a_branch_never_goes_before_an_older_one()
         queue_run(pool, project, high, &branch, seed, jobs.collect::<Result<_, _>>()?).await?;
     }
     let mut leased = Vec::new();
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
     for _ in 0..5 {
         let lease = lease_ready_job(pool, worker.id, ttl).await?;
         succeed_leased_job(pool, worker.id, lease.job.id, lease.lease_id, ttl).await?;
@@ -5893,7 +5893,7 @@ async fn only_recent_successes_of_the_default_branch_make_a_job_look_short()
         let ref_name = format!("refs/pull/{number}/head");
         run_on_ref(pool, project, trigger, &ref_name, number, jobs).await
     };
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
     on_pull_request(1, "pull-request").await?;
     let own = lease_and_start_job(pool, worker.id, ttl).await?;
     setup.advance(std::time::Duration::from_secs(1));
@@ -5913,7 +5913,7 @@ async fn demote_next_download(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
     let lane = database::queries::ci_runs::LeaseRequestLane::CachedBuild;
     let outcome = lease_in_lane(pool, worker_id, ttl, lane).await?;
     let database::queries::ci_runs::LeaseJobOutcome::Leased(lease) = outcome else {
@@ -16361,6 +16361,58 @@ async fn latest_mutation_jobs_keeps_failed_run_with_tested_mutants_and_skips_zer
         .await?;
     assert_eq!(latest_after_zero.len(), 1);
     assert_eq!(latest_after_zero[0].id, succeeded.id);
+
+    for (seed, bad_summary) in [
+        (
+            10,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": 0.0,
+                "report_path": "projects/sample/reports/r10/report.json",
+            }),
+        ),
+        (
+            11,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": -1,
+                "report_path": "projects/sample/reports/r11/report.json",
+            }),
+        ),
+        (
+            12,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": "",
+                "report_path": "projects/sample/reports/r12/report.json",
+            }),
+        ),
+        (
+            13,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": 5,
+                "report_path": "",
+            }),
+        ),
+    ] {
+        let _bad = run_mutation(
+            seed,
+            database::queries::ci_runs::JobCompletion::Failed {
+                exit_code: None,
+                summary_markdown: None,
+            },
+            bad_summary,
+        )
+        .await?;
+    }
+    let latest_after_invalid = pool
+        .read(async |connection| {
+            database::queries::runs::latest_mutation_jobs(connection, project.id).await
+        })
+        .await?;
+    assert_eq!(latest_after_invalid.len(), 1);
+    assert_eq!(latest_after_invalid[0].id, succeeded.id);
 
     let failed_partial = run_mutation(
         3,

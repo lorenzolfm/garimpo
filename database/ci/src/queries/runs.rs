@@ -1385,6 +1385,11 @@ type SummaryJsonField = database_schema::sql_functions::jsonb_extract_path_text<
     &'static str,
 >;
 
+type PositiveTestedFilter = diesel::dsl::Eq<
+    database_schema::sql_functions::regexp_like_nullable<SummaryJsonField, &'static str>,
+    Option<bool>,
+>;
+
 type StoppedWithReportFilter = diesel::dsl::And<
     diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
     diesel::dsl::IsNotNull<SummaryJsonField>,
@@ -1396,9 +1401,9 @@ type FailedWithTestedReportFilter = diesel::dsl::And<
             diesel::dsl::Eq<crate::schema::jobs::state, crate::types::JobState>,
             diesel::dsl::IsNotNull<SummaryJsonField>,
         >,
-        diesel::dsl::IsNotNull<SummaryJsonField>,
+        diesel::dsl::NotEq<SummaryJsonField, &'static str>,
     >,
-    diesel::dsl::NotEq<SummaryJsonField, &'static str>,
+    PositiveTestedFilter,
 >;
 
 type MutationReportEligibleFilter = diesel::dsl::Or<
@@ -1431,16 +1436,19 @@ fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
         .and(
             database_schema::sql_functions::jsonb_extract_path_text(
                 crate::schema::jobs::summary_json,
-                "tested",
+                "report_path",
             )
-            .is_not_null(),
+            .ne(""),
         )
         .and(
-            database_schema::sql_functions::jsonb_extract_path_text(
-                crate::schema::jobs::summary_json,
-                "tested",
+            database_schema::sql_functions::regexp_like_nullable(
+                database_schema::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::summary_json,
+                    "tested",
+                ),
+                "^[1-9][0-9]*$",
             )
-            .ne("0"),
+            .eq(Some(true)),
         );
     crate::schema::jobs::state
         .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])

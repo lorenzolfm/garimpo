@@ -2495,5 +2495,42 @@ async fn a_worker_never_leases_a_batch_job_larger_than_its_batch_lane() -> TestR
         fleet.ask(desktop).await?.map(|(name, _)| name).as_deref(),
         Some("mutation:garimpo-mutants"),
     );
+
+    let mut cpu_only =
+        job("mutation:cpu-only", database::types::JobKind::Mutation, vec!["homelab-2".to_owned()])?;
+    cpu_only.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 4_000, "memory_mib": 1_024 }),
+    )?;
+    let cpu_run = fleet.run(4, vec![cpu_only]).await?;
+    assert_eq!(
+        fleet.waits(cpu_run).await?,
+        [Some("homelab-2: its batch lane (2000m CPU) is below 4000m CPU".to_owned())],
+    );
+
+    let mut mem_only =
+        job("mutation:mem-only", database::types::JobKind::Mutation, vec!["homelab-2".to_owned()])?;
+    mem_only.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 1_000, "memory_mib": 2_048 }),
+    )?;
+    let mem_run = fleet.run(5, vec![mem_only]).await?;
+    assert_eq!(
+        fleet.waits(mem_run).await?,
+        [Some("homelab-2: its batch lane (1536 MiB) is below 2048 MiB".to_owned())],
+    );
+
+    let mut huge = job(
+        "mutation:huge-overflow",
+        database::types::JobKind::Mutation,
+        vec!["homelab-2".to_owned()],
+    )?;
+    huge.spec_json = database::types::ci::JobSpecJson::try_new(serde_json::from_str(
+        r#"{"cpu_millicores": 1000, "memory_mib": 1e30}"#,
+    )?)?;
+    let _huge_run = fleet.run(6, vec![huge]).await?;
+    assert_eq!(
+        fleet.ask(homelab).await?,
+        None,
+        "overflowing numeric memory_mib must fail closed against batch lane limits",
+    );
     Ok(())
 }

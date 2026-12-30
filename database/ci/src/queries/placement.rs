@@ -1267,59 +1267,92 @@ fn unavailable(worker: &crate::queries::ci_workers::Worker) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadyLane {
+    NixEval,
+    CachedBuild,
+    Build,
+    Batch {
+        size: Option<scheduler::PlacementHeadroom>,
+        lane_request: crate::queries::ci_runs::BatchLaneRequest,
+    },
+}
+
+impl ReadyLane {
+    const fn lease_lane(self) -> crate::types::JobLeaseLane {
+        match self {
+            Self::NixEval => crate::types::JobLeaseLane::NixEval,
+            Self::CachedBuild => crate::types::JobLeaseLane::CachedBuild,
+            Self::Build => crate::types::JobLeaseLane::Build,
+            Self::Batch { .. } => crate::types::JobLeaseLane::Batch,
+        }
+    }
+}
+
 pub(super) struct ReadyJob {
     pub(super) placement: PlacementJob,
-    pub(super) lane: crate::types::JobLeaseLane,
-    pub(super) batch_size: Option<scheduler::PlacementHeadroom>,
-    pub(super) batch_lane_request: crate::queries::ci_runs::BatchLaneRequest,
+    pub(super) lane: ReadyLane,
 }
 
 struct WaitingJob<'a> {
     job: &'a PlacementJob,
-    lane: crate::types::JobLeaseLane,
-    batch_size: Option<scheduler::PlacementHeadroom>,
-    batch_lane_request: crate::queries::ci_runs::BatchLaneRequest,
+    lane: ReadyLane,
 }
 
 impl WaitingJob<'_> {
-    fn fits_batch_lane(&self, worker: &crate::queries::ci_workers::Worker) -> bool {
-        if self.lane != crate::types::JobLeaseLane::Batch {
-            return true;
-        }
-        worker.capabilities.batch_lane().is_none_or(|lane| self.batch_lane_request.fits(lane))
+    fn batch_lane_overflow(
+        &self,
+        worker: &crate::queries::ci_workers::Worker,
+    ) -> Option<crate::queries::ci_runs::BatchLaneOverflow> {
+        let ReadyLane::Batch { lane_request, .. } = self.lane else {
+            return None;
+        };
+        let lane = worker.capabilities.batch_lane()?;
+        lane_request.overflow(lane)
     }
 
-    fn batch_lane_too_small(&self, seats: &[&Seat]) -> String {
-        seats
+    fn fits_batch_lane(&self, worker: &crate::queries::ci_workers::Worker) -> bool {
+        self.batch_lane_overflow(worker).is_none()
+    }
+
+    fn batch_lane_too_small(
+        undersized: &[(&Seat, crate::queries::ci_runs::BatchLaneOverflow)],
+    ) -> String {
+        assert_ne!(undersized.len(), 0);
+        let reason = undersized
             .iter()
-            .filter_map(|seat| {
-                let lane = seat.worker.capabilities.batch_lane()?;
-                let max_cpu = u64::try_from(*lane.max_cpu_millicores)
-                    .unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
-                let max_mem = u64::try_from(*lane.max_memory_mib)
-                    .unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
-                let cpu_over = self.batch_lane_request.cpu_millicores.filter(|&cpu| cpu > max_cpu);
-                let mem_over = self.batch_lane_request.memory_mib.filter(|&mem| mem > max_mem);
+            .map(|(seat, overflow)| {
                 let name = seat.worker.name.as_str();
-                match (cpu_over, mem_over) {
-                    (Some(cpu), Some(mem)) => Some(format!(
-                        "{name}: its batch lane ({max_cpu}m CPU, {max_mem} MiB) is below \
-                         {cpu}m CPU and {mem} MiB"
-                    )),
-                    (Some(cpu), None) => {
-                        Some(format!("{name}: its batch lane ({max_cpu}m CPU) is below {cpu}m CPU"))
+                match *overflow {
+                    crate::queries::ci_runs::BatchLaneOverflow::Both {
+                        requested_cpu,
+                        max_cpu,
+                        requested_mem,
+                        max_mem,
+                    } => format!(
+                        "{name}: its batch lane ({}m CPU, {} MiB) is below \
+                         {requested_cpu}m CPU and {requested_mem} MiB",
+                        *max_cpu, *max_mem,
+                    ),
+                    crate::queries::ci_runs::BatchLaneOverflow::Cpu { requested, max } => {
+                        format!("{name}: its batch lane ({}m CPU) is below {requested}m CPU", *max)
                     },
-                    (None, Some(mem)) => {
-                        Some(format!("{name}: its batch lane ({max_mem} MiB) is below {mem} MiB"))
+                    crate::queries::ci_runs::BatchLaneOverflow::Memory { requested, max } => {
+                        format!("{name}: its batch lane ({} MiB) is below {requested} MiB", *max)
                     },
-                    (None, None) => None,
                 }
             })
             .collect::<Vec<_>>()
-            .join("; ")
+            .join("; ");
+        assert_ne!(reason, "");
+        reason
     }
-    fn no_batch_room(&self, seats: &[&Seat]) -> Option<String> {
-        let size = self.batch_size?;
+
+    fn no_batch_room(
+        size: Option<scheduler::PlacementHeadroom>,
+        seats: &[&Seat],
+    ) -> Option<String> {
+        let size = size?;
         let seat = seats.first()?;
         let BuildSeats::Budget { budget, free, jobs_free, .. } = seat.builds else {
             return None;
@@ -1376,7 +1409,7 @@ impl WaitingJob<'_> {
         let mut out_of_memory: std::collections::BTreeMap<u32, Vec<&Seat>> =
             std::collections::BTreeMap::new();
         for &seat in seats {
-            let size = seat.size(self.job, self.lane, sizes);
+            let size = seat.size(self.job, self.lane.lease_lane(), sizes);
             match seat.build_block(self.job, size) {
                 BuildBlock::ReservedFor(job_id) => reserved.entry(job_id).or_default().push(seat),
                 BuildBlock::BelowMemoryFloor => below_floor.push(seat),
@@ -1436,15 +1469,15 @@ impl WaitingJob<'_> {
     fn no_room(&self, seats: &[&Seat], sizes: &JobSizes) -> String {
         assert_ne!(seats.len(), 0);
         let slot = match self.lane {
-            crate::types::JobLeaseLane::NixEval => "evaluation",
-            crate::types::JobLeaseLane::CachedBuild => "cached build",
-            crate::types::JobLeaseLane::Build => {
+            ReadyLane::NixEval => "evaluation",
+            ReadyLane::CachedBuild => "cached build",
+            ReadyLane::Build => {
                 if let Some(reason) = self.no_build_room(seats, sizes) {
                     return reason;
                 }
                 "build"
             },
-            crate::types::JobLeaseLane::Batch => {
+            ReadyLane::Batch { .. } => {
                 unreachable!("no_batch_room explains why a batch job waits")
             },
         };
@@ -1463,11 +1496,17 @@ impl WaitingJob<'_> {
         if matching.is_empty() {
             return Some(self.no_match());
         }
-        let matching = if self.lane == crate::types::JobLeaseLane::Batch {
-            let (fitting, undersized): (Vec<&Seat>, Vec<&Seat>) =
-                matching.into_iter().partition(|seat| self.fits_batch_lane(&seat.worker));
+        let matching = if matches!(self.lane, ReadyLane::Batch { .. }) {
+            let mut fitting = Vec::with_capacity(matching.len());
+            let mut undersized = Vec::new();
+            for seat in matching {
+                match self.batch_lane_overflow(&seat.worker) {
+                    Some(overflow) => undersized.push((seat, overflow)),
+                    None => fitting.push(seat),
+                }
+            }
             if fitting.is_empty() {
-                return Some(self.batch_lane_too_small(&undersized));
+                return Some(Self::batch_lane_too_small(&undersized));
             }
             fitting
         } else {
@@ -1489,16 +1528,17 @@ impl WaitingJob<'_> {
             .filter(|seat| seat.takes_ci_jobs() && !facts.is_held(&seat.worker, self.job))
             .collect();
         if running.is_empty() {
-            if self.lane == crate::types::JobLeaseLane::Batch {
+            if matches!(self.lane, ReadyLane::Batch { .. }) {
                 let why: Vec<String> =
                     accepting.iter().map(|seat| unavailable(&seat.worker)).collect();
                 return Some(with_refusals(why.join("; ")));
             }
             return Some(with_refusals(format!("not taking jobs: {}", names(&accepting))));
         }
+        let lease_lane = self.lane.lease_lane();
         let holds_it = |seat: &Seat| {
-            let size = seat.size(self.job, self.lane, sizes);
-            seat.outgrown_daemon(self.lane, size).is_none()
+            let size = seat.size(self.job, lease_lane, sizes);
+            seat.outgrown_daemon(lease_lane, size).is_none()
         };
         let avoided = self.job.avoided_worker(now);
         if running.iter().any(|seat| Some(seat.worker.id) != avoided && holds_it(seat)) {
@@ -1509,12 +1549,12 @@ impl WaitingJob<'_> {
         {
             running.retain(|seat| seat.worker.fallback);
         }
-        if self.lane == crate::types::JobLeaseLane::Batch {
-            return self.no_batch_room(&running).map(with_refusals);
+        if let ReadyLane::Batch { size, .. } = self.lane {
+            return Self::no_batch_room(size, &running).map(with_refusals);
         }
         let has_room = running.iter().any(|seat| {
-            let size = seat.size(self.job, self.lane, sizes);
-            seat.has_open_room(self.job, self.lane, size)
+            let size = seat.size(self.job, lease_lane, sizes);
+            seat.has_open_room(self.job, lease_lane, size)
         });
         if !has_room {
             return Some(with_refusals(self.no_room(&running, sizes)));
@@ -1547,19 +1587,14 @@ pub(super) async fn load_placement_waits(
         return Ok(PlacementWaits::default());
     }
     let now = connection.now().get();
-    let has_evals = jobs.iter().any(|job| job.lane == crate::types::JobLeaseLane::NixEval);
+    let has_evals = jobs.iter().any(|job| matches!(job.lane, ReadyLane::NixEval));
     let seats = load_seats(connection, workers.to_vec(), has_evals).await?;
     let job_refs: Vec<&PlacementJob> = jobs.iter().map(|job| &job.placement).collect();
     let facts = JobFacts::load(connection, &job_refs).await?;
     let sizes = JobSizes::load(connection, &job_refs).await?;
     let mut waits = PlacementWaits::default();
-    for ReadyJob { placement: job, lane, batch_size, batch_lane_request } in jobs {
-        let waiting = WaitingJob {
-            job,
-            lane: *lane,
-            batch_size: *batch_size,
-            batch_lane_request: *batch_lane_request,
-        };
+    for ReadyJob { placement: job, lane } in jobs {
+        let waiting = WaitingJob { job, lane: *lane };
         if let Some(reason) = waiting.reason(&seats, &facts, &sizes, now) {
             waits.reasons.insert(job.id, reason);
         }
@@ -1693,12 +1728,7 @@ mod tests {
             false,
             None,
         );
-        let waiting = super::WaitingJob {
-            job: &job,
-            lane: crate::types::JobLeaseLane::Build,
-            batch_size: None,
-            batch_lane_request: crate::queries::ci_runs::BatchLaneRequest::default(),
-        };
+        let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
         let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert_eq!(reason, "paused below memory floor on mac-mini-ci");
     }
@@ -1713,12 +1743,7 @@ mod tests {
             true,
             Some(412),
         );
-        let waiting = super::WaitingJob {
-            job: &job,
-            lane: crate::types::JobLeaseLane::Build,
-            batch_size: None,
-            batch_lane_request: crate::queries::ci_runs::BatchLaneRequest::default(),
-        };
+        let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
         let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert_eq!(reason, "draining for job #412 on nix-builder-01");
     }
@@ -1733,12 +1758,7 @@ mod tests {
             true,
             Some(412),
         );
-        let waiting = super::WaitingJob {
-            job: &job,
-            lane: crate::types::JobLeaseLane::Build,
-            batch_size: None,
-            batch_lane_request: crate::queries::ci_runs::BatchLaneRequest::default(),
-        };
+        let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
         let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert!(reason.starts_with("no able worker has "), "unexpected reason: {reason}");
     }
@@ -1755,12 +1775,7 @@ mod tests {
         let below_floor = budget_seat(sample_worker(3, "mac-mini-ci"), cramped, 2, false, None);
         let too_small = budget_seat(sample_worker(4, "homelab-2"), cramped, 2, true, None);
         let full = budget_seat(sample_worker(5, "desktop"), roomy, 0, true, None);
-        let waiting = super::WaitingJob {
-            job: &job,
-            lane: crate::types::JobLeaseLane::Build,
-            batch_size: None,
-            batch_lane_request: crate::queries::ci_runs::BatchLaneRequest::default(),
-        };
+        let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
         let sizes = sample_sizes(&job);
 
         let reason = waiting.no_room(&[&too_small, &first_reserved, &full], &sizes);
@@ -1785,12 +1800,7 @@ mod tests {
             true,
             None,
         );
-        let waiting = super::WaitingJob {
-            job: &job,
-            lane: crate::types::JobLeaseLane::Build,
-            batch_size: None,
-            batch_lane_request: crate::queries::ci_runs::BatchLaneRequest::default(),
-        };
+        let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
         let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert_eq!(reason, "no free build slot on nix-builder-01");
     }

@@ -1848,21 +1848,20 @@ pub async fn load_job_wait_reasons(
             .load_at_most(connection, RUN_JOBS_MAX)
             .await?;
         ready.extend(rows.into_iter().map(|row| {
-            let lane = row.lane();
-            let batch_size = (lane == crate::types::JobLeaseLane::Batch)
-                .then(|| batch_spec_size(row.spec_json.as_value()))
-                .flatten();
-            let batch_lane_request = if lane == crate::types::JobLeaseLane::Batch {
-                BatchLaneRequest::from_spec(row.spec_json.as_value())
-            } else {
-                BatchLaneRequest::default()
+            let lane = match row.lane() {
+                crate::types::JobLeaseLane::NixEval => {
+                    crate::queries::placement::ReadyLane::NixEval
+                },
+                crate::types::JobLeaseLane::CachedBuild => {
+                    crate::queries::placement::ReadyLane::CachedBuild
+                },
+                crate::types::JobLeaseLane::Build => crate::queries::placement::ReadyLane::Build,
+                crate::types::JobLeaseLane::Batch => crate::queries::placement::ReadyLane::Batch {
+                    size: batch_spec_size(row.spec_json.as_value()),
+                    lane_request: BatchLaneRequest::from_spec(row.spec_json.as_value()),
+                },
             };
-            crate::queries::placement::ReadyJob {
-                placement: row.job,
-                lane,
-                batch_size,
-                batch_lane_request,
-            }
+            crate::queries::placement::ReadyJob { placement: row.job, lane }
         }));
     }
     let waits =
@@ -1892,24 +1891,75 @@ struct ReadyJobRow {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct BatchLaneRequest {
-    pub(super) cpu_millicores: Option<u64>,
-    pub(super) memory_mib: Option<u64>,
+    cpu_millicores: Option<std::num::NonZeroU64>,
+    memory_mib: Option<std::num::NonZeroU64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchLaneOverflow {
+    Cpu {
+        requested: std::num::NonZeroU64,
+        max: crate::types::PositiveInteger,
+    },
+    Memory {
+        requested: std::num::NonZeroU64,
+        max: crate::types::PositiveInteger,
+    },
+    Both {
+        requested_cpu: std::num::NonZeroU64,
+        max_cpu: crate::types::PositiveInteger,
+        requested_mem: std::num::NonZeroU64,
+        max_mem: crate::types::PositiveInteger,
+    },
 }
 
 impl BatchLaneRequest {
     pub(super) fn from_spec(spec: &serde_json::Value) -> Self {
-        let positive =
-            |key| spec.get(key).and_then(serde_json::Value::as_u64).filter(|&value| value > 0);
+        let positive = |key: &str| {
+            let value = spec.get(key)?;
+            if let Some(integer) = value.as_u64() {
+                return std::num::NonZeroU64::new(integer);
+            }
+            if let Some(float) = value.as_f64()
+                && float.is_finite()
+                && float > f64::from(i32::MAX)
+            {
+                return Some(std::num::NonZeroU64::MAX);
+            }
+            None
+        };
         Self { cpu_millicores: positive("cpu_millicores"), memory_mib: positive("memory_mib") }
     }
 
-    pub(super) fn fits(self, lane: crate::types::ci::BatchLaneCapacity) -> bool {
+    pub(super) fn overflow(
+        self,
+        lane: crate::types::ci::BatchLaneCapacity,
+    ) -> Option<BatchLaneOverflow> {
         let max_cpu = u64::try_from(*lane.max_cpu_millicores)
             .unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
         let max_mem = u64::try_from(*lane.max_memory_mib)
             .unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
-        self.cpu_millicores.is_none_or(|cpu| cpu <= max_cpu)
-            && self.memory_mib.is_none_or(|mem| mem <= max_mem)
+        let cpu_over = self.cpu_millicores.filter(|cpu| cpu.get() > max_cpu);
+        let mem_over = self.memory_mib.filter(|mem| mem.get() > max_mem);
+        match (cpu_over, mem_over) {
+            (Some(requested_cpu), Some(requested_mem)) => Some(BatchLaneOverflow::Both {
+                requested_cpu,
+                max_cpu: lane.max_cpu_millicores,
+                requested_mem,
+                max_mem: lane.max_memory_mib,
+            }),
+            (Some(requested), None) => {
+                Some(BatchLaneOverflow::Cpu { requested, max: lane.max_cpu_millicores })
+            },
+            (None, Some(requested)) => {
+                Some(BatchLaneOverflow::Memory { requested, max: lane.max_memory_mib })
+            },
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn fits(self, lane: crate::types::ci::BatchLaneCapacity) -> bool {
+        self.overflow(lane).is_none()
     }
 }
 
@@ -6064,6 +6114,7 @@ async fn lease_job_inner(
                     CandidateLock::Unlocked,
                 )
                 .await?;
+                assert!(candidates.len() <= usize::from(BUDGET_CANDIDATE_SCAN_MAX));
                 if !candidates.is_empty() {
                     let room = batch_room.filter(|_| has_owner_budget);
                     let lane_limit = worker.batch_lane();
@@ -6089,6 +6140,9 @@ async fn lease_job_inner(
                     };
                     for candidate in candidates {
                         let spec = specs_by_id.get(&candidate.id);
+                        if needs_spec && spec.is_none() {
+                            continue;
+                        }
                         if let (Some(lane), Some(spec)) = (lane_limit, spec)
                             && !BatchLaneRequest::from_spec(spec).fits(lane)
                         {
@@ -6112,6 +6166,12 @@ async fn lease_job_inner(
                         let Some(candidate) = lock_candidate(connection, &candidate).await? else {
                             continue;
                         };
+                        if let Some(lane) = lane_limit {
+                            let spec = specs_by_id
+                                .get(&candidate.id)
+                                .unwrap_or_else(|| unreachable!("needs_spec loaded candidate"));
+                            assert!(BatchLaneRequest::from_spec(spec).fits(lane));
+                        }
                         let why = if candidate.placement.slot_worker.is_some() {
                             "its slot names this worker"
                         } else {
