@@ -55,6 +55,8 @@ pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::runs::table)
 pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_attempt_resources::table, crate::schema::jobs::table);
+pair_not_equal!(crate::schema::job_daemon_leases::table, crate::schema::jobs::table);
+pair_not_equal!(crate::schema::job_daemon_leases::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_failed_tests::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_failed_tests::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_log_chunks::table, crate::schema::jobs::table);
