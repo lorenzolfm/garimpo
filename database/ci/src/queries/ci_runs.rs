@@ -2291,6 +2291,23 @@ pub struct CreateRunInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedWebhookRun {
+    pub run: RunRecord,
+    pub jobs: Vec<JobRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum CreateWebhookRunOutcome {
+    Created(Box<CreatedWebhookRun>),
+    ProjectNotFound,
+    ProjectDisabled,
+    AppNotInstalled,
+    InvalidTriggerRef,
+    InvalidDag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum CreateRunOutcome {
     Created(Box<RunWithJobs>),
@@ -3120,15 +3137,45 @@ pub async fn create_run(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
 ) -> Result<CreateRunOutcome, crate::Error> {
-    insert_run(connection, input, crate::types::WebhookRole::Independent).await
+    let CreatedWebhookRun { run, jobs } =
+        match insert_run_core(connection, input, crate::types::WebhookRole::Independent).await? {
+            CreateWebhookRunOutcome::Created(created) => *created,
+            CreateWebhookRunOutcome::ProjectNotFound => {
+                return Ok(CreateRunOutcome::ProjectNotFound);
+            },
+            CreateWebhookRunOutcome::ProjectDisabled => {
+                return Ok(CreateRunOutcome::ProjectDisabled);
+            },
+            CreateWebhookRunOutcome::AppNotInstalled => {
+                return Ok(CreateRunOutcome::AppNotInstalled);
+            },
+            CreateWebhookRunOutcome::InvalidTriggerRef => {
+                return Ok(CreateRunOutcome::InvalidTriggerRef);
+            },
+            CreateWebhookRunOutcome::InvalidDag => return Ok(CreateRunOutcome::InvalidDag),
+        };
+    let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+    let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
+    let (measured_sizes, expected_sizes) =
+        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
+    Ok(CreateRunOutcome::Created(Box::new(RunWithJobs {
+        run,
+        jobs,
+        deploy_waits,
+        wait_reasons,
+        measured_sizes,
+        expected_sizes,
+        annotations: Vec::new(),
+        earlier_attempts: crate::queries::retries::EarlierAttempts::new(),
+    })))
 }
 
 pub async fn create_webhook_run(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
-) -> Result<CreateRunOutcome, crate::Error> {
+) -> Result<CreateWebhookRunOutcome, crate::Error> {
     assert!(input.trigger.event().is_github_webhook());
-    insert_run(connection, input, crate::types::WebhookRole::Primary).await.map_err(|error| {
+    insert_run_core(connection, input, crate::types::WebhookRole::Primary).await.map_err(|error| {
         match error {
             crate::Error::Query(diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::UniqueViolation,
@@ -3144,18 +3191,18 @@ pub async fn create_webhook_run(
     })
 }
 
-async fn insert_run(
+async fn insert_run_core(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
     webhook_role: crate::types::WebhookRole,
-) -> Result<CreateRunOutcome, crate::Error> {
+) -> Result<CreateWebhookRunOutcome, crate::Error> {
     if matches!(input.trigger, RunTrigger::PullRequest { .. })
         && !input.ref_name.as_str().starts_with("refs/pull/")
     {
-        return Ok(CreateRunOutcome::InvalidTriggerRef);
+        return Ok(CreateWebhookRunOutcome::InvalidTriggerRef);
     }
     if input.jobs.iter().any(NewJobSpec::is_planned_skip) || !validate_dag(&[], &input.jobs) {
-        return Ok(CreateRunOutcome::InvalidDag);
+        return Ok(CreateWebhookRunOutcome::InvalidDag);
     }
     let project_state: Option<ProjectRunEligibilityRow> = crate::schema::projects::table
         .filter(crate::schema::projects::id.eq(input.project_id))
@@ -3163,15 +3210,15 @@ async fn insert_run(
         .load_at_most_one(connection)
         .await?;
     let hold = match project_state {
-        None => return Ok(CreateRunOutcome::ProjectNotFound),
+        None => return Ok(CreateWebhookRunOutcome::ProjectNotFound),
         Some(ProjectRunEligibilityRow { enabled: false, .. }) => {
-            return Ok(CreateRunOutcome::ProjectDisabled);
+            return Ok(CreateWebhookRunOutcome::ProjectDisabled);
         },
         Some(
             ProjectRunEligibilityRow { enabled: true, installation_id: None, .. }
             | ProjectRunEligibilityRow { enabled: true, github_repo_id: None, .. },
         ) => {
-            return Ok(CreateRunOutcome::AppNotInstalled);
+            return Ok(CreateWebhookRunOutcome::AppNotInstalled);
         },
         Some(ProjectRunEligibilityRow {
             enabled: true,
@@ -3242,21 +3289,8 @@ async fn insert_run(
         assert_ne!(run.priority, crate::types::ci::RunPriority::Low);
     }
     let jobs = insert_jobs(connection, run.id, &input.jobs, None).await?;
-    let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
-    let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
-    let (measured_sizes, expected_sizes) =
-        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
     notify_run_changed(connection, run.id).await?;
-    Ok(CreateRunOutcome::Created(Box::new(RunWithJobs {
-        run,
-        jobs,
-        deploy_waits,
-        wait_reasons,
-        measured_sizes,
-        expected_sizes,
-        annotations: Vec::new(),
-        earlier_attempts: crate::queries::retries::EarlierAttempts::new(),
-    })))
+    Ok(CreateWebhookRunOutcome::Created(Box::new(CreatedWebhookRun { run, jobs })))
 }
 
 pub async fn find_matching_webhook_run(

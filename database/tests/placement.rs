@@ -432,7 +432,7 @@ impl Fleet {
                 database::queries::ci_runs::create_webhook_run(connection, &input).await
             })
             .await?;
-        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+        let database::queries::ci_runs::CreateWebhookRunOutcome::Created(run) = created else {
             return Err(format!("expected Created, got {created:?}").into());
         };
         assert_eq!(run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Held);

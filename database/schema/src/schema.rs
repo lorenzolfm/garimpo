@@ -1601,6 +1601,22 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Tautology;
+    use super::sql_types::NonEmptyText;
+
+    github_webhook_recovery_state (id) {
+        id -> Tautology,
+        settled_until -> Nullable<Timestamptz>,
+        truncated_cursor -> Nullable<NonEmptyText>,
+        truncated_since -> Nullable<Timestamptz>,
+        truncated_recorded_at -> Nullable<Timestamptz>,
+        truncated_settled_until -> Nullable<Timestamptz>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::SentinelFingerprint;
     use super::sql_types::InboxDeed;
     use super::sql_types::ArchiveReason;

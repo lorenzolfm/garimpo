@@ -8,7 +8,7 @@ pub const SWEEP_OVERLAP: time::Duration = time::Duration::hours(1);
 const LOOKUPS_PER_SWEEP_MAX: u16 = (DELIVERY_PAGES_MAX * DELIVERIES_PER_PAGE as u16)
     .div_ceil(database::queries::github_webhook_deliveries::RECORDED_LOOKUP_MAX);
 
-pub const SWEEP_TRANSACTIONS_MAX: u16 = 1 + LOOKUPS_PER_SWEEP_MAX + RECOVERIES_PER_SWEEP_MAX;
+pub const SWEEP_TRANSACTIONS_MAX: u16 = 2 + LOOKUPS_PER_SWEEP_MAX + RECOVERIES_PER_SWEEP_MAX;
 
 const _: () = assert!(DELIVERIES_PER_PAGE > 0 && DELIVERIES_PER_PAGE <= 100);
 const _: () = assert!(DELIVERY_PAGES_MAX > 0);
@@ -116,8 +116,10 @@ struct Missed {
     delivery: crate::github::MissedDelivery,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ScanEnd {
     Finished,
+    Truncated { next_cursor: String },
     Interrupted,
 }
 
@@ -133,11 +135,16 @@ struct Swept {
     oldest_unsettled_at: Option<time::OffsetDateTime>,
 }
 
+struct InitialSweepState {
+    checking: std::collections::BTreeSet<i64>,
+    persisted: Option<database::queries::github_webhook_deliveries::WebhookRecoveryState>,
+    latest_received_at: Option<time::OffsetDateTime>,
+}
+
 pub struct Sweeper {
     pool: database::Pool,
     github: std::sync::Arc<dyn HookDeliveries>,
     trusted_senders: std::sync::Arc<crate::github::TrustedSenders>,
-    settled_until: Option<time::OffsetDateTime>,
 }
 
 impl Sweeper {
@@ -147,20 +154,174 @@ impl Sweeper {
         github: std::sync::Arc<dyn HookDeliveries>,
         trusted_senders: std::sync::Arc<crate::github::TrustedSenders>,
     ) -> Self {
-        Self { pool, github, trusted_senders, settled_until: None }
+        Self { pool, github, trusted_senders }
     }
 
     pub async fn sweep(&mut self) -> Result<SweepSummary, SweepError> {
         let started_at = self.pool.now().get();
         let oldest = started_at - GITHUB_KEEPS_DELIVERIES_FOR;
-        let since = self.settled_until.map_or(oldest, |until| oldest.max(until - SWEEP_OVERLAP));
-        let swept = sweep(&self.pool, &*self.github, &self.trusted_senders, since).await?;
-        match swept.end {
-            ScanEnd::Finished => {
-                let unsettled = swept.oldest_unsettled_at;
-                self.settled_until = Some(unsettled.map_or(started_at, |at| at.min(started_at)));
+        let initial = self
+            .pool
+            .read(async |connection| {
+                let projects =
+                    database::queries::before_merge::enabled_projects(connection).await?;
+                let checking =
+                    projects.iter().filter_map(|p| p.github_repo_id.map(|id| *id)).collect();
+                let persisted =
+                    database::queries::github_webhook_deliveries::load_recovery_state(connection)
+                        .await?;
+                let latest_received_at = if persisted.is_none() {
+                    database::queries::github_webhook_deliveries::latest_received_at(connection)
+                        .await?
+                } else {
+                    None
+                };
+                Ok(InitialSweepState { checking, persisted, latest_received_at })
+            })
+            .await?;
+
+        let had_row = initial.persisted.is_some();
+        let existing_settled_until =
+            initial.persisted.as_ref().and_then(|state| state.settled_until);
+        let mut discarded_cursor = false;
+        let active_truncated = match initial.persisted.and_then(|state| state.truncated) {
+            Some(truncated)
+                if started_at - truncated.recorded_at >= GITHUB_KEEPS_DELIVERIES_FOR =>
+            {
+                tracing::warn!(
+                    recorded_at = %truncated.recorded_at,
+                    "discarding expired webhook recovery pagination cursor; falling back to \
+                     timestamp scan"
+                );
+                discarded_cursor = true;
+                None
             },
-            ScanEnd::Interrupted => {},
+            other => other,
+        };
+        let timestamp_since = if had_row {
+            existing_settled_until.map_or(oldest, |until| oldest.max(until - SWEEP_OVERLAP))
+        } else {
+            initial
+                .latest_received_at
+                .map_or(oldest, |at| (at - SWEEP_OVERLAP).clamp(oldest, started_at))
+        };
+
+        let (swept, resumed_from, scan_since) = if let Some(truncated) = active_truncated {
+            let target_since = truncated.since.max(oldest);
+            match sweep(
+                &self.pool,
+                &*self.github,
+                &self.trusted_senders,
+                &initial.checking,
+                target_since,
+                Some(truncated.cursor.as_str().to_owned()),
+            )
+            .await
+            {
+                Ok(swept) => (swept, Some(truncated), target_since),
+                Err(SweepError::Listing(HookDeliveryError::Unusable(reason))) => {
+                    tracing::warn!(
+                        %reason,
+                        "GitHub rejected saved webhook recovery pagination cursor; falling back \
+                         to timestamp scan"
+                    );
+                    discarded_cursor = true;
+                    let swept = sweep(
+                        &self.pool,
+                        &*self.github,
+                        &self.trusted_senders,
+                        &initial.checking,
+                        target_since,
+                        None,
+                    )
+                    .await?;
+                    (swept, None, target_since)
+                },
+                Err(error) => return Err(error),
+            }
+        } else {
+            let swept = sweep(
+                &self.pool,
+                &*self.github,
+                &self.trusted_senders,
+                &initial.checking,
+                timestamp_since,
+                None,
+            )
+            .await?;
+            (swept, None, timestamp_since)
+        };
+
+        let head_settled =
+            |base: time::OffsetDateTime| swept.oldest_unsettled_at.map_or(base, |at| at.min(base));
+        let next_state = match swept.end {
+            ScanEnd::Finished => {
+                let base = resumed_from.as_ref().map_or(started_at, |t| t.settled_until);
+                Some(database::queries::github_webhook_deliveries::WebhookRecoveryState {
+                    settled_until: Some(head_settled(base)),
+                    truncated: None,
+                })
+            },
+            ScanEnd::Truncated { next_cursor } => {
+                match database::queries::github_webhook_deliveries::WebhookRecoveryCursor::parse(
+                    next_cursor,
+                ) {
+                    Ok(cursor) => {
+                        let (recorded_at, since, base) = match resumed_from {
+                            Some(prev) => (prev.recorded_at, prev.since, prev.settled_until),
+                            None => (started_at, scan_since, started_at),
+                        };
+                        let truncated =
+                            database::queries::github_webhook_deliveries::TruncatedRecoveryScan {
+                                cursor,
+                                since,
+                                recorded_at,
+                                settled_until: head_settled(base),
+                            };
+                        Some(database::queries::github_webhook_deliveries::WebhookRecoveryState {
+                            settled_until: existing_settled_until,
+                            truncated: Some(truncated),
+                        })
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "ignoring unusable GitHub pagination cursor from truncated sweep"
+                        );
+                        Some(database::queries::github_webhook_deliveries::WebhookRecoveryState {
+                            settled_until: existing_settled_until,
+                            truncated: None,
+                        })
+                    },
+                }
+            },
+            ScanEnd::Interrupted => {
+                if !had_row {
+                    let seeded = initial.latest_received_at.map(|at| at.min(started_at));
+                    Some(database::queries::github_webhook_deliveries::WebhookRecoveryState {
+                        settled_until: seeded,
+                        truncated: None,
+                    })
+                } else if discarded_cursor {
+                    Some(database::queries::github_webhook_deliveries::WebhookRecoveryState {
+                        settled_until: existing_settled_until,
+                        truncated: None,
+                    })
+                } else {
+                    None
+                }
+            },
+        };
+        if let Some(next_state) = next_state {
+            self.pool
+                .write(async move |connection| {
+                    database::queries::github_webhook_deliveries::save_recovery_state(
+                        connection,
+                        &next_state,
+                    )
+                    .await
+                })
+                .await?;
         }
         Ok(swept.summary)
     }
@@ -170,15 +331,11 @@ async fn sweep(
     pool: &database::Pool,
     github: &dyn HookDeliveries,
     trusted_senders: &crate::github::TrustedSenders,
+    checking: &std::collections::BTreeSet<i64>,
     since: time::OffsetDateTime,
+    start_cursor: Option<String>,
 ) -> Result<Swept, SweepError> {
-    let projects = pool
-        .read(async |connection| {
-            database::queries::before_merge::enabled_projects(connection).await
-        })
-        .await?;
-    let checking = projects.iter().filter_map(|p| p.github_repo_id.map(|id| *id)).collect();
-    let Scan { scanned, missed, end } = scan(github, since, &checking).await?;
+    let Scan { scanned, missed, end } = scan(github, since, start_cursor, checking).await?;
     let mut missed = without_recorded(pool, missed).await?;
     missed.sort_by_key(|missed| std::cmp::Reverse(missed.delivery.delivered_at));
     let (taken, left) = missed.split_at(missed.len().min(usize::from(RECOVERIES_PER_SWEEP_MAX)));
@@ -218,11 +375,12 @@ fn count(length: usize) -> u32 {
 async fn scan(
     github: &dyn HookDeliveries,
     since: time::OffsetDateTime,
+    start_cursor: Option<String>,
     checking: &std::collections::BTreeSet<i64>,
 ) -> Result<Scan, SweepError> {
     let mut scanned: u32 = 0;
     let mut missed = std::collections::BTreeMap::new();
-    let mut cursor: Option<String> = None;
+    let mut cursor: Option<String> = start_cursor;
     for page_index in 0..DELIVERY_PAGES_MAX {
         let page = match github.list_hook_deliveries(cursor.as_deref()).await {
             Ok(page) => page,
@@ -255,12 +413,20 @@ async fn scan(
             return Ok(Scan { scanned, missed, end: ScanEnd::Finished });
         }
     }
-    tracing::error!(
+    let Some(next_cursor) = cursor else {
+        unreachable!("loop only exits after DELIVERY_PAGES_MAX when next_cursor is Some");
+    };
+    tracing::warn!(
         scanned,
         %since,
-        "GitHub has more webhook deliveries than one sweep scans, so older ones stay unchecked"
+        "GitHub has more webhook deliveries than one sweep scans, and the next sweep continues \
+         from the saved cursor"
     );
-    Ok(Scan { scanned, missed: missed.into_values().collect(), end: ScanEnd::Finished })
+    Ok(Scan {
+        scanned,
+        missed: missed.into_values().collect(),
+        end: ScanEnd::Truncated { next_cursor },
+    })
 }
 
 fn keep_earliest(
@@ -370,5 +536,78 @@ async fn recover(
             );
             Ok(Recovery::Recovered)
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    struct StaticPages {
+        pages: Vec<super::HookDeliveryPage>,
+    }
+
+    impl super::HookDeliveries for StaticPages {
+        fn list_hook_deliveries<'a>(
+            &'a self,
+            cursor: Option<&'a str>,
+        ) -> super::HookAnswer<'a, super::HookDeliveryPage> {
+            let index: usize = cursor.map_or(0, |raw| raw.parse().unwrap());
+            let page = self.pages[index].clone();
+            Box::pin(async move { Ok(page) })
+        }
+
+        fn fetch_hook_payload(&self, _id: u64) -> super::HookAnswer<'_, Vec<u8>> {
+            Box::pin(async move {
+                Err(super::HookDeliveryError::Unusable("unused in scan tests".to_owned()))
+            })
+        }
+    }
+
+    fn delivery(index: u64, delivered_at: time::OffsetDateTime) -> super::HookDelivery {
+        super::HookDelivery {
+            id: index + 1,
+            guid: database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(format!(
+                "delivery-{index}"
+            ))
+            .unwrap(),
+            event: database::queries::github_webhook_deliveries::WebhookEventName::parse("push")
+                .unwrap(),
+            action: None,
+            repository_id: None,
+            delivered_at,
+            status_code: Some(202),
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_returns_truncated_at_page_cap_and_resumes_to_finished() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
+        let since = now - time::Duration::hours(5);
+        let total = usize::from(super::DELIVERY_PAGES_MAX) + 3;
+        let pages: Vec<_> = (0..total)
+            .map(|index| {
+                let delivered_at = now - time::Duration::seconds(i64::try_from(index).unwrap());
+                let next_cursor = (index + 1 < total).then(|| (index + 1).to_string());
+                super::HookDeliveryPage {
+                    deliveries: vec![delivery(u64::try_from(index).unwrap(), delivered_at)],
+                    next_cursor,
+                }
+            })
+            .collect();
+        let github = StaticPages { pages };
+        let checking = std::collections::BTreeSet::new();
+
+        let first = super::scan(&github, since, None, &checking).await.unwrap();
+        assert_eq!(first.scanned, u32::from(super::DELIVERY_PAGES_MAX));
+        assert_eq!(
+            first.end,
+            super::ScanEnd::Truncated { next_cursor: super::DELIVERY_PAGES_MAX.to_string() }
+        );
+
+        let super::ScanEnd::Truncated { next_cursor } = first.end else {
+            unreachable!();
+        };
+        let resumed = super::scan(&github, since, Some(next_cursor), &checking).await.unwrap();
+        assert_eq!(resumed.scanned, 3);
+        assert_eq!(resumed.end, super::ScanEnd::Finished);
     }
 }

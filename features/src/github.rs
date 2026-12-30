@@ -3689,12 +3689,14 @@ async fn evaluate_parsed_webhook_in_tx(
 
     let created = database::queries::ci_runs::create_webhook_run(connection, &create_input).await?;
     let run_with_jobs = match created {
-        database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => run_with_jobs,
-        database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
-        | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
-        | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
-        | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
-        | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
+        database::queries::ci_runs::CreateWebhookRunOutcome::Created(run_with_jobs) => {
+            run_with_jobs
+        },
+        database::queries::ci_runs::CreateWebhookRunOutcome::ProjectNotFound
+        | database::queries::ci_runs::CreateWebhookRunOutcome::ProjectDisabled
+        | database::queries::ci_runs::CreateWebhookRunOutcome::AppNotInstalled
+        | database::queries::ci_runs::CreateWebhookRunOutcome::InvalidTriggerRef
+        | database::queries::ci_runs::CreateWebhookRunOutcome::InvalidDag => {
             let reason = format!("unable to create run: {created:?}");
             return Ok(EvaluatedWebhook {
                 outcome: IngestWebhookOutcome::Rejected {

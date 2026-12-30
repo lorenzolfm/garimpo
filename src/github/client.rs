@@ -3361,7 +3361,7 @@ fn hook_delivery_error(error: &GithubError) -> features::webhook_recovery::HookD
     match error {
         GithubError::InvalidResponse(_)
         | GithubError::ResponseTooLarge { .. }
-        | GithubError::HttpStatus { status: 404 | 410, .. } => {
+        | GithubError::HttpStatus { status: 400 | 404 | 410 | 422, .. } => {
             features::webhook_recovery::HookDeliveryError::Unusable(message)
         },
         GithubError::Jwt(_)

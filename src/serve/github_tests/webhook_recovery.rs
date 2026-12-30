@@ -49,8 +49,13 @@ impl MockHook {
             0 => per_page,
             page_max => per_page.min(page_max),
         };
-        let from: usize =
-            parameter("cursor").map_or(0, |raw| raw.strip_prefix("v1_").unwrap().parse().unwrap());
+        let from: usize = match parameter("cursor") {
+            None => 0,
+            Some(raw) => match raw.strip_prefix("v1_").and_then(|rest| rest.parse().ok()) {
+                Some(index) => index,
+                None => return http::StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+            },
+        };
         if from > 0 && self.fail_next_pages.load(std::sync::atomic::Ordering::SeqCst) {
             return http::StatusCode::BAD_GATEWAY.into_response();
         }
@@ -933,4 +938,154 @@ async fn before_merge_backfills_multiple_pages_of_distinct_heads() {
     let checks = reports(harness, recovery.project).await;
     assert_eq!(checks.len(), usize::try_from(count).unwrap());
     assert_eq!(checks.last().unwrap().body["head_sha"], format!("{count:040x}"));
+}
+
+#[tokio::test]
+async fn a_restarted_sweeper_uses_persisted_settled_until_instead_of_three_day_window() {
+    let mut recovery = Recovery::start().await;
+    recovery.harness.mock_state.hook.page_max.store(1, std::sync::atomic::Ordering::SeqCst);
+    let ignored = push(None, &"d".repeat(40));
+    recovery.github_lists("recent", "push", &ignored, seconds(5), 202);
+    for hours in [2, 24, 71] {
+        let ago = time::Duration::hours(hours);
+        recovery.github_lists(&format!("{hours}-hours"), "push", &ignored, ago, 202);
+    }
+
+    assert_eq!(recovery.sweep().await.scanned, 4);
+
+    let github = std::sync::Arc::clone(&recovery.harness.github_client);
+    recovery.sweeper = features::webhook_recovery::Sweeper::new(
+        recovery.harness.public_db.pool(),
+        github,
+        std::sync::Arc::new(features::github::TrustedSenders::default_owner()),
+    );
+    assert_eq!(recovery.sweep().await.scanned, 1);
+    let requests = recovery.harness.mock_state.recorded().await;
+    assert_eq!(Recovery::requests_of(&requests, "/app/hook/deliveries"), 4 + 2);
+}
+
+#[tokio::test]
+async fn cold_start_seeds_initial_since_from_latest_recorded_delivery() {
+    let mut recovery = Recovery::start().await;
+    recovery.harness.mock_state.hook.page_max.store(1, std::sync::atomic::Ordering::SeqCst);
+    recovery
+        .client
+        .batch_execute(
+            "INSERT INTO github_webhook_deliveries (delivery_id, event_name, received_at)
+             VALUES ('prior-delivery', 'push', now() - INTERVAL '2 hours')",
+        )
+        .await
+        .unwrap();
+    let ignored = push(None, &"d".repeat(40));
+    recovery.github_lists("within-window", "push", &ignored, time::Duration::minutes(30), 202);
+    recovery.github_lists("within-overlap", "push", &ignored, time::Duration::minutes(150), 202);
+    recovery.github_lists("before-seed", "push", &ignored, time::Duration::hours(10), 202);
+
+    assert_eq!(recovery.sweep().await.scanned, 2);
+}
+
+#[tokio::test]
+async fn a_truncated_sweep_preserves_settled_until_and_resumes_after_restart() {
+    let mut recovery = Recovery::start().await;
+    recovery.harness.mock_state.hook.page_max.store(1, std::sync::atomic::Ordering::SeqCst);
+    let pages_max = usize::from(features::webhook_recovery::DELIVERY_PAGES_MAX);
+    let total = pages_max + 5;
+    let ignored = push(None, &"d".repeat(40));
+    let missed_head = "e".repeat(40);
+    for index in 0..total {
+        let ago =
+            time::Duration::minutes(10) + time::Duration::seconds(i64::try_from(index).unwrap());
+        if index == pages_max + 2 {
+            recovery.github_lists("missed-deep", "push", &push(None, &missed_head), ago, 502);
+        } else {
+            recovery.github_lists(&format!("seen-{index}"), "push", &ignored, ago, 202);
+        }
+    }
+
+    let first = recovery.sweep().await;
+    assert_eq!(
+        (first.scanned, first.missed, first.recovered),
+        (u32::try_from(pages_max).unwrap(), 0, 0)
+    );
+    let row = recovery
+        .client
+        .query_one(
+            "SELECT settled_until IS NULL, truncated_cursor IS NOT NULL
+             FROM github_webhook_recovery_state",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert!(row.get::<_, bool>(1));
+
+    let github = std::sync::Arc::clone(&recovery.harness.github_client);
+    recovery.sweeper = features::webhook_recovery::Sweeper::new(
+        recovery.harness.public_db.pool(),
+        github,
+        std::sync::Arc::new(features::github::TrustedSenders::default_owner()),
+    );
+    let second = recovery.sweep().await;
+    assert_eq!((second.scanned, second.missed, second.recovered), (5, 1, 1));
+    assert_eq!(recovery.heads().await, [missed_head]);
+    let row = recovery
+        .client
+        .query_one(
+            "SELECT settled_until IS NOT NULL, truncated_cursor IS NULL
+             FROM github_webhook_recovery_state",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert!(row.get::<_, bool>(1));
+}
+
+#[tokio::test]
+async fn expired_and_invalid_persisted_cursors_fall_back_to_timestamp_scan() {
+    let mut recovery = Recovery::start().await;
+    let first_head = "1".repeat(40);
+    recovery.github_lists("missed-expired", "push", &push(None, &first_head), seconds(20), 502);
+    recovery
+        .client
+        .batch_execute(
+            "INSERT INTO github_webhook_recovery_state (
+               id, settled_until, truncated_cursor, truncated_since,
+               truncated_recorded_at, truncated_settled_until, updated_at
+             ) VALUES (
+               TRUE, NULL, 'v1_999', now() - INTERVAL '4 days',
+               now() - INTERVAL '4 days', now() - INTERVAL '4 days', now()
+             )",
+        )
+        .await
+        .unwrap();
+
+    let after_expired = recovery.sweep().await;
+    assert_eq!(after_expired.recovered, 1);
+    assert_eq!(recovery.heads().await, std::slice::from_ref(&first_head));
+
+    let second_head = "2".repeat(40);
+    recovery.github_lists("missed-invalid", "push", &push(None, &second_head), seconds(10), 502);
+    recovery
+        .client
+        .batch_execute(
+            "UPDATE github_webhook_recovery_state
+             SET truncated_cursor = 'bad-cursor',
+                 truncated_since = now() - INTERVAL '1 hour',
+                 truncated_recorded_at = now() - INTERVAL '1 minute',
+                 truncated_settled_until = now() - INTERVAL '1 minute'",
+        )
+        .await
+        .unwrap();
+
+    let after_invalid = recovery.sweep().await;
+    assert_eq!(after_invalid.recovered, 1);
+    assert_eq!(recovery.heads().await, [first_head, second_head]);
+    let cleared: bool = recovery
+        .client
+        .query_one("SELECT truncated_cursor IS NULL FROM github_webhook_recovery_state", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(cleared);
 }
