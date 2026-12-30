@@ -318,6 +318,9 @@ pub struct BatchRuntime {
     pub runner: crate::batch::BatchRunner,
     pub data_dir: std::path::PathBuf,
     pub schedule: crate::batch::PollSchedule,
+    pub budget: runner::ResourceBudget,
+    pub corpus_locks: crate::corpus_merge::CorpusLocks,
+    pub minimization_policy: artifacts::corpus::MinimizationPolicy,
 }
 
 pub struct Context {
@@ -1429,11 +1432,50 @@ pub async fn serve_with_runtime(
             let runner = crate::batch::BatchRunner::from_backend(batch_cfg, &local_jobs_dir)
                 .map_err(Error::Batch)?;
             let schedule = crate::batch::PollSchedule::for_backend(&batch_cfg.backend);
+            let budget = runner::ResourceBudget {
+                max_cpu_millicores: batch_cfg.max_cpu_millicores,
+                max_memory_mib: batch_cfg.max_memory_mib,
+                ..runner::ResourceBudget::default()
+            };
+            let recover_dir = batch_cfg.data_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::corpus_merge::recover_all_corpora(&recover_dir)
+            })
+            .await
+            {
+                Ok(Ok(recovered)) if recovered.any_action() => {
+                    tracing::info!(
+                        restored_from_backup = recovered.restored_from_backup,
+                        removed_staging_dirs = recovered.removed_staging_dirs,
+                        removed_control_files = recovered.removed_control_files,
+                        removed_backup_dirs = recovered.removed_backup_dirs,
+                        removed_temp_files = recovered.removed_temp_files,
+                        "recovered corpus directories on worker startup",
+                    );
+                },
+                Ok(Ok(_)) => {},
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "startup corpus recovery encountered an error");
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "startup corpus recovery task failed");
+                },
+            }
             let lane = BatchLane {
                 max_cpu_millicores: batch_cfg.max_cpu_millicores,
                 max_memory_mib: batch_cfg.max_memory_mib,
             };
-            Some((BatchRuntime { runner, data_dir: batch_cfg.data_dir.clone(), schedule }, lane))
+            Some((
+                BatchRuntime {
+                    runner,
+                    data_dir: batch_cfg.data_dir.clone(),
+                    schedule,
+                    budget,
+                    corpus_locks: crate::corpus_merge::CorpusLocks::default(),
+                    minimization_policy: artifacts::corpus::MinimizationPolicy::default(),
+                },
+                lane,
+            ))
         } else {
             None
         }

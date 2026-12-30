@@ -3502,3 +3502,153 @@ async fn get_crash_report_total_occurrence_count_exceeds_occurrences_cap() {
     assert_eq!(report.occurrences.len(), features::fuzz::CRASH_OCCURRENCES_MAX);
     assert_eq!(report.total_occurrence_count, total_inserted);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worker_recovers_interrupted_merge_and_preserves_results_over_corpus_scan_limit() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut projects = ProjectsClient::new(channel.clone());
+    let mut runs = RunsClient::new(channel);
+
+    let (project, target) = setup_fuzz_project(&mut projects).await;
+    let temp = TempDir::new("over-limit-and-recovery");
+    let git_root = temp.path().join("git");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let state_dir = temp.path().join("worker-state");
+    let data_dir = temp.path().join("worker-data");
+
+    let corpus_root = data_dir.join("projects/fuzzdemo/corpus");
+    let corpus_dir = corpus_root.join("cbor_reader");
+    let interrupted_id = uuid::Uuid::new_v4().simple().to_string();
+    let leftover_staging = corpus_root.join(format!(".merge-{interrupted_id}-cbor_reader"));
+    let leftover_control = corpus_root.join(format!(".merge-{interrupted_id}-cbor_reader.control"));
+    std::fs::create_dir_all(&corpus_dir).unwrap();
+    std::fs::create_dir_all(&leftover_staging).unwrap();
+    std::fs::write(leftover_staging.join("partial"), b"partial").unwrap();
+    std::fs::write(&leftover_control, b"control").unwrap();
+
+    for index in 0..=garimpo_worker::batch::DIR_ENTRIES_MAX {
+        std::fs::write(corpus_dir.join(format!("s-{index:06}")), b"a").unwrap();
+    }
+
+    let planted_bytes: &[u8] = b"over-limit-crash";
+    let planted_hex = artifacts::layout::Sha256Hex::digest(planted_bytes).as_str().to_owned();
+    let planted_source = temp.path().join("crash.bin");
+    std::fs::write(&planted_source, planted_bytes).unwrap();
+
+    let fuzz_script = temp.path().join("fuzz-over-limit.sh");
+    write_executable(
+        &fuzz_script,
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             CRASHES=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID\"\n\
+             mkdir -p \"$CRASHES\"\n\
+             cp '{}' \"$CRASHES/cbor_reader-01234567-panic-{planted_hex}\"\n\
+             echo '#8192\tDONE   cov: 4594 ft: 9200 corp: 100001/100Kb exec/s: 1024 rss: 96Mb'\n\
+             echo 'thread panicked at over limit test'\n\
+             exit 77\n",
+            planted_source.display(),
+        ),
+    );
+
+    let (shutdown, worker_task) = start_worker(
+        &mut control,
+        &served.grpc_url,
+        "fuzz-over-limit-worker",
+        &state_dir,
+        &git_root,
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Local,
+            data_dir: data_dir.clone(),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
+        }),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+
+    let required_arch = if cfg!(target_arch = "aarch64") {
+        crate::proto::worker_arch_choice::Arch::Aarch64(())
+    } else {
+        crate::proto::worker_arch_choice::Arch::X8664(())
+    };
+    let mut spec_json = serde_json::json!({
+        "command": [fuzz_script.to_string_lossy()],
+        "duration_seconds": 15,
+    });
+    spec_json["env"]["PATH"] = serde_json::Value::String(local_worker_env().path);
+    let triggered = runs
+        .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: project.public_id.clone(),
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+            }),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: TEST_HEAD_SHA.to_owned(),
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::TriggerJobInput {
+                name: "fuzz:cbor_reader".to_owned(),
+                kind: Some(crate::proto::JobKindChoice {
+                    kind: Some(crate::proto::job_kind_choice::Kind::Fuzz(())),
+                }),
+                target_public_id: Some(target.public_id.clone()),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchChoice { arch: Some(required_arch) }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: spec_json.to_string(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run = triggered.run.unwrap();
+
+    let mut worker_task = worker_task;
+    let wait_timeout = std::time::Duration::from_secs(30);
+    let final_run = tokio::select! {
+        res = wait_for_run_terminal(&mut runs, &run.public_id, wait_timeout) => res,
+        ended = &mut worker_task => panic!("worker exited before run completed: {ended:?}"),
+    };
+    assert_eq!(final_run.jobs.len(), 1);
+    let final_job = &final_run.jobs[0];
+    assert_eq!(final_job.state, i32::from(crate::proto::JobState::Crashed));
+    let summary: serde_json::Value = serde_json::from_str(&final_job.summary_json).unwrap();
+    assert_eq!(summary["executions"], 8192);
+    assert_eq!(summary["coverage_edges"], 4594);
+    assert_eq!(summary["crash_count"], 1);
+    assert_eq!(summary["corpus_files"], garimpo_worker::batch::DIR_ENTRIES_MAX);
+    assert_eq!(summary["corpus_scan_truncated"], true);
+
+    assert!(!leftover_staging.exists());
+    assert!(!leftover_control.exists());
+
+    let listed = runs
+        .list_artifacts(crate::proto::ListArtifactsRequest {
+            run_public_id: run.public_id.clone(),
+            kind: None,
+            unacknowledged_only: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .artifacts;
+    let corpus_artifact = listed
+        .iter()
+        .find(|item| item.kind == i32::from(crate::proto::ArtifactKind::CorpusSummary))
+        .expect("corpus summary artifact must be recorded even over scan limit");
+    let corpus_meta: serde_json::Value =
+        serde_json::from_str(&corpus_artifact.metadata_json).unwrap();
+    assert_eq!(corpus_meta["corpus_scan_truncated"], true);
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+}
