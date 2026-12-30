@@ -1,6 +1,3 @@
-const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const SAMPLE_LOG: &[u8] = b"line 1\ncompiling \xc3\xa9l\xc3\xa9ment\nfinished target\n";
 const ARGS_VALUES_MAX: usize = 64;
 const RAW_LOG_BYTES_MAX: usize = 4096;
@@ -11,120 +8,6 @@ const _: () = assert!(RAW_LOG_BYTES_MAX <= features::mcp::JOB_LOG_BYTES_MAX);
 
 fn observe<T>(value: T) {
     std::mem::drop(std::hint::black_box(value));
-}
-
-fn negotiate_protocol_version(params: Option<&serde_json::Value>) -> &'static str {
-    let requested = params
-        .and_then(serde_json::Value::as_object)
-        .and_then(|object| object.get("protocolVersion"))
-        .and_then(serde_json::Value::as_str);
-    if let Some(requested) = requested
-        && let Some(&matched) =
-            SUPPORTED_PROTOCOL_VERSIONS.iter().find(|&&supported| supported == requested)
-    {
-        return matched;
-    }
-    DEFAULT_PROTOCOL_VERSION
-}
-
-fn check_allowed_keys(
-    object: &serde_json::Map<String, serde_json::Value>,
-    allowed: &[&str],
-) -> bool {
-    object.keys().all(|key| allowed.contains(&key.as_str()))
-}
-
-fn parse_optional_page_limit(
-    object: &serde_json::Map<String, serde_json::Value>,
-) -> Option<features::mcp::PageLimit> {
-    let Some(value) = object.get("limit") else {
-        return Some(features::mcp::PageLimit::DEFAULT);
-    };
-    if value.is_null() {
-        return Some(features::mcp::PageLimit::DEFAULT);
-    }
-    let raw = u16::try_from(value.as_u64()?).ok()?;
-    let limit = features::mcp::PageLimit::try_new(raw)?;
-    assert!(limit.get().get() >= 1);
-    assert!(limit.get().get() <= features::mcp::PAGE_LIMIT_MAX);
-    Some(limit)
-}
-
-fn parse_project_filter(raw: &str) -> Option<features::mcp::ProjectFilter> {
-    if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
-        return Some(features::mcp::ProjectFilter::PublicId(public_id));
-    }
-    raw.parse::<database::types::ProjectSlug>().ok().map(features::mcp::ProjectFilter::Slug)
-}
-
-fn parse_branch_ref(raw: &str) -> Option<database::types::GitRefName> {
-    let candidate =
-        if raw.starts_with("refs/") { raw.to_owned() } else { format!("refs/heads/{raw}") };
-    candidate.parse::<database::types::GitRefName>().ok()
-}
-
-fn parse_run_lookup(raw: &str) -> Option<features::mcp::RunLookup> {
-    if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
-        return Some(features::mcp::RunLookup::PublicId(public_id));
-    }
-    let id = raw.parse::<i64>().ok()?;
-    database::types::RunId::try_from(id).ok().map(features::mcp::RunLookup::Id)
-}
-
-fn parse_job_lookup(raw: &str) -> Option<features::mcp::JobLookup> {
-    if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
-        return Some(features::mcp::JobLookup::PublicId(public_id));
-    }
-    let id = raw.parse::<i64>().ok()?;
-    database::types::JobId::try_from(id).ok().map(features::mcp::JobLookup::Id)
-}
-
-fn parse_positive_bytes(value: u64) -> Option<std::num::NonZeroUsize> {
-    if value == 0 {
-        return None;
-    }
-    let narrowed = usize::try_from(value).unwrap_or(usize::MAX);
-    std::num::NonZeroUsize::new(narrowed)
-}
-
-fn parse_optional_bool(
-    object: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Option<bool> {
-    match object.get(key) {
-        None | Some(serde_json::Value::Null) => Some(false),
-        Some(value) => value.as_bool(),
-    }
-}
-
-fn parse_optional_str<'map>(
-    object: &'map serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Option<&'map str>, ()> {
-    match object.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(value) => value.as_str().map(Some).ok_or(()),
-    }
-}
-
-fn parse_optional_i64(
-    object: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Option<i64>, ()> {
-    match object.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(value) => value.as_i64().map(Some).ok_or(()),
-    }
-}
-
-fn parse_optional_u64(
-    object: &serde_json::Map<String, serde_json::Value>,
-    key: &str,
-) -> Result<Option<u64>, ()> {
-    match object.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(value) => value.as_u64().map(Some).ok_or(()),
-    }
 }
 
 fn exercise_job_log_window(log_bytes: &[u8], request: features::mcp::JobLogRequest) {
@@ -148,64 +31,9 @@ fn exercise_job_log_window(log_bytes: &[u8], request: features::mcp::JobLogReque
     assert_eq!(page.prev_range.is_some(), page.has_more_before);
 }
 
-fn parse_write_tool(
-    tool_name: &str,
-    raw_arguments: &serde_json::Value,
-) -> Option<features::mcp::WriteRequest> {
-    let object = raw_arguments.as_object()?;
-    let field = |key: &str| object.get(key)?.as_str();
-    match tool_name {
-        "trigger_run"
-            if object.len() == 2 || (object.len() == 3 && object.contains_key("inputs")) =>
-        {
-            let project = parse_project_filter(field("project")?)?;
-            let raw_ref = field("ref")?;
-            let requested = if let Ok(sha) = raw_ref.parse::<database::types::Commit>() {
-                features::mcp::RequestedRef::Sha(sha)
-            } else {
-                let branch = parse_branch_ref(raw_ref)?;
-                if !branch.as_str().starts_with("refs/heads/") {
-                    return None;
-                }
-                assert!(branch.as_str().starts_with("refs/heads/"));
-                features::mcp::RequestedRef::Branch(branch)
-            };
-            let mut inputs = std::collections::BTreeMap::new();
-            if let Some(raw_inputs) = object.get("inputs") {
-                let map = raw_inputs.as_object()?;
-                if map.len() > project_config::DISPATCH_INPUTS_MAX {
-                    return None;
-                }
-                let mut raw_bytes: usize = 0;
-                for (key, value) in map {
-                    let text = value.as_str()?;
-                    raw_bytes = raw_bytes.saturating_add(key.len()).saturating_add(text.len());
-                    if raw_bytes > project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX {
-                        return None;
-                    }
-                    inputs.insert(key.clone(), text.to_owned());
-                }
-                project_config::validate_raw_dispatch_input_values(&inputs).ok()?;
-            }
-            Some(features::mcp::WriteRequest::Trigger(project, requested, inputs))
-        },
-        "rerun_job" if object.len() == 1 => {
-            Some(features::mcp::WriteRequest::Rerun(parse_job_lookup(field("job_id")?)?))
-        },
-        "cancel_run" if object.len() == 1 => {
-            Some(features::mcp::WriteRequest::Cancel(parse_run_lookup(field("run_id")?)?))
-        },
-        "acknowledge_crash" if object.len() == 1 => {
-            let artifact_id = field("artifact_id")?.parse::<database::types::Uuidv7>().ok()?;
-            Some(features::mcp::WriteRequest::Acknowledge(artifact_id))
-        },
-        _ => None,
-    }
-}
-
 fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_log: &[u8]) {
-    if matches!(tool_name, "trigger_run" | "rerun_job" | "cancel_run" | "acknowledge_crash") {
-        observe(parse_write_tool(tool_name, raw_arguments));
+    if let Some(write_tool) = features::mcp::protocol::parse_write_tool_name(tool_name) {
+        observe(features::mcp::protocol::parse_write_request(write_tool, raw_arguments));
         return;
     }
 
@@ -236,47 +64,41 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
         }
     }
 
+    let normalized = if raw_arguments.is_null() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        raw_arguments.clone()
+    };
+
     match tool_name {
         "list_projects" => {
-            if !check_allowed_keys(arguments, &["include_disabled", "after", "limit"]) {
-                return;
-            }
-            let Some(include_disabled) = parse_optional_bool(arguments, "include_disabled") else {
-                return;
-            };
-            let Ok(after) = parse_optional_i64(arguments, "after") else {
+            let Ok(args) =
+                serde_json::from_value::<features::mcp::protocol::ListProjectsArgs>(normalized)
+            else {
                 return;
             };
-            if let Some(raw_after) = after {
-                observe(database::types::ProjectId::try_from(raw_after));
+            observe(args.include_disabled);
+            observe(features::mcp::protocol::parse_optional_positive_id::<
+                database::types::ProjectId,
+            >(args.after, "after"));
+            if let Ok(limit) = features::mcp::protocol::parse_page_limit(args.limit) {
+                assert!(limit.get().get() >= 1);
+                assert!(limit.get().get() <= features::mcp::PAGE_LIMIT_MAX);
             }
-            observe(include_disabled);
-            observe(parse_optional_page_limit(arguments));
         },
         "list_runs" => {
-            if !check_allowed_keys(arguments, &["project", "branch", "state", "before_id", "limit"])
-            {
+            let Ok(args) =
+                serde_json::from_value::<features::mcp::protocol::ListRunsArgs>(normalized)
+            else {
                 return;
+            };
+            if let Some(project) = args.project.as_deref() {
+                observe(features::mcp::protocol::parse_project_filter(project));
             }
-            let Ok(project) = parse_optional_str(arguments, "project") else {
-                return;
-            };
-            let Ok(branch) = parse_optional_str(arguments, "branch") else {
-                return;
-            };
-            let Ok(state) = parse_optional_str(arguments, "state") else {
-                return;
-            };
-            let Ok(before) = parse_optional_i64(arguments, "before_id") else {
-                return;
-            };
-            if let Some(project) = project {
-                observe(parse_project_filter(project));
+            if let Some(branch) = args.branch.as_deref() {
+                observe(features::mcp::protocol::parse_branch_ref(branch));
             }
-            if let Some(branch) = branch {
-                observe(parse_branch_ref(branch));
-            }
-            if let Some(raw_state) = state
+            if let Some(raw_state) = args.state.as_deref()
                 && let Ok(parsed_state) = raw_state.parse::<database::types::RunState>()
             {
                 assert_eq!(
@@ -284,30 +106,28 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
                     Ok(parsed_state)
                 );
             }
-            if let Some(raw_before) = before {
-                observe(database::types::RunId::try_from(raw_before));
-            }
-            observe(parse_optional_page_limit(arguments));
+            observe(features::mcp::protocol::parse_optional_positive_id::<database::types::RunId>(
+                args.before_id,
+                "before_id",
+            ));
+            observe(features::mcp::protocol::parse_page_limit(args.limit));
         },
         "list_inbox" => {
             let filters = ["project", "kind", "grade", "tray", "state", "offset", "limit"];
-            if !check_allowed_keys(arguments, &filters) {
+            if !arguments.keys().all(|key| filters.contains(&key.as_str())) {
                 return;
             }
-            let Ok(project) = parse_optional_str(arguments, "project") else {
-                return;
-            };
-            if let Some(project) = project {
-                observe(parse_project_filter(project));
+            if let Some(project) = arguments.get("project").and_then(serde_json::Value::as_str) {
+                observe(features::mcp::protocol::parse_project_filter(project));
             }
-            let Ok(offset) = parse_optional_u64(arguments, "offset") else {
-                return;
-            };
-            observe(offset.map(usize::try_from));
-            observe(parse_optional_page_limit(arguments));
+            let raw_limit = arguments
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok());
+            observe(features::mcp::protocol::parse_page_limit(raw_limit));
         },
         "get_inbox_item" => {
-            if !check_allowed_keys(arguments, &["kind", "id"]) {
+            if !arguments.keys().all(|key| matches!(key.as_str(), "kind" | "id")) {
                 return;
             }
             let Some(id) = arguments.get("id").and_then(serde_json::Value::as_str) else {
@@ -326,104 +146,56 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
             }
         },
         "get_run" => {
-            if !check_allowed_keys(arguments, &["run_id"]) {
-                return;
-            }
-            let Some(run_id) = arguments.get("run_id").and_then(serde_json::Value::as_str) else {
+            let Ok(args) =
+                serde_json::from_value::<features::mcp::protocol::GetRunArgs>(normalized)
+            else {
                 return;
             };
-            observe(parse_run_lookup(run_id));
+            observe(features::mcp::protocol::parse_run_lookup(&args.run_id));
         },
         "job_log" => {
-            if !check_allowed_keys(arguments, &["job_id", "start_byte", "max_bytes", "tail_bytes"])
-            {
+            let Ok(args) =
+                serde_json::from_value::<features::mcp::protocol::JobLogArgs>(normalized)
+            else {
                 return;
+            };
+            observe(features::mcp::protocol::parse_job_lookup(&args.job_id));
+            if let Ok(request) = features::mcp::protocol::parse_job_log_request(&args) {
+                exercise_job_log_window(SAMPLE_LOG, request);
+                exercise_job_log_window(raw_log, request);
             }
-            let Some(job_id) = arguments.get("job_id").and_then(serde_json::Value::as_str) else {
-                return;
-            };
-            observe(parse_job_lookup(job_id));
-            let Ok(start_byte) = parse_optional_u64(arguments, "start_byte") else {
-                return;
-            };
-            let Ok(max_bytes) = parse_optional_u64(arguments, "max_bytes") else {
-                return;
-            };
-            let Ok(tail_bytes) = parse_optional_u64(arguments, "tail_bytes") else {
-                return;
-            };
-            if start_byte.is_some() && tail_bytes.is_some() {
-                return;
-            }
-            if tail_bytes.is_some() && max_bytes.is_some() {
-                return;
-            }
-            let request = if let Some(start_byte) = start_byte {
-                let Some(max_bytes) = (match max_bytes {
-                    None => Some(features::mcp::JOB_LOG_BYTES_DEFAULT),
-                    Some(raw) => parse_positive_bytes(raw),
-                }) else {
-                    return;
-                };
-                features::mcp::JobLogRequest::Range { start_byte, max_bytes }
-            } else if let Some(raw) = tail_bytes.or(max_bytes) {
-                let Some(max_bytes) = parse_positive_bytes(raw) else {
-                    return;
-                };
-                features::mcp::JobLogRequest::Tail { max_bytes }
-            } else {
-                features::mcp::JobLogRequest::Tail {
-                    max_bytes: features::mcp::JOB_LOG_BYTES_DEFAULT,
-                }
-            };
-            exercise_job_log_window(SAMPLE_LOG, request);
-            exercise_job_log_window(raw_log, request);
         },
         "list_workers" => {
-            if !check_allowed_keys(
-                arguments,
-                &["online_only", "include_revoked", "after_id", "limit"],
-            ) {
-                return;
-            }
-            let Some(online_only) = parse_optional_bool(arguments, "online_only") else {
+            let Ok(args) =
+                serde_json::from_value::<features::mcp::protocol::ListWorkersArgs>(normalized)
+            else {
                 return;
             };
-            let Some(include_revoked) = parse_optional_bool(arguments, "include_revoked") else {
-                return;
-            };
-            let visibility = match (online_only, include_revoked) {
-                (true, true) => return,
-                (true, false) => features::mcp::WorkerVisibility::OnlineOnly,
-                (false, false) => features::mcp::WorkerVisibility::NonRevoked,
-                (false, true) => features::mcp::WorkerVisibility::All,
-            };
-            let Ok(after) = parse_optional_i64(arguments, "after_id") else {
-                return;
-            };
-            if let Some(raw_after) = after {
-                observe(database::types::WorkerId::try_from(raw_after));
-            }
-            observe(visibility);
-            observe(parse_optional_page_limit(arguments));
+            observe(features::mcp::protocol::parse_worker_visibility(
+                args.online_only,
+                args.include_revoked,
+            ));
+            observe(
+                features::mcp::protocol::parse_optional_positive_id::<database::types::WorkerId>(
+                    args.after_id,
+                    "after_id",
+                ),
+            );
+            observe(features::mcp::protocol::parse_page_limit(args.limit));
         },
         "list_crashes" => {
-            if !check_allowed_keys(arguments, &["project", "before_id", "limit"]) {
-                return;
-            }
-            let Ok(project) = parse_optional_str(arguments, "project") else {
-                return;
-            };
-            let Ok(before) = parse_optional_i64(arguments, "before_id") else {
+            let Ok(args) =
+                serde_json::from_value::<features::mcp::protocol::ListCrashesArgs>(normalized)
+            else {
                 return;
             };
-            if let Some(project) = project {
-                observe(parse_project_filter(project));
+            if let Some(project) = args.project.as_deref() {
+                observe(features::mcp::protocol::parse_project_filter(project));
             }
-            if let Some(raw_before) = before {
-                observe(database::types::JobArtifactId::try_from(raw_before));
-            }
-            observe(parse_optional_page_limit(arguments));
+            observe(features::mcp::protocol::parse_optional_positive_id::<
+                database::types::JobArtifactId,
+            >(args.before_id, "before_id"));
+            observe(features::mcp::protocol::parse_page_limit(args.limit));
         },
         _ => {},
     }
@@ -433,31 +205,16 @@ pub fn run(data: &[u8]) {
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(data) else {
         return;
     };
-    let Some(object) = parsed.as_object() else {
+    let Ok(features::mcp::protocol::JsonRpcEnvelope::Request { method, params, .. }) =
+        features::mcp::protocol::parse_jsonrpc_envelope(&parsed)
+    else {
         return;
     };
-    if object.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
-        return;
-    }
-    let Some(method) = object.get("method").and_then(serde_json::Value::as_str) else {
-        return;
-    };
-    match object.get("id") {
-        Some(value) if value.is_string() || value.is_number() || value.is_null() => {},
-        None | Some(_) => return,
-    }
-    let params = object.get("params");
-    if let Some(value) = params
-        && !value.is_object()
-        && !value.is_null()
-    {
-        return;
-    }
 
     match method {
         "initialize" => {
-            let negotiated = negotiate_protocol_version(params);
-            assert!(SUPPORTED_PROTOCOL_VERSIONS.contains(&negotiated));
+            let negotiated = features::mcp::protocol::negotiate_protocol_version(params);
+            assert!(features::mcp::protocol::SUPPORTED_PROTOCOL_VERSIONS.contains(&negotiated));
         },
         "tools/call" => {
             let Some(params_obj) = params.and_then(serde_json::Value::as_object) else {
