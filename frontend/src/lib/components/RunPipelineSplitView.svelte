@@ -1,11 +1,9 @@
 <script lang="ts">
-  import {
-    Button,
-    SectionHeading,
-    SegmentedToggle,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import JobRerunActions from "$lib/components/JobRerunActions.svelte";
   import RunDag from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";

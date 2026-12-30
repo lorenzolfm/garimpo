@@ -2,7 +2,10 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { SvelteSet } from "svelte/reactivity";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import { Button, HiddenInput, SelectInput, StateIcon } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
   import {
     COMEBACKS_WINDOW,
     INBOX_GRADES,

@@ -3,15 +3,13 @@
   import { invalidate } from "$app/navigation";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import LoopForm from "$lib/components/loops/LoopForm.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    TabList,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TabList from "$lib/components/ui/TabList.svelte";
   import {
     buildSuggestionTabs,
     defaultSuggestionTab,

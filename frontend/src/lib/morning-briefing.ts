@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { INBOX_GRADES, itemHref, kindHref, type InboxGradeName } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { rankInsights, type InsightSignalKindName, type ListedInsightView } from "$lib/insights";

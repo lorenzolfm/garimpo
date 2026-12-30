@@ -1,5 +1,5 @@
 import type { ActionResult } from "$app/forms";
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import type { FailureCauseName } from "$lib/failures";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";

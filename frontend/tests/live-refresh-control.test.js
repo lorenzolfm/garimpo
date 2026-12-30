@@ -37,7 +37,9 @@ before(async () => {
   livePoll = /** @type {typeof import("../src/lib/live-poll.svelte")} */ (
     await vite.ssrLoadModule("/src/lib/live-poll.svelte.ts")
   );
-  ({ LiveRefreshControl } = await vite.ssrLoadModule("/src/lib/components/ui/index.ts"));
+  LiveRefreshControl = (
+    await vite.ssrLoadModule("/src/lib/components/ui/LiveRefreshControl.svelte")
+  ).default;
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;

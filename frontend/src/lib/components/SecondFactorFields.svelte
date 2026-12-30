@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { FormField, HiddenInput, SelectInput, TextInput } from "$lib/components/ui";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import type { FormControlSize } from "$lib/components/ui/form-control";
   import {
     parseSecondFactorKind,

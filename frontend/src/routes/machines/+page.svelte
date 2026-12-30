@@ -4,25 +4,23 @@
   import { untrack, tick } from "svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    CopyButton,
-    DataTable,
-    HiddenInput,
-    LiveRefreshControl,
-    PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TabList,
-    TextInput,
-    type DataTableColumns,
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle, {
     type SegmentedToggleOption,
-  } from "$lib/components/ui";
+  } from "$lib/components/ui/SegmentedToggle.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TabList from "$lib/components/ui/TabList.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
     CODE_PROJECTS_INPUT_MAX,

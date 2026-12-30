@@ -3,7 +3,10 @@
   import { goto, invalidate } from "$app/navigation";
   import LazyDialogFallback from "$lib/components/LazyDialogFallback.svelte";
   import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
-  import { AlertBanner, Button, SurfaceCard, TabList } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TabList from "$lib/components/ui/TabList.svelte";
   import { versionToStart, type DesignVersionView } from "$lib/design-canvas";
   import { canCheckNow, planEdit, type PlanEdit } from "$lib/fix-check";
   import { INBOX_KINDS, itemHref, labelIn } from "$lib/inbox";

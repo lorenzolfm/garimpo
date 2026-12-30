@@ -6,20 +6,18 @@
   import DispatchRunModal, {
     type DispatchRunProject,
   } from "$lib/components/DispatchRunModal.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    ChoiceInput,
-    CopyButton,
-    LiveRefreshControl,
-    PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { runStateLabel } from "$lib/labels";
   import {
     GITHUB_APP_SETTINGS_URL,

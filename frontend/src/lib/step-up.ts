@@ -1,4 +1,4 @@
-import type { SegmentedToggleOption } from "$lib/components/ui";
+import type { SegmentedToggleOption } from "$lib/components/ui/SegmentedToggle.svelte";
 import { assertInvariant as invariant, assertNever } from "$lib/invariant";
 import type { PasskeyAssertionPayload } from "$lib/webauthn";
 

@@ -1,7 +1,8 @@
 <script lang="ts">
   import CiScheduleEntry from "$lib/components/schedule/CiScheduleEntry.svelte";
   import SlotOverflow from "$lib/components/schedule/SlotOverflow.svelte";
-  import { Button, StatusBadge } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     SLOT_STATE_VISUALS,
     batchKindLabel,

@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { assertInvariant, assertNever } from "./invariant.ts";
 
 export type WorkerStatusName = "online" | "gated" | "offline" | "draining" | "revoked" | "unknown";

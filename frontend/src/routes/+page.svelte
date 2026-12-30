@@ -7,13 +7,11 @@
     makeBackendErrorStatus,
     overviewBadgeState,
   } from "$lib/backend-status";
-  import {
-    AlertBanner,
-    Button,
-    LiveRefreshControl,
-    PageHeader,
-    StatusBadge,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import { createLivePoll } from "$lib/live-poll.svelte";
   import {
     deriveBriefingViewState,

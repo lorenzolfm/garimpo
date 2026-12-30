@@ -3,14 +3,12 @@
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import ProbeReview from "$lib/components/analyses/ProbeReview.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     ANALYSES_SHOWN,
     analysisStateBadge,

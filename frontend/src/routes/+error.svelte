@@ -1,6 +1,7 @@
 <script lang="ts">
   import { page } from "$app/state";
-  import { Button, SurfaceCard } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { parseErrorId } from "$lib/error-id";
 
   const copy = $derived(
