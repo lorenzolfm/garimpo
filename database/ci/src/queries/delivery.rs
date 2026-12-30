@@ -371,13 +371,19 @@ struct EndedSlotRow {
 }
 
 impl EndedSlotRow {
-    fn result(&self, failed_runs: &FailedRunResults) -> Option<SlotResult> {
+    fn result(&self, run_results: &RunResults) -> Option<SlotResult> {
         if self.status == crate::types::SlotStatus::Missed {
             return Some(SlotResult::Missed);
         }
         match (self.run_state?, self.run_cancel_reason) {
-            (crate::types::RunState::Succeeded, _) => Some(SlotResult::Worked),
-            (crate::types::RunState::Failed, _) => failed_runs.get(&self.run_id?).copied(),
+            (crate::types::RunState::Succeeded, _) => {
+                if self.kind == crate::types::BatchKind::Mutation {
+                    run_results.get(&self.run_id?).copied().or(Some(SlotResult::Worked))
+                } else {
+                    Some(SlotResult::Worked)
+                }
+            },
+            (crate::types::RunState::Failed, _) => run_results.get(&self.run_id?).copied(),
             (crate::types::RunState::Cancelled, Some(crate::types::RunCancelReason::Timeout)) => {
                 Some(SlotResult::Missed)
             },
@@ -421,16 +427,20 @@ pub async fn list_ended_scheduled_slots(
         .order((crate::schema::slots::starts_at.desc(), crate::schema::slots::id.desc()))
         .load_up_to(connection, SCHEDULED_SLOTS_MAX)
         .await?;
-    let failed_runs: Vec<crate::types::RunId> = rows
+    let inspected_runs: Vec<crate::types::RunId> = rows
         .iter()
-        .filter(|row| row.run_state == Some(crate::types::RunState::Failed))
+        .filter(|row| {
+            row.run_state == Some(crate::types::RunState::Failed)
+                || (row.kind == crate::types::BatchKind::Mutation
+                    && row.run_state == Some(crate::types::RunState::Succeeded))
+        })
         .filter_map(|row| row.run_id)
         .collect();
-    let failed_runs = results_of_failed_runs(connection, &failed_runs).await?;
+    let run_results = results_of_runs(connection, &inspected_runs).await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let result = row.result(&failed_runs)?;
+            let result = row.result(&run_results)?;
             Some(EndedSlot {
                 schedule_id: row.schedule_id,
                 project_slug: row.project_slug,
@@ -441,7 +451,50 @@ pub async fn list_ended_scheduled_slots(
         .collect())
 }
 
-type FailedRunResults = std::collections::BTreeMap<crate::types::RunId, SlotResult>;
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::schedules)]
+pub struct StaleMutationSchedule {
+    #[diesel(select_expression = crate::schema::schedules::id)]
+    #[diesel(select_expression_type = crate::schema::schedules::id)]
+    pub schedule_id: crate::types::ScheduleId,
+    #[diesel(select_expression = crate::schema::projects::slug)]
+    #[diesel(select_expression_type = crate::schema::projects::slug)]
+    pub project_slug: crate::types::ProjectSlug,
+}
+
+pub async fn list_stale_mutation_schedules(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<StaleMutationSchedule>, crate::Error> {
+    let since = connection.now().get() - time::Duration::days(SCHEDULED_SLOT_DAYS);
+    let has_ended_slot = diesel::dsl::exists(
+        crate::schema::slots::table
+            .filter(crate::schema::slots::schedule_id.eq(crate::schema::schedules::id.nullable()))
+            .filter(
+                crate::schema::slots::status.eq_any([
+                    crate::types::SlotStatus::Completed,
+                    crate::types::SlotStatus::Missed,
+                ]),
+            )
+            .filter(crate::schema::slots::starts_at.ge(since)),
+    );
+    crate::schema::schedules::table
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::schedules::project_id.eq(crate::schema::projects::id)),
+        )
+        .filter(crate::schema::schedules::enabled.eq(true))
+        .filter(crate::schema::projects::enabled.eq(true))
+        .filter(crate::schema::schedules::kind.eq(crate::types::BatchKind::Mutation))
+        .filter(diesel::dsl::not(has_ended_slot))
+        .select(StaleMutationSchedule::as_select())
+        .order((crate::schema::projects::slug.asc(), crate::schema::schedules::id.asc()))
+        .load_up_to(connection, SCHEDULED_SLOTS_MAX)
+        .await
+}
+
+type RunResults = std::collections::BTreeMap<crate::types::RunId, SlotResult>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs)]
@@ -454,9 +507,16 @@ struct SlotJobEnd {
 impl SlotJobEnd {
     const fn result(&self) -> SlotResult {
         match self.state {
-            crate::types::JobState::Succeeded
-            | crate::types::JobState::Crashed
-            | crate::types::JobState::Incomplete => SlotResult::Worked,
+            crate::types::JobState::Succeeded | crate::types::JobState::Crashed => {
+                SlotResult::Worked
+            },
+            crate::types::JobState::Incomplete => match self.kind {
+                crate::types::JobKind::Mutation => SlotResult::Failed,
+                crate::types::JobKind::Fuzz
+                | crate::types::JobKind::NixEval
+                | crate::types::JobKind::NixBuild
+                | crate::types::JobKind::Step => SlotResult::Worked,
+            },
             crate::types::JobState::TimedOut => match self.kind {
                 crate::types::JobKind::Fuzz => SlotResult::Worked,
                 crate::types::JobKind::Mutation
@@ -476,26 +536,26 @@ impl SlotJobEnd {
     }
 }
 
-async fn results_of_failed_runs(
+async fn results_of_runs(
     connection: &mut crate::ReadConnection<'_>,
-    failed_runs: &[crate::types::RunId],
-) -> Result<FailedRunResults, crate::Error> {
-    if failed_runs.is_empty() {
-        return Ok(FailedRunResults::new());
+    runs: &[crate::types::RunId],
+) -> Result<RunResults, crate::Error> {
+    if runs.is_empty() {
+        return Ok(RunResults::new());
     }
-    assert!(failed_runs.len() <= usize::from(SCHEDULED_SLOTS_MAX.get()));
+    assert!(runs.len() <= usize::from(SCHEDULED_SLOTS_MAX.get()));
     let ends: Vec<SlotJobEnd> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::run_id.eq_any(failed_runs))
+        .filter(crate::schema::jobs::run_id.eq_any(runs))
         .select(SlotJobEnd::as_select())
         .distinct()
         .load_at_most(connection, SLOT_JOB_ENDS_MAX)
         .await?;
-    let mut results = FailedRunResults::new();
+    let mut results = RunResults::new();
     for end in ends {
         let result = results.entry(end.run_id).or_insert(SlotResult::Missed);
         *result = result.with_job(end.result());
     }
-    assert!(results.len() <= failed_runs.len());
+    assert!(results.len() <= runs.len());
     Ok(results)
 }
 

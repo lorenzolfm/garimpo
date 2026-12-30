@@ -5,6 +5,7 @@ pub const JOB_NETWORK_FAILURES: &str = "garimpo.job.network_failures";
 pub const DEPLOY_LAST_DURATION: &str = "garimpo.deploy.last.duration";
 pub const DEPLOY_LAST_FAILED: &str = "garimpo.deploy.last.failed";
 pub const SCHEDULE_FAILING_SLOTS: &str = "garimpo.schedule.failing_slots";
+pub const SCHEDULE_STALE: &str = "garimpo.schedule.stale";
 pub const WORKER_UNAVAILABLE: &str = "garimpo.worker.unavailable";
 pub const WORKER_BUILD_BEHIND: &str = "garimpo.worker.build.behind";
 
@@ -25,7 +26,7 @@ struct Instrument {
     description: &'static str,
 }
 
-const INSTRUMENTS: [Instrument; 9] = [
+const INSTRUMENTS: [Instrument; 10] = [
     Instrument {
         name: JOB_RUNNING_DURATION,
         unit: "s",
@@ -61,6 +62,11 @@ const INSTRUMENTS: [Instrument; 9] = [
         name: SCHEDULE_FAILING_SLOTS,
         unit: "{slot}",
         description: "Latest scheduled slots in a row that failed or didn't run",
+    },
+    Instrument {
+        name: SCHEDULE_STALE,
+        unit: "{schedule}",
+        description: "Enabled mutation schedules with zero ended slots in the last 28 days",
     },
     Instrument {
         name: WORKER_UNAVAILABLE,
@@ -165,6 +171,8 @@ pub async fn read(
     readings.extend(deploys.iter().flat_map(deploy_readings));
     let slots = database::queries::delivery::list_ended_scheduled_slots(connection).await?;
     readings.extend(failing_slots(&slots));
+    let stale = database::queries::delivery::list_stale_mutation_schedules(connection).await?;
+    readings.extend(stale_schedules(&stale));
     let workers = database::queries::delivery::list_worker_standings(connection).await?;
     readings.extend(workers.iter().filter_map(|worker| unavailable(worker, now)));
     readings.extend(builds_behind(&workers, now));
@@ -277,6 +285,27 @@ fn failing_slots(newest_first: &[database::queries::delivery::EndedSlot]) -> Vec
                 (crate::metrics::ATTR_JOB_KIND, kind.to_owned()),
             ],
             value: f64::from(failing),
+        })
+        .collect()
+}
+
+fn stale_schedules(stale: &[database::queries::delivery::StaleMutationSchedule]) -> Vec<Reading> {
+    let mut projects: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for schedule in stale {
+        projects.insert(&schedule.project_slug);
+    }
+    projects
+        .into_iter()
+        .map(|project| Reading {
+            metric: SCHEDULE_STALE,
+            labels: vec![
+                (crate::metrics::ATTR_PROJECT_SLUG, project.to_owned()),
+                (
+                    crate::metrics::ATTR_JOB_KIND,
+                    database::types::BatchKind::Mutation.as_str().to_owned(),
+                ),
+            ],
+            value: 1.0,
         })
         .collect()
 }
@@ -504,6 +533,37 @@ mod tests {
             ]
             .map(str::to_owned)
             .into()
+        );
+    }
+
+    #[test]
+    fn stale_schedules_emits_one_mutation_series_per_project() {
+        let schedule = |id: i64, slug: &str| database::queries::delivery::StaleMutationSchedule {
+            schedule_id: id.try_into().unwrap(),
+            project_slug: slug.parse().unwrap(),
+        };
+        let readings = super::stale_schedules(&[
+            schedule(1, "garimpo"),
+            schedule(2, "garimpo"),
+            schedule(3, "elo"),
+        ]);
+        let shown: Vec<(&str, &str, &str, f64)> = readings
+            .iter()
+            .map(|reading| {
+                (
+                    reading.metric,
+                    reading.labels[0].1.as_str(),
+                    reading.labels[1].1.as_str(),
+                    reading.value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (super::SCHEDULE_STALE, "elo", "mutation", 1.0),
+                (super::SCHEDULE_STALE, "garimpo", "mutation", 1.0),
+            ],
         );
     }
 }
