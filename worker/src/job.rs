@@ -27,6 +27,7 @@ const REPORT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(1
 const REPORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 const COMPLETE_RPC_STEPS_MAX: u32 = REPORT_ATTEMPTS + 1;
 const RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const RENEW_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 const RUN_JOBS_MAX: usize = 512;
 const JOB_DEPENDENCIES_MAX: usize = 64;
 const CACHE_NAME_BYTES_MAX: usize = 64;
@@ -97,6 +98,9 @@ const _: () = assert!(REPORT_WINDOW.as_secs() < crate::options::LEASE_TTL_DEFAUL
 const _: () = assert!(report_backoff_total().as_secs() >= REPORT_WINDOW.as_secs());
 const _: () = assert!(COMPLETE_RPC_STEPS_MAX == REPORT_ATTEMPTS + 1);
 const _: () = assert!(!RENEW_EVERY_MAX.is_zero());
+const _: () = assert!(!RENEW_BACKOFF.is_zero());
+const _: () = assert!(RENEW_BACKOFF.as_secs() <= RENEW_BACKOFF_MAX.as_secs());
+const _: () = assert!(RENEW_BACKOFF_MAX.as_secs() <= RENEW_EVERY_MAX.as_secs());
 const _: () = assert!(RUN_JOBS_MAX > 0);
 const _: () = assert!(
     ANNOTATIONS_BATCH_BYTES_MAX
@@ -398,7 +402,10 @@ async fn keep_lease(
     assert!(job_id > 0);
     assert!(lease_id > 0);
     let every = renew_every(ttl);
+    let backoff_cap = RENEW_BACKOFF_MAX.min(every);
+    let initial_backoff = RENEW_BACKOFF.min(backoff_cap);
     let mut delay = every;
+    let mut next_backoff = initial_backoff;
     let mut valid_until = tokio::time::Instant::now() + ttl;
     loop {
         tokio::time::sleep_until(valid_until.min(tokio::time::Instant::now() + delay)).await;
@@ -426,6 +433,7 @@ async fn keep_lease(
             },
             Ok(_) => {
                 valid_until = asked + ttl;
+                next_backoff = initial_backoff;
                 every
             },
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
@@ -438,7 +446,9 @@ async fn keep_lease(
             },
             Err(status) => {
                 tracing::warn!(%status, "renewing the lease failed");
-                every
+                let wait = next_backoff;
+                next_backoff = next_backoff.saturating_mul(2).min(backoff_cap);
+                wait
             },
         };
     }
@@ -8591,6 +8601,290 @@ mod tests {
         assert_eq!(attempts[0], every);
         assert!(attempts[2] < ttl);
         assert_eq!(attempts[3], attempts[2] + every);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_renewal_backs_off_bounded_on_transient_errors_and_resets_on_success() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let every = crate::job::renew_every(ttl);
+        let start = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        let cause = crate::job::keep_lease(
+            async |_| {
+                attempts.push(start.elapsed());
+                match attempts.len() {
+                    1 => Err(tonic::Status::unavailable("connection refused")),
+                    2 | 4 => Err(tonic::Status::deadline_exceeded("rpc timed out")),
+                    3 => Err(tonic::Status::unavailable("host unreachable")),
+                    5 => Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                        lease_expires_at: None,
+                        cancel_requested: false,
+                    })),
+                    6 => Err(tonic::Status::unavailable("transient blip after recovery")),
+                    7 => Err(tonic::Status::failed_precondition("stale or inactive job lease")),
+                    _ => panic!("unexpected renewal attempt {}", attempts.len()),
+                }
+            },
+            1,
+            1,
+            ttl,
+        )
+        .await;
+        assert_eq!(cause, crate::process::StopCause::LeaseLost);
+        let intervals: Vec<std::time::Duration> =
+            attempts.windows(2).map(|pair| pair[1].checked_sub(pair[0]).unwrap()).collect();
+        assert_eq!(attempts[0], every);
+        assert_eq!(
+            intervals,
+            vec![
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(4),
+                std::time::Duration::from_secs(5),
+                every,
+                std::time::Duration::from_secs(1),
+            ]
+        );
+    }
+
+    #[derive(Default)]
+    struct MockRestartServerState {
+        generation: std::sync::atomic::AtomicU32,
+        renewals_by_generation: std::sync::Mutex<Vec<u32>>,
+        log_chunks_by_generation: std::sync::Mutex<Vec<u32>>,
+        stale_log_rejections: std::sync::atomic::AtomicU32,
+        expired_leases: std::sync::atomic::AtomicU32,
+        cancel_after_generation: std::sync::atomic::AtomicU32,
+    }
+
+    #[derive(Clone)]
+    struct MockRestartRenewSvc {
+        generation: u32,
+        state: std::sync::Arc<MockRestartServerState>,
+    }
+
+    impl tonic::server::UnaryService<crate::proto::RenewLeaseRequest> for MockRestartRenewSvc {
+        type Response = crate::proto::RenewLeaseResponse;
+        type Future = std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<tonic::Response<Self::Response>, tonic::Status>,
+                    > + Send,
+            >,
+        >;
+
+        fn call(&mut self, _req: tonic::Request<crate::proto::RenewLeaseRequest>) -> Self::Future {
+            let generation = self.generation;
+            let state = std::sync::Arc::clone(&self.state);
+            Box::pin(async move {
+                state.renewals_by_generation.lock().unwrap().push(generation);
+                let cancel_after =
+                    state.cancel_after_generation.load(std::sync::atomic::Ordering::SeqCst);
+                let cancel_requested = cancel_after > 0 && generation >= cancel_after;
+                Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                    lease_expires_at: None,
+                    cancel_requested,
+                }))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct RestartLogsSvc {
+        generation: u32,
+        state: std::sync::Arc<MockRestartServerState>,
+    }
+
+    impl tonic::server::ClientStreamingService<crate::proto::StreamLogsRequest> for RestartLogsSvc {
+        type Response = crate::proto::StreamLogsResponse;
+        type Future = std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<tonic::Response<Self::Response>, tonic::Status>,
+                    > + Send,
+            >,
+        >;
+
+        fn call(
+            &mut self,
+            req: tonic::Request<tonic::Streaming<crate::proto::StreamLogsRequest>>,
+        ) -> Self::Future {
+            let generation = self.generation;
+            let state = std::sync::Arc::clone(&self.state);
+            Box::pin(async move {
+                let mut stream = req.into_inner();
+                let mut chunks = 0_u64;
+                let mut total_bytes = 0_u32;
+                while let Some(frame) = stream.message().await? {
+                    chunks = chunks.saturating_add(1);
+                    total_bytes = total_bytes
+                        .saturating_add(u32::try_from(frame.data.len()).unwrap_or(u32::MAX));
+                    state.log_chunks_by_generation.lock().unwrap().push(generation);
+                }
+                if state.expired_leases.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    state.stale_log_rejections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Err(tonic::Status::failed_precondition("stale or inactive job lease"));
+                }
+                Ok(tonic::Response::new(crate::proto::StreamLogsResponse {
+                    chunks_accepted: chunks,
+                    last_seq: i64::try_from(chunks).ok(),
+                    total_bytes,
+                    truncated: false,
+                }))
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct RestartWorkerSvc {
+        generation: u32,
+        state: std::sync::Arc<MockRestartServerState>,
+    }
+
+    impl tonic::server::NamedService for RestartWorkerSvc {
+        const NAME: &'static str = "garimpo.v1.WorkerService";
+    }
+
+    impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for RestartWorkerSvc {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+        >;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            let generation = self.generation;
+            let state = std::sync::Arc::clone(&self.state);
+            match req.uri().path() {
+                "/garimpo.v1.WorkerService/RenewLease" => Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(MockRestartRenewSvc { generation, state }, req).await)
+                }),
+                "/garimpo.v1.WorkerService/StreamLogs" => Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.client_streaming(RestartLogsSvc { generation, state }, req).await)
+                }),
+                _ => Box::pin(async move {
+                    Ok(tonic::Status::unimplemented("unimplemented mock RPC").into_http())
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn simulated_server_restart_renews_lease_and_uploads_logs_without_stale_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = std::sync::Arc::new(MockRestartServerState::default());
+
+        let spawn_instance =
+            |listener: tokio::net::TcpListener, state: std::sync::Arc<MockRestartServerState>| {
+                let generation =
+                    state.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let shutdown = tokio_util::sync::CancellationToken::new();
+                let stop = shutdown.clone();
+                let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                let service = RestartWorkerSvc { generation, state };
+                let handle = tokio::spawn(async move {
+                    drop(
+                        tonic::transport::Server::builder()
+                            .add_service(service)
+                            .serve_with_incoming_shutdown(incoming, stop.cancelled())
+                            .await,
+                    );
+                });
+                (shutdown, handle)
+            };
+
+        let (stop1, server1) = spawn_instance(listener, std::sync::Arc::clone(&state));
+        let channel =
+            crate::agent::channel_endpoint(format!("http://{addr}")).unwrap().connect_lazy();
+        let token = crate::agent::Token::parse("test-worker-token").unwrap();
+        let client = crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
+            channel,
+            crate::agent::bearer(&token),
+        );
+
+        let (logs, uploaded) =
+            crate::upload::start(client.clone(), 42, 7, crate::upload::Delivery::of_lease(true));
+        let mut renew_client = client;
+        let lease_task = tokio::spawn(async move {
+            crate::job::keep_lease(
+                async move |req| renew_client.renew_lease(req).await,
+                42,
+                7,
+                std::time::Duration::from_secs(9),
+            )
+            .await
+        });
+
+        logs.send(crate::upload::Stream::Stdout, b"before-restart\n".to_vec()).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let gen1_renewed = state.renewals_by_generation.lock().unwrap().contains(&1);
+            let gen1_logged = state.log_chunks_by_generation.lock().unwrap().contains(&1);
+            if gen1_renewed && gen1_logged {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(state.renewals_by_generation.lock().unwrap().contains(&1));
+        assert!(state.log_chunks_by_generation.lock().unwrap().contains(&1));
+
+        stop1.cancel();
+        server1.await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        logs.send(crate::upload::Stream::Stdout, b"during-restart\n".to_vec()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        let listener2 = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let (stop2, server2) = spawn_instance(listener2, std::sync::Arc::clone(&state));
+        logs.send(crate::upload::Stream::Stdout, b"after-restart\n".to_vec()).await;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let gen2_renewed = state.renewals_by_generation.lock().unwrap().contains(&2);
+            let gen2_logged = state.log_chunks_by_generation.lock().unwrap().contains(&2);
+            if gen2_renewed && gen2_logged {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            state.renewals_by_generation.lock().unwrap().contains(&2),
+            "expected worker to reconnect and renew lease on server generation 2"
+        );
+        assert!(
+            state.log_chunks_by_generation.lock().unwrap().contains(&2),
+            "expected worker to upload logs on server generation 2"
+        );
+
+        state.cancel_after_generation.store(2, std::sync::atomic::Ordering::SeqCst);
+        let cause = tokio::time::timeout(std::time::Duration::from_secs(10), lease_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cause, crate::process::StopCause::Cancelled);
+
+        drop(logs);
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(10), uploaded)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.dropped_bytes, 0);
+        assert_eq!(state.expired_leases.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(state.stale_log_rejections.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        stop2.cancel();
+        server2.await.unwrap();
     }
 
     #[tokio::test]

@@ -9,6 +9,8 @@ pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const NIX_PROBE_FLAG: &str = "--version";
 const NIX_EVAL_JOBS_PROBE_FLAG: &str = "--help";
 const PODMAN_PROBE_FLAG: &str = "--version";
@@ -40,6 +42,11 @@ const _: () = assert!(NIX_CACHED_BUILD_LANES > 0);
 const _: () = assert!(!NIX_PROBE_LIMITS.timeout.is_zero());
 const _: () = assert!(!PODMAN_PROBE_LIMITS.timeout.is_zero());
 const _: () = assert!(PODMAN_PROBE_LIMITS.attempts_max.get() == 3);
+const _: () = assert!(!HTTP2_KEEPALIVE_INTERVAL.is_zero());
+const _: () = assert!(!HTTP2_KEEPALIVE_TIMEOUT.is_zero());
+const _: () = assert!(
+    HTTP2_KEEPALIVE_INTERVAL.as_secs() + HTTP2_KEEPALIVE_TIMEOUT.as_secs() < RPC_TIMEOUT.as_secs()
+);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
@@ -1733,25 +1740,49 @@ pub async fn serve_with_runtime(
     slot_result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChannelConfig {
+    connect_timeout: std::time::Duration,
+    tcp_keepalive: std::time::Duration,
+    http2_keep_alive_interval: std::time::Duration,
+    http2_keep_alive_timeout: std::time::Duration,
+    keep_alive_while_idle: bool,
+}
+
+const CHANNEL_CONFIG: ChannelConfig = ChannelConfig {
+    connect_timeout: CONNECT_TIMEOUT,
+    tcp_keepalive: KEEPALIVE,
+    http2_keep_alive_interval: HTTP2_KEEPALIVE_INTERVAL,
+    http2_keep_alive_timeout: HTTP2_KEEPALIVE_TIMEOUT,
+    keep_alive_while_idle: true,
+};
+
+const _: () = assert!(CHANNEL_CONFIG.keep_alive_while_idle);
+
+pub(crate) fn channel_endpoint(server: String) -> Result<tonic::transport::Endpoint, Error> {
+    Ok(tonic::transport::Endpoint::from_shared(server)
+        .map_err(Error::Endpoint)?
+        .connect_timeout(CHANNEL_CONFIG.connect_timeout)
+        .tcp_keepalive(Some(CHANNEL_CONFIG.tcp_keepalive))
+        .http2_keep_alive_interval(CHANNEL_CONFIG.http2_keep_alive_interval)
+        .keep_alive_timeout(CHANNEL_CONFIG.http2_keep_alive_timeout)
+        .keep_alive_while_idle(CHANNEL_CONFIG.keep_alive_while_idle))
+}
+
 pub(crate) fn build_channel(
     server: String,
     bind_interface: Option<String>,
     bind_address: Option<std::net::IpAddr>,
 ) -> Result<tonic::transport::Channel, Error> {
-    let endpoint = tonic::transport::Endpoint::from_shared(server)
-        .map_err(Error::Endpoint)?
-        .connect_timeout(CONNECT_TIMEOUT)
-        .tcp_keepalive(Some(KEEPALIVE))
-        .http2_keep_alive_interval(KEEPALIVE)
-        .keep_alive_while_idle(true);
+    let endpoint = channel_endpoint(server)?;
     if bind_interface.is_none() && bind_address.is_none() {
         return Ok(endpoint.connect_lazy());
     }
     let connector = crate::bound_grpc::BoundConnector {
         bind_interface,
         bind_address,
-        connect_timeout: CONNECT_TIMEOUT,
-        keepalive: KEEPALIVE,
+        connect_timeout: CHANNEL_CONFIG.connect_timeout,
+        keepalive: CHANNEL_CONFIG.tcp_keepalive,
     };
     Ok(endpoint.connect_with_connector_lazy(connector))
 }
@@ -2001,6 +2032,26 @@ mod tests {
         assert!(matches!(
             cache.try_begin_probe(&key_a),
             crate::agent::FlakeProbeClaim::StartProbe(_)
+        ));
+    }
+
+    #[test]
+    fn channel_endpoint_tightens_http2_keepalive_interval_and_timeout() {
+        assert_eq!(crate::agent::HTTP2_KEEPALIVE_INTERVAL, std::time::Duration::from_secs(10));
+        assert_eq!(crate::agent::HTTP2_KEEPALIVE_TIMEOUT, std::time::Duration::from_secs(5));
+        assert_eq!(
+            crate::agent::CHANNEL_CONFIG.http2_keep_alive_interval,
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            crate::agent::CHANNEL_CONFIG.http2_keep_alive_timeout,
+            std::time::Duration::from_secs(5)
+        );
+        let endpoint = crate::agent::channel_endpoint("http://127.0.0.1:50051".to_owned()).unwrap();
+        assert_eq!(endpoint.uri().to_string(), "http://127.0.0.1:50051/");
+        assert!(matches!(
+            crate::agent::channel_endpoint("http://[invalid".to_owned()),
+            Err(crate::agent::Error::Endpoint(_))
         ));
     }
 
