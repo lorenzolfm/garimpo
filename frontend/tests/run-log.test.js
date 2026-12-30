@@ -394,7 +394,13 @@ describe("paged live logs", () => {
     /** @type {import("../src/lib/run-log").LogSegment[]} */
     const segments = [];
     const pages = new LogPages(segments);
-    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: 0, firstError: null });
+    assert.deepEqual(pages.update(), {
+      lastPage: 0,
+      lineCount: 0,
+      firstError: null,
+      errorLines: [],
+      errorCount: 0,
+    });
     assert.deepEqual(pages.read(0), []);
     assert.equal(pageForLine(size), 0);
     assert.equal(pageForLine(size + 1), 1);
@@ -402,15 +408,39 @@ describe("paged live logs", () => {
     assert.throws(() => pages.read(1), /missing log page/);
 
     runLog.appendSegment(segments, "stdout", "\n".repeat(size - 1) + "err");
-    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: size, firstError: null });
+    assert.deepEqual(pages.update(), {
+      lastPage: 0,
+      lineCount: size,
+      firstError: null,
+      errorLines: [],
+      errorCount: 0,
+    });
     assert.equal(pages.search("error").totalMatches, 0);
     runLog.appendSegment(segments, "stdout", "or: one\r", 1);
-    assert.equal(pages.update().firstError, size);
+    assert.deepEqual(pages.update(), {
+      lastPage: 0,
+      lineCount: size,
+      firstError: size,
+      errorLines: [size],
+      errorCount: 1,
+    });
     assert.equal(pages.search("error").totalMatches, 1);
     runLog.appendSegment(segments, "stdout", "\n" + "tail\n".repeat(size - 1) + "partial");
-    assert.equal(pages.update().lastPage, 1);
+    assert.deepEqual(pages.update(), {
+      lastPage: 1,
+      lineCount: size * 2,
+      firstError: size,
+      errorLines: [size],
+      errorCount: 1,
+    });
     runLog.appendSegment(segments, "stderr", "error: two\n");
-    const expected = { lastPage: 2, lineCount: size * 2 + 1, firstError: size };
+    const expected = {
+      lastPage: 2,
+      lineCount: size * 2 + 1,
+      firstError: size,
+      errorLines: [size, size * 2 + 1],
+      errorCount: 2,
+    };
     assert.deepEqual(pages.update(), expected);
     assert.deepEqual(pages.update(), expected);
     assert.equal(pages.read(0).at(-1)?.text, "error: one");
@@ -426,6 +456,15 @@ describe("paged live logs", () => {
     });
     assert.equal(pages.search("tail").totalMatches, size - 1);
     assert.equal(pages.search("error").totalMatches, 2);
+
+    runLog.appendSegment(segments, "stderr", "error: three\n");
+    assert.deepEqual(pages.update(), {
+      lastPage: 2,
+      lineCount: size * 2 + 2,
+      firstError: size,
+      errorLines: [size, size * 2 + 1, size * 2 + 2],
+      errorCount: 3,
+    });
   });
 
   it("counts all matches while bounding highlighted results across pages", () => {
@@ -437,6 +476,34 @@ describe("paged live logs", () => {
     assert.equal(search.matchPages.length, 1_000);
     assert.equal(search.totalMatches, count);
     assert.equal(pages.read(2).at(-1)?.number, count);
+  });
+
+  it("counts all error lines while bounding navigable errorLines and stepping cleanly", () => {
+    const totalErrors = logPages.LOG_ERROR_LINES_MAX + 250;
+    const pages = new logPages.LogPages([
+      { stream: "stderr", text: "error: boom\n".repeat(totalErrors) },
+    ]);
+    const summary = pages.update();
+    assert.equal(summary.errorCount, totalErrors);
+    assert.equal(summary.errorLines.length, logPages.LOG_ERROR_LINES_MAX);
+    assert.equal(summary.firstError, 1);
+    assert.equal(summary.errorLines.at(-1), logPages.LOG_ERROR_LINES_MAX);
+
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], null), null);
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], 1), null);
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], 5), 1);
+    assert.equal(logPages.resolveActiveErrorIndex([2, 5, 9], 9), 2);
+    assert.equal(logPages.stepErrorIndex(null, 0, 1), null);
+    assert.equal(logPages.stepErrorIndex(null, 3, 1), 0);
+    assert.equal(logPages.stepErrorIndex(null, 3, -1), 2);
+    assert.equal(logPages.stepErrorIndex(2, 3, 1), 0);
+    assert.equal(logPages.stepErrorIndex(0, 3, -1), 2);
+    assert.equal(logPages.formatErrorStepperLabel(null, 1, 1), "1 error");
+    assert.equal(logPages.formatErrorStepperLabel(0, 2, 2), "1 of 2 errors");
+    assert.equal(
+      logPages.formatErrorStepperLabel(0, totalErrors, logPages.LOG_ERROR_LINES_MAX),
+      `1 of ${totalErrors} errors (first ${logPages.LOG_ERROR_LINES_MAX})`,
+    );
   });
 });
 

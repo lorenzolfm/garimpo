@@ -25,6 +25,7 @@
   } from "$lib/keyboard-shortcuts";
   import { INBOX_SHORTCUTS } from "$lib/loops";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
+  import { RUN_DETAIL_SHORTCUTS } from "$lib/run-detail-controls";
   import { onDestroy, tick } from "svelte";
   import "../app.css";
   import type { LayoutProps } from "./$types";
@@ -1223,6 +1224,26 @@
             </h3>
             <dl class="space-y-1.5 text-sm">
               {#each INBOX_SHORTCUTS as shortcut (shortcut.keys)}
+                <div class="flex items-center justify-between gap-4">
+                  <dt class="text-fg-secondary">{shortcut.label}</dt>
+                  <dd class="font-mono text-xs text-fg-primary">
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5"
+                    >
+                      {shortcut.keys}
+                    </kbd>
+                  </dd>
+                </div>
+              {/each}
+            </dl>
+          </div>
+
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Run detail
+            </h3>
+            <dl class="space-y-1.5 text-sm">
+              {#each RUN_DETAIL_SHORTCUTS as shortcut (shortcut.keys)}
                 <div class="flex items-center justify-between gap-4">
                   <dt class="text-fg-secondary">{shortcut.label}</dt>
                   <dd class="font-mono text-xs text-fg-primary">

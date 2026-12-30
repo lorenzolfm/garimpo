@@ -3,8 +3,11 @@
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { assertInvariant } from "$lib/invariant";
   import {
+    formatEmbeddedWaterfallDuration,
     nextWaterfallIndex,
+    waterfallParentGroupKey,
     type WaterfallGroupEntry,
     type WaterfallLiveOverlay,
     type WaterfallRow,
@@ -164,6 +167,20 @@
     );
   }
 
+  function focusRowAt(targetIndex: number) {
+    assertInvariant(
+      Number.isInteger(targetIndex) && targetIndex >= 0 && targetIndex < visibleItems.length,
+      `waterfall row index ${targetIndex} out of bounds for ${visibleItems.length}`,
+    );
+    activeIndex = targetIndex;
+    const rows = listEl?.querySelectorAll<HTMLButtonElement>("button[data-waterfall-row]");
+    rows?.[targetIndex]?.focus();
+    const item = visibleItems[targetIndex];
+    assertInvariant(item !== undefined, `missing visible waterfall item at ${targetIndex}`);
+    onHoverJob?.(item.kind === "group" ? null : item.row.job.id);
+    announceItem(item);
+  }
+
   function handleRowKeydown(event: KeyboardEvent, index: number) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
     const current = visibleItems[index];
@@ -179,18 +196,21 @@
         return;
       }
     }
+    if (current?.kind === "child" && event.key === "ArrowLeft") {
+      const parentIndex = rowIndexByKey.get(waterfallParentGroupKey(current.family));
+      assertInvariant(
+        parentIndex !== undefined,
+        `missing parent group row for waterfall family ${current.family}`,
+      );
+      event.preventDefault();
+      focusRowAt(parentIndex);
+      return;
+    }
     const nextIndex = nextWaterfallIndex(index, event.key, visibleItems.length);
     if (nextIndex === null) return;
     event.preventDefault();
     if (nextIndex === index) return;
-    activeIndex = nextIndex;
-    const rows = listEl?.querySelectorAll<HTMLButtonElement>("button[data-waterfall-row]");
-    rows?.[nextIndex]?.focus();
-    const item = visibleItems[nextIndex];
-    if (item) {
-      onHoverJob?.(item.kind === "group" ? null : item.row.job.id);
-      announceItem(item);
-    }
+    focusRowAt(nextIndex);
   }
 </script>
 
@@ -287,7 +307,7 @@
         class={embedded
           ? "grid min-h-6 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 " +
             "gap-y-1.5 text-left " +
-            "2xl:grid-cols-[minmax(14rem,1.2fr)_minmax(0,1fr)_4.5rem] 2xl:gap-y-0"
+            "2xl:grid-cols-[minmax(11rem,1.1fr)_minmax(0,1fr)_11rem] 2xl:gap-y-0"
           : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
             "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
       >
@@ -329,14 +349,20 @@
         {#if embedded}
           <span
             class={[
-              "col-start-2 row-start-1 shrink-0 text-right font-mono text-[11px] 2xl:col-start-3",
+              "col-start-2 row-start-1 shrink-0 text-right font-mono text-[11px] tabular-nums " +
+                "2xl:col-start-3",
               row.isError ? "text-status-error-text" : "text-fg-muted",
             ]}
           >
-            {isSkipped ? stateLabel : (rowOverlay?.exec?.label ?? rowOverlay?.wait?.label ?? "—")}
+            {formatEmbeddedWaterfallDuration(
+              rowOverlay?.wait ?? null,
+              rowOverlay?.exec ?? null,
+              isSkipped,
+              stateLabel,
+            )}
           </span>
         {:else}
-          <span class="font-mono text-xs text-fg-muted md:text-right">
+          <span class="font-mono text-xs text-fg-muted tabular-nums md:text-right">
             wait {rowOverlay?.wait?.label ?? "—"} · exec {rowOverlay?.exec?.label ?? "—"}
           </span>
         {/if}
@@ -406,7 +432,7 @@
                 class={embedded
                   ? "grid min-h-6 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center " +
                     "gap-x-2 gap-y-1.5 text-left " +
-                    "2xl:grid-cols-[minmax(14rem,1.2fr)_minmax(0,1fr)_4.5rem] 2xl:gap-y-0"
+                    "2xl:grid-cols-[minmax(11rem,1.1fr)_minmax(0,1fr)_11rem] 2xl:gap-y-0"
                   : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
                     "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
               >
@@ -452,10 +478,10 @@
                   class={embedded
                     ? [
                         "col-start-2 row-start-1 shrink-0 text-right font-mono text-[11px] " +
-                          "2xl:col-start-3",
+                          "tabular-nums 2xl:col-start-3",
                         entry.isError ? "text-status-error-text" : "text-fg-muted",
                       ]
-                    : "font-mono text-xs text-fg-muted md:text-right"}
+                    : "font-mono text-xs text-fg-muted tabular-nums md:text-right"}
                 >
                   {groupOverlay?.spanLabel ?? "—"}
                 </span>
@@ -503,10 +529,28 @@
 {#if embedded}
   <div class="flex flex-col p-4">
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-      <span class="font-mono text-[11px] font-medium tracking-wider text-fg-secondary uppercase">
-        Execution timeline
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="font-mono text-[11px] font-medium tracking-wider text-fg-secondary uppercase">
+          Execution timeline
+        </span>
+        <div class="flex flex-wrap items-center gap-2.5 font-mono text-[11px] text-fg-muted">
+          <span class="inline-flex items-center gap-1.5">
+            <span
+              aria-hidden="true"
+              class="inline-block h-2 w-3 rounded-xs bg-status-neutral-border"
+            ></span>
+            Queue wait
+          </span>
+          <span class="inline-flex items-center gap-1.5">
+            <span aria-hidden="true" class="inline-block h-2 w-3 rounded-xs bg-status-info-dot"
+            ></span>
+            Execution
+          </span>
+        </div>
+      </div>
+      <span class="font-mono text-[11px] text-fg-muted tabular-nums">
+        0s · span {overlay.totalLabel}
       </span>
-      <span class="font-mono text-[11px] text-fg-muted">0s · span {overlay.totalLabel}</span>
     </div>
     {@render waterfallRows()}
   </div>
@@ -518,7 +562,7 @@
           id="run-waterfall-heading"
           title={`Job timeline (${staticModel.rows.length})`}
         />
-        <span class="font-mono text-xs text-fg-muted">span {overlay.totalLabel}</span>
+        <span class="font-mono text-xs text-fg-muted tabular-nums">span {overlay.totalLabel}</span>
         <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-muted">
           <span class="inline-flex items-center gap-1.5">
             <span
