@@ -1356,6 +1356,25 @@ fail_on_survivor = true
         assert!(summary.contains("diff, advisory"));
         assert!(summary.contains("`src/lib.rs:12:5` `add` -> `0`"), "{summary}");
 
+        let nightly = |report, state| {
+            super::classify_mutation_outcome(report, Some(4), state, false, None, summary.clone())
+        };
+        assert!(matches!(
+            nightly(&with_survivor, &exit_missed),
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+        ));
+        let baseline =
+            artifacts::mutants::MutationReport { baseline_failed: true, ..with_survivor.clone() };
+        let killed = runner::JobState::Failed { exit_code: Some(137), reason: "killed".into() };
+        for ending in [nightly(&baseline, &exit_missed), nightly(&with_survivor, &killed)] {
+            assert!(matches!(
+                ending,
+                crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+                    _
+                ))
+            ));
+        }
+
         let advisory_ending = super::classify_mutation_outcome(
             &with_survivor,
             Some(4),

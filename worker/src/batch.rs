@@ -1205,6 +1205,7 @@ fn read_bounded_regular_file(
 pub(crate) struct MutationArtifacts {
     pub directory: String,
     pub outcomes: Option<Vec<u8>>,
+    pub inventory: Option<Vec<u8>>,
     pub report: artifacts::mutants::MutationReport,
     pub total: Option<u64>,
 }
@@ -1325,7 +1326,13 @@ pub(crate) fn collect_mutation(
         if base_size > CRASH_ARTIFACT_BYTES_MAX {
             return Err(BatchError::LimitExceeded("mutation report exceeds size limit"));
         }
-        return Ok(MutationArtifacts { directory: directory.to_string(), outcomes, report, total });
+        return Ok(MutationArtifacts {
+            directory: directory.to_string(),
+            inventory: None,
+            outcomes,
+            report,
+            total,
+        });
     }
     let outcomes = read("outcomes.json", CRASH_ARTIFACT_BYTES_MAX)?;
     let mut report = match outcomes.as_deref() {
@@ -1403,7 +1410,8 @@ pub(crate) fn collect_mutation(
         }
     }
     assert!(total.is_none_or(|count| report.total() <= count));
-    Ok(MutationArtifacts { directory: directory.to_string(), outcomes, report, total })
+    let inventory = read("inventory.json", CRASH_ARTIFACT_BYTES_MAX)?;
+    Ok(MutationArtifacts { directory: directory.to_string(), inventory, outcomes, report, total })
 }
 
 pub(crate) fn scan_corpus_dir(dir: &std::path::Path) -> Result<CorpusScan, BatchError> {

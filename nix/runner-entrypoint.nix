@@ -75,6 +75,7 @@ let
       pkgs.coreutils
       pkgs.findutils
       pkgs.gnugrep
+      pkgs.jq
     ]
     ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.acl;
     passthru = { inherit mockFuzz mockMutants mockStryker; };
@@ -93,6 +94,7 @@ let
       readonly CORPUS_MERGE_CHUNK_SIZE=256
       readonly CORPUS_MERGE_COPY_PROCS=4
       readonly MUTATION_DIFFS_MAX=100000
+      readonly INVENTORY_BYTES_MAX=16777216
       readonly MUTATION_DIFF_DEPTH_MAX=4
       readonly WAIT_INTERRUPTS_MAX=1024
       readonly FUZZ_MERGE_RESERVE_MAX_SECONDS=30
@@ -1394,6 +1396,31 @@ let
         cargo_bin="$1"
         shift 2
         mutation_cmd=("$cargo_bin" mutants --output "$mutants_out" "$@")
+        if [ ! -f "$report_dir/changes.diff" ]; then
+          inventory_args=()
+          sharded=false
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --) break ;;
+              --shard) sharded=true; shift ;;
+              --shard=*) sharded=true ;;
+              *) inventory_args+=("$1") ;;
+            esac
+            shift
+          done
+          if "$sharded"; then
+            inventory="$run_tmp/inventory.json"
+            if "$cargo_bin" mutants --list --json "''${inventory_args[@]}" |
+              jq -ce 'map({file, function: (.function.function_name? // .function),
+                           replacement, span})' |
+              head --bytes="$((INVENTORY_BYTES_MAX + 1))" > "$inventory" &&
+              [ "$(wc -c < "$inventory")" -le "$INVENTORY_BYTES_MAX" ]; then
+              atomic_copy "$inventory" "$report_dir/inventory.json" worker
+            else
+              printf 'garimpo-job-run: full mutation inventory unavailable or too large\n' >&2
+            fi
+          fi
+        fi
       else
         mutation_bin="$1"
         shift
@@ -1580,6 +1607,13 @@ let
 
   mockMutants = pkgs.writeShellScript "mock-mutants" ''
     set -euo pipefail
+    if [ "$*" = "--list --json --package elo" ]; then
+      printf '[{"file":"src/lib.rs","diff":"omit"}]\n'
+      exit 0
+    fi
+    if [ "$*" = "--list --json --package unavailable" ]; then
+      exit 1
+    fi
     out_dir=""
     expect_output=0
     args_seen=""
@@ -2111,13 +2145,18 @@ let
           GARIMPO_DATA_DIR="$data" \
           MOCK_MODE="nested" \
           MOCK_ARGS_LOG="$args_log" \
-            garimpo-job-run cargo mutants --package elo -- --nocapture || status=$?
+            garimpo-job-run cargo mutants --package elo --shard 1/7 -- --nocapture || status=$?
 
           assert_eq "$status" "2" "mutation missed-mutants exit code"
           grep --quiet --extended-regexp "^out=$tmp/garimpo-run\.[^/]+/mutants-out$" "$args_log" ||
             fail "missing isolated --output arg"
-          grep --quiet --fixed-strings "args= --package elo -- --nocapture" "$args_log" ||
+          grep -qF "args= --package elo --shard 1/7 -- --nocapture" "$args_log" ||
             fail "extra mutation args not preserved"
+          inventory="$data/projects/elo/reports/mut-001/inventory.json"
+          grep --quiet 'src/lib.rs' "$inventory" || fail "missing full mutation inventory"
+          if grep --quiet omit "$inventory"; then
+            fail "inventory contains diffs"
+          fi
           [ -f "$data/projects/elo/reports/mut-001/mutants.json" ] ||
             fail "missing mutants.json"
           [ -f "$data/projects/elo/reports/mut-001/outcomes.json" ] ||
@@ -2126,6 +2165,21 @@ let
             fail "missing missed diff"
           [ -f "$data/projects/elo/reports/mut-001/missed.txt" ] ||
             fail "missing missed.txt"
+
+          status=0
+          PATH="$bin_dir:$PATH" \
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-no-list" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="nested" \
+            garimpo-job-run cargo mutants --package unavailable --shard=1/7 || status=$?
+          assert_eq "$status" "2" "listing failure must preserve the mutation exit code"
+          [ ! -e "$data/projects/elo/reports/mut-no-list/inventory.json" ] ||
+            fail "failed listing published an inventory"
 
           status=0
           TMPDIR="$tmp" \

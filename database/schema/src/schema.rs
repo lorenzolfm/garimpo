@@ -2098,6 +2098,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    mutation_survivors (target_id) {
+        target_id -> Int8,
+        job_id -> Int8,
+        survivors -> Jsonb,
+    }
+}
+
+diesel::table! {
     nix_cache_access (nar_id) {
         nar_id -> Int8,
         accessed_at -> Timestamptz,
@@ -3216,6 +3224,8 @@ diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_tokens -> projects (project_id));
+diesel::joinable!(mutation_survivors -> jobs (job_id));
+diesel::joinable!(mutation_survivors -> targets (target_id));
 diesel::joinable!(nix_cache_access -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
 diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));

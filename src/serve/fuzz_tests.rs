@@ -1542,6 +1542,213 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
     worker_task.await.unwrap().unwrap();
 }
 
+async fn release_test_window(served: &crate::testing::Served, run_id: i64) {
+    let changed = served
+        .look()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE slots SET status = 'cancelled', updated_at = now()
+         WHERE run_id = $1 AND status = 'active'",
+            &[&run_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn mutation_worker_arch() -> crate::proto::WorkerArchChoice {
+    let arch = match garimpo_worker::HostInfo::detect().unwrap().arch() {
+        "aarch64" => crate::proto::worker_arch_choice::Arch::Aarch64(()),
+        "x86_64" => crate::proto::worker_arch_choice::Arch::X8664(()),
+        other => panic!("unsupported worker architecture {other}"),
+    };
+    crate::proto::WorkerArchChoice { arch: Some(arch) }
+}
+
+async fn mutation_worker(
+    control: &mut ControlClient,
+    served: &crate::testing::Served,
+) -> (
+    TempDir,
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
+) {
+    let temp = TempDir::new("mutation-slots");
+    let binary = temp.path().join("podman");
+    write_executable(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+root=$(dirname "$0")
+case "$1" in
+  run)
+    printf '%s\n' "$*" > "$root/args"
+    for arg in "$@"; do
+      case "$arg" in GARIMPO_RUN_ID=*) id=${arg#*=} ;; esac
+    done
+    dir="$root/data/projects/fuzzdemo/reports/$id"
+    mkdir -p "$dir/diff"
+    if test -f "$root/full"; then
+      cp "$root/full" "$dir/inventory.json"
+    elif test -f "$root/partial"; then
+      printf '%s\n' '-a+b' '+a-b' > "$dir/diff/add.diff"
+    else
+      head -c 2097152 /dev/zero | tr '\000' a > "$dir/diff/add.diff"
+    fi
+    cp "$root/inventory" "$dir/mutants.json"
+    cp "$root/results" "$dir/outcomes.json"
+    touch "$root/ready"
+    ;;
+  inspect)
+    if test -f "$root/partial"; then echo 'running|0|false'; else echo 'exited|2|false'; fi
+    ;;
+  stop) touch "$root/stopped" ;;
+esac
+"#,
+    );
+    let (shutdown, mut task) = start_worker(
+        control,
+        &served.grpc_url,
+        "mutants",
+        &temp.path().join("state"),
+        temp.path(),
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Podman { binary },
+            data_dir: temp.path().join("data"),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
+        }),
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    tokio::select! {
+        result = &mut task => panic!("mutation worker stopped during startup: {result:?}"),
+        _ = super::ci_tests::wait_for_worker(control, "for mutation slots", |worker| {
+            worker.name == "mutants"
+        }) => {}
+    }
+    (temp, shutdown, task)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mutation_shards_keep_survivors_until_caught_or_removed() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let (project, _) = setup_fuzz_project(&mut projects).await;
+    let config = include_str!("../../examples/elo-garimpo.toml")
+        .replace("slug = \"elo\"", "slug = \"fuzzdemo\"")
+        .replace("github.com/lorenzolfm/elo", "github.com/lorenzolfm/fuzzdemo");
+    projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: project.slug.clone(),
+            config_toml: config,
+        })
+        .await
+        .unwrap();
+    let (temp, shutdown, task) = mutation_worker(&mut control, &served).await;
+    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
+        served.grpc_url.clone(),
+    )
+    .await
+    .unwrap();
+    let (_, token) = super::schedules_tests::create_admin_session(&served).await;
+    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let schedule = schedules
+        .create_schedule(bearer_request(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(crate::proto::BatchKindChoice {
+                    kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
+                }),
+                capacity_unit: "mutants".to_owned(),
+                days_of_week: Some(crate::proto::DaysOfWeek {
+                    monday: true,
+                    tuesday: true,
+                    wednesday: true,
+                    thursday: true,
+                    friday: true,
+                    saturday: true,
+                    sunday: true,
+                }),
+                start_minute_of_day: 60,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3600,
+                enabled: true,
+                shard_count: Some(2),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let mutant = |function: &str, line: u32| {
+        serde_json::json!({
+            "file":"src/lib.rs","replacement":"*", "function":function,
+            "span":{"start":{"line":line,"column":2},"end":{"line":line,"column":3}}
+        })
+    };
+    let mut slots = schedule.materialized_slots.into_iter();
+    for (night, (function, line, summary, add_lines, expected)) in [
+        ("add", 1, "MissedMutant", &[1][..], &["1:2 *"][..]),
+        ("other", 2, "CaughtMutant", &[2], &["1:2 *"]),
+        ("other", 3, "CaughtMutant", &[3], &["1:2 *"]),
+        ("add", 4, "MissedMutant", &[4], &["4:2 *"]),
+        ("add", 5, "Timeout", &[5], &["4:2 *"]),
+        ("add", 6, "CaughtMutant", &[6], &[]),
+        ("add", 7, "MissedMutant", &[7], &["7:2 *"]),
+        ("add", 8, "MissedMutant", &[7, 8], &["7:2 *", "8:2 *"]),
+        ("add", 8, "CaughtMutant", &[7, 8], &["7:2 *"]),
+        ("other", 10, "CaughtMutant", &[], &[]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let results = serde_json::json!({"outcomes":[{
+            "scenario":{"Mutant":mutant(function, line)}, "summary":summary,
+        }]});
+        let mut all = vec![mutant("other", line)];
+        all.extend(add_lines.iter().map(|&line| mutant("add", line)));
+        std::fs::write(temp.path().join("full"), serde_json::to_vec(&all).unwrap()).unwrap();
+        std::fs::write(temp.path().join("inventory"), "[{}]").unwrap();
+        std::fs::write(temp.path().join("results"), results.to_string()).unwrap();
+        let started = schedules
+            .start_slot_now(bearer_request(
+                crate::proto::StartSlotNowRequest { public_id: slots.next().unwrap().public_id },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let done = wait_for_run_terminal(
+            &mut runs,
+            &started.run.unwrap().public_id,
+            std::time::Duration::from_secs(15),
+        )
+        .await;
+        assert_eq!(done.jobs[0].state, i32::from(crate::proto::JobState::Succeeded), "{done:?}");
+        let run = done.run.unwrap();
+        assert_eq!(run.state, i32::from(crate::proto::RunState::Succeeded));
+        release_test_window(&served, run.id).await;
+        let findings = sentinel_findings(&served).await;
+        assert_eq!(findings.len(), usize::from(!expected.is_empty()), "night {night}");
+        if !expected.is_empty() {
+            let sentinel::finding::Evidence::Test {
+                signal: sentinel::finding::TestSignal::Mutants { function, survivors, .. },
+                ..
+            } = findings[0].evidence()
+            else {
+                panic!("expected survivors")
+            };
+            assert_eq!(function, "add");
+            assert_eq!(survivors, expected);
+        }
+    }
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop() {
     let served = crate::testing::Served::start().await.unwrap();
@@ -1570,52 +1777,7 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
         .into_iter()
         .find(|target| target.name == "elo-mutants")
         .unwrap();
-    let temp = TempDir::new("mutation-slots");
-    let binary = temp.path().join("podman");
-    write_executable(
-        &binary,
-        r#"#!/bin/sh
-set -eu
-root=$(dirname "$0")
-case "$1" in
-  run)
-    printf '%s\n' "$*" > "$root/args"
-    for arg in "$@"; do
-      case "$arg" in GARIMPO_RUN_ID=*) id=${arg#*=} ;; esac
-    done
-    dir="$root/data/projects/fuzzdemo/reports/$id"
-    mkdir -p "$dir/diff"
-    if test -f "$root/partial"; then
-      printf '%s\n' '-a+b' '+a-b' > "$dir/diff/add.diff"
-    else
-      head -c 2097152 /dev/zero | tr '\000' a > "$dir/diff/add.diff"
-    fi
-    cp "$root/inventory" "$dir/mutants.json"
-    cp "$root/results" "$dir/outcomes.json"
-    touch "$root/ready"
-    ;;
-  inspect)
-    if test -f "$root/partial"; then echo 'running|0|false'; else echo 'exited|2|false'; fi
-    ;;
-  stop) touch "$root/stopped" ;;
-esac
-"#,
-    );
-    let (shutdown, task) = start_worker(
-        &mut control,
-        &served.grpc_url,
-        "mutants",
-        &temp.path().join("state"),
-        temp.path(),
-        Some(garimpo_worker::options::BatchConfig {
-            backend: garimpo_worker::batch::BatchBackend::Podman { binary },
-            data_dir: temp.path().join("data"),
-            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
-            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
-        }),
-        std::time::Duration::from_secs(6),
-    )
-    .await;
+    let (temp, shutdown, task) = mutation_worker(&mut control, &served).await;
     let (db, _close) = database_runtime::Database::build_with_budgeting(
         served.test_database.database_url(),
         crate::databases::COMMAND,
@@ -1667,7 +1829,7 @@ esac
                     kind: Some(crate::proto::BatchKindChoice {
                         kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
                     }),
-                    capacity_unit: if partial { "mutants-b" } else { "mutants-a" }.to_owned(),
+                    capacity_unit: "mutants".to_owned(),
                     starts_at: Some(prost_types::Timestamp { seconds: now + 3600, nanos: 0 }),
                     ends_at: Some(prost_types::Timestamp { seconds: now + 7200, nanos: 0 }),
                 },
@@ -1775,6 +1937,7 @@ esac
         assert_eq!(report.actionable_clusters[0].function_name.as_deref(), Some("add"));
         assert_eq!(report.actionable_clusters[0].survivor_count, 1);
         assert!(report.actionable_clusters[0].exclusion.is_some());
+        release_test_window(&served, run.id).await;
         previous = Some(run.id);
     }
     assert!(temp.path().join("stopped").exists());
@@ -1786,9 +1949,7 @@ esac
             kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
         }),
         target_public_id,
-        required_arch: Some(crate::proto::WorkerArchChoice {
-            arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
-        }),
+        required_arch: Some(mutation_worker_arch()),
         spec_json: serde_json::json!({
             "image": "ghcr.io/lorenzolfm/elo-mutants:main",
         })
@@ -1846,6 +2007,8 @@ esac
     std::fs::write(temp.path().join("inventory"), "[{},{},{},{},{}]").unwrap();
     drop(std::fs::remove_file(temp.path().join("ready")));
     drop(std::fs::remove_file(temp.path().join("stopped")));
+    let before_stop = sentinel_findings(&served).await;
+    assert_eq!(before_stop.len(), 1);
     let sharded_sched = schedules
         .create_schedule(bearer_request(
             crate::proto::CreateScheduleRequest {
@@ -1853,7 +2016,7 @@ esac
                 kind: Some(crate::proto::BatchKindChoice {
                     kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
                 }),
-                capacity_unit: "mutants-sharded".to_owned(),
+                capacity_unit: "mutants".to_owned(),
                 days_of_week: Some(crate::proto::DaysOfWeek {
                     monday: true,
                     tuesday: true,
@@ -1911,6 +2074,7 @@ esac
     )
     .await;
     assert_eq!(sharded_done.jobs[0].state, i32::from(crate::proto::JobState::Incomplete));
+    assert_eq!(sentinel_findings(&served).await, before_stop);
     let sharded_args = std::fs::read_to_string(temp.path().join("args")).unwrap();
     let mutants = "elo-mutants:main cargo mutants --package elo";
     assert!(
@@ -1976,9 +2140,7 @@ async fn trigger_mutation_diff_pr(
             kind: Some(crate::proto::JobKindChoice {
                 kind: Some(crate::proto::job_kind_choice::Kind::NixEval(())),
             }),
-            required_arch: Some(crate::proto::WorkerArchChoice {
-                arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
-            }),
+            required_arch: Some(mutation_worker_arch()),
             required_labels: vec!["homelab".to_owned()],
             spec_json: "{}".to_owned(),
             ..Default::default()
@@ -2348,9 +2510,7 @@ esac
                 kind: Some(crate::proto::JobKindChoice {
                     kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
                 }),
-                required_arch: Some(crate::proto::WorkerArchChoice {
-                    arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
-                }),
+                required_arch: Some(mutation_worker_arch()),
                 required_labels: vec!["homelab".to_owned()],
                 spec_json: serde_json::json!({
                     "mode": "diff",
