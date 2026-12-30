@@ -1635,6 +1635,12 @@ pub async fn serve_with_runtime(
         context.machine_watch.supports_budget_leasing() || context.options.pause_file.is_some();
     let machine_task =
         watches_machine.then(|| tokio::spawn(machine_monitor(std::sync::Arc::clone(&context))));
+    let reaper_task = context.local_work.is_contained().then(|| {
+        let context = std::sync::Arc::clone(&context);
+        tokio::spawn(async move {
+            context.local_work.reap_orphans_periodically(context.shutdown.clone()).await;
+        })
+    });
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
         if let Err(error) = joined.map_err(Error::Task).flatten() {
@@ -1644,7 +1650,7 @@ pub async fn serve_with_runtime(
     }
     context.shutdown.cancel();
     context.prepares.ended().await;
-    for task in [gate_task, machine_task].into_iter().flatten() {
+    for task in [gate_task, machine_task, reaper_task].into_iter().flatten() {
         task.await.map_err(Error::Task)?;
     }
     context.flake_probes.drain().await;

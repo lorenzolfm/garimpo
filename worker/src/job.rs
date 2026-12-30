@@ -4655,7 +4655,8 @@ async fn run_cached_dry_run(
 
     assert!(!targets.is_empty(), "cached dry-run requires non-empty targets");
     let args = crate::nix::build_nix_cached_dry_run_args(targets);
-    let mut child = match tokio::process::Command::new(nix_binary)
+    let mut command = tokio::process::Command::new(nix_binary);
+    command
         .args(&args)
         .current_dir(cwd)
         .env_clear()
@@ -4664,9 +4665,8 @@ async fn run_cached_dry_run(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    let mut child = match crate::local_work::TrackedChild::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => return Ok(Err(format!("Could not start `{nix_binary}`: {error}"))),
     };
@@ -6486,7 +6486,7 @@ async fn run_flake_probe(
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .kill_on_drop(true);
-    let mut child = match command.spawn() {
+    let mut child = match crate::local_work::TrackedChild::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => {
             tracing::debug!(%error, "could not spawn nix for flake probe");
