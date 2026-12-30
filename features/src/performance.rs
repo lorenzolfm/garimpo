@@ -747,21 +747,33 @@ fn compute_machine_overall_utilisation(
 
 fn build_daily_duration_points(
     day_keys: &[time::Date],
-    samples_by_day: Option<&std::collections::BTreeMap<time::Date, Vec<f64>>>,
+    samples_by_day: &std::collections::BTreeMap<time::Date, Vec<f64>>,
 ) -> Vec<DailyDurationPoint> {
-    day_keys
+    assert!(day_keys.len() <= usize::from(DAY_KEYS_MAX));
+    assert!(day_keys.windows(2).all(|pair| pair[0] < pair[1]));
+    let points: Vec<DailyDurationPoint> = day_keys
         .iter()
         .map(|&date| {
-            let samples =
-                samples_by_day.and_then(|map| map.get(&date)).map_or(&[][..], Vec::as_slice);
-            DailyDurationPoint {
-                date,
-                sample_count: u32_count(samples.len()),
-                p50_seconds: percentile(samples, 0.50),
-                p95_seconds: percentile(samples, 0.95),
+            let samples = samples_by_day.get(&date).map_or(&[][..], Vec::as_slice);
+            for &sample in samples {
+                assert!(sample.is_finite());
+                assert!(sample >= 0.0);
             }
+            let sample_count = u32_count(samples.len());
+            let p50_seconds = percentile(samples, 0.50);
+            let p95_seconds = percentile(samples, 0.95);
+            if sample_count > 0 {
+                assert!(p50_seconds.is_some());
+                assert!(p95_seconds.is_some());
+            } else {
+                assert!(p50_seconds.is_none());
+                assert!(p95_seconds.is_none());
+            }
+            DailyDurationPoint { date, sample_count, p50_seconds, p95_seconds }
         })
-        .collect()
+        .collect();
+    assert_eq!(points.len(), day_keys.len());
+    points
 }
 
 #[must_use]
@@ -799,10 +811,11 @@ pub(crate) fn compute_daily_check_durations(
         }
     }
 
+    let empty_samples = std::collections::BTreeMap::new();
     check_names
         .into_iter()
         .map(|check_name| {
-            let per_day = check_durations_by_day.get(check_name);
+            let per_day = check_durations_by_day.get(check_name).unwrap_or(&empty_samples);
             let daily = build_daily_duration_points(&day_keys, per_day);
             (check_name.to_owned(), daily)
         })
@@ -879,7 +892,7 @@ pub fn compute_project_performance(
             run_durations_by_day.entry(run.created_at.date()).or_default().push(secs);
         }
     }
-    let run_duration_daily = build_daily_duration_points(&day_keys, Some(&run_durations_by_day));
+    let run_duration_daily = build_daily_duration_points(&day_keys, &run_durations_by_day);
 
     let queue_waits = compute_queue_wait_samples(jobs);
     let mut queue_wait_all: Vec<f64> = Vec::with_capacity(queue_waits.len());
@@ -889,7 +902,7 @@ pub fn compute_project_performance(
         queue_wait_all.push(*secs);
         queue_wait_by_day.entry(*day).or_default().push(*secs);
     }
-    let queue_wait_daily = build_daily_duration_points(&day_keys, Some(&queue_wait_by_day));
+    let queue_wait_daily = build_daily_duration_points(&day_keys, &queue_wait_by_day);
 
     let flaky = analyze_flaky_checks(jobs, &day_keys);
     let flaky_by_check: std::collections::BTreeMap<&str, (u32, u32)> = flaky
@@ -957,10 +970,11 @@ pub fn compute_project_performance(
         }
     }
 
+    let empty_samples = std::collections::BTreeMap::new();
     let mut check_duration_series: Vec<CheckDurationSeries> = checks
         .into_iter()
         .map(|(check_name, (kind, samples))| {
-            let per_day = check_durations_by_day.get(check_name);
+            let per_day = check_durations_by_day.get(check_name).unwrap_or(&empty_samples);
             let daily = build_daily_duration_points(&day_keys, per_day);
             let (evaluated_commits, flaky_commits) =
                 flaky_by_check.get(check_name).copied().unwrap_or((0, 0));
@@ -2110,7 +2124,7 @@ mod tests {
     }
 
     #[test]
-    fn build_daily_duration_points_handles_populated_missing_and_none_maps() {
+    fn build_daily_duration_points_handles_populated_missing_and_empty_maps() {
         let day0 = time::macros::date!(2026 - 12 - 20);
         let day1 = time::macros::date!(2026 - 12 - 21);
         let day2 = time::macros::date!(2026 - 12 - 22);
@@ -2122,7 +2136,7 @@ mod tests {
         samples_by_day.insert(day2, vec![12.5]);
         samples_by_day.insert(outside_day, vec![99.0]);
 
-        let populated = super::build_daily_duration_points(&day_keys, Some(&samples_by_day));
+        let populated = super::build_daily_duration_points(&day_keys, &samples_by_day);
         assert_eq!(
             populated,
             vec![
@@ -2147,9 +2161,10 @@ mod tests {
             ]
         );
 
-        let absent = super::build_daily_duration_points(&day_keys, None);
+        let empty_samples = std::collections::BTreeMap::new();
+        let empty = super::build_daily_duration_points(&day_keys, &empty_samples);
         assert_eq!(
-            absent,
+            empty,
             vec![
                 crate::performance::DailyDurationPoint {
                     date: day0,
@@ -2172,7 +2187,45 @@ mod tests {
             ]
         );
 
-        assert_eq!(super::build_daily_duration_points(&[], Some(&samples_by_day)), Vec::new());
-        assert_eq!(super::build_daily_duration_points(&[], None), Vec::new());
+        assert_eq!(super::build_daily_duration_points(&[], &samples_by_day), Vec::new());
+        assert_eq!(super::build_daily_duration_points(&[], &empty_samples), Vec::new());
+    }
+
+    #[test]
+    #[should_panic = "sample.is_finite()"]
+    fn build_daily_duration_points_rejects_non_finite_sample() {
+        let day = time::macros::date!(2026 - 12 - 20);
+        let samples_by_day = std::collections::BTreeMap::from([(day, vec![f64::NAN])]);
+        let _ = super::build_daily_duration_points(&[day], &samples_by_day);
+    }
+
+    #[test]
+    #[should_panic = "sample >= 0.0"]
+    fn build_daily_duration_points_rejects_negative_sample() {
+        let day = time::macros::date!(2026 - 12 - 20);
+        let samples_by_day = std::collections::BTreeMap::from([(day, vec![-0.5])]);
+        let _ = super::build_daily_duration_points(&[day], &samples_by_day);
+    }
+
+    #[test]
+    #[should_panic = "pair[0] < pair[1]"]
+    fn build_daily_duration_points_rejects_non_ascending_day_keys() {
+        let day = time::macros::date!(2026 - 12 - 20);
+        let empty = std::collections::BTreeMap::new();
+        let _ = super::build_daily_duration_points(&[day, day], &empty);
+    }
+
+    #[test]
+    #[should_panic = "DAY_KEYS_MAX"]
+    fn build_daily_duration_points_rejects_day_keys_above_bound() {
+        let start = time::macros::date!(2026 - 01 - 01);
+        let too_many_days: Vec<time::Date> = (0..=usize::from(super::DAY_KEYS_MAX))
+            .map(|offset| {
+                let days = i64::try_from(offset).unwrap();
+                start + time::Duration::days(days)
+            })
+            .collect();
+        let empty = std::collections::BTreeMap::new();
+        let _ = super::build_daily_duration_points(&too_many_days, &empty);
     }
 }
