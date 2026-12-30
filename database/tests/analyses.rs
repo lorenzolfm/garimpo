@@ -80,9 +80,10 @@ mod tests {
         client.batch_execute(&ask("elo", "investigate", "manual")).await.unwrap();
         let down = include_str!("../../migrations/2026-12-30-194113-0000_retire_loops/down.sql");
         let up = include_str!("../../migrations/2026-12-30-194113-0000_retire_loops/up.sql");
+        let old = "SELECT tour_json = '[]' FROM analyses";
+        assert!(client.query_one(old, &[]).await.unwrap().get::<_, bool>(0));
         client.batch_execute(down).await.unwrap();
-        let old = client.query_one("SELECT tour_json = '[]' FROM analyses", &[]).await.unwrap();
-        assert!(old.get::<_, bool>(0));
+        assert!(client.query_one(old, &[]).await.unwrap().get::<_, bool>(0));
         client.batch_execute(up).await.unwrap();
         let select = "SELECT enabled FROM crons WHERE key = 'follow-issues'";
         assert!(client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
@@ -90,6 +91,67 @@ mod tests {
         client.batch_execute(down).await.unwrap();
         client.batch_execute(up).await.unwrap();
         assert!(!client.query_one(select, &[]).await.unwrap().get::<_, bool>(0));
+    }
+
+    async fn lease_retired_analysis(client: &tokio_postgres::Client) {
+        let held = "INSERT INTO loops (public_id, project_id, name, objective, cadence, reads_runs,
+                reads_job_logs, reads_tests, reads_signals, reads_insights, runs_per_week_max,
+                tokens_per_week_max, tour_json, created_at, updated_at)
+            SELECT uuidv7(), id, 'Tests', 'Keep it green.', 'weekly', true, true, false,
+                false, true, 2, 100000, '[]', now(), now() FROM projects WHERE slug = 'elo';
+            INSERT INTO analyses (public_id, project_id, kind, trigger, loop_id, state, attempts,
+                input_tokens, output_tokens, requested_at, tour_json)
+            SELECT uuidv7(), project_id, 'suggest', 'cadence', id, 'queued', 0, 0, 0, now(), '[]'
+              FROM loops;";
+        client.batch_execute(held).await.unwrap();
+        client.batch_execute(&set(LEASE)).await.unwrap();
+        let token = "INSERT INTO mcp_tokens (public_id, name, scope, token_sha256, created_at,
+                expires_at, project_id, analysis_id)
+            SELECT uuidv7(), 'held', 'analyst', decode(repeat('cd', 32), 'hex'), now(),
+                now() + INTERVAL '21 minutes', project_id, id FROM analyses";
+        client.batch_execute(token).await.unwrap();
+    }
+
+    async fn assert_lease_released(client: &tokio_postgres::Client) {
+        let ended = "SELECT state = 'cancelled', revoked_at IS NOT NULL AND token_sha256 IS NULL
+                       FROM analyses a JOIN mcp_tokens t ON t.analysis_id = a.id";
+        let row = client.query_one(ended, &[]).await.unwrap();
+        assert!(row.get::<_, bool>(0));
+        assert!(row.get::<_, bool>(1));
+        client.batch_execute(&ask("elo", "observe", "manual")).await.unwrap();
+        let lease = format!("UPDATE analyses SET {LEASE} WHERE kind = 'observe'");
+        assert_eq!(client.execute(&lease, &[]).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn retiring_loops_frees_the_analyst_and_revokes_the_lease_token() {
+        let (_database, client) = setup().await;
+        let down = include_str!("../../migrations/2026-12-30-194113-0000_retire_loops/down.sql");
+        let up = include_str!("../../migrations/2026-12-30-194113-0000_retire_loops/up.sql");
+        client.batch_execute(down).await.unwrap();
+        lease_retired_analysis(&client).await;
+        client.batch_execute(up).await.unwrap();
+        assert_lease_released(&client).await;
+    }
+
+    #[tokio::test]
+    async fn an_analyst_can_return_a_retired_lease_taken_during_a_rollback() {
+        let (db, client) = setup().await;
+        lease_retired_analysis(&client).await;
+        let pool = database::testing::pool(
+            db.url(),
+            std::num::NonZeroU16::MIN,
+            database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let returned = pool.write(async |connection| {
+            let analysts = database::queries::analysts::list(connection).await?;
+            assert_eq!(analysts.len(), 1);
+            let why = database::queries::analyses::Return::Unused;
+            database::queries::analyses::return_held(connection, analysts[0].id, why).await
+        });
+        database::within(database::Budget::of(1), returned).await.unwrap();
+        assert_lease_released(&client).await;
     }
 
     #[tokio::test]

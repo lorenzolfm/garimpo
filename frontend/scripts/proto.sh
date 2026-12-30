@@ -1,6 +1,7 @@
 set -eu
 
 mkdir -p src/lib/proto
+rm -f src/lib/proto/garimpo/v1/loops.ts src/lib/proto/garimpo/v1/loops.grpc-client.ts
 exec protoc \
   --plugin=protoc-gen-ts=./node_modules/.bin/protoc-gen-ts \
   --ts_out src/lib/proto \

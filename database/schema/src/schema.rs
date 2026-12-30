@@ -1021,7 +1021,7 @@ diesel::table! {
         cost_microusd -> Nullable<NonNegativeBigint>,
         page_url -> Nullable<ContextUrl>,
         revises_version_id -> Nullable<Int8>,
-        tour_json -> Nullable<Jsonb>,
+        tour_json -> Jsonb,
         fix_title -> Nullable<InsightTitle>,
         fix_brief -> Nullable<AnalystProse>,
         solutions_json -> Nullable<Jsonb>,

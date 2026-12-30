@@ -664,6 +664,12 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
    removes one. Until then, a rerun of the broken commit's `deploy` step, or the next push, deploys
    it again.
 
+The migration `2026-12-30-194113-0000_retire_loops` keeps writing an empty tour for analyses
+that omit it, so the previous server can read them. It cancels open loop analyses and revokes
+their tokens. A rollback leaves those cancellations in place. The migration copies the issue
+tracking switch once. If you changed it after the upgrade, check the old switch in **Admin**
+after rolling back.
+
 **Deploy from GitHub**
 
 1. Cancel garimpo's running `deploy` step, if there is one, so only one side deploys.

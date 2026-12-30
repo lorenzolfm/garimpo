@@ -135,6 +135,9 @@ The `reflect-insights` cron does this every 5 minutes, together with the [CI ins
 
 ## Run It
 
+When upgrading an existing runner, remove `--browser-binary` and `--axe-script` and their values
+from its startup command. The runner exits on either flag.
+
 Build it with `nix build .#garimpo-analyst`. Choose a harness:
 
 - `claude` (default when no API provider is configured): uses a local `claude` CLI logged in to an

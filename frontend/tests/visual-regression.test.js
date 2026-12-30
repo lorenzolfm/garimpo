@@ -244,6 +244,7 @@ describe("visual regression at 1280px and 1440px", () => {
         return {
           actNow: 1,
           needsYou: 5,
+          pendingByKind: { findings: 3, insights: 2 },
           inFlight: 2,
           snoozed: 1,
           done: 14,

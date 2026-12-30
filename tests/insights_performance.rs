@@ -702,12 +702,12 @@ impl features::fixes::tracking::IssueTracker for MergedAt {
         _: Option<database::types::PositiveBigint>,
         _: database::types::PositiveInteger,
     ) -> features::fixes::tracking::Tracking<'a> {
-        let merge = features::fixes::tracking::Merge { at: self.0, commit: Some(fixed_sha(8)) };
-        let pull = features::fixes::tracking::ClosingPullRequest {
-            number: 8.try_into().unwrap(),
-            state: features::fixes::tracking::PullRequestState::Merged,
-            merge: Some(merge),
+        let merge = database::queries::fixes::Merge {
+            pull_request: 8.try_into().unwrap(),
+            at: self.0,
+            commit: Some(fixed_sha(8)),
         };
+        let pull = features::fixes::tracking::ClosingPullRequest::Merged(merge);
         let issue =
             features::fixes::tracking::TrackedIssue { is_open: false, closed_by: vec![pull] };
         Box::pin(std::future::ready(Ok(issue)))

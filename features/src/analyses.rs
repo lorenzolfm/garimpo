@@ -568,12 +568,9 @@ pub async fn lease(
             if !database::queries::analysts::seen(connection, analyst_id).await? {
                 return Ok(None);
             }
-            if let Some(left) = database::queries::analyses::held_by(connection, analyst_id).await?
-            {
-                let expired = database::types::analyses::AnalysisFailure::LeaseExpired;
-                let why = database::queries::analyses::Return::Failed(expired);
-                database::queries::analyses::give_back(connection, &left, why).await?;
-            }
+            let expired = database::types::analyses::AnalysisFailure::LeaseExpired;
+            let why = database::queries::analyses::Return::Failed(expired);
+            database::queries::analyses::return_held(connection, analyst_id, why).await?;
             let Some(queued) = database::queries::analyses::next_queued(connection).await? else {
                 return Ok(None);
             };

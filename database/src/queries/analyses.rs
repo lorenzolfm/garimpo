@@ -148,12 +148,12 @@ pub async fn opt_out(
     )
     .execute_at_most_one(connection)
     .await?;
-    let open: Vec<Analysis> = crate::schema::analyses::table
+    let open: Vec<crate::types::AnalysisId> = crate::schema::analyses::table
         .filter(crate::schema::analyses::project_id.eq(project_id))
         .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
         .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
         .order(crate::schema::analyses::id.asc())
-        .select(Analysis::as_select())
+        .select(crate::schema::analyses::id)
         .for_update()
         .load_up_to(connection, const { nonzero(u16::MAX) })
         .await?;
@@ -163,22 +163,20 @@ pub async fn opt_out(
 
 async fn cancel(
     connection: &mut crate::WriteConnection<'_>,
-    open: &[Analysis],
+    open: &[crate::types::AnalysisId],
 ) -> Result<(), crate::Error> {
     let now = connection.now().get();
-    for analysis in open {
-        crate::queries::mcp_tokens::revoke_for_analysis(connection, analysis.id).await?;
-        diesel::update(
-            crate::schema::analyses::table.filter(crate::schema::analyses::id.eq(analysis.id)),
-        )
-        .set((
-            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Cancelled),
-            crate::schema::analyses::lease_expires_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::analyses::deadline_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::analyses::finished_at.eq(Some(now)),
-        ))
-        .execute_one(connection)
-        .await?;
+    for &id in open {
+        crate::queries::mcp_tokens::revoke_for_analysis(connection, id).await?;
+        diesel::update(crate::schema::analyses::table.filter(crate::schema::analyses::id.eq(id)))
+            .set((
+                crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Cancelled),
+                crate::schema::analyses::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::analyses::deadline_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::analyses::finished_at.eq(Some(now)),
+            ))
+            .execute_one(connection)
+            .await?;
     }
     Ok(())
 }
@@ -635,18 +633,32 @@ pub async fn lease(
         .map_err(|error| crate::queries::retried_on(error, &["analyses_one_held_by_analyst"]))
 }
 
-pub async fn held_by(
+pub async fn return_held(
     connection: &mut crate::WriteConnection<'_>,
     analyst_id: crate::types::AnalystId,
-) -> Result<Option<Analysis>, crate::Error> {
-    crate::schema::analyses::table
-        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
+    why: Return,
+) -> Result<(), crate::Error> {
+    let held = crate::schema::analyses::table
         .filter(crate::schema::analyses::analyst_id.eq(Some(analyst_id)))
         .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Leased))
-        .select(Analysis::as_select())
+        .select(crate::schema::analyses::id)
         .for_update()
         .load_at_most_one(connection)
-        .await
+        .await?;
+    let Some(id) = held else { return Ok(()) };
+    let supported = crate::schema::analyses::table
+        .find(id)
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
+        .select(Analysis::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    match supported {
+        Some(analysis) => {
+            give_back(connection, &analysis, why).await?;
+            Ok(())
+        },
+        None => cancel(connection, &[id]).await,
+    }
 }
 
 pub async fn leased(

@@ -1,22 +1,25 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PullRequestState {
-    Draft,
-    Open,
-    Merged,
-    Closed,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClosingPullRequest {
+    Open(database::types::PositiveInteger),
+    Closed(database::types::PositiveInteger),
+    Merged(database::queries::fixes::Merge),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClosingPullRequest {
-    pub number: database::types::PositiveInteger,
-    pub state: PullRequestState,
-    pub merge: Option<Merge>,
-}
+impl ClosingPullRequest {
+    fn summary(self) -> (database::types::PositiveInteger, database::types::PullRequestState) {
+        match self {
+            Self::Open(number) => (number, database::types::PullRequestState::Open),
+            Self::Closed(number) => (number, database::types::PullRequestState::Closed),
+            Self::Merged(merge) => (merge.pull_request, database::types::PullRequestState::Merged),
+        }
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Merge {
-    pub at: time::OffsetDateTime,
-    pub commit: Option<database::types::Commit>,
+    pub(super) fn into_merge(self) -> Option<database::queries::fixes::Merge> {
+        match self {
+            Self::Merged(merge) => Some(merge),
+            Self::Open(_) | Self::Closed(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,14 +72,6 @@ pub struct Tracked {
     pub errors: u32,
 }
 
-const fn known_state(state: PullRequestState) -> database::types::PullRequestState {
-    match state {
-        PullRequestState::Draft | PullRequestState::Open => database::types::PullRequestState::Open,
-        PullRequestState::Merged => database::types::PullRequestState::Merged,
-        PullRequestState::Closed => database::types::PullRequestState::Closed,
-    }
-}
-
 pub async fn follow(
     pool: &database::Pool,
     tracker: &dyn IssueTracker,
@@ -101,7 +96,8 @@ pub async fn follow(
                 Ok(TrackedIssue { closed_by, .. }) => {
                     totals.read += 1;
                     let pulls = closed_by.into_iter().map(|pull| {
-                        (issue.project_id, issue.number, pull.number, known_state(pull.state))
+                        let (number, state) = pull.summary();
+                        (issue.project_id, issue.number, number, state)
                     });
                     seen.extend(pulls);
                 },

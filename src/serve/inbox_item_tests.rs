@@ -568,13 +568,21 @@ async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_requ
     let filed = opener.0.lock().unwrap().clone();
     assert_eq!(filed, [("Mine".to_owned(), "My own words.".to_owned())]);
 
-    for (state, moved) in [
-        (features::fixes::tracking::PullRequestState::Draft, 1),
-        (features::fixes::tracking::PullRequestState::Open, 0),
-        (features::fixes::tracking::PullRequestState::Merged, 1),
-    ] {
-        let tracker = crate::serve::inbox_tests::FakeTracker::saw(true, Some(state));
-        assert_eq!(bench.track(&tracker).await.moved, moved, "{state:?}");
+    let number = 8.try_into().unwrap();
+    let open = features::fixes::tracking::ClosingPullRequest::Open(number);
+    let merged =
+        features::fixes::tracking::ClosingPullRequest::Merged(database::queries::fixes::Merge {
+            pull_request: number,
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            commit: None,
+        });
+    for (pull, is_open, moved) in [(open.clone(), true, 1), (open, true, 0), (merged, false, 1)] {
+        let tracker =
+            crate::serve::inbox_tests::FakeTracker(features::fixes::tracking::TrackedIssue {
+                is_open,
+                closed_by: vec![pull],
+            });
+        assert_eq!(bench.track(&tracker).await.moved, moved);
     }
     let shown = read(&bench, id).await;
     let titles: Vec<_> = shown.events.iter().map(|event| event.title.as_str()).collect();

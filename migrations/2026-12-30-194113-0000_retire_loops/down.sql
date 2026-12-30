@@ -1,3 +1,2 @@
-ALTER TABLE analyses
-  ALTER COLUMN tour_json TYPE JSONB USING COALESCE(tour_json, '[]'::JSONB),
-  ALTER COLUMN tour_json SET NOT NULL;
+DROP TRIGGER analyses_without_tour ON analyses;
+DROP FUNCTION analyses_without_tour();

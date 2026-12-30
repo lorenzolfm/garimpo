@@ -204,13 +204,14 @@ columns = ["state"]
             let seen = self.now();
             let closed_by = seen
                 .merged_at
-                .map(|at| features::fixes::tracking::ClosingPullRequest {
-                    number: 8.try_into().unwrap(),
-                    state: features::fixes::tracking::PullRequestState::Merged,
-                    merge: Some(features::fixes::tracking::Merge {
-                        at,
-                        commit: Some("a".repeat(40).parse().unwrap()),
-                    }),
+                .map(|at| {
+                    features::fixes::tracking::ClosingPullRequest::Merged(
+                        database::queries::fixes::Merge {
+                            pull_request: 8.try_into().unwrap(),
+                            at,
+                            commit: Some("a".repeat(40).parse().unwrap()),
+                        },
+                    )
                 })
                 .into_iter()
                 .collect();

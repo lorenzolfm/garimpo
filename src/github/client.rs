@@ -881,8 +881,6 @@ struct ClosingPullRequests {
 struct ClosingPullRequestNode {
     number: i32,
     state: String,
-    is_draft: bool,
-    #[serde(default)]
     merged_at: Option<String>,
     #[serde(default)]
     merge_commit: Option<MergeCommit>,
@@ -903,7 +901,7 @@ struct RepositoryName {
 const TRACKED_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { \
      repository(owner: $owner, name: $repo) { issue(number: $number) { state \
      closedByPullRequestsReferences(first: 50, includeClosedPrs: true) { \
-     nodes { number state isDraft mergedAt mergeCommit { oid } \
+     nodes { number state mergedAt mergeCommit { oid } \
      repository { nameWithOwner } } } } } }";
 
 #[derive(serde::Deserialize)]
@@ -3382,6 +3380,35 @@ impl features::github::RepoFileFetcher for Client {
     }
 }
 
+fn parse_closing_pull_request(
+    pull: ClosingPullRequestNode,
+) -> Result<features::fixes::tracking::ClosingPullRequest, GithubError> {
+    let number = pull.number.try_into().map_err(|_| {
+        GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
+    })?;
+    match (pull.state.as_str(), pull.merged_at) {
+        ("OPEN", None) => Ok(features::fixes::tracking::ClosingPullRequest::Open(number)),
+        ("CLOSED", None) => Ok(features::fixes::tracking::ClosingPullRequest::Closed(number)),
+        ("MERGED", Some(at)) => {
+            let at =
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .map_err(|error| {
+                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
+                    })?;
+            let commit = pull.merge_commit.map(|merged| merged.oid.parse()).transpose().map_err(
+                |error| GithubError::InvalidResponse(format!("invalid pull mergeCommit: {error}")),
+            )?;
+            Ok(features::fixes::tracking::ClosingPullRequest::Merged(
+                database::queries::fixes::Merge { pull_request: number, at, commit },
+            ))
+        },
+        (state, _) => Err(GithubError::InvalidResponse(format!(
+            "pull request #{} has invalid state {state:?} or inconsistent mergedAt",
+            *number
+        ))),
+    }
+}
+
 fn parse_tracked_issue(
     response: TrackedIssueResponse,
     owner: &database::types::GithubLogin,
@@ -3411,34 +3438,7 @@ fn parse_tracked_issue(
         if !pull.repository.name_with_owner.eq_ignore_ascii_case(&own) {
             continue;
         }
-        let state = match (pull.state.as_str(), pull.is_draft) {
-            ("OPEN", true) => features::fixes::tracking::PullRequestState::Draft,
-            ("OPEN", false) => features::fixes::tracking::PullRequestState::Open,
-            ("MERGED", _) => features::fixes::tracking::PullRequestState::Merged,
-            ("CLOSED", _) => features::fixes::tracking::PullRequestState::Closed,
-            (other, _) => {
-                return Err(GithubError::InvalidResponse(format!(
-                    "unexpected GitHub pull request state {other:?}"
-                )));
-            },
-        };
-        let number = pull.number.try_into().map_err(|_| {
-            GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
-        })?;
-        let merge = pull
-            .merged_at
-            .map(|at| {
-                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
-                    .map(|at| features::fixes::tracking::Merge {
-                        at,
-                        commit: pull.merge_commit.and_then(|merged| merged.oid.parse().ok()),
-                    })
-                    .map_err(|error| {
-                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
-                    })
-            })
-            .transpose()?;
-        closed_by.push(features::fixes::tracking::ClosingPullRequest { number, state, merge });
+        closed_by.push(parse_closing_pull_request(pull)?);
     }
     Ok(features::fixes::tracking::TrackedIssue { is_open, closed_by })
 }
@@ -3868,9 +3868,9 @@ mod tests {
                         )
                     }
                 } else if method == http::Method::POST && path == "/graphql" {
-                    let pull = |number: i32, state: &str, draft: bool, repo: &str| {
+                    let pull = |number: i32, state: &str, repo: &str| {
                         serde_json::json!({
-                            "number": number, "state": state, "isDraft": draft,
+                            "number": number, "state": state,
                             "repository": { "nameWithOwner": repo }
                         })
                     };
@@ -3884,8 +3884,8 @@ mod tests {
                         serde_json::json!({ "data": { "repository": { "issue": {
                             "state": "OPEN",
                             "closedByPullRequestsReferences": { "nodes": [
-                                pull(7, "OPEN", true, "lorenzolfm/garimpo"),
-                                pull(8, "OPEN", false, "someone/fork"),
+                                pull(7, "OPEN", "lorenzolfm/garimpo"),
+                                pull(8, "OPEN", "someone/fork"),
                                 null
                             ] }
                         } } } })
@@ -3994,6 +3994,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_closing_pull_request_has_a_merge_time_exactly_when_merged() {
+        let parse = |state: &str, at: Option<&str>, oid: Option<&str>| {
+            let pull = serde_json::json!({
+                "number": 8, "state": state, "mergedAt": at,
+                "mergeCommit": oid.map(|oid| serde_json::json!({ "oid": oid })),
+                "repository": { "nameWithOwner": "acme/shop" }
+            });
+            super::parse_closing_pull_request(serde_json::from_value(pull).unwrap())
+        };
+        let at = Some("1970-01-01T00:00:00Z");
+        let sha = "a".repeat(40);
+        let number = 8.try_into().unwrap();
+        for state in ["OPEN", "CLOSED"] {
+            assert!(parse(state, at, None).is_err());
+        }
+        assert!(parse("MERGED", None, Some(&sha)).is_err());
+        assert!(parse("MERGED", Some("invalid"), None).is_err());
+        assert!(parse("MERGED", at, Some("invalid")).is_err());
+        assert!(parse("UNKNOWN", None, None).is_err());
+        assert_eq!(
+            parse("CLOSED", None, None).unwrap(),
+            features::fixes::tracking::ClosingPullRequest::Closed(number)
+        );
+        for oid in [None, Some(sha.as_str())] {
+            let merge = database::queries::fixes::Merge {
+                pull_request: number,
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                commit: oid.map(|raw| raw.parse().unwrap()),
+            };
+            assert_eq!(
+                parse("MERGED", at, oid).unwrap(),
+                features::fixes::tracking::ClosingPullRequest::Merged(merge)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_tracked_issue_names_the_pull_requests_of_its_repository_that_close_it() {
         let state = MockIssueGithubState::new();
@@ -4006,14 +4043,10 @@ mod tests {
         };
 
         let issue = track(3).await.unwrap();
-        let draft = features::fixes::tracking::ClosingPullRequest {
-            merge: None,
-            number: 7.try_into().unwrap(),
-            state: features::fixes::tracking::PullRequestState::Draft,
-        };
+        let open = features::fixes::tracking::ClosingPullRequest::Open(7.try_into().unwrap());
         assert_eq!(
             issue,
-            features::fixes::tracking::TrackedIssue { is_open: true, closed_by: vec![draft] }
+            features::fixes::tracking::TrackedIssue { is_open: true, closed_by: vec![open] }
         );
         let error = track(404).await.unwrap_err();
         assert!(error.to_string().contains("Could not resolve"), "{error}");

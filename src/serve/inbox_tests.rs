@@ -107,24 +107,7 @@ impl features::insights::IssueOpener for FakeOpener {
     }
 }
 
-pub(super) struct FakeTracker(Result<features::fixes::tracking::TrackedIssue, ()>);
-
-impl FakeTracker {
-    pub(super) fn saw(
-        is_open: bool,
-        closed_by: Option<features::fixes::tracking::PullRequestState>,
-    ) -> Self {
-        let closed_by = closed_by
-            .map(|state| features::fixes::tracking::ClosingPullRequest {
-                merge: None,
-                number: 8.try_into().unwrap(),
-                state,
-            })
-            .into_iter()
-            .collect();
-        Self(Ok(features::fixes::tracking::TrackedIssue { is_open, closed_by }))
-    }
-}
+pub(super) struct FakeTracker(pub(super) features::fixes::tracking::TrackedIssue);
 
 impl features::fixes::tracking::IssueTracker for FakeTracker {
     fn track_issue<'a>(
@@ -135,9 +118,7 @@ impl features::fixes::tracking::IssueTracker for FakeTracker {
         issue_number: database::types::PositiveInteger,
     ) -> features::fixes::tracking::Tracking<'a> {
         assert_eq!(*issue_number, 7);
-        let answer =
-            self.0.clone().map_err(|()| features::insights::IssueFetchError::new("GitHub is down"));
-        Box::pin(std::future::ready(answer))
+        Box::pin(std::future::ready(Ok(self.0.clone())))
     }
 }
 

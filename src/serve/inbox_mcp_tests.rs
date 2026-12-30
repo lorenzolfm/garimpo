@@ -395,14 +395,12 @@ async fn a_source_that_fails_is_named_in_the_tool_as_on_the_page() {
     fill(&bench).await;
     let reader = Reader::new(bench.pool(), None).await;
     let asks = || crate::serve::inbox_tests::asks(crate::proto::InboxTray::NeedsYou);
-    for (table, failed, rows) in [("sentinel_findings", serde_json::json!(["finding"]), 1)] {
-        let hide = format!("ALTER TABLE {table} RENAME TO {table}_gone");
-        bench.client().batch_execute(&hide).await.unwrap();
-        let shown = reader.list(serde_json::json!({})).await;
-        assert_eq!(shown["failed_sources"], failed);
-        let compared = page_and_tool_agree(&bench, &reader, asks(), serde_json::json!({})).await;
-        assert_eq!(compared, rows);
-    }
+    let hide = "ALTER TABLE sentinel_findings RENAME TO sentinel_findings_gone";
+    bench.client().batch_execute(hide).await.unwrap();
+    let shown = reader.list(serde_json::json!({})).await;
+    assert_eq!(shown["failed_sources"], serde_json::json!(["finding"]));
+    let compared = page_and_tool_agree(&bench, &reader, asks(), serde_json::json!({})).await;
+    assert_eq!(compared, 1);
     let hide = "ALTER TABLE insights RENAME TO insights_gone";
     bench.client().batch_execute(hide).await.unwrap();
     let body = serde_json::json!({
