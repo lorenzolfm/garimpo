@@ -1,20 +1,37 @@
-<script lang="ts">
+<script module lang="ts">
   import type { Snippet } from "svelte";
+
+  export type DiagnosticSectionSpacing = "default" | "relaxed";
+
+  export interface DiagnosticSectionDisclosure {
+    readonly label: string;
+    readonly meta?: string;
+    readonly open?: boolean;
+    readonly onToggle?: (open: boolean) => void;
+    readonly content: Snippet;
+  }
+</script>
+
+<script lang="ts">
+  import type { ClassValue } from "svelte/elements";
+  import { assertInvariant } from "$lib/invariant";
 
   interface Props {
     title: string;
     meta?: string | Snippet;
     badges?: Snippet;
     alert?: Snippet;
-    disclosureLabel?: string;
-    disclosureMeta?: string;
-    disclosureOpen?: boolean;
-    onDisclosureToggle?: (open: boolean) => void;
-    disclosure?: Snippet;
+    disclosure?: DiagnosticSectionDisclosure;
     children?: Snippet;
     ariaLabel?: string;
-    class?: string;
+    spacing?: DiagnosticSectionSpacing;
+    class?: ClassValue;
   }
+
+  const spacingClasses: Record<DiagnosticSectionSpacing, string> = {
+    default: "space-y-3",
+    relaxed: "space-y-4",
+  };
 
   const uid = $props.id();
 
@@ -23,35 +40,106 @@
     meta,
     badges,
     alert,
-    disclosureLabel,
-    disclosureMeta,
-    disclosureOpen = false,
-    onDisclosureToggle,
     disclosure,
     children,
     ariaLabel,
+    spacing = "default",
     class: className = "",
   }: Props = $props();
 
   const headingId = `${uid}-heading`;
 
-  const resolvedTitle = $derived.by(() => {
-    const trimmed = title.trim();
-    if (trimmed.length === 0) {
-      throw new Error("Invariant violation: DiagnosticSection title must be non-empty");
+  const resolved = $derived.by(() => {
+    assertInvariant(
+      typeof title === "string" && title.trim().length > 0,
+      "DiagnosticSection title must be non-empty",
+    );
+    assertInvariant(
+      Object.hasOwn(spacingClasses, spacing),
+      `unknown DiagnosticSectionSpacing ${String(spacing)}`,
+    );
+    let resolvedAriaLabel: string | undefined;
+    if (ariaLabel !== undefined) {
+      assertInvariant(
+        typeof ariaLabel === "string" && ariaLabel.trim().length > 0,
+        "DiagnosticSection ariaLabel must be non-empty when provided",
+      );
+      resolvedAriaLabel = ariaLabel.trim();
     }
-    return trimmed;
+    let resolvedMeta: string | Snippet | undefined;
+    if (typeof meta === "string") {
+      assertInvariant(
+        meta.trim().length > 0,
+        "DiagnosticSection meta must be non-empty when provided",
+      );
+      resolvedMeta = meta.trim();
+    } else if (meta !== undefined) {
+      assertInvariant(
+        typeof meta === "function",
+        "DiagnosticSection meta must be a string or snippet",
+      );
+      resolvedMeta = meta;
+    }
+    let resolvedDisclosure:
+      | {
+          readonly label: string;
+          readonly meta: string | undefined;
+          readonly open: boolean;
+          readonly content: Snippet;
+        }
+      | undefined;
+    if (disclosure !== undefined) {
+      assertInvariant(
+        typeof disclosure.label === "string" && disclosure.label.trim().length > 0,
+        "DiagnosticSection disclosure label must be non-empty",
+      );
+      assertInvariant(
+        typeof disclosure.content === "function",
+        "DiagnosticSection disclosure content must be a snippet",
+      );
+      if (disclosure.open !== undefined) {
+        assertInvariant(
+          typeof disclosure.open === "boolean",
+          "DiagnosticSection disclosure open must be a boolean when provided",
+        );
+      }
+      let disclosureMeta: string | undefined;
+      if (disclosure.meta !== undefined) {
+        assertInvariant(
+          typeof disclosure.meta === "string" && disclosure.meta.trim().length > 0,
+          "DiagnosticSection disclosure meta must be non-empty when provided",
+        );
+        disclosureMeta = disclosure.meta.trim();
+      }
+      resolvedDisclosure = {
+        label: disclosure.label.trim(),
+        meta: disclosureMeta,
+        open: disclosure.open ?? false,
+        content: disclosure.content,
+      };
+    }
+    return {
+      title: title.trim(),
+      ariaLabel: resolvedAriaLabel,
+      meta: resolvedMeta,
+      spacingClass: spacingClasses[spacing],
+      disclosure: resolvedDisclosure,
+    };
   });
 
   function handleDisclosureToggle(event: Event & { currentTarget: HTMLDetailsElement }) {
-    onDisclosureToggle?.(event.currentTarget.open);
+    assertInvariant(
+      typeof event.currentTarget?.open === "boolean",
+      "DiagnosticSection disclosure toggle requires a details element",
+    );
+    disclosure?.onToggle?.(event.currentTarget.open);
   }
 </script>
 
 <section
-  aria-label={ariaLabel}
-  aria-labelledby={ariaLabel === undefined ? headingId : undefined}
-  class={["space-y-3 border-b border-border-subtle px-5 py-4 text-sm", className]}
+  aria-label={resolved.ariaLabel}
+  aria-labelledby={resolved.ariaLabel === undefined ? headingId : undefined}
+  class={[resolved.spacingClass, "border-b border-border-subtle px-5 py-4 text-sm", className]}
 >
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -59,14 +147,14 @@
         id={headingId}
         class="font-mono text-xs font-semibold tracking-wide text-fg-primary uppercase"
       >
-        {resolvedTitle}
+        {resolved.title}
       </h3>
-      {#if typeof meta === "string"}
-        {#if meta.length > 0}
-          <span class="font-mono text-xs text-fg-secondary tabular-nums">{meta}</span>
-        {/if}
-      {:else if meta}
-        <span class="font-mono text-xs text-fg-secondary tabular-nums">{@render meta()}</span>
+      {#if typeof resolved.meta === "string"}
+        <span class="font-mono text-xs text-fg-secondary tabular-nums">{resolved.meta}</span>
+      {:else if resolved.meta}
+        <span class="font-mono text-xs text-fg-secondary tabular-nums">
+          {@render resolved.meta()}
+        </span>
       {/if}
     </div>
 
@@ -81,16 +169,16 @@
     {@render alert()}
   {/if}
 
-  {#if disclosure && disclosureLabel}
+  {#if resolved.disclosure}
     <details
-      open={disclosureOpen}
+      open={resolved.disclosure.open}
       ontoggle={handleDisclosureToggle}
       class="group overflow-hidden rounded-control border border-border-subtle bg-surface"
     >
       <summary
-        class="flex cursor-pointer list-none items-center justify-between gap-3
+        class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3
                bg-surface-header/40 px-3 py-2 font-mono text-xs font-medium text-fg-primary
-               transition-colors select-none hover:bg-surface-subtle
+               transition-colors select-none hover:bg-surface-subtle sm:min-h-9
                [&::-webkit-details-marker]:hidden"
       >
         <span class="flex items-center gap-1.5">
@@ -104,16 +192,16 @@
           >
             <path d="M6 3.5L10.5 8L6 12.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span class="tabular-nums">{disclosureLabel}</span>
+          <span class="tabular-nums">{resolved.disclosure.label}</span>
         </span>
-        {#if disclosureMeta}
+        {#if resolved.disclosure.meta}
           <span class="font-mono text-xs font-normal text-fg-secondary tabular-nums">
-            {disclosureMeta}
+            {resolved.disclosure.meta}
           </span>
         {/if}
       </summary>
       <div class="border-t border-border-subtle">
-        {@render disclosure()}
+        {@render resolved.disclosure.content()}
       </div>
     </details>
   {/if}

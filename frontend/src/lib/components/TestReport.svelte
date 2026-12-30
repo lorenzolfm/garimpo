@@ -102,13 +102,77 @@
   }
 </script>
 
+{#snippet warningsAlert()}
+  <AlertBanner tone="warning" title="Test report warnings">
+    <ul class="list-disc space-y-1 pl-4 font-mono text-xs">
+      {#each report.warnings as warning}
+        <li class="wrap-anywhere">{warning}</li>
+      {/each}
+    </ul>
+  </AlertBanner>
+{/snippet}
+
+{#snippet suiteBreakdown()}
+  <DataTable
+    variant="embedded"
+    density="compact"
+    caption="Test suite breakdown"
+    columns={suiteColumns}
+  >
+    {#each report.suites as suite}
+      {@const suiteDur = formatDurationMs(suite.durationMs)}
+      <tr class="transition-colors hover:bg-surface-subtle">
+        <td class="px-4 py-2 font-mono text-xs wrap-anywhere text-fg-primary">{suite.name}</td>
+        <td class="px-4 py-2 text-right font-mono text-xs text-status-ok-text tabular-nums">
+          {suite.passed}
+        </td>
+        <td
+          class={[
+            "px-4 py-2 text-right font-mono text-xs tabular-nums",
+            suite.failed > 0 ? "font-semibold text-status-error-text" : "text-fg-muted",
+          ]}
+        >
+          {suite.failed}
+        </td>
+        <td
+          class={[
+            "px-4 py-2 text-right font-mono text-xs tabular-nums",
+            suite.errored > 0 ? "font-semibold text-status-warning-text" : "text-fg-muted",
+          ]}
+        >
+          {suite.errored}
+        </td>
+        <td class="px-4 py-2 text-right font-mono text-xs text-fg-secondary tabular-nums">
+          {suite.skipped}
+        </td>
+        <td
+          class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-muted
+                 tabular-nums"
+        >
+          {#if suiteDur !== null}
+            {suiteDur}
+          {:else}
+            <span aria-label={MISSING_DURATION_LABEL}>{MISSING_DURATION_SYMBOL}</span>
+          {/if}
+        </td>
+      </tr>
+    {/each}
+  </DataTable>
+{/snippet}
+
 <DiagnosticSection
   title="Test Report"
   ariaLabel="Test report"
   meta={reportSummaryMeta}
-  disclosureLabel={report.suites.length > 1 ? `Suites (${report.suites.length})` : undefined}
-  disclosureMeta={report.suites.length > 1 ? `${report.suites.length} suites` : undefined}
-  class="space-y-4"
+  alert={report.warnings.length > 0 ? warningsAlert : undefined}
+  disclosure={report.suites.length > 1
+    ? {
+        label: `Suites (${report.suites.length})`,
+        meta: `${report.suites.length} suites`,
+        content: suiteBreakdown,
+      }
+    : undefined}
+  spacing="relaxed"
 >
   {#snippet badges()}
     <StatusBadge tone="ok" label={`${report.passed} passed`} size="sm" live={false} />
@@ -124,66 +188,6 @@
     {#if report.skipped > 0}
       <StatusBadge tone="neutral" label={`${report.skipped} skipped`} size="sm" live={false} />
     {/if}
-  {/snippet}
-
-  {#snippet alert()}
-    {#if report.warnings.length > 0}
-      <AlertBanner tone="warning" title="Test report warnings">
-        <ul class="list-disc space-y-1 pl-4 font-mono text-xs">
-          {#each report.warnings as warning}
-            <li class="wrap-anywhere">{warning}</li>
-          {/each}
-        </ul>
-      </AlertBanner>
-    {/if}
-  {/snippet}
-
-  {#snippet disclosure()}
-    <DataTable
-      variant="embedded"
-      density="compact"
-      caption="Test suite breakdown"
-      columns={suiteColumns}
-    >
-      {#each report.suites as suite}
-        {@const suiteDur = formatDurationMs(suite.durationMs)}
-        <tr class="transition-colors hover:bg-surface-subtle">
-          <td class="px-4 py-2 font-mono text-xs wrap-anywhere text-fg-primary">{suite.name}</td>
-          <td class="px-4 py-2 text-right font-mono text-xs text-status-ok-text tabular-nums">
-            {suite.passed}
-          </td>
-          <td
-            class={[
-              "px-4 py-2 text-right font-mono text-xs tabular-nums",
-              suite.failed > 0 ? "font-semibold text-status-error-text" : "text-fg-muted",
-            ]}
-          >
-            {suite.failed}
-          </td>
-          <td
-            class={[
-              "px-4 py-2 text-right font-mono text-xs tabular-nums",
-              suite.errored > 0 ? "font-semibold text-status-warning-text" : "text-fg-muted",
-            ]}
-          >
-            {suite.errored}
-          </td>
-          <td class="px-4 py-2 text-right font-mono text-xs text-fg-secondary tabular-nums">
-            {suite.skipped}
-          </td>
-          <td
-            class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-muted
-                   tabular-nums"
-          >
-            {#if suiteDur !== null}
-              {suiteDur}
-            {:else}
-              <span aria-label={MISSING_DURATION_LABEL}>{MISSING_DURATION_SYMBOL}</span>
-            {/if}
-          </td>
-        </tr>
-      {/each}
-    </DataTable>
   {/snippet}
 
   {#if report.failures.length > 0}

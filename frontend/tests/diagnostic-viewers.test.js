@@ -62,6 +62,7 @@ describe("diagnostic duration formatter", () => {
     assert.equal(formatDurationMs(-5), null);
     assert.equal(formatDurationMs(Number.NaN), null);
     assert.equal(formatDurationMs(Number.POSITIVE_INFINITY), null);
+    assert.equal(formatDurationMs(-0), "0ms");
     assert.equal(formatDurationMs(0), "0ms");
     assert.equal(formatDurationMs(42.4), "42ms");
     assert.equal(formatDurationMs(840), "840ms");
@@ -78,6 +79,7 @@ describe("diagnostic duration formatter", () => {
     assert.equal(formatDurationSeconds(undefined), null);
     assert.equal(formatDurationSeconds(null), null);
     assert.equal(formatDurationSeconds(-0.1), null);
+    assert.equal(formatDurationSeconds(Number.MAX_VALUE), null);
     assert.equal(formatDurationSeconds(0), "0ms");
     assert.equal(formatDurationSeconds(0.03), "30ms");
     assert.equal(formatDurationSeconds(9), "9.00s");
@@ -89,9 +91,16 @@ describe("diagnostic duration formatter", () => {
     assert.equal(formatDurationDeltaMs(undefined), null);
     assert.equal(formatDurationDeltaMs(null), null);
     assert.equal(formatDurationDeltaMs(Number.NaN), null);
+    assert.equal(formatDurationDeltaMs(Number.POSITIVE_INFINITY), null);
+    assert.equal(formatDurationDeltaMs(Number.NEGATIVE_INFINITY), null);
     assert.equal(formatDurationDeltaMs(0), "0ms");
+    assert.equal(formatDurationDeltaMs(-0), "0ms");
     assert.equal(formatDurationDeltaMs(0.2), "0ms");
     assert.equal(formatDurationDeltaMs(-0.2), "0ms");
+    assert.equal(formatDurationDeltaMs(0.49), "0ms");
+    assert.equal(formatDurationDeltaMs(-0.49), "0ms");
+    assert.equal(formatDurationDeltaMs(0.5), "+1ms");
+    assert.equal(formatDurationDeltaMs(-0.5), "-1ms");
     assert.equal(formatDurationDeltaMs(2150), "+2.15s");
     assert.equal(formatDurationDeltaMs(-300), "-300ms");
     assert.equal(formatDurationDeltaMs(-1250), "-1.25s");
@@ -103,20 +112,22 @@ describe("diagnostic duration formatter", () => {
 
 describe("DiagnosticSection and DataTable chrome", () => {
   it("renders uppercase monospace h3, tabular metadata, and bordered disclosure", () => {
-    const disclosure = createRawSnippet(() => ({
+    const disclosureContent = createRawSnippet(() => ({
       render: () => "<p>Hidden table</p>",
     }));
     const { body } = render(DiagnosticSection, {
       props: {
         title: "Cargo Commands",
         meta: "3 commands · 38.45s",
-        disclosureLabel: "Cargo commands (3)",
-        disclosureMeta: "38.45s total",
-        disclosureOpen: true,
-        disclosure,
+        disclosure: {
+          label: "Cargo commands (3)",
+          meta: "38.45s total",
+          open: true,
+          content: disclosureContent,
+        },
       },
     });
-    assert.match(body, /<section\b[^>]*class="[^"]*\bpx-5\b[^"]*\bpy-4\b[^"]*"/);
+    assert.match(body, /<section\b[^>]*class="[^"]*\bspace-y-3\b[^"]*\bpx-5\b[^"]*\bpy-4\b[^"]*"/);
     assert.match(
       body,
       /<h3\b[^>]*class="[^"]*\bfont-mono\b[^"]*\buppercase\b[^"]*"[^>]*>\s*Cargo Commands\s*<\/h3>/,
@@ -129,11 +140,64 @@ describe("DiagnosticSection and DataTable chrome", () => {
           'class="[^"]*\\bborder\\b[^"]*\\bborder-border-subtle\\b[^"]*"',
       ),
     );
+    assert.match(body, /<summary\b[^>]*class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
     assert.match(body, /Cargo commands \(3\)/);
     assert.match(body, /38\.45s total/);
+
+    const relaxed = render(DiagnosticSection, {
+      props: {
+        title: "Test Report",
+        spacing: "relaxed",
+      },
+    }).body;
+    assert.match(relaxed, /<section\b[^>]*class="[^"]*\bspace-y-4\b[^"]*"/);
+    assert.doesNotMatch(relaxed, /<section\b[^>]*class="[^"]*\bspace-y-3\b[^"]*"/);
+
     assert.throws(
       () => render(DiagnosticSection, { props: { title: "   " } }).body,
       /title must be non-empty/,
+    );
+    assert.throws(
+      () => render(DiagnosticSection, { props: { title: "Valid", ariaLabel: "   " } }).body,
+      /ariaLabel must be non-empty/,
+    );
+    assert.throws(
+      () => render(DiagnosticSection, { props: { title: "Valid", meta: "   " } }).body,
+      /meta must be non-empty/,
+    );
+    assert.throws(
+      () => render(DiagnosticSection, { props: { title: "Valid", spacing: "wide" } }).body,
+      /unknown DiagnosticSectionSpacing/,
+    );
+    assert.throws(
+      () =>
+        render(DiagnosticSection, {
+          props: {
+            title: "Valid",
+            disclosure: { label: "   ", content: disclosureContent },
+          },
+        }).body,
+      /disclosure label must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(DiagnosticSection, {
+          props: {
+            title: "Valid",
+            disclosure: { label: "Rows", meta: "   ", content: disclosureContent },
+          },
+        }).body,
+      /disclosure meta must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(DiagnosticSection, {
+          props: {
+            title: "Valid",
+            disclosure: { label: "Rows", content: null },
+          },
+        }).body,
+      /disclosure content must be a snippet/,
     );
   });
 
@@ -195,6 +259,25 @@ describe("Unified diagnostic viewers SSR", () => {
       tabularMatches.length >= 10,
       `expected tabular-nums across cells, got ${tabularMatches.length}`,
     );
+
+    const edge = render(TestTimings, {
+      props: {
+        suites: [
+          {
+            testCount: 2,
+            totalMs: 1000,
+            slowest: [
+              { name: "rounded_zero", ms: 100.2, mainMs: 100 },
+              { name: "invalid_duration", ms: Number.NaN, mainMs: 100 },
+            ],
+          },
+        ],
+      },
+    }).body;
+    assert.doesNotMatch(edge, /\btext-status-warning-text\b/);
+    assert.match(edge, /\b0ms\b/);
+    assert.match(edge, /aria-label="Duration unavailable">—/);
+    assert.doesNotMatch(edge, /No main baseline/);
   });
 
   it("wraps CargoTimings in DiagnosticSection with shared formatter and missing label", () => {
@@ -231,6 +314,24 @@ describe("Unified diagnostic viewers SSR", () => {
     assert.match(body, /aria-label="Duration unavailable">—/);
     assert.match(body, /<details\b[^>]*class="[^"]*\bborder\b[^"]*\bborder-border-subtle\b[^"]*"/);
     assert.match(body, /\btabular-nums\b/);
+
+    const clean = render(CargoTimings, {
+      props: {
+        timings: [
+          {
+            derivation: "garimpo-test",
+            command: "cargo test --workspace",
+            seconds: 12.5,
+            external: 0,
+            restoreId: 1,
+            status: "finished",
+            crates: [],
+          },
+        ],
+      },
+    }).body;
+    assert.doesNotMatch(clean, /cache miss/);
+    assert.doesNotMatch(clean, /<div class="flex flex-wrap items-center gap-2">\s*<\/div>/);
   });
 
   it("renders TestReport with DiagnosticSection, tabular-nums, and missing duration", () => {
@@ -278,11 +379,32 @@ describe("Unified diagnostic viewers SSR", () => {
     assert.match(body, /14\.82s/);
     assert.match(body, /aria-label="Duration unavailable">—/);
     assert.match(body, /2 suites/);
+    assert.match(body, /<section\b[^>]*class="[^"]*\bspace-y-4\b[^"]*"/);
+    assert.doesNotMatch(body, /<section\b[^>]*class="[^"]*\bspace-y-3\b[^"]*"/);
     const tabularMatches = body.match(/\btabular-nums\b/g) ?? [];
     assert.ok(
       tabularMatches.length >= 12,
       `expected tabular-nums across report, got ${tabularMatches.length}`,
     );
+
+    const singleSuite = render(TestReport, {
+      props: {
+        report: {
+          passed: 5,
+          failed: 0,
+          errored: 0,
+          skipped: 0,
+          durationMs: 1200,
+          suites: [
+            { name: "unit", passed: 5, failed: 0, errored: 0, skipped: 0, durationMs: 1200 },
+          ],
+          failures: [],
+          truncatedFailures: 0,
+          warnings: [],
+        },
+      },
+    }).body;
+    assert.doesNotMatch(singleSuite, /<details\b/);
   });
 
   it("applies tabular-nums to counts and byte sizes in RunArtifactsSection", () => {

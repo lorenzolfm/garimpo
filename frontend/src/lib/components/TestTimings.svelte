@@ -7,7 +7,13 @@
     MISSING_DURATION_LABEL,
     MISSING_DURATION_SYMBOL,
   } from "$lib/diagnostic-duration";
+  import { assertInvariant } from "$lib/invariant";
   import type { NextestSuite } from "$lib/proto/garimpo/v1/control";
+
+  type BaselineDelta =
+    | { readonly kind: "no_baseline" }
+    | { readonly kind: "unavailable" }
+    | { readonly kind: "delta"; readonly text: string; readonly isSlowdown: boolean };
 
   let { suites }: { suites: NextestSuite[] } = $props();
 
@@ -22,16 +28,43 @@
   ];
 
   function suiteLabel(index: number, total: number): string {
+    assertInvariant(
+      Number.isInteger(total) && total > 0,
+      `suite total must be a positive integer, got ${total}`,
+    );
+    assertInvariant(
+      Number.isInteger(index) && index >= 0 && index < total,
+      `suite index ${index} out of range 0..${total}`,
+    );
     return total > 1 ? `Slowest tests (Suite ${index + 1} of ${total})` : "Slowest tests";
   }
 
   function suiteMeta(suite: NextestSuite): string {
+    assertInvariant(
+      Number.isInteger(suite.testCount) && suite.testCount >= 0,
+      `suite testCount must be a non-negative integer, got ${suite.testCount}`,
+    );
     const prefix = suite.totalMs === undefined ? "At least " : "";
     const unit = suite.testCount === 1 ? "test" : "tests";
     const totalDuration = formatDurationMs(suite.totalMs);
     return totalDuration !== null
       ? `${prefix}${suite.testCount} ${unit} in ${totalDuration}`
       : `${prefix}${suite.testCount} ${unit}`;
+  }
+
+  function resolveBaselineDelta(ms: number, mainMs: number | undefined): BaselineDelta {
+    if (mainMs === undefined) {
+      return { kind: "no_baseline" };
+    }
+    if (!Number.isFinite(ms) || ms < 0 || !Number.isFinite(mainMs) || mainMs < 0) {
+      return { kind: "unavailable" };
+    }
+    const text = formatDurationDeltaMs(ms - mainMs);
+    assertInvariant(
+      text !== null,
+      `finite durations ms=${ms} and mainMs=${mainMs} must produce a delta`,
+    );
+    return { kind: "delta", text, isSlowdown: text.startsWith("+") };
   }
 </script>
 
@@ -58,8 +91,7 @@
     >
       {#each suite.slowest as test}
         {@const duration = formatDurationMs(test.ms)}
-        {@const delta =
-          test.mainMs !== undefined ? formatDurationDeltaMs(test.ms - test.mainMs) : null}
+        {@const delta = resolveBaselineDelta(test.ms, test.mainMs)}
         <tr class="transition-colors hover:bg-surface-subtle">
           <td class="px-4 py-2 font-mono text-xs break-all text-fg-primary">{test.name}</td>
           <td
@@ -75,15 +107,17 @@
           <td
             class={[
               "px-4 py-2 text-right font-mono text-xs whitespace-nowrap tabular-nums",
-              test.mainMs !== undefined && test.ms > test.mainMs
+              delta.kind === "delta" && delta.isSlowdown
                 ? "text-status-warning-text"
                 : "text-fg-secondary",
             ]}
           >
-            {#if delta !== null}
-              {delta}
-            {:else}
+            {#if delta.kind === "delta"}
+              {delta.text}
+            {:else if delta.kind === "no_baseline"}
               <span aria-label="No main baseline">{MISSING_DURATION_SYMBOL}</span>
+            {:else}
+              <span aria-label={MISSING_DURATION_LABEL}>{MISSING_DURATION_SYMBOL}</span>
             {/if}
           </td>
         </tr>
