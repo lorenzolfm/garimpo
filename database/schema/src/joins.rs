@@ -64,6 +64,7 @@ pair_not_equal!(crate::schema::job_retries::table, crate::schema::workers::table
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::workers::table);
+pair_not_equal!(crate::schema::jobs::table, crate::schema::mutation_survivors::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::run_annotations::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::runs::table);

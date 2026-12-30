@@ -95,7 +95,7 @@ async fn observe(
         database::queries::projects::list_targets_for_project(connection, project.id).await?;
     let crate::fuzz::CrashSignals { mut signals, mut incomplete } =
         crate::fuzz::crash_signals(connection, project, &targets).await?;
-    incomplete |= observe_mutants(connection, project.id, budget, &mut signals).await?;
+    incomplete |= observe_mutants(connection, project.id, &targets, budget, &mut signals).await?;
     let limit = probe.consecutive_failures();
     for target in targets.into_iter().filter(|row| row.enabled) {
         let recent =
@@ -130,7 +130,7 @@ async fn observe(
 }
 
 type Survivors = std::collections::BTreeMap<
-    artifacts::mutants::MutationIdentity,
+    artifacts::mutants::MutationSite,
     artifacts::mutants::SurvivingMutant,
 >;
 
@@ -148,6 +148,27 @@ async fn sibling(
         return Ok(None);
     };
     database::queries::runs::mutation_report_payload(connection, job.id, &path).await
+}
+
+fn reconcile_sites(
+    survivors: &mut Survivors,
+    resolved: &std::collections::BTreeSet<artifacts::mutants::MutationSite>,
+    inventory: Option<&std::collections::BTreeSet<artifacts::mutants::MutationSite>>,
+) {
+    let Some(inventory) = inventory else {
+        survivors.retain(|site, _| !resolved.contains(site));
+        return;
+    };
+    assert!(resolved.is_subset(inventory));
+    let unresolved: std::collections::BTreeSet<_> =
+        inventory.difference(resolved).map(|(identity, _)| identity).collect();
+    survivors.retain(|site, _| {
+        if inventory.contains(site) {
+            !resolved.contains(site)
+        } else {
+            unresolved.contains(&site.0)
+        }
+    });
 }
 
 async fn apply_report(
@@ -183,22 +204,19 @@ async fn apply_report(
             let Ok(json) = std::str::from_utf8(&bytes) else {
                 return Ok(false);
             };
-            let mut caught = std::collections::BTreeSet::new();
-            let mut tested = std::collections::BTreeSet::new();
-            let Ok(raw) =
-                artifacts::mutants::parse_outcomes_with_identities(json, |key, killed| {
-                    if killed {
-                        caught.insert(key.clone());
-                    }
-                    tested.insert(key);
-                })
-            else {
+            let Ok((raw, sites)) = artifacts::mutants::parse_outcomes_with_sites(json) else {
                 return Ok(false);
             };
             if raw.baseline_failed
                 || raw.total() != report.total()
                 || raw.caught != report.caught
-                || raw.missed() != report.missed()
+                || raw.timeout != report.timeout
+                || raw.unviable != report.unviable
+                || !raw
+                    .missed_mutants
+                    .iter()
+                    .map(artifacts::mutants::SurvivingMutant::site)
+                    .eq(report.missed_mutants.iter().map(artifacts::mutants::SurvivingMutant::site))
             {
                 return Ok(false);
             }
@@ -206,13 +224,11 @@ async fn apply_report(
                 sibling(connection, job, "inventory.json")
                     .await?
                     .and_then(|bytes| artifacts::mutants::parse_inventory(&bytes).ok())
-                    .filter(|all| tested.is_subset(all))
+                    .filter(|all| sites.tested.is_subset(all))
             } else {
-                Some(tested)
+                Some(sites.tested)
             };
-            survivors.retain(|key, _| {
-                !caught.contains(key) && inventory.as_ref().is_none_or(|all| all.contains(key))
-            });
+            reconcile_sites(survivors, &sites.resolved, inventory.as_ref());
         }
     }
     for mut mutant in report.missed_mutants {
@@ -225,7 +241,7 @@ async fn apply_report(
         mutant.genre = None;
         mutant.diff = None;
         mutant.diff_path = None;
-        survivors.insert(mutant.identity(), mutant);
+        survivors.insert(mutant.site(), mutant);
     }
     Ok(survivors.len() <= artifacts::mutants::OUTCOMES_MAX)
 }
@@ -233,6 +249,7 @@ async fn apply_report(
 async fn target_survivors(
     connection: &mut database::ReadConnection<'_>,
     jobs: &[database::queries::runs::JobRow],
+    completing: Option<database::types::JobId>,
 ) -> Result<Option<Survivors>, database::Error> {
     let Some(latest) = jobs.last() else {
         return Ok(None);
@@ -249,9 +266,12 @@ async fn target_survivors(
             return Ok(None);
         };
         for mutant in saved {
-            survivors.insert(mutant.identity(), mutant);
+            survivors.insert(mutant.site(), mutant);
         }
-        pending = &jobs[jobs.partition_point(|job| job.id <= snapshot.job_id)..];
+        let saved_through = (snapshot.run_id, snapshot.job_id);
+        let first = jobs.partition_point(|job| (job.run_id, job.id) <= saved_through);
+        let replay = completing.and_then(|id| jobs.iter().position(|job| job.id == id));
+        pending = &jobs[replay.map_or(first, |index| index.min(first))..];
     }
     for job in pending {
         if !apply_report(connection, job, &mut survivors).await? {
@@ -273,42 +293,78 @@ pub(crate) async fn record_survivors(
         return Ok(());
     };
     database::queries::runs::lock_mutation_target(connection, target).await?;
-    let page = database::queries::runs::latest_completed_mutation_jobs(connection, project).await?;
+    let page =
+        database::queries::runs::latest_mutation_shards(connection, project, Some(target)).await?;
     if page.more_after().is_some() {
         return Ok(());
     }
-    let jobs: Vec<_> =
-        page.into_rows().into_iter().filter(|row| row.target_id == Some(target)).collect();
-    if jobs.last().is_none_or(|row| row.id != job_id) {
+    let jobs = page.into_rows();
+    let Some(latest) = jobs.last() else {
+        return Ok(());
+    };
+    assert!(jobs.iter().all(|row| row.target_id == Some(target)));
+    if !jobs.iter().any(|row| row.id == job_id) {
         return Ok(());
     }
-    if let Some(survivors) = target_survivors(connection, &jobs).await?
+    if let Some(survivors) = target_survivors(connection, &jobs, Some(job_id)).await?
         && let Ok(bytes) = serde_json::to_vec(&survivors.into_values().collect::<Vec<_>>())
         && bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX
         && let Ok(value) = serde_json::from_slice(&bytes)
     {
-        database::queries::runs::save_survivors(connection, target, job_id, &value).await?;
+        database::queries::runs::save_survivors(connection, target, latest.id, &value).await?;
     }
     Ok(())
+}
+
+enum TargetJobs {
+    Loaded(Vec<database::queries::runs::JobRow>),
+    Fetch(database::types::TargetId),
 }
 
 async fn observe_mutants(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,
+    project_targets: &[database::queries::projects::TargetRow],
     budget: &mut MutationBudget,
     signals: &mut Vec<sentinel::finding::TestSignal>,
 ) -> Result<bool, database::Error> {
     let jobs =
         database::queries::runs::latest_completed_mutation_jobs(connection, project_id).await?;
     let mut groups = std::collections::BTreeMap::new();
-    let mut incomplete = jobs.more_after().is_some();
+    let mut incomplete = jobs.more_after().is_some_and(|job| job.target_id.is_none());
+    let overflow = jobs.more_after().and_then(|job| job.target_id);
     let mut targets = std::collections::BTreeMap::new();
     for job in jobs.into_rows() {
-        let name = job.target_id.is_none().then(|| job.name.to_string());
-        targets.entry((job.target_id, name)).or_insert_with(Vec::new).push(job);
+        if let (Some(id), Some(first)) = (job.target_id, overflow)
+            && id <= first
+        {
+            continue;
+        }
+        let key = crate::mutants::MutationTargetKey::from_job(&job);
+        targets.entry(key).or_insert_with(Vec::new).push(job);
     }
-    'jobs: for jobs in targets.into_values() {
-        let Some(survivors) = target_survivors(connection, &jobs).await? else {
+    let remaining = project_targets.iter().filter_map(|target| {
+        (target.kind == database::types::JobKind::Mutation && target.id <= overflow?)
+            .then_some(TargetJobs::Fetch(target.id))
+    });
+    'jobs: for target in targets.into_values().map(TargetJobs::Loaded).chain(remaining) {
+        let jobs = match target {
+            TargetJobs::Loaded(jobs) => jobs,
+            TargetJobs::Fetch(id) => {
+                let page = database::queries::runs::latest_mutation_shards(
+                    connection,
+                    project_id,
+                    Some(id),
+                )
+                .await?;
+                incomplete |= page.more_after().is_some();
+                if page.rows().is_empty() {
+                    continue;
+                }
+                page.into_rows()
+            },
+        };
+        let Some(survivors) = target_survivors(connection, &jobs, None).await? else {
             incomplete = true;
             continue;
         };

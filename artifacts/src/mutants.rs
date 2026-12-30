@@ -274,26 +274,43 @@ impl RawFunction {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MutationIdentity {
     file: crate::layout::RelativePath,
-    function: Option<String>,
-    unnamed_location: Option<Location>,
+    scope: MutationScope,
     replacement: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MutationScope {
+    Function(String),
+    Unnamed(Location),
+}
+
+pub type MutationSite = (MutationIdentity, Location);
+
+fn mutation_site(
+    file: crate::layout::RelativePath,
+    function: Option<String>,
+    location: Location,
+    replacement: String,
+) -> MutationSite {
+    let scope = function.map_or(MutationScope::Unnamed(location), MutationScope::Function);
+    (MutationIdentity { file, scope, replacement }, location)
 }
 
 impl SurvivingMutant {
     #[must_use]
-    pub fn identity(&self) -> MutationIdentity {
-        MutationIdentity {
-            file: self.file.clone(),
-            unnamed_location: self.function_name.is_none().then_some(self.span.start()),
-            function: self.function_name.clone(),
-            replacement: self.replacement.clone(),
-        }
+    pub fn site(&self) -> MutationSite {
+        mutation_site(
+            self.file.clone(),
+            self.function_name.clone(),
+            self.span.start(),
+            self.replacement.clone(),
+        )
     }
 }
 
 pub fn parse_inventory(
     bytes: &[u8],
-) -> Result<std::collections::BTreeSet<MutationIdentity>, MutantsParseError> {
+) -> Result<std::collections::BTreeSet<MutationSite>, MutantsParseError> {
     if bytes.len() > OUTCOMES_JSON_BYTES_MAX {
         return Err(MutantsParseError::InputTooLarge {
             bytes: bytes.len(),
@@ -308,24 +325,42 @@ pub fn parse_inventory(
     mutants
         .into_iter()
         .map(|mutant| {
-            Ok(MutationIdentity {
-                file: crate::layout::RelativePath::parse(&mutant.file)
-                    .map_err(MutantsParseError::InvalidFilePath)?,
-                unnamed_location: mutant.function.is_none().then_some(mutant.span.start),
-                function: mutant.function.map(RawFunction::into_name),
-                replacement: mutant.replacement,
-            })
+            let file = crate::layout::RelativePath::parse(&mutant.file)
+                .map_err(MutantsParseError::InvalidFilePath)?;
+            let span = Span::new(mutant.span.start, mutant.span.end)?;
+            Ok(mutation_site(
+                file,
+                mutant.function.map(RawFunction::into_name),
+                span.start(),
+                mutant.replacement,
+            ))
         })
         .collect()
 }
 
 pub fn parse_outcomes_json(json: &str) -> Result<MutationReport, MutantsParseError> {
-    parse_outcomes_with_identities(json, |_, _| {})
+    parse_outcomes(json, None)
 }
 
-pub fn parse_outcomes_with_identities(
+#[derive(Default)]
+pub struct OutcomeSites {
+    pub tested: std::collections::BTreeSet<MutationSite>,
+    pub resolved: std::collections::BTreeSet<MutationSite>,
+}
+
+pub fn parse_outcomes_with_sites(
     json: &str,
-    mut observe: impl FnMut(MutationIdentity, bool),
+) -> Result<(MutationReport, OutcomeSites), MutantsParseError> {
+    let mut sites = OutcomeSites::default();
+    let report = parse_outcomes(json, Some(&mut sites))?;
+    assert!(sites.resolved.is_subset(&sites.tested));
+    assert!(sites.tested.len() <= OUTCOMES_MAX);
+    Ok((report, sites))
+}
+
+fn parse_outcomes(
+    json: &str,
+    mut sites: Option<&mut OutcomeSites>,
 ) -> Result<MutationReport, MutantsParseError> {
     if json.len() > OUTCOMES_JSON_BYTES_MAX {
         return Err(MutantsParseError::InputTooLarge {
@@ -373,15 +408,21 @@ pub fn parse_outcomes_with_identities(
                     .map_err(MutantsParseError::InvalidDiffPath)?;
 
                 let function_name = mutant.function.map(RawFunction::into_name);
-                observe(
-                    MutationIdentity {
-                        file: file.clone(),
-                        unnamed_location: function_name.is_none().then_some(span.start()),
-                        function: function_name.clone(),
-                        replacement: mutant.replacement.clone(),
-                    },
-                    summary == OutcomeSummary::CaughtMutant,
-                );
+                if let Some(sites) = &mut sites {
+                    let site = mutation_site(
+                        file.clone(),
+                        function_name.clone(),
+                        span.start(),
+                        mutant.replacement.clone(),
+                    );
+                    if matches!(
+                        summary,
+                        OutcomeSummary::CaughtMutant | OutcomeSummary::MissedMutant
+                    ) {
+                        sites.resolved.insert(site.clone());
+                    }
+                    sites.tested.insert(site);
+                }
 
                 match summary {
                     OutcomeSummary::CaughtMutant => {
@@ -606,6 +647,21 @@ fn usize_to_u64(value: usize) -> u64 {
         unreachable!("usize fits in u64 on supported targets");
     };
     converted
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    #[test]
+    fn mutation_inventory_rejects_inverted_spans() {
+        let inventory = br#"[{
+            "file":"lib.rs","function":"add","replacement":"*",
+            "span":{"start":{"line":2,"column":1},"end":{"line":1,"column":2}}
+        }]"#;
+        assert!(matches!(
+            super::parse_inventory(inventory),
+            Err(super::MutantsParseError::InvalidSpan { .. })
+        ));
+    }
 }
 
 #[cfg(test)]

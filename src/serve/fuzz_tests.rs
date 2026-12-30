@@ -1557,6 +1557,15 @@ async fn release_test_window(served: &crate::testing::Served, run_id: i64) {
     assert_eq!(changed, 1);
 }
 
+fn mutation_worker_arch() -> crate::proto::WorkerArchChoice {
+    let arch = match garimpo_worker::HostInfo::detect().unwrap().arch() {
+        "aarch64" => crate::proto::worker_arch_choice::Arch::Aarch64(()),
+        "x86_64" => crate::proto::worker_arch_choice::Arch::X8664(()),
+        other => panic!("unsupported worker architecture {other}"),
+    };
+    crate::proto::WorkerArchChoice { arch: Some(arch) }
+}
+
 async fn mutation_worker(
     control: &mut ControlClient,
     served: &crate::testing::Served,
@@ -1681,27 +1690,26 @@ async fn mutation_shards_keep_survivors_until_caught_or_removed() {
         })
     };
     let mut slots = schedule.materialized_slots.into_iter();
-    for (night, (function, summary, expected)) in [
-        ("add", "MissedMutant", Some("1:2 *")),
-        ("other", "CaughtMutant", Some("1:2 *")),
-        ("other", "CaughtMutant", Some("1:2 *")),
-        ("add", "MissedMutant", Some("4:2 *")),
-        ("add", "Timeout", Some("4:2 *")),
-        ("add", "CaughtMutant", None),
-        ("add", "MissedMutant", Some("7:2 *")),
-        ("other", "CaughtMutant", None),
+    for (night, (function, line, summary, add_lines, expected)) in [
+        ("add", 1, "MissedMutant", &[1][..], &["1:2 *"][..]),
+        ("other", 2, "CaughtMutant", &[2], &["1:2 *"]),
+        ("other", 3, "CaughtMutant", &[3], &["1:2 *"]),
+        ("add", 4, "MissedMutant", &[4], &["4:2 *"]),
+        ("add", 5, "Timeout", &[5], &["4:2 *"]),
+        ("add", 6, "CaughtMutant", &[6], &[]),
+        ("add", 7, "MissedMutant", &[7], &["7:2 *"]),
+        ("add", 8, "MissedMutant", &[7, 8], &["7:2 *", "8:2 *"]),
+        ("add", 8, "CaughtMutant", &[7, 8], &["7:2 *"]),
+        ("other", 10, "CaughtMutant", &[], &[]),
     ]
     .into_iter()
     .enumerate()
     {
-        let line = u32::try_from(night + 1).unwrap();
         let results = serde_json::json!({"outcomes":[{
             "scenario":{"Mutant":mutant(function, line)}, "summary":summary,
         }]});
         let mut all = vec![mutant("other", line)];
-        if night != 7 {
-            all.push(mutant("add", line));
-        }
+        all.extend(add_lines.iter().map(|&line| mutant("add", line)));
         std::fs::write(temp.path().join("full"), serde_json::to_vec(&all).unwrap()).unwrap();
         std::fs::write(temp.path().join("inventory"), "[{}]").unwrap();
         std::fs::write(temp.path().join("results"), results.to_string()).unwrap();
@@ -1724,8 +1732,8 @@ async fn mutation_shards_keep_survivors_until_caught_or_removed() {
         assert_eq!(run.state, i32::from(crate::proto::RunState::Succeeded));
         release_test_window(&served, run.id).await;
         let findings = sentinel_findings(&served).await;
-        assert_eq!(findings.len(), usize::from(expected.is_some()), "night {night}");
-        if let Some(expected) = expected {
+        assert_eq!(findings.len(), usize::from(!expected.is_empty()), "night {night}");
+        if !expected.is_empty() {
             let sentinel::finding::Evidence::Test {
                 signal: sentinel::finding::TestSignal::Mutants { function, survivors, .. },
                 ..
@@ -1734,7 +1742,7 @@ async fn mutation_shards_keep_survivors_until_caught_or_removed() {
                 panic!("expected survivors")
             };
             assert_eq!(function, "add");
-            assert_eq!(survivors, &[expected]);
+            assert_eq!(survivors, expected);
         }
     }
     shutdown.cancel();
@@ -1941,12 +1949,7 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
             kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
         }),
         target_public_id,
-        required_arch: Some(crate::proto::WorkerArchChoice {
-            arch: Some(match garimpo_worker::HostInfo::detect().unwrap().arch() {
-                "aarch64" => crate::proto::worker_arch_choice::Arch::Aarch64(()),
-                _ => crate::proto::worker_arch_choice::Arch::X8664(()),
-            }),
-        }),
+        required_arch: Some(mutation_worker_arch()),
         spec_json: serde_json::json!({
             "image": "ghcr.io/lorenzolfm/elo-mutants:main",
         })
@@ -2137,9 +2140,7 @@ async fn trigger_mutation_diff_pr(
             kind: Some(crate::proto::JobKindChoice {
                 kind: Some(crate::proto::job_kind_choice::Kind::NixEval(())),
             }),
-            required_arch: Some(crate::proto::WorkerArchChoice {
-                arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
-            }),
+            required_arch: Some(mutation_worker_arch()),
             required_labels: vec!["homelab".to_owned()],
             spec_json: "{}".to_owned(),
             ..Default::default()
@@ -2509,9 +2510,7 @@ esac
                 kind: Some(crate::proto::JobKindChoice {
                     kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
                 }),
-                required_arch: Some(crate::proto::WorkerArchChoice {
-                    arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
-                }),
+                required_arch: Some(mutation_worker_arch()),
                 required_labels: vec!["homelab".to_owned()],
                 spec_json: serde_json::json!({
                     "mode": "diff",

@@ -134,7 +134,9 @@ existing images require no changes):
    For sharded `cargo mutants` runs outside diff mode, the wrapper first lists the target
    without the shard filter and saves the file, function, span and replacement of each mutant
    in `inventory.json`. The worker uploads this list alongside the report so Sentinel can tell
-   whether a survivor moved to another shard or disappeared.
+   whether a survivor moved to another shard or disappeared. If listing fails or the compact
+   inventory exceeds the 16 MiB artifact limit, the wrapper logs a warning and runs the shard
+   without the inventory.
 4. After the child exits (normally, with surviving mutants, or after `SIGTERM`), rejects any
    symlinked output files/directories, locates `outcomes.json` under `<mutants-out>/mutants.out/`
    (standard `cargo-mutants` layout) or `<mutants-out>/`, and atomically copies the candidate

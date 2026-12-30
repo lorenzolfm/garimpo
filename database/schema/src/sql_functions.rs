@@ -463,6 +463,14 @@ diesel::define_sql_function! {
     ) -> DueProjectFindingSql;
 }
 
+diesel::define_sql_function! {
+    fn latest_mutation_shards(
+        project: diesel::sql_types::BigInt,
+        target: diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
+        max_jobs: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::BigInt;
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -563,11 +571,4 @@ mod tests {
             });
         unreachable!("unexpected value {value}");
     }
-}
-
-diesel::define_sql_function! {
-    fn latest_mutation_shards(
-        project: diesel::sql_types::BigInt,
-        max_jobs: diesel::sql_types::Integer,
-    ) -> diesel::sql_types::BigInt;
 }

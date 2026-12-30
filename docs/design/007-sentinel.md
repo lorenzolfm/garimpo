@@ -194,8 +194,10 @@ issue or a copied marker before retrying.
   survivors for each target when a job succeeds, so a second pass over a shard or expiry of
   the report cannot hide a survivor that moved. It matches the file, function and replacement
   across runs and shows the location from the latest miss. A catch or absence from the full
-  inventory clears it. Older images without an inventory can prove a catch but a clean shard
-  alone cannot prove removal. Incomplete jobs leave the previous result in effect.
+  inventory clears it. When the same replacement occurs several times in a function, a catch
+  at one location leaves the others open. Without an inventory, a catch clears only the exact
+  location and a clean shard alone cannot prove removal.
+  Incomplete jobs leave the previous result in effect.
   Each file and function gets
   one finding with the surviving replacements and a `cargo mutants` command for the file.
   When the report omits a function name, the source location identifies the finding.

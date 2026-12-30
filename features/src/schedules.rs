@@ -3775,6 +3775,20 @@ memory_mib = 4096
         assert!(!latest.iter().any(|job| job.id == job_0.id));
         assert!(latest.iter().any(|job| job.id == job_1.id));
         assert!(latest.iter().any(|job| job.id == job_2.id));
+        let pinned = latest.iter().find(|job| &*job.name == "mutation:mut-pinned").unwrap();
+        let wrong_target = harness
+            .client
+            .execute(
+                "INSERT INTO mutation_survivors (target_id, job_id, survivors)
+                 VALUES ($1, $2, '[]')",
+                &[&*pinned.target_id.unwrap(), &*job_2.id],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wrong_target.as_db_error().unwrap().constraint(),
+            Some("mutation_survivors_job")
+        );
         let (prev_for_1, prev_for_2, prev_for_ad_hoc) = harness
             .pool
             .read(async move |connection| {

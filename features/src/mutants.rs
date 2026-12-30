@@ -1139,13 +1139,13 @@ pub fn cluster_survivors_for_tool(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum MutationTargetKey {
+pub(crate) enum MutationTargetKey {
     Target(database::types::TargetId),
     Named(String),
 }
 
 impl MutationTargetKey {
-    fn from_job(job: &database::queries::runs::JobRow) -> Self {
+    pub(crate) fn from_job(job: &database::queries::runs::JobRow) -> Self {
         match job.target_id {
             Some(target_id) => Self::Target(target_id),
             None => Self::Named(job.name.as_str().to_owned()),

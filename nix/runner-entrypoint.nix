@@ -94,6 +94,7 @@ let
       readonly CORPUS_MERGE_CHUNK_SIZE=256
       readonly CORPUS_MERGE_COPY_PROCS=4
       readonly MUTATION_DIFFS_MAX=100000
+      readonly INVENTORY_BYTES_MAX=16777216
       readonly MUTATION_DIFF_DEPTH_MAX=4
       readonly WAIT_INTERRUPTS_MAX=1024
       readonly FUZZ_MERGE_RESERVE_MAX_SECONDS=30
@@ -1408,10 +1409,16 @@ let
             shift
           done
           if "$sharded"; then
-            "$cargo_bin" mutants --list --json "''${inventory_args[@]}" |
-              jq -c 'map({file, function: .function.function_name, replacement, span})' \
-                > "$run_tmp/inventory.json"
-            atomic_copy "$run_tmp/inventory.json" "$report_dir/inventory.json" worker
+            inventory="$run_tmp/inventory.json"
+            if "$cargo_bin" mutants --list --json "''${inventory_args[@]}" |
+              jq -ce 'map({file, function: (.function.function_name? // .function),
+                           replacement, span})' |
+              head --bytes="$((INVENTORY_BYTES_MAX + 1))" > "$inventory" &&
+              [ "$(wc -c < "$inventory")" -le "$INVENTORY_BYTES_MAX" ]; then
+              atomic_copy "$inventory" "$report_dir/inventory.json" worker
+            else
+              printf 'garimpo-job-run: full mutation inventory unavailable or too large\n' >&2
+            fi
           fi
         fi
       else
@@ -1603,6 +1610,9 @@ let
     if [ "$*" = "--list --json --package elo" ]; then
       printf '[{"file":"src/lib.rs","diff":"omit"}]\n'
       exit 0
+    fi
+    if [ "$*" = "--list --json --package unavailable" ]; then
+      exit 1
     fi
     out_dir=""
     expect_output=0
@@ -2155,6 +2165,21 @@ let
             fail "missing missed diff"
           [ -f "$data/projects/elo/reports/mut-001/missed.txt" ] ||
             fail "missing missed.txt"
+
+          status=0
+          PATH="$bin_dir:$PATH" \
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-no-list" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="nested" \
+            garimpo-job-run cargo mutants --package unavailable --shard=1/7 || status=$?
+          assert_eq "$status" "2" "listing failure must preserve the mutation exit code"
+          [ ! -e "$data/projects/elo/reports/mut-no-list/inventory.json" ] ||
+            fail "failed listing published an inventory"
 
           status=0
           TMPDIR="$tmp" \
