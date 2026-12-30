@@ -154,6 +154,8 @@ async fn serve(
         indexes,
         #[cfg(feature = "testing")]
         fast_enrolments,
+        #[cfg(feature = "testing")]
+        fast_reaper,
         drain_window,
         migrate_wait,
         commit,
@@ -605,6 +607,10 @@ async fn serve(
                 crate::projects_file::watch(projects_database, path, projects_github, initial, stop)
             });
         }
+        let reaper_startup_grace = garimpo::reaper::STARTUP_GRACE;
+        #[cfg(feature = "testing")]
+        let reaper_startup_grace =
+            if fast_reaper { std::time::Duration::ZERO } else { reaper_startup_grace };
         tasks.spawn("leader", |stop| {
             leader::lead(
                 leader_outbox,
@@ -613,6 +619,7 @@ async fn serve(
                 pull_request_sync_github,
                 leader_sessions,
                 outbox_addresses,
+                reaper_startup_grace,
                 leader_draining,
                 stop,
             )

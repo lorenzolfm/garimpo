@@ -9,6 +9,7 @@ pub(crate) async fn lead(
     >,
     sessions: database_runtime::Sessions,
     outbox_addresses: Vec<garimpo::outbox::Address>,
+    reaper_startup_grace: std::time::Duration,
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
@@ -63,7 +64,7 @@ pub(crate) async fn lead(
         });
     }
     tasks.spawn("ci lease reaper", |stop| async move {
-        garimpo::reaper::run(reaper_database, stop).await;
+        garimpo::reaper::run_with_grace(reaper_database, reaper_startup_grace, stop).await;
         Ok(())
     });
     let cut_short = tokio::select! {

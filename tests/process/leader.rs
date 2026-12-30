@@ -460,8 +460,12 @@ async fn until_job_states(
 async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() {
     let test_database = database::testing::test_database().await;
     let look = look(test_database.url()).await;
-    let mut leader =
-        crate::booted::Booted::start("worker_restart_reap", test_database.url(), &[]).await;
+    let mut leader = crate::booted::Booted::start(
+        "worker_restart_reap",
+        test_database.url(),
+        &[("GARIMPO_TEST_FAST_REAPER", "true")],
+    )
+    .await;
     leader.line(LEADING).await;
 
     let crons_before: i64 = look.query_one("SELECT count(*) FROM crons", &[]).await.unwrap().get(0);
