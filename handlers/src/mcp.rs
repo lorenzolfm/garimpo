@@ -1070,6 +1070,8 @@ mod tests {
                             name: "fuzz_parser".to_owned(),
                             kind: "fuzz".to_owned(),
                             enabled: true,
+                            admissibility_status: Some("admissible".to_owned()),
+                            admissibility_reason: None,
                         }],
                         created_at: "2026-12-13T00:00:00Z".to_owned(),
                         updated_at: "2026-12-13T00:00:00Z".to_owned(),
@@ -1090,6 +1092,8 @@ mod tests {
                     ("projects[].public_id", "String"),
                     ("projects[].slug", "String"),
                     ("projects[].targets", "Vec<McpTargetOutput>"),
+                    ("projects[].targets[].admissibility_reason", "Option<String>"),
+                    ("projects[].targets[].admissibility_status", "Option<String>"),
                     ("projects[].targets[].enabled", "bool"),
                     ("projects[].targets[].kind", "String"),
                     ("projects[].targets[].name", "String"),
@@ -1604,6 +1608,8 @@ mod tests {
                         memory_mib: 512,
                         default_duration_seconds: 600,
                         enabled: true,
+                        admissibility_status: Some("admissible".to_owned()),
+                        admissibility_reason: None,
                         updated_at: "2026-12-13T00:00:00Z".to_owned(),
                     }],
                     recent_runs: vec![crate::mcp::tools::McpFuzzRunOutput {
@@ -1688,6 +1694,8 @@ mod tests {
                     ("recent_runs[].target_name", "String"),
                     ("recent_runs[].unacknowledged_crashes", "u32"),
                     ("targets", "Vec<McpFuzzTargetOutput>"),
+                    ("targets[].admissibility_reason", "Option<String>"),
+                    ("targets[].admissibility_status", "Option<String>"),
                     ("targets[].cpu_millicores", "i32"),
                     ("targets[].default_duration_seconds", "i32"),
                     ("targets[].enabled", "bool"),
@@ -2470,5 +2478,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mcp_target_serialization_flags_inadmissible_garimpo_mutants_against_2000m_1536mi_lane() {
+        let workers = [database::queries::ci_workers::ActiveBatchLaneWorker {
+            name: database::types::WorkerName::try_from("homelab-2".to_owned()).unwrap(),
+            lane: database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores: database::types::PositiveInteger::try_from(2000).unwrap(),
+                max_memory_mib: database::types::PositiveInteger::try_from(1536).unwrap(),
+            },
+        }];
+        let admissibility = features::batch::evaluate_target_admissibility(
+            features::batch::BatchTargetResources {
+                name: "garimpo-mutants",
+                kind: database::types::BatchKind::Mutation,
+                resources: features::batch::BatchResourceRequest {
+                    cpu_millicores: database::types::PositiveInteger::try_from(8000).unwrap(),
+                    memory_mib: database::types::PositiveInteger::try_from(4096).unwrap(),
+                },
+            },
+            &workers,
+            &[],
+        );
+        let output = crate::mcp::tools::McpTargetOutput {
+            public_id: "01900000-0000-7000-8000-000000000003".to_owned(),
+            name: "garimpo-mutants".to_owned(),
+            kind: "mutation".to_owned(),
+            enabled: true,
+            admissibility_status: Some(admissibility.status.as_str().to_owned()),
+            admissibility_reason: admissibility.reason.clone(),
+        };
+        let encoded = serde_json::to_value(output).unwrap();
+        assert_eq!(encoded["name"], "garimpo-mutants");
+        assert_eq!(encoded["admissibility_status"], "inadmissible");
+        let reason = encoded["admissibility_reason"].as_str().unwrap();
+        assert!(reason.contains("2000m CPU"), "unexpected reason: {reason}");
+        assert!(reason.contains("1536 MiB memory"), "unexpected reason: {reason}");
+
+        let fuzz_output = crate::mcp::tools::McpFuzzTargetOutput {
+            public_id: "01900000-0000-7000-8000-000000000004".to_owned(),
+            project_public_id: "01900000-0000-7000-8000-000000000002".to_owned(),
+            project_slug: "garimpo".to_owned(),
+            name: "fuzz_big".to_owned(),
+            cpu_millicores: 8000,
+            memory_mib: 4096,
+            default_duration_seconds: 600,
+            enabled: true,
+            admissibility_status: Some(admissibility.status.as_str().to_owned()),
+            admissibility_reason: admissibility.reason,
+            updated_at: "2026-12-13T00:00:00Z".to_owned(),
+        };
+        let fuzz_encoded = serde_json::to_value(fuzz_output).unwrap();
+        assert_eq!(fuzz_encoded["admissibility_status"], "inadmissible");
+        assert!(fuzz_encoded["admissibility_reason"].as_str().unwrap().contains("1536 MiB memory"));
     }
 }

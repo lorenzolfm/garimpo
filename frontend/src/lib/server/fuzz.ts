@@ -14,9 +14,11 @@ import type {
   ProjectFuzzingSummaryView,
   ProjectFuzzingView,
   ProjectHeaderView,
+  TargetAdmissibilityView,
   TargetLastRunView,
 } from "$lib/fuzz";
-import type { DomainProject } from "$lib/proto/garimpo/v1/projects";
+import type { DomainProject, TargetAdmissibility } from "$lib/proto/garimpo/v1/projects";
+import { TargetAdmissibilityStatus } from "$lib/proto/garimpo/v1/projects";
 import type {
   CrashGroup,
   CrashOccurrence,
@@ -179,6 +181,24 @@ function targetLastRunView(lastRun: TargetLastRun | undefined): TargetLastRunVie
   };
 }
 
+export function targetAdmissibilityView(
+  admissibility: TargetAdmissibility | undefined,
+): TargetAdmissibilityView | null {
+  if (admissibility === undefined) {
+    return null;
+  }
+  switch (admissibility.status) {
+    case TargetAdmissibilityStatus.ADMISSIBLE:
+      return { status: "admissible", reason: null };
+    case TargetAdmissibilityStatus.INADMISSIBLE:
+      return { status: "inadmissible", reason: admissibility.reason ?? null };
+    case TargetAdmissibilityStatus.UNKNOWN:
+      return { status: "unknown", reason: null };
+    default:
+      return null;
+  }
+}
+
 function fuzzTargetSummaryView(summary: FuzzTargetSummary): FuzzTargetSummaryView {
   const target = summary.target;
   if (target === undefined) {
@@ -191,6 +211,7 @@ function fuzzTargetSummaryView(summary: FuzzTargetSummary): FuzzTargetSummaryVie
     cpuMillicores: target.cpuMillicores,
     memoryMib: target.memoryMib,
     defaultDurationSeconds: target.defaultDurationSeconds,
+    admissibility: targetAdmissibilityView(target.admissibility),
     lastRun: targetLastRunView(summary.lastRun),
   };
 }

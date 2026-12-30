@@ -84,7 +84,7 @@ List registered projects and their fuzz/mutation targets.
 | `after` | integer (`>= 1`) | no | — | Keyset cursor from a previous `next_after`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum projects to return. |
 
-**Returns:** `{ projects: [{ id, public_id, slug, github_owner, github_repo, default_branch, visibility, default_labels, enabled, targets: [{ public_id, name, kind, enabled }], created_at, updated_at }], next_after }`.
+**Returns:** `{ projects: [{ id, public_id, slug, github_owner, github_repo, default_branch, visibility, default_labels, enabled, targets: [{ public_id, name, kind, enabled, admissibility_status, admissibility_reason }], created_at, updated_at }], next_after }`.
 
 ### `list_runs`
 
@@ -204,7 +204,7 @@ Summarize configured fuzz targets, recent fuzz runs (with execution counts, exec
 | `before_job_id` | integer (`>= 1`) | no | — | Cursor for `recent_runs` from a previous `next_before_job_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum items per section (`targets`, `recent_runs`, `crashes`). |
 
-**Returns:** `{ targets: [{ public_id, project_public_id, project_slug, name, cpu_millicores, memory_mib, default_duration_seconds, enabled, updated_at }], recent_runs: [{ job_id, job_public_id, run_id, run_public_id, project_public_id, project_slug, target_name, job_name, head_sha, state, executions, execs_per_sec, coverage_edges, features, corpus_files, corpus_total_bytes, peak_rss_mb, crashes_found, unacknowledged_crashes, created_at, started_at, finished_at }], crashes, next_before_job_id }`.
+**Returns:** `{ targets: [{ public_id, project_public_id, project_slug, name, cpu_millicores, memory_mib, default_duration_seconds, enabled, admissibility_status, admissibility_reason, updated_at }], recent_runs: [{ job_id, job_public_id, run_id, run_public_id, project_public_id, project_slug, target_name, job_name, head_sha, state, executions, execs_per_sec, coverage_edges, features, corpus_files, corpus_total_bytes, peak_rss_mb, crashes_found, unacknowledged_crashes, created_at, started_at, finished_at }], crashes, next_before_job_id }`.
 
 ### `list_mutation_runs`
 
