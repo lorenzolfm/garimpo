@@ -2173,7 +2173,8 @@ async fn execute_json(
                         insights: insights
                             .into_iter()
                             .map(|row| {
-                                let github_issue_number = row.github_issue_number.map(|n| *n);
+                                let github_issue_number =
+                                    row.insight.github_issue_number.map(|n| *n);
                                 let github_issue_url = github_issue_number.map(|number| {
                                     format!(
                                         "https://github.com/{}/{}/issues/{number}",
@@ -2183,50 +2184,62 @@ async fn execute_json(
                                 });
                                 let title = features::insights::shown_title(
                                     &row.project_slug,
-                                    row.title.as_str(),
+                                    row.insight.title.as_str(),
                                 );
                                 McpInsightOutput {
-                                    id: *row.id,
-                                    public_id: row.public_id.to_string(),
+                                    id: *row.insight.id,
+                                    public_id: row.insight.public_id.to_string(),
                                     project_public_id: row.project_public_id.to_string(),
                                     project_slug: row.project_slug.into_string(),
                                     github_owner: row.github_owner.into_string(),
                                     github_repo: row.github_repo.into_string(),
-                                    metric: row.metric.as_str().to_owned(),
-                                    scope_kind: row.scope_kind.as_str().to_owned(),
+                                    metric: row.insight.metric.as_str().to_owned(),
+                                    scope_kind: row.insight.scope_kind.as_str().to_owned(),
                                     scope_value: row
+                                        .insight
                                         .scope_value
                                         .map(database::types::NonEmptyText::into_string),
                                     title,
-                                    action: row.action.as_str().to_owned(),
-                                    status: row.state.as_str().to_owned(),
-                                    baseline_value: row.baseline_value,
+                                    action: row.insight.action.as_str().to_owned(),
+                                    status: row.insight.state.as_str().to_owned(),
+                                    baseline_value: row.insight.baseline_value,
                                     baseline_window_start: format_timestamp(
-                                        row.baseline_window_start,
+                                        row.insight.baseline_window_start,
                                     ),
-                                    baseline_window_end: format_timestamp(row.baseline_window_end),
-                                    baseline_sample_count: *row.baseline_sample_count,
-                                    current_value: row.result_value,
+                                    baseline_window_end: format_timestamp(
+                                        row.insight.baseline_window_end,
+                                    ),
+                                    baseline_sample_count: *row.insight.baseline_sample_count,
+                                    current_value: row.insight.result_value,
                                     current_window_start: row
+                                        .insight
                                         .result_window_start
                                         .map(format_timestamp),
-                                    current_window_end: row.result_window_end.map(format_timestamp),
-                                    current_sample_count: row.result_sample_count.map(|n| *n),
-                                    threshold_ratio: row.threshold_ratio,
-                                    reflect_window_days: *row.reflect_window_days,
-                                    reflect_min_runs: *row.reflect_min_runs,
+                                    current_window_end: row
+                                        .insight
+                                        .result_window_end
+                                        .map(format_timestamp),
+                                    current_sample_count: row
+                                        .insight
+                                        .result_sample_count
+                                        .map(|n| *n),
+                                    threshold_ratio: row.insight.threshold_ratio,
+                                    reflect_window_days: *row.insight.reflect_window_days,
+                                    reflect_min_runs: *row.insight.reflect_min_runs,
                                     github_issue_number,
                                     github_issue_url,
                                     tracking_started_at: row
+                                        .insight
                                         .tracking_started_at
                                         .map(format_timestamp),
-                                    evaluated_at: row.evaluated_at.map(format_timestamp),
-                                    resolved_at: row.resolved_at.map(format_timestamp),
+                                    evaluated_at: row.insight.evaluated_at.map(format_timestamp),
+                                    resolved_at: row.insight.resolved_at.map(format_timestamp),
                                     resolved_reason: row
+                                        .insight
                                         .resolved_reason
                                         .map(database::types::NonEmptyText::into_string),
-                                    created_at: format_timestamp(row.created_at),
-                                    updated_at: format_timestamp(row.updated_at),
+                                    created_at: format_timestamp(row.insight.created_at),
+                                    updated_at: format_timestamp(row.insight.updated_at),
                                 }
                             })
                             .collect(),

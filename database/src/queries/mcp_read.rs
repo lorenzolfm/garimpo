@@ -880,9 +880,11 @@ struct InsightProjectRefRow {
     pub github_repo: crate::types::GithubRepoName,
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[derive(
+    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
 #[diesel(table_name = crate::schema::insights)]
-struct InsightFieldsRow {
+pub struct InsightFieldsRow {
     pub id: crate::types::InsightId,
     pub public_id: crate::types::Uuidv7,
     pub metric: crate::types::insights::InsightMetric,
@@ -922,36 +924,11 @@ struct JoinedInsightRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpInsightRow {
-    pub id: crate::types::InsightId,
-    pub public_id: crate::types::Uuidv7,
+    pub insight: InsightFieldsRow,
     pub project_public_id: crate::types::Uuidv7,
     pub project_slug: crate::types::ProjectSlug,
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
-    pub metric: crate::types::insights::InsightMetric,
-    pub scope_kind: crate::types::insights::InsightScopeKind,
-    pub scope_value: Option<crate::types::NonEmptyText>,
-    pub title: crate::types::insights::InsightTitle,
-    pub action: crate::types::insights::InsightAction,
-    pub state: crate::types::insights::InsightState,
-    pub baseline_value: f64,
-    pub baseline_window_start: time::OffsetDateTime,
-    pub baseline_window_end: time::OffsetDateTime,
-    pub baseline_sample_count: crate::types::NonNegativeInteger,
-    pub result_value: Option<f64>,
-    pub result_window_start: Option<time::OffsetDateTime>,
-    pub result_window_end: Option<time::OffsetDateTime>,
-    pub result_sample_count: Option<crate::types::NonNegativeInteger>,
-    pub threshold_ratio: f64,
-    pub reflect_window_days: crate::types::PositiveSmallint,
-    pub reflect_min_runs: crate::types::PositiveInteger,
-    pub github_issue_number: Option<crate::types::PositiveInteger>,
-    pub tracking_started_at: Option<time::OffsetDateTime>,
-    pub evaluated_at: Option<time::OffsetDateTime>,
-    pub resolved_at: Option<time::OffsetDateTime>,
-    pub resolved_reason: Option<crate::types::NonEmptyText>,
-    pub created_at: time::OffsetDateTime,
-    pub updated_at: time::OffsetDateTime,
 }
 
 pub async fn list_schedules_filtered(
@@ -1151,36 +1128,11 @@ pub async fn list_insights_filtered(
         .into_rows()
         .into_iter()
         .map(|row| McpInsightRow {
-            id: row.insight.id,
-            public_id: row.insight.public_id,
+            insight: row.insight,
             project_public_id: row.project.public_id,
             project_slug: row.project.slug,
             github_owner: row.project.github_owner,
             github_repo: row.project.github_repo,
-            metric: row.insight.metric,
-            scope_kind: row.insight.scope_kind,
-            scope_value: row.insight.scope_value,
-            title: row.insight.title,
-            action: row.insight.action,
-            state: row.insight.state,
-            baseline_value: row.insight.baseline_value,
-            baseline_window_start: row.insight.baseline_window_start,
-            baseline_window_end: row.insight.baseline_window_end,
-            baseline_sample_count: row.insight.baseline_sample_count,
-            result_value: row.insight.result_value,
-            result_window_start: row.insight.result_window_start,
-            result_window_end: row.insight.result_window_end,
-            result_sample_count: row.insight.result_sample_count,
-            threshold_ratio: row.insight.threshold_ratio,
-            reflect_window_days: row.insight.reflect_window_days,
-            reflect_min_runs: row.insight.reflect_min_runs,
-            github_issue_number: row.insight.github_issue_number,
-            tracking_started_at: row.insight.tracking_started_at,
-            evaluated_at: row.insight.evaluated_at,
-            resolved_at: row.insight.resolved_at,
-            resolved_reason: row.insight.resolved_reason,
-            created_at: row.insight.created_at,
-            updated_at: row.insight.updated_at,
         })
         .collect();
     Ok((insights, next_before_id))
