@@ -6486,6 +6486,7 @@ async fn run_flake_probe(
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .kill_on_drop(true);
+    let mut tracked = crate::local_work::TrackedChild::empty();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -6493,6 +6494,7 @@ async fn run_flake_probe(
             return Err(FlakeProbeFailure::Unavailable);
         },
     };
+    tracked.track_child(&child);
     let group =
         child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
     let Some(stdout) = child.stdout.take() else {

@@ -196,6 +196,7 @@ pub(crate) fn signal_group(group: rustix::process::Pid, signal: rustix::process:
 
 pub(crate) struct ProcessGroupGuard {
     group: Option<rustix::process::Pid>,
+    _tracked: crate::local_work::TrackedChild,
 }
 
 impl ProcessGroupGuard {
@@ -205,7 +206,7 @@ impl ProcessGroupGuard {
             .and_then(|id| i32::try_from(id).ok())
             .and_then(rustix::process::Pid::from_raw);
         assert!(group.is_some(), "a new process group has a positive pid");
-        Self { group }
+        Self { group, _tracked: crate::local_work::TrackedChild::from_child(child) }
     }
 
     pub(crate) fn kill_now(&mut self) {
@@ -447,6 +448,7 @@ async fn run_inner(
     let Some((program, arguments)) = step.argv.split_first() else {
         unreachable!("a step has a program to run");
     };
+    let mut tracked = crate::local_work::TrackedChild::empty();
     let spawned = tokio::process::Command::new(program)
         .args(arguments)
         .current_dir(step.cwd)
@@ -462,6 +464,7 @@ async fn run_inner(
         Ok(child) => child,
         Err(error) => return (TimedStepEnd::Step(StepEnd::SpawnFailed(error)), None),
     };
+    tracked.track_child(&child);
     let child_pid = child.id();
     let group =
         child_pid.and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
