@@ -711,7 +711,7 @@ The worker reads these signals every 5 seconds:
 | `diskUsedPercent` | 80 | 85 | 78 | The fuller disk of the store and the state directory |
 | `cpuStallPercent` | 50 | 80 | 40 | `some avg10` of the slices that hold no CI (Linux) |
 | `memoryStallPercent` | 5 | 10 | 4 | `full avg10` of `/proc/pressure/memory`; the kernel's level on macOS |
-| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of `/proc/pressure/io` (Linux) |
+| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of CI cgroups, else `/proc/pressure/io` (Linux) |
 | `loadPercent` | 150 | 250 | 120 | Load of 1 minute as a percent of the cores (macOS) |
 
 1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. Each signal has a
@@ -754,18 +754,20 @@ alone don't reach it. With budgets, the NixOS module runs a **second Nix daemon*
 - It runs in `garimpo-worker.slice`, so its builds count against the slice's `MemoryHigh` (the away
   budget) and `MemoryMax` (5/4 of it). A build that outgrows the limit is killed without touching the
   owner's programs, the other builds or the daemon.
-- `garimpo.slice` and `garimpo-worker.slice` have `CPUWeight=idle`, a weight of 3 against 100, and
-  the daemon runs with `SCHED_IDLE`, `Nice=19` and the idle IO class. The weight has to be on
-  `garimpo.slice` too, because it is that slice which competes with `user.slice`.
+- `garimpo.slice` and `garimpo-worker.slice` have `CPUWeight=10` and `IOWeight=10` (against `100`
+  for `user.slice`), and the daemon runs with `SCHED_OTHER`, `Nice=10` and the `best-effort` IO
+  class so builds yield to the owner without starving behind background daemons. The weight has to
+  be on `garimpo.slice` too, because it is that slice which competes with `user.slice`.
 - The host's own daemon keeps its priority, and the worker can't reach its socket. Both daemons use
   the same store and database, which Nix supports: each connection already has its own process.
 
-**The owner's share is at least 90% of the CPU** when CI and the owner both want every core. The
-check `nixosWorkstationShare` measures it: the owner got 98.7% and their program ran at 97% of its
-speed alone, with three builds on three cores. The share covers CPU time. Builds also compete for
-CPU caches, memory bandwidth and boost clocks, which no priority controls. The IO class counts only
-with the `bfq` and `mq-deadline` schedulers, and `IOWeight` only with `bfq` or `io.cost`; on an NVMe
-disk with the scheduler `none`, `ioStallPercent` is the protection.
+**The owner's share is ~91% of the CPU** (`100 / (100 + 10)`) when CI and the owner both want every
+core. The check `nixosWorkstationShare` asserts at least 85% CPU share and 80% speed (measuring
+~91% CPU share and ~93% of its speed alone, with three builds on three cores). The share covers CPU
+time. Builds also compete for CPU caches, memory bandwidth and boost clocks, which no priority
+controls. The IO class counts only with the `bfq` and `mq-deadline` schedulers, and `IOWeight` only
+with `bfq` or `io.cost`; on an NVMe disk with the scheduler `none`, `ioStallPercent` is the
+protection.
 
 **macOS** has no cgroups. The module runs the second daemon with launchd at `Nice=19`, with
 `ProcessType=Background` and low-priority IO, which its builds inherit. Nothing caps their memory:

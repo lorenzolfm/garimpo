@@ -1,6 +1,6 @@
 <script lang="ts">
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import { AlertBanner } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import { CHECKED_SOURCES, labelIn, type SourceCheckView } from "$lib/inbox";
 
   let { checks }: { checks: SourceCheckView[] } = $props();

@@ -1,14 +1,12 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick, untrack } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    HiddenInput,
-    SelectInput,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { trapDialogTabKey } from "$lib/focus-trap";
   import { assertInvariant } from "$lib/invariant";
   import {

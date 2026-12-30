@@ -174,6 +174,14 @@ pub mod sql_types {
     pub struct CommitPusher;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "context_file_path"))]
+    pub struct ContextFilePath;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "context_file_status"))]
+    pub struct ContextFileStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "context_kind"))]
     pub struct ContextKind;
 
@@ -1017,6 +1025,26 @@ diesel::table! {
         fix_title -> Nullable<InsightTitle>,
         fix_brief -> Nullable<AnalystProse>,
         solutions_json -> Nullable<Jsonb>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::LoopName;
+    use super::sql_types::ContextFilePath;
+    use super::sql_types::GitCommit;
+    use super::sql_types::NonNegativeInteger;
+    use super::sql_types::ContextFileStatus;
+
+    analysis_context_files (analysis_id, position) {
+        analysis_id -> Int8,
+        position -> NonNegativeSmallint,
+        title -> LoopName,
+        file_path -> ContextFilePath,
+        commit_sha -> Nullable<GitCommit>,
+        byte_len -> Nullable<NonNegativeInteger>,
+        status -> ContextFileStatus,
     }
 }
 
@@ -2324,6 +2352,8 @@ diesel::table! {
     use super::sql_types::LoopName;
     use super::sql_types::ContextUrl;
     use super::sql_types::LoopText;
+    use super::sql_types::ContextFilePath;
+    use super::sql_types::Tautology;
 
     project_context_items (id) {
         id -> Int8,
@@ -2334,6 +2364,8 @@ diesel::table! {
         url -> Nullable<ContextUrl>,
         body -> Nullable<LoopText>,
         created_at -> Timestamptz,
+        file_path -> Nullable<ContextFilePath>,
+        as_instruction -> Nullable<Tautology>,
     }
 }
 
@@ -3118,6 +3150,7 @@ diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(analyses -> analysts (analyst_id));
 diesel::joinable!(analyses -> projects (project_id));
 diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
+diesel::joinable!(analysis_context_files -> analyses (analysis_id));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_database_evidence -> analyst_insights (insight_id));
 diesel::joinable!(analyst_insight_evidence -> data_source_feeds (feed_id));

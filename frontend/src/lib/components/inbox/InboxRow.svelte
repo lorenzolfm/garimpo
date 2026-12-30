@@ -1,7 +1,11 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { SvelteSet } from "svelte/reactivity";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import { Button, HiddenInput, SelectInput, StateIcon } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
   import {
     COMEBACKS_WINDOW,
     INBOX_GRADES,
@@ -20,6 +24,7 @@
     type InboxRowView,
   } from "$lib/inbox";
   import { EXACT_ZONE } from "$lib/format";
+  import { assertInvariant } from "$lib/invariant";
   import GradeLabel from "./GradeLabel.svelte";
   import InboxIcon from "./InboxIcon.svelte";
 
@@ -34,6 +39,33 @@
   let { row, now, gradeAction, isPinned = false, open = $bindable(false) }: Props = $props();
 
   const uid = $props.id();
+  const pendingGrades = new SvelteSet<string>();
+
+  function memberKey(item: InboxMemberView): string {
+    return `${item.kind}:${item.id}`;
+  }
+
+  function submittingGrade(getKey: () => string): SubmitFunction {
+    return ({ cancel }) => {
+      const key = getKey();
+      if (pendingGrades.has(key)) {
+        cancel();
+        return;
+      }
+      pendingGrades.add(key);
+      return async ({ update }) => {
+        try {
+          await update({ reset: false });
+        } finally {
+          assertInvariant(
+            pendingGrades.has(key),
+            `submittingGrade must own pending state for ${key}`,
+          );
+          pendingGrades.delete(key);
+        }
+      };
+    };
+  }
 
   const head = $derived(row.members[0]);
   const start = $derived(row.sharesCause ? null : startHref(head));
@@ -60,6 +92,7 @@
 {/snippet}
 
 {#snippet details(item: InboxMemberView, index: number)}
+  {@const isGrading = pendingGrades.has(memberKey(item))}
   <dl class="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[7rem_1fr]">
     <dt class="text-fg-muted">State</dt>
     <dd class="wrap-anywhere">
@@ -110,9 +143,7 @@
   <form
     method="POST"
     action={gradeAction}
-    use:enhance={() =>
-      ({ update }) =>
-        update({ reset: false })}
+    use:enhance={submittingGrade(() => memberKey(item))}
     class="flex flex-wrap items-center gap-2"
   >
     <HiddenInput name="kind" value={item.kind} />
@@ -130,7 +161,13 @@
         <option value={grade.id}>{grade.label}: {grade.meaning}</option>
       {/each}
     </SelectInput>
-    <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-8">
+    <Button
+      type="submit"
+      variant="secondary"
+      size="sm"
+      class="min-h-11 sm:min-h-8"
+      disabled={isGrading}
+    >
       Change grade
     </Button>
   </form>
@@ -248,7 +285,7 @@
         {@render details(head, 0)}
       {:else}
         <ul aria-label="What this row holds" class="divide-y divide-border-subtle">
-          {#each row.members as item, index (`${item.kind}:${item.id}`)}
+          {#each row.members as item, index (memberKey(item))}
             {@const memberStart = startHref(item)}
             <li class="space-y-3 py-3 first:pt-0 last:pb-0">
               <div class="flex items-center gap-3">

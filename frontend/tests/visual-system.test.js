@@ -17,6 +17,8 @@ let InboxIcon;
 /** @type {import("svelte").Component<any>} */
 let PageHeader;
 /** @type {import("svelte").Component<any>} */
+let SectionHeading;
+/** @type {import("svelte").Component<any>} */
 let Skeleton;
 /** @type {import("svelte").Component<any>} */
 let InboxRow;
@@ -37,6 +39,8 @@ before(async () => {
   StateIcon = (await vite.ssrLoadModule("/src/lib/components/ui/StateIcon.svelte")).default;
   InboxIcon = (await vite.ssrLoadModule("/src/lib/components/inbox/InboxIcon.svelte")).default;
   PageHeader = (await vite.ssrLoadModule("/src/lib/components/ui/PageHeader.svelte")).default;
+  SectionHeading = (await vite.ssrLoadModule("/src/lib/components/ui/SectionHeading.svelte"))
+    .default;
   Skeleton = (await vite.ssrLoadModule("/src/lib/components/ui/Skeleton.svelte")).default;
   InboxRow = (await vite.ssrLoadModule("/src/lib/components/inbox/InboxRow.svelte")).default;
   StatusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
@@ -161,10 +165,54 @@ describe("PageHeader", () => {
     assert.match(body, /<select>/);
     assert.match(body, /Check now/);
     assert.match(body, /3 open/);
+    assert.match(body, /<div[^>]*class="[^"]*\bjustify-start\b[^"]*\bsm:justify-end\b[^"]*"[^>]*>/);
+    assert.doesNotMatch(body, /class="[^"]*(?<!sm:)justify-end\b[^"]*"/);
     assert.throws(() => render(PageHeader, { props: { title: "   " } }).body, /title must be/);
     assert.throws(
       () => render(PageHeader, { props: { title: "Inbox", titleId: " " } }).body,
       /titleId must be/,
+    );
+  });
+});
+
+describe("SectionHeading", () => {
+  it("applies HEADING_CLASSES.sectionTitle instead of hardcoded heading sizes", () => {
+    const escapedSectionTitle = visualSystem.HEADING_CLASSES.sectionTitle.replace(
+      /[.*+?^${}()|[\]\\]/g,
+      "\\$&",
+    );
+    const { body } = render(SectionHeading, { props: { title: "Background crons" } });
+    assert.match(
+      body,
+      new RegExp(
+        `<h2[^>]*class="${escapedSectionTitle}"[^>]*>` +
+          `\\s*Background crons(?:<!---->)?\\s*<\\/h2>`,
+      ),
+    );
+    assert.doesNotMatch(body, /\btext-lg\b/);
+
+    const sub = render(SectionHeading, {
+      props: { title: "Worker setup platforms", level: "h3", id: "worker-platforms" },
+    });
+    assert.match(
+      sub.body,
+      new RegExp(
+        `<h3[^>]*id="worker-platforms"[^>]*class="${escapedSectionTitle}"` +
+          `[^>]*>\\s*Worker setup platforms(?:<!---->)?\\s*<\\/h3>`,
+      ),
+    );
+
+    assert.throws(
+      () => render(SectionHeading, { props: { title: "   " } }).body,
+      /SectionHeading title must be non-empty/,
+    );
+    assert.throws(
+      () => render(SectionHeading, { props: { title: "Valid", id: "   " } }).body,
+      /SectionHeading id must be non-empty/,
+    );
+    assert.throws(
+      () => render(SectionHeading, { props: { title: "Valid", level: "h1" } }).body,
+      /unexpected SectionHeading level/,
     );
   });
 });

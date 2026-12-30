@@ -4,13 +4,11 @@
   import InboxRow from "$lib/components/inbox/InboxRow.svelte";
   import Learning from "$lib/components/inbox/Learning.svelte";
   import SweepPlan from "$lib/components/inbox/SweepPlan.svelte";
-  import {
-    AlertBanner,
-    PageHeader,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { CHECKED_SOURCES, INBOX_TRAYS, type InboxTrayName } from "$lib/inbox";
   import { builtinLoopHref } from "$lib/loops-home";
   import type { PageProps } from "./$types";
@@ -161,9 +159,11 @@
         href={tabHref(item.id)}
         aria-current={active ? "page" : undefined}
         class={[
-          "relative inline-flex min-h-11 items-center px-3 py-2 text-sm font-medium transition-colors",
+          "relative inline-flex min-h-11 items-center px-3 py-2 text-sm font-medium",
+          "transition-colors",
           active
-            ? "text-fg-primary after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-fg-primary"
+            ? "text-fg-primary after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 " +
+              "after:rounded-full after:bg-fg-primary"
             : "text-fg-secondary hover:text-fg-primary",
         ]}
       >
@@ -191,7 +191,8 @@
             href={trayHref(tray.id)}
             aria-current={active ? "page" : undefined}
             class={[
-              "inline-flex items-center gap-2 rounded-control border px-3 py-1.5 text-sm font-medium transition-colors",
+              "inline-flex items-center gap-2 rounded-control border px-3 py-1.5 text-sm",
+              "font-medium transition-colors",
               active
                 ? "border-border-strong bg-surface-elevated text-fg-primary"
                 : "border-border-default bg-surface text-fg-secondary hover:text-fg-primary",

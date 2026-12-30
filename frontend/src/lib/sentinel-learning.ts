@@ -1,5 +1,5 @@
 import { assertNever } from "./invariant.ts";
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import type { SentinelDecision } from "$lib/server/sentinel";
 
 export interface DecisionTarget {

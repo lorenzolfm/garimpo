@@ -1,16 +1,14 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    FormField,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { encodeQrSvg } from "$lib/qr";
   import type { ActionData, PageData } from "./$types";
 

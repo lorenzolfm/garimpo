@@ -1281,6 +1281,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                         state: proto_job_state(job.state),
                         shard_index,
                         shard_count,
+                        tool: Some(proto_mutation_tool(features::mutants::job_tool(job))),
                     }
                 })
                 .collect(),
@@ -1318,7 +1319,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
             let kind = features::mutants::infer_mutant_kind(mutant);
             let cosmetic_reason =
                 features::mutants::classify_cosmetic(mutant).map(|r| r.label().to_owned());
-            let exclusion = features::mutants::build_mutant_exclusions(mutant);
+            let exclusion =
+                features::mutants::build_mutant_exclusions_for_tool(report.tool, mutant);
             let mut entry = crate::proto::SurvivingMutant {
                 file,
                 line: mutant.line(),
@@ -1333,8 +1335,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 package: Some(package),
                 kind: Some(kind),
                 cosmetic_reason,
-                exclude_re: Some(exclusion.exclude_re),
-                mutants_toml_snippet: Some(exclusion.mutants_toml),
+                exclude_re: exclusion.as_ref().map(|item| item.exclude_re.clone()),
+                mutants_toml_snippet: exclusion.map(|item| item.mutants_toml),
             };
             if prost::Message::encoded_len(&entry) > PAGE_BYTES_MAX {
                 entry.diff = None;
@@ -1388,6 +1390,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
             cosmetic_clusters,
             actionable_survivors: u64::from(report.clusters.actionable_survivor_count),
             cosmetic_survivors: u64::from(report.clusters.cosmetic_survivor_count),
+            tool: Some(proto_mutation_tool(report.tool)),
         }))
     }
 
@@ -1577,6 +1580,15 @@ impl crate::grpc::whole::public::RunsService for Runs {
     }
 }
 
+fn proto_mutation_tool(tool: project_config::MutationTool) -> i32 {
+    match tool {
+        project_config::MutationTool::CargoMutants => {
+            crate::proto::MutationTool::CargoMutants.into()
+        },
+        project_config::MutationTool::Stryker => crate::proto::MutationTool::Stryker.into(),
+    }
+}
+
 fn proto_mutation_priority_tier(tier: features::mutants::PriorityTier) -> i32 {
     match tier {
         features::mutants::PriorityTier::Standard => {
@@ -1613,8 +1625,11 @@ fn encode_mutant_clusters(
                 package: Some(cluster.package.clone()),
                 kind: Some(item.kind.clone()),
                 cosmetic_reason: item.cosmetic_reason.map(|reason| reason.label().to_owned()),
-                exclude_re: Some(item.exclusion.exclude_re.clone()),
-                mutants_toml_snippet: Some(item.exclusion.mutants_toml.clone()),
+                exclude_re: item.exclusion.as_ref().map(|value| value.exclude_re.clone()),
+                mutants_toml_snippet: item
+                    .exclusion
+                    .as_ref()
+                    .map(|value| value.mutants_toml.clone()),
             });
         }
         let mut proto_cluster = crate::proto::SurvivingMutantCluster {
@@ -1640,10 +1655,12 @@ fn encode_mutant_clusters(
                 })
                 .collect(),
             sample_diffs: cluster.sample_diffs.clone(),
-            exclusion: Some(crate::proto::MutationExclusionHelper {
-                exclude_re: cluster.exclusion.exclude_re.clone(),
-                mutants_toml_snippet: cluster.exclusion.mutants_toml.clone(),
-                skip_attribute_snippet: cluster.exclusion.skip_attribute.clone(),
+            exclusion: cluster.exclusion.as_ref().map(|value| {
+                crate::proto::MutationExclusionHelper {
+                    exclude_re: value.exclude_re.clone(),
+                    mutants_toml_snippet: value.mutants_toml.clone(),
+                    skip_attribute_snippet: value.skip_attribute.clone(),
+                }
             }),
             mutants,
         };

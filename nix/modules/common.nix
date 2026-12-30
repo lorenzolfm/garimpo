@@ -179,7 +179,7 @@ let
       flag = "io-stall-percent";
       hold = 20;
       shed = 40;
-      description = "Percent of 10 s in which every task waited for IO (Linux).";
+      description = "Percent of 10 s in which every task in a CI cgroup waited for IO (Linux).";
     };
     loadPercent = {
       flag = "load-percent";

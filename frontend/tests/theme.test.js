@@ -546,25 +546,19 @@ describe("theme", () => {
   });
 
   it("keeps yellow for the primary button and the logo", async () => {
-    const allowed = [
-      "lib/components/BrandMark.svelte",
-      "lib/components/ui/Button.svelte",
-      "routes/+error.svelte",
-    ];
+    const allowed = ["lib/components/BrandMark.svelte", "lib/components/ui/Button.svelte"];
     const yellow = /(?<![\w-])[a-z]+-accent(?:-[a-z]+)?(?![\w-])|--color-accent|--yellow/;
     const files = await sources();
     const found = files.filter(({ content }) => yellow.test(content)).map(({ name }) => name);
     assert.deepEqual(found, allowed);
-    const [mark, button, error] = allowed.map((name) => {
+    const [mark, button] = allowed.map((name) => {
       const file = files.find((source) => source.name === name);
       assert.ok(file !== undefined);
       return file.content;
     });
     assert.match(mark, /fill-accent/);
-    for (const content of [button, error]) {
-      assert.match(content, /border-accent-border\s+bg-accent[^;]*text-accent-text/);
-      assert.doesNotMatch(content, /text-accent(?!-text)/);
-    }
+    assert.match(button, /border-accent-border\s+bg-accent[^;]*text-accent-text/);
+    assert.doesNotMatch(button, /text-accent(?!-text)/);
   });
 
   it("takes every color from the tokens, except the ones of logs and of the QR code", async () => {

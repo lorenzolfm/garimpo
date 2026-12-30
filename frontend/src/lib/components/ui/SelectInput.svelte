@@ -31,7 +31,7 @@
   }: Props = $props();
 
   const sizeClasses = {
-    md: "select-chevron-3 py-2 text-sm",
+    md: "select-chevron-3 py-2.5 text-sm",
     sm: "select-chevron-2.5 py-1.5 text-xs",
   } as const satisfies Record<FormControlSize, string>;
 

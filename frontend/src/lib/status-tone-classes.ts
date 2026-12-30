@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 
 export const STATUS_DOT_CLASSES: Readonly<Record<StatusTone, string>> = {
   ok: "bg-status-ok-dot",

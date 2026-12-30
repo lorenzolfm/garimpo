@@ -29,17 +29,15 @@
     type MutantClusterView,
     type MutationClusterInsightDraft,
   } from "$lib/mutants";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    LiveRefreshControl,
-    PageHeader,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { itemHref } from "$lib/inbox";
   import {
     jobStateLabel,
@@ -88,6 +86,8 @@
   } from "$lib/runs";
   import { buildRunSummaryItems } from "$lib/run-summary";
   import { stripAnsi } from "$lib/ansi";
+  import { assertNever } from "$lib/invariant";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
     appendSegment,
@@ -169,6 +169,8 @@
     focusSearch(): void;
     nextMatch(): void;
     prevMatch(): void;
+    nextError(): void;
+    prevError(): void;
     jumpToFirstError(): void;
   };
   type ArtifactsSectionHandle = {
@@ -1162,35 +1164,61 @@
     if (cancelState !== "idle") {
       return;
     }
-    const shortcut = matchRunDetailShortcut(event);
-    if (shortcut === "first_failure") {
-      if (failedJob !== null) {
-        event.preventDefault();
-        void jumpToJob(failedJob, "failure");
-      }
+    if (typeof document !== "undefined" && hasExternalOpenDialog(document, null)) {
       return;
     }
+    const shortcut = matchRunDetailShortcut(event);
     if (shortcut === null) {
       return;
     }
-    if (shortcut === "next_job" || shortcut === "prev_job") {
-      const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
-      if (next !== null) {
-        event.preventDefault();
-        selectJob(next);
+    switch (shortcut) {
+      case "first_failure":
+        if (failedJob !== null) {
+          event.preventDefault();
+          void jumpToJob(failedJob, "failure");
+        }
+        return;
+      case "next_job":
+      case "prev_job": {
+        const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
+        if (next !== null) {
+          event.preventDefault();
+          selectJob(next);
+        }
+        return;
       }
-      return;
-    }
-    if (selectedJobEntry === null) {
-      return;
-    }
-    event.preventDefault();
-    if (shortcut === "focus_search") {
-      logViewer?.focusSearch();
-    } else if (shortcut === "next_match") {
-      logViewer?.nextMatch();
-    } else {
-      logViewer?.prevMatch();
+      case "focus_search":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.focusSearch();
+        }
+        return;
+      case "next_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextMatch();
+        }
+        return;
+      case "prev_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevMatch();
+        }
+        return;
+      case "next_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextError();
+        }
+        return;
+      case "prev_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevError();
+        }
+        return;
+      default:
+        return assertNever(shortcut, "run detail shortcut");
     }
   }
 </script>
@@ -1261,7 +1289,7 @@
         {/each}
       </span>
     {/if}
-    <span class="mt-1 block font-mono text-xs text-fg-muted">
+    <span class="mt-1 block font-mono text-xs text-fg-muted tabular-nums">
       created <Timestamp iso={run.createdAt} />
       {#if times !== null && times.held > 0}
         · held {formatRunSeconds(times.held)}
@@ -2216,7 +2244,7 @@
               {/if}
             </div>
             <div class="flex flex-wrap items-center gap-3">
-              <div class="font-mono text-xs text-fg-muted">
+              <div class="font-mono text-xs text-fg-muted tabular-nums">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
                 · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
@@ -2564,6 +2592,9 @@
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
               onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
+              onAnnounce={(message) => {
+                statusAnnouncement = message;
+              }}
             />
           {/key}
         </SurfaceCard>

@@ -3,10 +3,18 @@
   import { formatTimeZoneSuffix, utcFullTitle } from "$lib/format";
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
-  import { Button, TextInput } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { assertInvariant } from "$lib/invariant";
   import { resolveHorizontalLogNav, resolveRovingNavKey } from "$lib/log-keyboard-nav";
   import { isLineSelected, selectJobLine, type JobLineSelection } from "$lib/log-line-links";
-  import { LogPages, pageForLine } from "$lib/log-pages";
+  import {
+    formatErrorStepperLabel,
+    LogPages,
+    pageForLine,
+    resolveActiveErrorIndex,
+    stepErrorIndex,
+  } from "$lib/log-pages";
   import {
     applyLineHighlights,
     logDownloadFilename,
@@ -52,6 +60,7 @@
     onPinnedPageChange: (page: number | null) => void;
     onSelectLines?: (selection: JobLineSelection) => void;
     onLineRevealed?: (line: number) => void;
+    onAnnounce?: (message: string) => void;
   }
 
   let {
@@ -67,6 +76,7 @@
     onPinnedPageChange,
     onSelectLines,
     onLineRevealed,
+    onAnnounce,
   }: Props = $props();
 
   const SEARCH_DEBOUNCE_MS = 120;
@@ -105,6 +115,7 @@
   let overrideJobId = $state<string | null>(null);
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
   let focusedNav = $state<{ jobId: string; key: string } | null>(null);
+  let uncontrolledErrorLine = $state<{ jobId: string; line: number } | null>(null);
 
   const firstTimedAt = $derived(
     log?.segments.find((segment) => segment.receivedAt)?.receivedAt ?? null,
@@ -202,7 +213,29 @@
       preferredKeys,
     });
   });
+  const errorLines = $derived(summary.errorLines);
+  const navigableErrorCount = $derived(errorLines.length);
+  const errorCount = $derived(summary.errorCount);
   const firstErrorLine = $derived(summary.firstError);
+  const activeErrorIndex = $derived.by<number | null>(() => {
+    if (navigableErrorCount === 0) {
+      return null;
+    }
+    if (selectedLines !== null && selectedLines.jobId === job.id) {
+      return resolveActiveErrorIndex(errorLines, selectedLines.startLine);
+    }
+    if (
+      onSelectLines === undefined &&
+      uncontrolledErrorLine !== null &&
+      uncontrolledErrorLine.jobId === job.id
+    ) {
+      return resolveActiveErrorIndex(errorLines, uncontrolledErrorLine.line);
+    }
+    return null;
+  });
+  const errorStepperLabel = $derived(
+    formatErrorStepperLabel(activeErrorIndex, errorCount, navigableErrorCount),
+  );
   const search = $derived.by(() => {
     void summary;
     return query === "" ? null : pages.search(query);
@@ -226,6 +259,9 @@
     }
     if (focusedNav?.jobId !== currentJobId) {
       focusedNav = null;
+    }
+    if (uncontrolledErrorLine?.jobId !== currentJobId) {
+      uncontrolledErrorLine = null;
     }
   });
 
@@ -368,15 +404,49 @@
     stepMatch(-1);
   }
 
-  export function jumpToFirstError() {
-    if (firstErrorLine === null) {
+  function jumpToErrorIndex(index: number) {
+    assertInvariant(
+      Number.isInteger(index) && index >= 0 && index < navigableErrorCount,
+      `error index ${index} out of bounds for ${navigableErrorCount}`,
+    );
+    const target = errorLines[index];
+    assertInvariant(target !== undefined, `missing error line at index ${index}`);
+    const targetJobId = job.id;
+    if (onSelectLines === undefined) {
+      uncontrolledErrorLine = { jobId: targetJobId, line: target };
+    }
+    expandGroupsForLine(target);
+    onSelectLines?.({ jobId: targetJobId, startLine: target, endLine: target });
+    onPinnedPageChange(pageForLine(target));
+    onAnnounce?.(`Error ${index + 1} of ${errorCount}, line ${target} in ${job.name}.`);
+    void tick().then(() => {
+      if (job.id === targetJobId) {
+        revealLine(target, true);
+      }
+    });
+  }
+
+  export function nextError() {
+    const next = stepErrorIndex(activeErrorIndex, navigableErrorCount, 1);
+    if (next === null) {
       return;
     }
-    const target = firstErrorLine;
-    expandGroupsForLine(target);
-    onSelectLines?.({ jobId: job.id, startLine: target, endLine: target });
-    onPinnedPageChange(pageForLine(target));
-    void tick().then(() => revealLine(target, true));
+    jumpToErrorIndex(next);
+  }
+
+  export function prevError() {
+    const prev = stepErrorIndex(activeErrorIndex, navigableErrorCount, -1);
+    if (prev === null) {
+      return;
+    }
+    jumpToErrorIndex(prev);
+  }
+
+  export function jumpToFirstError() {
+    if (navigableErrorCount === 0) {
+      return;
+    }
+    jumpToErrorIndex(0);
   }
 
   function scrollToActiveMatch() {
@@ -431,6 +501,7 @@
       return;
     }
     event.preventDefault();
+    uncontrolledErrorLine = null;
     onPinnedPageChange(pageIndex);
     const next = selectJobLine(selectedLines, anchorLine, job.id, lineNumber, event.shiftKey);
     anchorLine = next.anchorLine;
@@ -723,46 +794,129 @@
          py-2"
 >
   <div class="flex flex-wrap items-center gap-2">
-    <TextInput
-      bind:element={searchElement}
-      type="search"
-      size="sm"
-      mono
-      bind:value={searchInput}
-      onkeydown={onSearchKeydown}
-      placeholder="Search logs…"
-      aria-label={`Search logs of ${job.name}`}
-      wrapperClass="w-56 sm:w-64"
-      class="min-h-9"
-    />
+    <div class="relative">
+      <TextInput
+        bind:element={searchElement}
+        type="search"
+        size="sm"
+        mono
+        bind:value={searchInput}
+        onkeydown={onSearchKeydown}
+        placeholder="Search logs…"
+        aria-label={`Search logs of ${job.name}`}
+        aria-keyshortcuts="/"
+        wrapperClass="w-56 sm:w-64"
+        class="min-h-9 pr-8"
+      />
+      {#if searchInput === ""}
+        <kbd
+          aria-hidden="true"
+          class="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 rounded-xs border
+                 border-border-default bg-surface-elevated px-1.5 py-0.5 font-mono text-[10px]
+                 leading-none text-fg-muted"
+        >
+          /
+        </kbd>
+      {/if}
+    </div>
     <Button
       type="button"
       variant="secondary"
       size="sm"
-      class="min-h-9"
+      class="min-h-9 gap-1.5"
       onclick={() => stepMatch(-1)}
       disabled={navigableCount === 0}
+      aria-keyshortcuts="Shift+N"
       aria-label={`Previous match in ${job.name}`}
+      title="Previous match (N)"
     >
-      ↑
+      <span aria-hidden="true">↑</span>
+      <kbd
+        aria-hidden="true"
+        class="rounded-xs border border-border-default bg-canvas px-1 py-px font-mono text-[10px]
+               leading-none text-fg-muted"
+      >
+        N
+      </kbd>
     </Button>
     <Button
       type="button"
       variant="secondary"
       size="sm"
-      class="min-h-9"
+      class="min-h-9 gap-1.5"
       onclick={() => stepMatch(1)}
       disabled={navigableCount === 0}
+      aria-keyshortcuts="n"
       aria-label={`Next match in ${job.name}`}
+      title="Next match (n)"
     >
-      ↓
+      <span aria-hidden="true">↓</span>
+      <kbd
+        aria-hidden="true"
+        class="rounded-xs border border-border-default bg-canvas px-1 py-px font-mono text-[10px]
+               leading-none text-fg-muted"
+      >
+        n
+      </kbd>
     </Button>
-    <span class="font-mono text-xs text-fg-muted" role="status">
+    <span class="font-mono text-xs text-fg-muted tabular-nums" role="status">
       {#if search !== null}
         {activeMatch === null ? "No matches" : `${activeMatch + 1} of ${search.totalMatches}`}
         {#if search.capped}(first {navigableCount} highlighted){/if}
       {/if}
     </span>
+    {#if firstErrorLine !== null && navigableErrorCount > 0}
+      <div
+        data-error-stepper
+        class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
+               border-status-error-border bg-status-error-bg px-2 font-mono text-xs
+               text-status-error-text tabular-nums"
+      >
+        <span data-error-stepper-status>{errorStepperLabel}</span>
+        <div class="flex items-center gap-0.5">
+          <Button
+            type="button"
+            variant="plain"
+            class="inline-flex min-h-7 items-center gap-1 rounded-xs px-1.5 py-0.5
+                   text-status-error-text hover:bg-surface/40"
+            onclick={prevError}
+            aria-keyshortcuts="Shift+E"
+            aria-label={`Previous error in ${job.name} (${errorCount} total, ` +
+              `first at line ${firstErrorLine})`}
+            title="Previous error (E)"
+          >
+            <span aria-hidden="true">↑</span>
+            <kbd
+              aria-hidden="true"
+              class="rounded-xs border border-status-error-border bg-canvas/60 px-1 py-px font-mono
+                     text-[10px] leading-none"
+            >
+              E
+            </kbd>
+          </Button>
+          <Button
+            type="button"
+            variant="plain"
+            class="inline-flex min-h-7 items-center gap-1 rounded-xs px-1.5 py-0.5
+                   text-status-error-text hover:bg-surface/40"
+            onclick={nextError}
+            aria-keyshortcuts="e"
+            aria-label={`Next error in ${job.name} (${errorCount} total, ` +
+              `first at line ${firstErrorLine})`}
+            title="Next error (e)"
+          >
+            <span aria-hidden="true">↓</span>
+            <kbd
+              aria-hidden="true"
+              class="rounded-xs border border-status-error-border bg-canvas/60 px-1 py-px font-mono
+                     text-[10px] leading-none"
+            >
+              e
+            </kbd>
+          </Button>
+        </div>
+      </div>
+    {/if}
   </div>
   <div class="flex flex-wrap items-center gap-2">
     {#if firstTimedAt !== null}
@@ -802,18 +956,6 @@
         aria-label={`Collapse all log groups in ${job.name}`}
       >
         Collapse all
-      </Button>
-    {/if}
-    {#if firstErrorLine !== null}
-      <Button
-        type="button"
-        variant="danger"
-        size="sm"
-        class="min-h-9"
-        onclick={jumpToFirstError}
-        aria-label={`Jump to first error in ${job.name} (line ${firstErrorLine})`}
-      >
-        Jump to first error
       </Button>
     {/if}
     <Button

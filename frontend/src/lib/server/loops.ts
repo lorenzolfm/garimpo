@@ -17,7 +17,9 @@ import {
   TOKENS_PER_WEEK_MAX,
   TOKENS_PER_WEEK_MIN,
   WRITABLE_CONTEXT_KINDS,
+  isSafeRepoFilePath,
   readTour,
+  type ContextFileStatusName,
   type ContextItemView,
   type ContextKindName,
   type InboxItemView,
@@ -36,6 +38,7 @@ import {
 } from "$lib/loops";
 import { AnalysisFailure, DesignViewport } from "$lib/proto/garimpo/v1/analyses";
 import {
+  ContextFileStatus,
   ContextKind,
   DesignCheck,
   DesignGoal,
@@ -112,7 +115,15 @@ const KINDS: Partial<Record<ContextKind, ContextKindName>> = {
   [ContextKind.LINK]: "link",
   [ContextKind.NOTE]: "note",
   [ContextKind.INSTRUCTION]: "instruction",
+  [ContextKind.REPO_FILE]: "repo_file",
   [ContextKind.DESIGN_SYSTEM]: "design_system",
+};
+
+const CONTEXT_FILE_STATUSES: Partial<Record<ContextFileStatus, ContextFileStatusName>> = {
+  [ContextFileStatus.LOADED]: "loaded",
+  [ContextFileStatus.MISSING]: "missing",
+  [ContextFileStatus.OVERSIZED]: "oversized",
+  [ContextFileStatus.UNREADABLE]: "unreadable",
 };
 
 const VIEWPORTS: Partial<Record<DesignViewport, DesignViewportName>> = {
@@ -229,6 +240,13 @@ function runView(raw: LoopRun): LoopRunView {
       title: rejection.title,
       reason: named(REJECTIONS, rejection.reason, "AnalysisRejectionReason"),
     })),
+    contextFiles: raw.contextFiles.map((file) => ({
+      title: file.title,
+      filePath: file.filePath,
+      commitSha: file.commitSha ?? null,
+      byteLen: file.byteLen ?? null,
+      status: named(CONTEXT_FILE_STATUSES, file.status, "ContextFileStatus"),
+    })),
   };
 }
 
@@ -313,6 +331,8 @@ export async function getProjectLoops(token: string, projectSlug: string) {
       title: item.title,
       url: webUrl(item.url),
       body: item.body ?? null,
+      filePath: item.filePath ?? null,
+      asInstruction: item.asInstruction,
     })),
   };
 }
@@ -527,22 +547,66 @@ export async function runLoop(token: string, loopPublicId: string) {
   await unary(client, client.runLoop, { loopPublicId }, { metadata: authMetadata(token) });
 }
 
-export async function addContextItem(
-  token: string,
-  projectPublicId: string,
-  item: { kind: ContextKindName; title: string; url: string; body: string },
-) {
+export type ContextDraft =
+  | { kind: "link"; title: string; url: string; body: string | null }
+  | { kind: "note" | "instruction"; title: string; body: string }
+  | {
+      kind: "repo_file";
+      title: string;
+      filePath: string;
+      asInstruction: boolean;
+      body: string | null;
+    };
+
+function contextDraftFields(item: ContextDraft) {
+  switch (item.kind) {
+    case "link":
+      return {
+        kind: valueOf(KINDS, item.kind),
+        title: item.title,
+        url: item.url,
+        body: item.body ?? undefined,
+        filePath: undefined,
+        asInstruction: false,
+      };
+    case "note":
+    case "instruction":
+      return {
+        kind: valueOf(KINDS, item.kind),
+        title: item.title,
+        url: undefined,
+        body: item.body,
+        filePath: undefined,
+        asInstruction: false,
+      };
+    case "repo_file":
+      return {
+        kind: valueOf(KINDS, item.kind),
+        title: item.title,
+        url: undefined,
+        body: item.body ?? undefined,
+        filePath: item.filePath,
+        asInstruction: item.asInstruction,
+      };
+  }
+}
+
+export async function addContextItem(token: string, projectPublicId: string, item: ContextDraft) {
   const client = loops();
   await unary(
     client,
     client.addContextItem,
-    {
-      projectPublicId,
-      kind: valueOf(KINDS, item.kind),
-      title: item.title,
-      url: item.kind === "link" ? item.url : undefined,
-      body: item.body.trim() === "" ? undefined : item.body,
-    },
+    { projectPublicId, ...contextDraftFields(item) },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function updateContextItem(token: string, itemPublicId: string, item: ContextDraft) {
+  const client = loops();
+  await unary(
+    client,
+    client.updateContextItem,
+    { itemPublicId, ...contextDraftFields(item) },
     { metadata: authMetadata(token) },
   );
 }
@@ -714,19 +778,36 @@ export function readSettings(form: FormData): LoopSettingsView | string {
   };
 }
 
-export function readContext(form: FormData) {
+export function readContext(form: FormData): ContextDraft | string {
   const kind = WRITABLE_CONTEXT_KINDS.find(({ id }) => id === readFormString(form, "kind"));
   const title = readFormString(form, "title").trim();
   const url = readFormString(form, "url").trim();
   const body = readFormString(form, "body").trim();
+  const filePath = readFormString(form, "file_path").trim();
+  const rawAsInstruction = readFormString(form, "as_instruction");
+  const asInstruction = rawAsInstruction === "on" || rawAsInstruction === "true";
   if (kind === undefined || title === "") {
     return "Give the context a kind and a title.";
   }
-  if (kind.id === "link" && !url.startsWith("https://")) {
-    return "A link needs an https:// address.";
+  const optionalBody = body === "" ? null : body;
+  switch (kind.id) {
+    case "link":
+      if (!url.startsWith("https://")) {
+        return "A link needs an https:// address.";
+      }
+      return { kind: "link", title, url, body: optionalBody };
+    case "repo_file":
+      if (!isSafeRepoFilePath(filePath)) {
+        return (
+          "Give a relative repository path like docs/architecture.md " + "(no leading slash or ..)."
+        );
+      }
+      return { kind: "repo_file", title, filePath, asInstruction, body: optionalBody };
+    case "note":
+    case "instruction":
+      if (body === "") {
+        return `Write the text of the ${kind.label.toLowerCase()}.`;
+      }
+      return { kind: kind.id, title, body };
   }
-  if (kind.id !== "link" && body === "") {
-    return `Write the text of the ${kind.label.toLowerCase()}.`;
-  }
-  return { kind: kind.id, title, url, body };
 }

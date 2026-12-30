@@ -253,12 +253,24 @@ impl FuzzTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub(crate) enum MutationTargetTool {
+    CargoMutants {
+        package: Option<String>,
+    },
+    Stryker {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct MutationTarget {
     pub(crate) name: String,
     pub(crate) image: String,
     pub(crate) nix_flake_attr: Option<String>,
-    pub(crate) tool: MutationTool,
-    pub(crate) package: Option<String>,
+    #[serde(flatten)]
+    pub(crate) tool_config: MutationTargetTool,
     pub(crate) scope: Vec<String>,
     pub(crate) default_duration_seconds: u32,
     pub(crate) default_overrun_policy: OverrunPolicy,
@@ -286,12 +298,26 @@ impl MutationTarget {
 
     #[must_use]
     pub const fn tool(&self) -> MutationTool {
-        self.tool
+        match self.tool_config {
+            MutationTargetTool::CargoMutants { .. } => MutationTool::CargoMutants,
+            MutationTargetTool::Stryker { .. } => MutationTool::Stryker,
+        }
     }
 
     #[must_use]
     pub fn package(&self) -> Option<&str> {
-        self.package.as_deref()
+        match &self.tool_config {
+            MutationTargetTool::CargoMutants { package } => package.as_deref(),
+            MutationTargetTool::Stryker { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn directory(&self) -> Option<&str> {
+        match &self.tool_config {
+            MutationTargetTool::CargoMutants { .. } => None,
+            MutationTargetTool::Stryker { directory } => directory.as_deref(),
+        }
     }
 
     #[must_use]
@@ -395,6 +421,34 @@ impl MachineMinutesConfig {
 #[serde(rename_all = "snake_case")]
 pub enum MutationTool {
     CargoMutants,
+    Stryker,
+}
+
+impl MutationTool {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CargoMutants => "cargo_mutants",
+            Self::Stryker => "stryker",
+        }
+    }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::CargoMutants => "cargo-mutants",
+            Self::Stryker => "stryker",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "cargo_mutants" => Some(Self::CargoMutants),
+            "stryker" => Some(Self::Stryker),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -492,6 +546,7 @@ pub(crate) struct RawMutationTarget {
     pub(crate) nix_flake_attr: Option<String>,
     pub(crate) tool: MutationTool,
     pub(crate) package: Option<String>,
+    pub(crate) directory: Option<String>,
     #[serde(default)]
     pub(crate) scope: Vec<String>,
     pub(crate) default_duration_seconds: u32,

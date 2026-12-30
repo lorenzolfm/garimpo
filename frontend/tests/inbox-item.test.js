@@ -279,6 +279,10 @@ describe("item page", () => {
         assert.ok(card.includes(`Way ${index}`));
         const letter = "ABC"[index];
         assert.ok(card.includes(`aria-label="Edit the prompt of solution ${letter}"`));
+        assert.doesNotMatch(
+          card,
+          new RegExp(`aria-label="Edit the prompt of solution ${letter}"[^>]*aria-pressed`),
+        );
         assert.ok(card.includes(`aria-label="Copy the prompt of solution ${letter}"`));
         assert.ok(card.includes(`aria-label="Start solution ${letter}: Way ${index}"`));
       });
@@ -970,6 +974,15 @@ describe("checking a fix", () => {
     assert.match(body, /Restarts: 7 now, 0 before\./);
     assert.match(body, /Roll back pull request #8\./);
     const [table] = body.match(/<table[^]*?<\/table>/) ?? [];
+    assert.ok(table, "expected DataTable markup for fix readings");
+    assert.match(
+      table,
+      /<caption[^>]*class="sr-only"[^>]*>\s*Values before and after\s*<\/caption>/,
+    );
+    const [region] =
+      body.match(/<div[^>]*role="region"[^>]*aria-label="Values before and after"[^>]*>/) ?? [];
+    assert.ok(region, "expected accessible region wrapper around DataTable");
+    assert.doesNotMatch(region, /\btabindex="0"/);
     const [, first, second] = (table ?? "").split("<tr>").slice(1);
     const cells = (/** @type {string} */ row) =>
       [...row.matchAll(/<td[^>]*>([^]*?)<\/td>/g)].map(([, cell]) =>
@@ -1284,5 +1297,43 @@ describe("item helpers", () => {
       source,
       /disabled=\{isPending\}[\s\S]*?onclick=\{\(\) => void closeArchiveAndRestoreFocus\(\)\}/,
     );
+  });
+
+  it("guards FixResult answer forms and ItemDetail checkNow against double submit", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const [fixResultSource, itemDetailSource, solutionCardSource] = await Promise.all([
+      readFile(new URL("../src/lib/components/inbox/FixResult.svelte", import.meta.url), "utf8"),
+      readFile(new URL("../src/lib/components/inbox/ItemDetail.svelte", import.meta.url), "utf8"),
+      readFile(new URL("../src/lib/components/inbox/SolutionCard.svelte", import.meta.url), "utf8"),
+    ]);
+    assert.match(
+      fixResultSource,
+      /<DataTable[\s\S]*?variant="embedded"[\s\S]*?caption="Values before and after"/,
+    );
+    assert.match(
+      fixResultSource,
+      new RegExp(
+        'action="\\?/answerFix"[^>]*use:enhance=\\{submittingAnswer\\}' +
+          "[\\s\\S]*?disabled=\\{isPending\\}[\\s\\S]*?Reopen the issue",
+      ),
+    );
+    assert.match(
+      fixResultSource,
+      new RegExp(
+        'action="\\?/answerFix"[^>]*use:enhance=\\{submittingAnswer\\}' +
+          "[\\s\\S]*?disabled=\\{isPending\\}[\\s\\S]*?Add this comment",
+      ),
+    );
+    assert.match(fixResultSource, /if \(isPending\)\s*\{\s*input\.cancel\(\);\s*return;\s*\}/);
+    assert.match(fixResultSource, /if \(cancelled\)\s*\{\s*isPending = false;\s*return;\s*\}/);
+    assert.match(itemDetailSource, /if \(isCheckingNow\)\s*\{\s*cancel\(\);\s*return;\s*\}/);
+    assert.match(
+      itemDetailSource,
+      new RegExp(
+        'action="\\?/checkNow"[^>]*use:enhance=\\{checkingNow\\}' +
+          "[\\s\\S]*?disabled=\\{isCheckingNow\\}[\\s\\S]*?Check now",
+      ),
+    );
+    assert.doesNotMatch(solutionCardSource, /aria-pressed=\{isEditing\}/);
   });
 });

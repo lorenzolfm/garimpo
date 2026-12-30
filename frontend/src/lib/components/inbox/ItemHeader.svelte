@@ -2,15 +2,13 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { tick } from "svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import {
-    Button,
-    ChoiceInput,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
     COMEBACKS_WINDOW,
     INBOX_GRADES,
@@ -222,7 +220,6 @@
         bind:element={archiveButton}
         variant="secondary"
         size="sm"
-        class="min-h-11 sm:min-h-9"
         disabled={isPending}
         aria-expanded={isArchiveOpen}
         aria-controls={isArchiveOpen ? `${uid}-archive` : undefined}
@@ -238,7 +235,6 @@
         type="submit"
         variant="secondary"
         size="sm"
-        class="min-h-11 sm:min-h-9"
         disabled={isPending}
         aria-pressed={item.isHearted}
       >
@@ -248,15 +244,7 @@
     </form>
     {#if item.canUnmute}
       <form method="POST" action="?/unmute" use:enhance={submittingAction}>
-        <Button
-          type="submit"
-          variant="secondary"
-          size="sm"
-          class="min-h-11 sm:min-h-9"
-          disabled={isPending}
-        >
-          Unmute
-        </Button>
+        <Button type="submit" variant="secondary" size="sm" disabled={isPending}>Unmute</Button>
       </form>
     {/if}
     {#if canSnooze(member)}
@@ -272,15 +260,7 @@
             <option value={hours}>{label}</option>
           {/each}
         </SelectInput>
-        <Button
-          type="submit"
-          variant="secondary"
-          size="sm"
-          class="min-h-11 sm:min-h-9"
-          disabled={isPending}
-        >
-          Snooze
-        </Button>
+        <Button type="submit" variant="secondary" size="sm" disabled={isPending}>Snooze</Button>
       </form>
     {/if}
   </div>
@@ -321,13 +301,12 @@
         autocomplete="off"
       />
       <div class="flex flex-wrap gap-2">
-        <Button type="submit" size="sm" class="min-h-11 sm:min-h-9" disabled={isPending}>
+        <Button type="submit" size="sm" disabled={isPending}>
           {isArchivingPending ? "Archiving…" : "Archive it"}
         </Button>
         <Button
           variant="secondary"
           size="sm"
-          class="min-h-11 sm:min-h-9"
           disabled={isPending}
           onclick={() => void closeArchiveAndRestoreFocus()}
         >

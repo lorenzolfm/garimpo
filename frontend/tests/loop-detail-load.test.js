@@ -154,4 +154,43 @@ describe("loop detail loader", () => {
     loopResponse.loop.settings.template = undefined;
     assert.equal((await garimpo.page(path)).status, 500);
   });
+
+  it("renders per-run loaded context files with short SHAs and skipped file warnings", async () => {
+    const analyses = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts");
+    loopResponse.runs = [
+      loops.LoopRun.create({
+        publicId: "0198b2f0-0000-7000-8000-000000000099",
+        trigger: analyses.AnalysisTrigger.MANUAL,
+        state: analyses.AnalysisState.COMPLETED,
+        attempts: 1,
+        contextFiles: [
+          {
+            title: "Architecture",
+            filePath: "docs/architecture.md",
+            commitSha: "8eb6fc80123456789abcdef0123456789abcdef0",
+            byteLen: 4200,
+            status: loops.ContextFileStatus.LOADED,
+          },
+          {
+            title: "Missing doc",
+            filePath: "docs/missing.md",
+            status: loops.ContextFileStatus.MISSING,
+          },
+          {
+            title: "Missing doc",
+            filePath: "docs/missing.md",
+            status: loops.ContextFileStatus.MISSING,
+          },
+        ],
+      }),
+    ];
+    const { status: code, body } = await garimpo.page(path);
+    assert.equal(code, 200);
+    const text = plain(body);
+    assert.match(text, /Context files/);
+    assert.match(text, /docs\/architecture\.md/);
+    assert.match(text, /8eb6fc8/);
+    assert.match(text, /4\.1 KiB/);
+    assert.match(text, /docs\/missing\.md was not found on the default branch/);
+  });
 });

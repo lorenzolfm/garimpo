@@ -9,18 +9,15 @@
   import InboxIcon from "$lib/components/inbox/InboxIcon.svelte";
   import InboxRow from "$lib/components/inbox/InboxRow.svelte";
   import StoppedGroup from "$lib/components/inbox/StoppedGroup.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    PageHeader,
-    SelectInput,
-    Skeleton,
-    StateIcon,
-    SurfaceCard,
-    TextInput,
-    type AlertTone,
-  } from "$lib/components/ui";
+  import AlertBanner, { type AlertTone } from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import Skeleton from "$lib/components/ui/Skeleton.svelte";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
     CHECKED_SOURCES,
     CHECKS_HREF,
@@ -362,14 +359,18 @@
       {/if}
       {#if data.groups.length > 0}
         {#each data.groups as group (group.key)}
-          <InboxCard
-            {group}
-            {now}
-            {gradeAction}
-            showAllHref={query.group === null ? inboxHref(query, { group: group.key }) : null}
-            isOpen={query.group !== null || !collapsed.includes(group.key)}
-            ontoggle={(isOpen) => query.group === null && remember(group.key, isOpen)}
-          />
+          {#if query.group === null}
+            <InboxCard
+              {group}
+              {now}
+              {gradeAction}
+              showAllHref={inboxHref(query, { group: group.key })}
+              isOpen={!collapsed.includes(group.key)}
+              ontoggle={(isOpen) => remember(group.key, isOpen)}
+            />
+          {:else}
+            <InboxCard {group} {now} {gradeAction} showAllHref={null} />
+          {/if}
         {/each}
         {#if openGroup && openGroup.rowsTotal > 0}
           {@const first = query.skip + 1}

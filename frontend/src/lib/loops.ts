@@ -10,6 +10,8 @@ import { formatTimestampParts } from "$lib/format";
 export const LOOP_NAME_MAX_LENGTH = 80;
 export const PROSE_MAX_LENGTH = 2000;
 export const CONTEXT_BODY_MAX_LENGTH = 8192;
+export const CONTEXT_FILE_PATH_MAX_LENGTH = 256;
+export const CONTEXT_FILE_BYTES_MAX = 32 * 1024;
 export const ISSUE_TITLE_MAX_LENGTH = 256;
 export const RUNS_PER_WEEK_MAX = 35;
 export const TOKENS_PER_WEEK_MIN = 100_000;
@@ -37,6 +39,7 @@ export const CONTEXT_KINDS = [
   { id: "link", label: "Link" },
   { id: "note", label: "Note" },
   { id: "instruction", label: "Instruction" },
+  { id: "repo_file", label: "Repository file" },
   { id: "design_system", label: "Design system" },
 ] as const;
 export type ContextKindName = (typeof CONTEXT_KINDS)[number]["id"];
@@ -91,6 +94,16 @@ export interface TourPageView {
   isCompetitor: boolean;
 }
 
+export type ContextFileStatusName = "loaded" | "missing" | "oversized" | "unreadable";
+
+export interface ContextFileView {
+  title: string;
+  filePath: string;
+  commitSha: string | null;
+  byteLen: number | null;
+  status: ContextFileStatusName;
+}
+
 export interface LoopRunView {
   publicId: string;
   trigger: AnalysisTriggerName;
@@ -104,6 +117,7 @@ export interface LoopRunView {
   requestedAt: string | null;
   finishedAt: string | null;
   rejections: { title: string; reason: AnalysisRejectionName }[];
+  contextFiles: ContextFileView[];
 }
 
 export interface LoopView {
@@ -124,6 +138,8 @@ export interface ContextItemView {
   title: string;
   url: string | null;
   body: string | null;
+  filePath: string | null;
+  asInstruction: boolean;
 }
 
 export interface SuggestionView {
@@ -659,4 +675,80 @@ export function shipCommand(issueUrl: string): string {
 export function optionOfKey(key: string, count: number): number | null {
   const index = ["1", "2", "3"].indexOf(key);
   return index >= 0 && index < count ? index : null;
+}
+
+const REPO_FILE_PATH_RE = /^[A-Za-z0-9/._-]+$/;
+
+export function isSafeRepoFilePath(path: string): boolean {
+  if (path.length === 0 || path.length > CONTEXT_FILE_PATH_MAX_LENGTH) {
+    return false;
+  }
+  if (!REPO_FILE_PATH_RE.test(path)) {
+    return false;
+  }
+  if (path.startsWith("/") || path.endsWith("/") || path.includes("//")) {
+    return false;
+  }
+  return path.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
+
+export function shortSha(sha: string): string {
+  return sha.slice(0, 7);
+}
+
+export function formatBytesKiB(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  return `${(bytes / 1024).toFixed(1)} KiB`;
+}
+
+const CONTEXT_FILE_STATUSES: Record<ContextFileStatusName, { tone: Tone; label: string }> = {
+  loaded: { tone: "ok", label: "Loaded" },
+  missing: { tone: "warning", label: "Missing" },
+  oversized: { tone: "warning", label: "Oversized" },
+  unreadable: { tone: "warning", label: "Unreadable" },
+};
+
+export function contextFileStatusBadge(status: ContextFileStatusName): {
+  tone: Tone;
+  label: string;
+} {
+  return CONTEXT_FILE_STATUSES[status];
+}
+
+export function contextFileWarning(file: ContextFileView): string {
+  const limitKiB = CONTEXT_FILE_BYTES_MAX / 1024;
+  switch (file.status) {
+    case "missing":
+      return `${file.filePath} was not found on the default branch`;
+    case "oversized":
+      return file.byteLen !== null
+        ? `${file.filePath} exceeded ${limitKiB} KiB (${formatBytesKiB(file.byteLen)})`
+        : `${file.filePath} exceeded ${limitKiB} KiB`;
+    case "unreadable":
+      return `${file.filePath} could not be read`;
+    case "loaded":
+      return file.commitSha ? `${file.filePath} at ${shortSha(file.commitSha)}` : file.filePath;
+  }
+}
+
+export function latestRunContextFiles(
+  loops: readonly { lastRun: Pick<LoopRunView, "requestedAt" | "contextFiles"> | null }[],
+): ContextFileView[] {
+  let latest: Pick<LoopRunView, "requestedAt" | "contextFiles"> | null = null;
+  let latestTime = Number.NEGATIVE_INFINITY;
+  for (const loop of loops) {
+    const run = loop.lastRun;
+    if (!run || run.contextFiles.length === 0) {
+      continue;
+    }
+    const parsed = run.requestedAt ? Date.parse(run.requestedAt) : 0;
+    const at = Number.isFinite(parsed) ? parsed : 0;
+    if (latest === null || at > latestTime) {
+      latest = run;
+      latestTime = at;
+    }
+  }
+  return latest?.contextFiles ?? [];
 }

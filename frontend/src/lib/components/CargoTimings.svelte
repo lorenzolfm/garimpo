@@ -10,16 +10,13 @@
     type CargoTiming,
     type CargoTimingSort,
   } from "$lib/cargo-log";
-  import {
-    AlertBanner,
-    CheckboxInput,
-    DataTable,
-    SegmentedToggle,
-    StatusBadge,
-    type DataTableColumns,
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SegmentedToggle, {
     type SegmentedToggleOption,
-    type StatusTone,
-  } from "$lib/components/ui";
+  } from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 
   const MAX_VISIBLE_CRATES = 6;
   const MAX_SUMMARY_CRATES = 8;

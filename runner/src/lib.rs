@@ -9,7 +9,9 @@ pub mod podman;
 pub mod spec;
 
 pub use crate::corpus_merge::CorpusMergeRequest;
+pub use crate::corpus_merge::MergeSpecPaths;
 pub use crate::corpus_merge::build_merge_run_spec;
+pub use crate::corpus_merge::parse_merge_spec_paths;
 pub use crate::error::RunnerError;
 pub use crate::k8s_client::K8sClient;
 pub use crate::k8s_manifest::ImagePullPolicy;

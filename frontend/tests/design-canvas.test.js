@@ -102,6 +102,7 @@ function run(state) {
     requestedAt: null,
     finishedAt: null,
     rejections: [],
+    contextFiles: [],
   };
 }
 

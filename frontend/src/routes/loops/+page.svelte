@@ -2,15 +2,13 @@
   import { goto } from "$app/navigation";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import InboxIcon from "$lib/components/inbox/InboxIcon.svelte";
-  import {
-    AlertBanner,
-    Button,
-    PageHeader,
-    SelectInput,
-    StateIcon,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { itemHref, startHref, type InboxRowView } from "$lib/inbox";
   import { isEditableTarget } from "$lib/keyboard-shortcuts";
   import {
@@ -202,7 +200,8 @@
             aria-hidden="true"
           >
             <polygon
-              points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"
+              points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77
+                      5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"
             />
           </svg>
           <span>Starred</span>
@@ -336,7 +335,8 @@
                     aria-hidden="true"
                   >
                     <polygon
-                      points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"
+                      points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77
+                              5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"
                     />
                   </svg>
                 </Button>

@@ -1,5 +1,4 @@
 use crate::Run as _;
-use diesel::PgAnyJsonExpressionMethods as _;
 use diesel::PgExpressionMethods as _;
 use diesel::expression::IntoSql as _;
 use diesel::expression::SelectableHelper as _;
@@ -14,13 +13,19 @@ pub const INSIGHTS_PER_ANALYSIS_MAX: u16 = 8;
 pub const EVIDENCE_PER_INSIGHT_MAX: u16 = 8;
 pub const SUGGESTIONS_PER_ANALYSIS_MAX: u16 = 5;
 pub const REJECTIONS_PER_ANALYSIS_MAX: u16 = PROPOSALS_PER_ANALYSIS_MAX + INSIGHTS_PER_ANALYSIS_MAX;
+pub const CONTEXT_FILES_PER_ANALYSIS_MAX: u16 =
+    crate::queries::loops::CONTEXT_ITEMS_PER_PROJECT_MAX;
 
 const _: () = assert!(SUGGESTIONS_PER_ANALYSIS_MAX <= REJECTIONS_PER_ANALYSIS_MAX);
+const _: () = assert!(LISTED_MAX.checked_mul(CONTEXT_FILES_PER_ANALYSIS_MAX).is_some());
 
 pub const TITLES_COMPARED_MAX: u16 = 500;
 pub const OPTED_IN_MAX: u16 = 200;
+pub const DUE_FINDINGS_PER_PROJECT_MAX: u16 = 50;
+pub const ENQUEUE_BATCH_MAX: u16 = OPTED_IN_MAX;
 
 const _: () = assert!(LISTED_MAX.checked_mul(REJECTIONS_PER_ANALYSIS_MAX).is_some());
+const _: () = assert!(OPTED_IN_MAX.checked_mul(DUE_FINDINGS_PER_PROJECT_MAX).is_some());
 
 const fn nonzero(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -388,19 +393,71 @@ pub async fn count_requested_for_finding_since(
     Ok(counted(count))
 }
 
-pub async fn count_daily_since(
-    connection: &mut crate::ReadConnection<'_>,
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::analyses)]
+struct ProjectCountRow {
     project_id: crate::types::ProjectId,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    count: i64,
+}
+
+pub async fn count_requested_for_projects_since(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
     since: time::OffsetDateTime,
-) -> Result<u32, crate::Error> {
-    let count: i64 = crate::schema::analyses::table
-        .filter(crate::schema::analyses::project_id.eq(project_id))
+) -> Result<std::collections::BTreeMap<crate::types::ProjectId, u32>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<ProjectCountRow> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
+        .filter(crate::schema::analyses::kind.ne(crate::types::analyses::AnalysisKind::Revise))
+        .filter(crate::schema::analyses::requested_at.ge(since))
+        .group_by(crate::schema::analyses::project_id)
+        .select(ProjectCountRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let mut by_project = std::collections::BTreeMap::new();
+    for row in rows {
+        assert!(row.count >= 1, "GROUP BY count(*) is positive: {}", row.count);
+        assert!(
+            by_project.insert(row.project_id, counted(row.count)).is_none(),
+            "grouped by project_id"
+        );
+    }
+    assert!(by_project.len() <= project_ids.len());
+    Ok(by_project)
+}
+
+pub async fn projects_with_daily_since(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    since: time::OffsetDateTime,
+) -> Result<std::collections::BTreeSet<crate::types::ProjectId>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<crate::types::ProjectId> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
         .filter(crate::schema::analyses::trigger.eq(crate::types::analyses::AnalysisTrigger::Daily))
         .filter(crate::schema::analyses::requested_at.ge(since))
-        .count()
-        .load_one(connection)
+        .select(crate::schema::analyses::project_id)
+        .distinct()
+        .load_at_most(connection, count)
         .await?;
-    Ok(counted(count))
+    let mut seen = std::collections::BTreeSet::new();
+    for project_id in rows {
+        assert!(seen.insert(project_id), "distinct project_id");
+    }
+    assert!(seen.len() <= project_ids.len());
+    Ok(seen)
 }
 
 #[derive(
@@ -418,35 +475,96 @@ pub fn is_evidence_of(evidence: &serde_json::Value, slug: &crate::types::Project
     evidence.get("project_slug").and_then(serde_json::Value::as_str) == Some(slug.as_str())
 }
 
-pub async fn list_findings_never_analyzed(
+pub async fn list_findings_never_analyzed_for_projects(
     connection: &mut crate::ReadConnection<'_>,
-    slug: &crate::types::ProjectSlug,
-    first_seen_after: time::OffsetDateTime,
-    limit: std::num::NonZeroU16,
-) -> Result<Vec<RecentFinding>, crate::Error> {
-    let analyzed = crate::schema::analyses::table
-        .filter(crate::schema::analyses::finding_fingerprint.is_not_null())
-        .select(crate::schema::analyses::finding_fingerprint.assume_not_null());
-    crate::schema::sentinel_findings::table
-        .filter(
-            crate::schema::sentinel_findings::evidence_json
-                .retrieve_as_text("project_slug")
-                .eq(slug.as_str()),
-        )
-        .filter(crate::schema::sentinel_findings::first_seen.ge(first_seen_after))
-        .filter(crate::schema::sentinel_findings::state.eq_any([
-            crate::types::sentinel::SentinelFindingState::Held,
-            crate::types::sentinel::SentinelFindingState::Open,
-        ]))
-        .filter(diesel::dsl::not(crate::schema::sentinel_findings::fingerprint.eq_any(analyzed)))
-        .order((
-            crate::schema::sentinel_findings::severity.desc(),
-            crate::schema::sentinel_findings::first_seen.asc(),
-            crate::schema::sentinel_findings::fingerprint.asc(),
+    projects: &[OptedIn],
+    finding_is_new_since: time::OffsetDateTime,
+    per_project_limit: std::num::NonZeroU16,
+) -> Result<Vec<(crate::types::ProjectId, RecentFinding)>, crate::Error> {
+    assert!(projects.len() <= usize::from(OPTED_IN_MAX));
+    assert!(per_project_limit.get() <= DUE_FINDINGS_PER_PROJECT_MAX);
+    if projects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_slugs = std::collections::BTreeSet::new();
+    let mut project_ids = Vec::with_capacity(projects.len());
+    let mut project_slugs = Vec::with_capacity(projects.len());
+    let mut cutoffs = Vec::with_capacity(projects.len());
+    for project in projects {
+        assert!(seen_ids.insert(project.project_id), "opted-in project ids are unique");
+        assert!(seen_slugs.insert(project.slug.as_str()), "opted-in project slugs are unique");
+        project_ids.push(project.project_id);
+        project_slugs.push(&project.slug);
+        cutoffs.push(project.enabled_at.max(finding_is_new_since));
+    }
+    let limit = crate::types::PositiveInteger::try_from(i32::from(per_project_limit.get()))
+        .unwrap_or_else(|_| unreachable!("NonZeroU16 is positive"));
+    let rows_max = u16::try_from(projects.len())
+        .ok()
+        .and_then(|count| count.checked_mul(per_project_limit.get()))
+        .unwrap_or_else(|| unreachable!("bounded by OPTED_IN_MAX * DUE_FINDINGS_PER_PROJECT_MAX"));
+    let rows: Vec<database_schema::sql_functions::DueProjectFindingRow> =
+        diesel::select(database_schema::sql_functions::list_findings_never_analyzed_for_projects(
+            &project_ids,
+            &project_slugs,
+            &cutoffs,
+            limit,
         ))
-        .select(RecentFinding::as_select())
-        .load_up_to(connection, limit)
-        .await
+        .load_at_most(connection, rows_max)
+        .await?;
+    let mut seen_fingerprints = std::collections::BTreeSet::new();
+    let mut per_project_counts: std::collections::BTreeMap<crate::types::ProjectId, u16> =
+        std::collections::BTreeMap::new();
+    let mut due = Vec::with_capacity(rows.len());
+    for row in rows {
+        assert!(seen_ids.contains(&row.project_id), "returned project_id was requested");
+        assert!(
+            seen_fingerprints.insert(row.fingerprint.clone()),
+            "sentinel_findings.fingerprint is unique"
+        );
+        let count = per_project_counts.entry(row.project_id).or_insert(0);
+        *count += 1;
+        assert!(*count <= per_project_limit.get(), "LATERAL LIMIT caps per-project findings");
+        due.push((
+            row.project_id,
+            RecentFinding {
+                fingerprint: row.fingerprint,
+                first_seen: row.first_seen,
+                severity: row.severity,
+            },
+        ));
+    }
+    assert!(due.len() <= usize::from(rows_max));
+    Ok(due)
+}
+
+pub async fn open_reviews_for_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<std::collections::BTreeSet<crate::types::ProjectId>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<crate::types::ProjectId> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
+        .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Investigate))
+        .filter(crate::schema::analyses::finding_fingerprint.is_null())
+        .filter(crate::schema::analyses::loop_id.is_null())
+        .filter(crate::schema::analyses::revises_version_id.is_null())
+        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
+        .select(crate::schema::analyses::project_id)
+        .load_at_most(connection, count)
+        .await?;
+    let mut open = std::collections::BTreeSet::new();
+    for project_id in rows {
+        assert!(open.insert(project_id), "analyses_one_open allows at most one open review");
+    }
+    assert!(open.len() <= project_ids.len());
+    Ok(open)
 }
 
 pub async fn latest_explanation_of(
@@ -463,11 +581,144 @@ pub async fn latest_explanation_of(
     Ok(latest.into_iter().next())
 }
 
+pub async fn latest_explanations_of(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+) -> Result<Vec<Analysis>, crate::Error> {
+    let max_batch = crate::queries::sentinel::BATCH_ITEMS_MAX;
+    assert!(
+        fingerprints.len() <= max_batch,
+        "latest_explanations_of batch size {} exceeds {max_batch}",
+        fingerprints.len()
+    );
+    if fingerprints.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique: Vec<_> = fingerprints
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let chunk_size = usize::from(crate::queries::sentinel::LIST_LIMIT_MAX);
+    let mut rows = Vec::with_capacity(unique.len());
+    for chunk in unique.chunks(chunk_size) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= chunk_size);
+        let asked: Vec<Option<crate::types::sentinel::SentinelFingerprint>> =
+            chunk.iter().cloned().map(Some).collect();
+        let rows_max = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
+        let latest = crate::schema::analyses::table
+            .filter(crate::schema::analyses::finding_fingerprint.eq_any(asked))
+            .filter(
+                crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Completed),
+            )
+            .distinct_on(crate::schema::analyses::finding_fingerprint)
+            .order((
+                crate::schema::analyses::finding_fingerprint.asc(),
+                crate::schema::analyses::finished_at.desc(),
+                crate::schema::analyses::id.desc(),
+            ))
+            .select(Analysis::as_select())
+            .load_at_most(connection, rows_max)
+            .await?;
+        for row in &latest {
+            assert_eq!(row.state, crate::types::analyses::AnalysisState::Completed);
+            assert!(row.finding_fingerprint.is_some());
+        }
+        rows.extend(latest);
+    }
+    assert!(rows.len() <= unique.len());
+    Ok(rows)
+}
+
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnqueueOutcome {
     Enqueued(Box<Analysis>),
     AlreadyOpen(Box<Analysis>),
+}
+
+async fn insert_queued(
+    connection: &mut crate::WriteConnection<'_>,
+    new: &NewAnalysis,
+) -> Result<Analysis, crate::Error> {
+    let now = connection.now();
+    let unused = crate::types::NonNegativeBigint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    let attempts = crate::types::NonNegativeSmallint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    diesel::insert_into(crate::schema::analyses::table)
+        .values((
+            crate::schema::analyses::public_id.eq(crate::types::Uuidv7::new(now)),
+            crate::schema::analyses::project_id.eq(new.project_id),
+            crate::schema::analyses::kind.eq(new.ask.kind()),
+            crate::schema::analyses::trigger.eq(new.trigger),
+            crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
+            crate::schema::analyses::loop_id.eq(new.ask.loop_id()),
+            crate::schema::analyses::page_url.eq(new.ask.page()),
+            crate::schema::analyses::tour_json.eq(new.ask.tour()),
+            crate::schema::analyses::revises_version_id.eq(new.ask.revises()),
+            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
+            crate::schema::analyses::attempts.eq(attempts),
+            crate::schema::analyses::input_tokens.eq(unused),
+            crate::schema::analyses::output_tokens.eq(unused),
+            crate::schema::analyses::requested_at.eq(now),
+        ))
+        .returning(Analysis::as_returning())
+        .get_one(connection)
+        .await
+        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))
+}
+
+pub async fn insert_queued_batch(
+    connection: &mut crate::WriteConnection<'_>,
+    batch: &[NewAnalysis],
+) -> Result<(), crate::Error> {
+    assert!(batch.len() <= usize::from(ENQUEUE_BATCH_MAX));
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let now = connection.now();
+    let unused = crate::types::NonNegativeBigint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    let attempts = crate::types::NonNegativeSmallint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    let mut keys = std::collections::BTreeSet::new();
+    let mut rows = Vec::with_capacity(batch.len());
+    for new in batch {
+        let key = (
+            new.project_id,
+            new.ask.kind(),
+            new.ask.finding(),
+            new.ask.loop_id(),
+            new.ask.revises(),
+        );
+        assert!(keys.insert(key), "batch contains duplicate open-analysis key");
+        rows.push((
+            crate::schema::analyses::public_id.eq(crate::types::Uuidv7::new(now)),
+            crate::schema::analyses::project_id.eq(new.project_id),
+            crate::schema::analyses::kind.eq(new.ask.kind()),
+            crate::schema::analyses::trigger.eq(new.trigger),
+            crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
+            crate::schema::analyses::loop_id.eq(new.ask.loop_id()),
+            crate::schema::analyses::page_url.eq(new.ask.page()),
+            crate::schema::analyses::tour_json.eq(new.ask.tour()),
+            crate::schema::analyses::revises_version_id.eq(new.ask.revises()),
+            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
+            crate::schema::analyses::attempts.eq(attempts),
+            crate::schema::analyses::input_tokens.eq(unused),
+            crate::schema::analyses::output_tokens.eq(unused),
+            crate::schema::analyses::requested_at.eq(now),
+        ));
+    }
+    assert_eq!(rows.len(), batch.len());
+    diesel::insert_into(crate::schema::analyses::table)
+        .values(rows)
+        .execute_exact(connection, batch.len())
+        .await
+        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))
 }
 
 pub async fn enqueue(
@@ -489,32 +740,7 @@ pub async fn enqueue(
     if let Some(open) = open {
         return Ok(EnqueueOutcome::AlreadyOpen(Box::new(open)));
     }
-    let now = connection.now();
-    let unused = crate::types::NonNegativeBigint::try_from(0)
-        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
-    let attempts = crate::types::NonNegativeSmallint::try_from(0)
-        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
-    let row: Analysis = diesel::insert_into(crate::schema::analyses::table)
-        .values((
-            crate::schema::analyses::public_id.eq(crate::types::Uuidv7::new(now)),
-            crate::schema::analyses::project_id.eq(new.project_id),
-            crate::schema::analyses::kind.eq(new.ask.kind()),
-            crate::schema::analyses::trigger.eq(new.trigger),
-            crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
-            crate::schema::analyses::loop_id.eq(new.ask.loop_id()),
-            crate::schema::analyses::page_url.eq(new.ask.page()),
-            crate::schema::analyses::tour_json.eq(new.ask.tour()),
-            crate::schema::analyses::revises_version_id.eq(new.ask.revises()),
-            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
-            crate::schema::analyses::attempts.eq(attempts),
-            crate::schema::analyses::input_tokens.eq(unused),
-            crate::schema::analyses::output_tokens.eq(unused),
-            crate::schema::analyses::requested_at.eq(now),
-        ))
-        .returning(Analysis::as_returning())
-        .get_one(connection)
-        .await
-        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))?;
+    let row = insert_queued(connection, new).await?;
     Ok(EnqueueOutcome::Enqueued(Box::new(row)))
 }
 
@@ -1104,6 +1330,141 @@ pub async fn insert_rejections(
         .await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextFileOutcome {
+    Loaded {
+        commit_sha: crate::types::Commit,
+        byte_len: crate::types::NonNegativeInteger,
+    },
+    Missing {
+        commit_sha: crate::types::Commit,
+    },
+    Oversized {
+        commit_sha: crate::types::Commit,
+        byte_len: Option<crate::types::NonNegativeInteger>,
+    },
+    Unreadable {
+        commit_sha: Option<crate::types::Commit>,
+    },
+}
+
+impl ContextFileOutcome {
+    #[must_use]
+    pub fn loaded(
+        commit_sha: crate::types::Commit,
+        byte_len: crate::types::NonNegativeInteger,
+    ) -> Self {
+        assert!(
+            usize::try_from(*byte_len)
+                .is_ok_and(|len| len <= crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+        );
+        Self::Loaded { commit_sha, byte_len }
+    }
+
+    #[must_use]
+    pub fn oversized(
+        commit_sha: crate::types::Commit,
+        byte_len: Option<crate::types::NonNegativeInteger>,
+    ) -> Self {
+        assert!(byte_len.is_none_or(|len| {
+            usize::try_from(*len)
+                .is_ok_and(|value| value > crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+        }));
+        Self::Oversized { commit_sha, byte_len }
+    }
+
+    #[must_use]
+    pub const fn status(self) -> crate::types::loops::ContextFileStatus {
+        match self {
+            Self::Loaded { .. } => crate::types::loops::ContextFileStatus::Loaded,
+            Self::Missing { .. } => crate::types::loops::ContextFileStatus::Missing,
+            Self::Oversized { .. } => crate::types::loops::ContextFileStatus::Oversized,
+            Self::Unreadable { .. } => crate::types::loops::ContextFileStatus::Unreadable,
+        }
+    }
+
+    #[must_use]
+    pub const fn commit_sha(self) -> Option<crate::types::Commit> {
+        match self {
+            Self::Loaded { commit_sha, .. }
+            | Self::Missing { commit_sha }
+            | Self::Oversized { commit_sha, .. } => Some(commit_sha),
+            Self::Unreadable { commit_sha } => commit_sha,
+        }
+    }
+
+    #[must_use]
+    pub const fn byte_len(self) -> Option<crate::types::NonNegativeInteger> {
+        match self {
+            Self::Loaded { byte_len, .. } => Some(byte_len),
+            Self::Oversized { byte_len, .. } => byte_len,
+            Self::Missing { .. } | Self::Unreadable { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewContextFile {
+    pub title: crate::types::loops::LoopName,
+    pub file_path: crate::types::loops::ContextFilePath,
+    pub outcome: ContextFileOutcome,
+}
+
+pub async fn replace_context_files(
+    connection: &mut crate::WriteConnection<'_>,
+    analysis_id: crate::types::AnalysisId,
+    files: &[NewContextFile],
+) -> Result<(), crate::Error> {
+    assert!(files.len() <= usize::from(CONTEXT_FILES_PER_ANALYSIS_MAX));
+    let deleted = diesel::delete(
+        crate::schema::analysis_context_files::table
+            .filter(crate::schema::analysis_context_files::analysis_id.eq(analysis_id)),
+    )
+    .execute_any(connection)
+    .await?;
+    assert!(deleted <= usize::from(CONTEXT_FILES_PER_ANALYSIS_MAX));
+    if files.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(index, file)| {
+            match file.outcome {
+                ContextFileOutcome::Loaded { byte_len, .. } => {
+                    assert!(
+                        usize::try_from(*byte_len)
+                            .is_ok_and(|len| len <= crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+                    );
+                },
+                ContextFileOutcome::Oversized { byte_len: Some(byte_len), .. } => {
+                    assert!(
+                        usize::try_from(*byte_len)
+                            .is_ok_and(|len| len > crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+                    );
+                },
+                ContextFileOutcome::Missing { .. }
+                | ContextFileOutcome::Oversized { byte_len: None, .. }
+                | ContextFileOutcome::Unreadable { .. } => {},
+            }
+            (
+                crate::schema::analysis_context_files::analysis_id.eq(analysis_id),
+                crate::schema::analysis_context_files::position.eq(position(index)),
+                crate::schema::analysis_context_files::title.eq(&file.title),
+                crate::schema::analysis_context_files::file_path.eq(&file.file_path),
+                crate::schema::analysis_context_files::commit_sha.eq(file.outcome.commit_sha()),
+                crate::schema::analysis_context_files::byte_len.eq(file.outcome.byte_len()),
+                crate::schema::analysis_context_files::status.eq(file.outcome.status()),
+            )
+        })
+        .collect();
+    let count = rows.len();
+    diesel::insert_into(crate::schema::analysis_context_files::table)
+        .values(rows)
+        .execute_exact(connection, count)
+        .await
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Known {
     pub proposals: usize,
@@ -1377,6 +1738,91 @@ pub struct Rejection {
     pub item: crate::types::analyses::AnalysisItem,
     pub title: crate::types::insights::InsightTitle,
     pub reason: crate::types::analyses::AnalysisRejection,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::analysis_context_files)]
+struct ContextFileRow {
+    analysis_id: crate::types::AnalysisId,
+    title: crate::types::loops::LoopName,
+    file_path: crate::types::loops::ContextFilePath,
+    commit_sha: Option<crate::types::Commit>,
+    byte_len: Option<crate::types::NonNegativeInteger>,
+    status: crate::types::loops::ContextFileStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextFile {
+    pub analysis_id: crate::types::AnalysisId,
+    pub title: crate::types::loops::LoopName,
+    pub file_path: crate::types::loops::ContextFilePath,
+    pub outcome: ContextFileOutcome,
+}
+
+impl TryFrom<ContextFileRow> for ContextFile {
+    type Error = crate::Error;
+
+    fn try_from(row: ContextFileRow) -> Result<Self, Self::Error> {
+        let outcome = match (row.status, row.commit_sha, row.byte_len) {
+            (crate::types::loops::ContextFileStatus::Loaded, Some(commit_sha), Some(byte_len))
+                if usize::try_from(*byte_len)
+                    .is_ok_and(|len| len <= crate::types::loops::CONTEXT_FILE_BYTES_MAX) =>
+            {
+                ContextFileOutcome::Loaded { commit_sha, byte_len }
+            },
+            (crate::types::loops::ContextFileStatus::Missing, Some(commit_sha), None) => {
+                ContextFileOutcome::Missing { commit_sha }
+            },
+            (crate::types::loops::ContextFileStatus::Oversized, Some(commit_sha), byte_len)
+                if byte_len.is_none_or(|len| {
+                    usize::try_from(*len)
+                        .is_ok_and(|value| value > crate::types::loops::CONTEXT_FILE_BYTES_MAX)
+                }) =>
+            {
+                ContextFileOutcome::Oversized { commit_sha, byte_len }
+            },
+            (crate::types::loops::ContextFileStatus::Unreadable, commit_sha, None) => {
+                ContextFileOutcome::Unreadable { commit_sha }
+            },
+            _ => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!(
+                        "analysis_context_files row for analysis {} violates fields_by_status",
+                        *row.analysis_id
+                    )
+                    .into(),
+                )));
+            },
+        };
+        Ok(Self {
+            analysis_id: row.analysis_id,
+            title: row.title,
+            file_path: row.file_path,
+            outcome,
+        })
+    }
+}
+
+pub async fn context_files_of(
+    connection: &mut crate::ReadConnection<'_>,
+    analyses: &[crate::types::AnalysisId],
+) -> Result<Vec<ContextFile>, crate::Error> {
+    assert!(analyses.len() <= usize::from(LISTED_MAX));
+    if analyses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = crate::schema::analysis_context_files::table
+        .filter(crate::schema::analysis_context_files::analysis_id.eq_any(analyses))
+        .order((
+            crate::schema::analysis_context_files::analysis_id.asc(),
+            crate::schema::analysis_context_files::position.asc(),
+        ))
+        .select(ContextFileRow::as_select())
+        .load_up_to(connection, const { nonzero(LISTED_MAX * CONTEXT_FILES_PER_ANALYSIS_MAX) })
+        .await?;
+    rows.into_iter().map(ContextFile::try_from).collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

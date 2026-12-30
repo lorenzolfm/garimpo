@@ -1,16 +1,12 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-    type StatusTone,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { formatDuration, shortId } from "$lib/format";
   import { assertNever } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";

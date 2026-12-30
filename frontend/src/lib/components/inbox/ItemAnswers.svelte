@@ -1,6 +1,6 @@
 <script lang="ts">
   import InlineCode from "$lib/components/InlineCode.svelte";
-  import { Button } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
   import { headerClaims, runbookOpening, solutionToShow, type ItemView } from "$lib/inbox-item";
 
   interface Props {

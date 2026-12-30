@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import type { FixView, PlanView, ProposalView } from "$lib/fix-check";
 import type { InboxKindName, InboxMemberView, InboxStateName } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";

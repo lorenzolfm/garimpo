@@ -21,11 +21,7 @@ assertInvariant(VISUAL_VIEWPORTS.length > 0, "VISUAL_VIEWPORTS must not be empty
 
 export const PRIMARY_ACTION_RULE = {
   buttonVariant: "primary" as const,
-  allowedSources: [
-    "lib/components/BrandMark.svelte",
-    "lib/components/ui/Button.svelte",
-    "routes/+error.svelte",
-  ] as const,
+  allowedSources: ["lib/components/BrandMark.svelte", "lib/components/ui/Button.svelte"] as const,
 };
 
 export const SURFACE_TOKENS = {

@@ -2,7 +2,8 @@
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { page } from "$app/state";
   import BrandMark from "$lib/components/BrandMark.svelte";
-  import { Button, TextInput } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { ACT_NOW_KEY, ACT_NOW_REFRESH_MS, actNowText, isAway } from "$lib/inbox";
   import { assertNever } from "$lib/invariant";
   import {
@@ -31,6 +32,7 @@
     type QuickJumpItem,
     type QuickJumpResponse,
   } from "$lib/quick-jump";
+  import { RUN_DETAIL_SHORTCUTS } from "$lib/run-detail-controls";
   import { onDestroy, tick } from "svelte";
   import "../app.css";
   import type { LayoutProps } from "./$types";
@@ -58,7 +60,7 @@
       buttonClass: "min-h-9 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "top-bar": {
-      buttonClass: "min-h-11 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
+      buttonClass: "whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "mobile-drawer": {
       formClass: "w-full",
@@ -964,7 +966,7 @@
               size="sm"
               aria-label="Close navigation menu"
               onclick={() => closeMobileMenu(true)}
-              class="min-h-11 px-3 text-fg-secondary hover:text-fg-primary sm:min-h-9"
+              class="px-3 text-fg-secondary hover:text-fg-primary"
             >
               Close
             </Button>
@@ -1326,6 +1328,26 @@
             </h3>
             <dl class="space-y-1.5 text-sm">
               {#each INBOX_SHORTCUTS as shortcut (shortcut.keys)}
+                <div class="flex items-center justify-between gap-4">
+                  <dt class="text-fg-secondary">{shortcut.label}</dt>
+                  <dd class="font-mono text-xs text-fg-primary">
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5"
+                    >
+                      {shortcut.keys}
+                    </kbd>
+                  </dd>
+                </div>
+              {/each}
+            </dl>
+          </div>
+
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Run detail
+            </h3>
+            <dl class="space-y-1.5 text-sm">
+              {#each RUN_DETAIL_SHORTCUTS as shortcut (shortcut.keys)}
                 <div class="flex items-center justify-between gap-4">
                   <dt class="text-fg-secondary">{shortcut.label}</dt>
                   <dd class="font-mono text-xs text-fg-primary">
