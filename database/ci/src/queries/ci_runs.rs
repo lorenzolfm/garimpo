@@ -1848,11 +1848,20 @@ pub async fn load_job_wait_reasons(
             .load_at_most(connection, RUN_JOBS_MAX)
             .await?;
         ready.extend(rows.into_iter().map(|row| {
-            let lane = row.lane();
-            let batch_size = (lane == crate::types::JobLeaseLane::Batch)
-                .then(|| batch_spec_size(row.spec_json.as_value()))
-                .flatten();
-            crate::queries::placement::ReadyJob { placement: row.job, lane, batch_size }
+            let lane = match row.lane() {
+                crate::types::JobLeaseLane::NixEval => {
+                    crate::queries::placement::ReadyLane::NixEval
+                },
+                crate::types::JobLeaseLane::CachedBuild => {
+                    crate::queries::placement::ReadyLane::CachedBuild
+                },
+                crate::types::JobLeaseLane::Build => crate::queries::placement::ReadyLane::Build,
+                crate::types::JobLeaseLane::Batch => crate::queries::placement::ReadyLane::Batch {
+                    size: batch_spec_size(row.spec_json.as_value()),
+                    lane_request: BatchLaneRequest::from_spec(row.spec_json.as_value()),
+                },
+            };
+            crate::queries::placement::ReadyJob { placement: row.job, lane }
         }));
     }
     let waits =
@@ -1878,6 +1887,80 @@ struct ReadyJobRow {
     job: crate::queries::placement::PlacementJob,
     require_build_slot: Option<crate::types::Tautology>,
     spec_json: crate::types::ci::JobSpecJson,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct BatchLaneRequest {
+    cpu_millicores: Option<std::num::NonZeroU64>,
+    memory_mib: Option<std::num::NonZeroU64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchLaneOverflow {
+    Cpu {
+        requested: std::num::NonZeroU64,
+        max: crate::types::PositiveInteger,
+    },
+    Memory {
+        requested: std::num::NonZeroU64,
+        max: crate::types::PositiveInteger,
+    },
+    Both {
+        requested_cpu: std::num::NonZeroU64,
+        max_cpu: crate::types::PositiveInteger,
+        requested_mem: std::num::NonZeroU64,
+        max_mem: crate::types::PositiveInteger,
+    },
+}
+
+impl BatchLaneRequest {
+    pub(super) fn from_spec(spec: &serde_json::Value) -> Self {
+        let positive = |key: &str| {
+            let value = spec.get(key)?;
+            if let Some(integer) = value.as_u64() {
+                return std::num::NonZeroU64::new(integer);
+            }
+            if let Some(float) = value.as_f64()
+                && float.is_finite()
+                && float > f64::from(i32::MAX)
+            {
+                return Some(std::num::NonZeroU64::MAX);
+            }
+            None
+        };
+        Self { cpu_millicores: positive("cpu_millicores"), memory_mib: positive("memory_mib") }
+    }
+
+    pub(super) fn overflow(
+        self,
+        lane: crate::types::ci::BatchLaneCapacity,
+    ) -> Option<BatchLaneOverflow> {
+        let max_cpu = u64::try_from(*lane.max_cpu_millicores)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
+        let max_mem = u64::try_from(*lane.max_memory_mib)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
+        let cpu_over = self.cpu_millicores.filter(|cpu| cpu.get() > max_cpu);
+        let mem_over = self.memory_mib.filter(|mem| mem.get() > max_mem);
+        match (cpu_over, mem_over) {
+            (Some(requested_cpu), Some(requested_mem)) => Some(BatchLaneOverflow::Both {
+                requested_cpu,
+                max_cpu: lane.max_cpu_millicores,
+                requested_mem,
+                max_mem: lane.max_memory_mib,
+            }),
+            (Some(requested), None) => {
+                Some(BatchLaneOverflow::Cpu { requested, max: lane.max_cpu_millicores })
+            },
+            (None, Some(requested)) => {
+                Some(BatchLaneOverflow::Memory { requested, max: lane.max_memory_mib })
+            },
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn fits(self, lane: crate::types::ci::BatchLaneCapacity) -> bool {
+        self.overflow(lane).is_none()
+    }
 }
 
 fn batch_spec_size(spec: &serde_json::Value) -> Option<scheduler::PlacementHeadroom> {
@@ -4221,6 +4304,13 @@ struct JobSpecRow {
     target_id: Option<crate::types::TargetId>,
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs)]
+struct JobIdSpecRow {
+    id: crate::types::JobId,
+    spec_json: serde_json::Value,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Diesel projection of workers table capability and control columns"
@@ -4234,6 +4324,8 @@ struct WorkerLeaseEligibilityRow {
     cap_nix: bool,
     cap_nix_eval_jobs: bool,
     cap_fuzz: Option<bool>,
+    batch_max_cpu_millicores: Option<crate::types::PositiveInteger>,
+    batch_max_memory_mib: Option<crate::types::PositiveInteger>,
     labels: crate::types::ci::Labels,
     max_concurrency: crate::types::ci::MaxConcurrency,
     blocked_ci_slots: Option<crate::types::PositiveSmallint>,
@@ -4260,6 +4352,20 @@ struct WorkerLeaseEligibilityRow {
     owner_budget: Option<crate::types::WorkerOwnerBudget>,
     nix_daemon_memory_limit_mib: Option<crate::types::PositiveInteger>,
     nix_daemon_memory_room_mib: Option<crate::types::PositiveInteger>,
+}
+
+impl WorkerLeaseEligibilityRow {
+    fn batch_lane(&self) -> Option<crate::types::ci::BatchLaneCapacity> {
+        match (self.batch_max_cpu_millicores, self.batch_max_memory_mib) {
+            (Some(max_cpu_millicores), Some(max_memory_mib)) => {
+                Some(crate::types::ci::BatchLaneCapacity { max_cpu_millicores, max_memory_mib })
+            },
+            (None, None) => None,
+            (cpu, mem) => unreachable!(
+                "workers_batch_lane_paired guarantees paired batch_lane cpu={cpu:?} mem={mem:?}"
+            ),
+        }
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -4937,6 +5043,7 @@ async fn find_eligible_jobs(
                 .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
                 .filter(slot_worker.is_null().or(slot_worker.eq(worker.name.as_str())))
                 .filter(diesel::dsl::not(diesel::dsl::exists(expired_fuzz_slot)));
+            assert_eq!(lock, CandidateLock::Unlocked);
             if yield_to_ready_ci {
                 let ready_ci = if include_dedicated_lanes {
                     ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>()
@@ -4949,16 +5056,12 @@ async fn find_eligible_jobs(
                     .filter(diesel::dsl::not(diesel::dsl::exists(ready_ci)))
                     .order(oldest_first)
                     .select(EligibleJob::as_select())
-                    .for_update()
-                    .skip_locked()
                     .load_up_to(connection, limit)
                     .await?
             } else {
                 batch
                     .order(oldest_first)
                     .select(EligibleJob::as_select())
-                    .for_update()
-                    .skip_locked()
                     .load_up_to(connection, limit)
                     .await?
             }
@@ -5998,7 +6101,7 @@ async fn lease_job_inner(
                     &active,
                     crate::types::JobLeaseLane::Batch,
                 );
-                let candidate = find_eligible_job(
+                let candidates = find_eligible_jobs(
                     connection,
                     worker_id,
                     &worker,
@@ -6007,47 +6110,83 @@ async fn lease_job_inner(
                         include_dedicated_lanes,
                     },
                     ceiling,
+                    BUDGET_CANDIDATE_SCAN_MAX_NZ,
+                    CandidateLock::Unlocked,
                 )
                 .await?;
-                if let Some(candidate) = candidate {
+                assert!(candidates.len() <= usize::from(BUDGET_CANDIDATE_SCAN_MAX));
+                if !candidates.is_empty() {
                     let room = batch_room.filter(|_| has_owner_budget);
-                    let size = if room.is_some() || worker.budget_leasing_enabled.is_none() {
-                        let spec = crate::schema::jobs::table
-                            .find(candidate.id)
-                            .select(JobSpecRow::as_select())
-                            .load_one(connection)
+                    let lane_limit = worker.batch_lane();
+                    let needs_spec = lane_limit.is_some()
+                        || room.is_some()
+                        || worker.budget_leasing_enabled.is_none();
+                    let specs_by_id: std::collections::BTreeMap<
+                        crate::types::JobId,
+                        serde_json::Value,
+                    > = if needs_spec {
+                        let candidate_ids: Vec<crate::types::JobId> =
+                            candidates.iter().map(|candidate| candidate.id).collect();
+                        crate::schema::jobs::table
+                            .filter(crate::schema::jobs::id.eq_any(&candidate_ids))
+                            .select(JobIdSpecRow::as_select())
+                            .load_up_to(connection, BUDGET_CANDIDATE_SCAN_MAX_NZ)
                             .await?
-                            .spec_json;
-                        batch_spec_size(&spec)
+                            .into_iter()
+                            .map(|row| (row.id, row.spec_json))
+                            .collect()
                     } else {
-                        None
+                        std::collections::BTreeMap::new()
                     };
-                    let footprint = match room {
-                        Some(room) => {
-                            let Some(footprint) = size.and_then(|size| room.footprint(size)) else {
-                                return Ok(if ci_at_capacity {
-                                    LeaseJobOutcome::AtCapacity
-                                } else {
-                                    LeaseJobOutcome::NoEligibleJob
-                                });
-                            };
-                            Some(footprint)
-                        },
-                        None => None,
-                    };
-                    let why = if candidate.placement.slot_worker.is_some() {
-                        "its slot names this worker"
-                    } else {
-                        "first able batch worker"
-                    };
-                    chosen = Some(ChosenLease {
-                        candidate,
-                        ceiling,
-                        assigned_lane: crate::types::JobLeaseLane::Batch,
-                        share: footprint.map_or(LeaseShare::Slot, LeaseShare::Budget),
-                        reserved_cores: size.map(stored_cores),
-                        placement: crate::queries::placement::note(why.to_owned()),
-                    });
+                    for candidate in candidates {
+                        let spec = specs_by_id.get(&candidate.id);
+                        if needs_spec && spec.is_none() {
+                            continue;
+                        }
+                        if let (Some(lane), Some(spec)) = (lane_limit, spec)
+                            && !BatchLaneRequest::from_spec(spec).fits(lane)
+                        {
+                            continue;
+                        }
+                        let size = if room.is_some() || worker.budget_leasing_enabled.is_none() {
+                            spec.and_then(batch_spec_size)
+                        } else {
+                            None
+                        };
+                        let footprint = match room.as_ref() {
+                            Some(room) => {
+                                let Some(footprint) = size.and_then(|size| room.footprint(size))
+                                else {
+                                    continue;
+                                };
+                                Some(footprint)
+                            },
+                            None => None,
+                        };
+                        let Some(candidate) = lock_candidate(connection, &candidate).await? else {
+                            continue;
+                        };
+                        if let Some(lane) = lane_limit {
+                            let spec = specs_by_id
+                                .get(&candidate.id)
+                                .unwrap_or_else(|| unreachable!("needs_spec loaded candidate"));
+                            assert!(BatchLaneRequest::from_spec(spec).fits(lane));
+                        }
+                        let why = if candidate.placement.slot_worker.is_some() {
+                            "its slot names this worker"
+                        } else {
+                            "first able batch worker"
+                        };
+                        chosen = Some(ChosenLease {
+                            candidate,
+                            ceiling,
+                            assigned_lane: crate::types::JobLeaseLane::Batch,
+                            share: footprint.map_or(LeaseShare::Slot, LeaseShare::Budget),
+                            reserved_cores: size.map(stored_cores),
+                            placement: crate::queries::placement::note(why.to_owned()),
+                        });
+                        break;
+                    }
                 }
             }
             (chosen, ci_at_capacity)

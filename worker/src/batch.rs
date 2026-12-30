@@ -191,6 +191,7 @@ pub enum BatchError {
     Layout(artifacts::layout::PathError),
     Io { context: &'static str, source: std::io::Error },
     InvalidSpec(String),
+    InvalidMutationReport(String),
     UnsafePath(String),
     LimitExceeded(&'static str),
     PollLimitExceeded,
@@ -204,6 +205,7 @@ impl std::fmt::Display for BatchError {
             Self::Layout(error) => std::fmt::Display::fmt(error, formatter),
             Self::Io { context, source } => write!(formatter, "{context}: {source}"),
             Self::InvalidSpec(message) => write!(formatter, "invalid batch spec: {message}"),
+            Self::InvalidMutationReport(message) => formatter.write_str(message),
             Self::UnsafePath(message) => write!(formatter, "unsafe batch artifact path: {message}"),
             Self::LimitExceeded(message) => write!(formatter, "batch limit exceeded: {message}"),
             Self::PollLimitExceeded => {
@@ -221,6 +223,7 @@ impl std::error::Error for BatchError {
             Self::Layout(error) => Some(error),
             Self::Io { source, .. } => Some(source),
             Self::InvalidSpec(_)
+            | Self::InvalidMutationReport(_)
             | Self::UnsafePath(_)
             | Self::LimitExceeded(_)
             | Self::PollLimitExceeded
@@ -1284,8 +1287,9 @@ pub(crate) fn collect_mutation(
         let bytes = read("mutation-report.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)?;
         let (mut report, total, outcomes) = match bytes {
             Some(bytes) => {
-                let json = std::str::from_utf8(&bytes)
-                    .map_err(|error| BatchError::InvalidSpec(format!("stryker: {error}")))?;
+                let json = std::str::from_utf8(&bytes).map_err(|error| {
+                    BatchError::InvalidMutationReport(format!("stryker: {error}"))
+                })?;
                 match artifacts::mutants::parse_stryker_report_json(json) {
                     Ok(report) => {
                         let total = Some(report.total());
@@ -1299,13 +1303,13 @@ pub(crate) fn collect_mutation(
                         (empty(), None, None)
                     },
                     Err(error) => {
-                        return Err(BatchError::InvalidSpec(format!("stryker: {error}")));
+                        return Err(BatchError::InvalidMutationReport(format!("stryker: {error}")));
                     },
                 }
             },
             None if interrupted || allow_missing_outcomes => (empty(), None, None),
             None => {
-                return Err(BatchError::InvalidSpec(
+                return Err(BatchError::InvalidMutationReport(
                     "stryker: missing mutation-report.json".to_owned(),
                 ));
             },
@@ -1316,12 +1320,14 @@ pub(crate) fn collect_mutation(
                     mutant.package = Some(dir.clone());
                 }
                 let prefixed = format!("{dir}/{}", mutant.file);
-                mutant.file = artifacts::layout::RelativePath::parse(&prefixed)
-                    .map_err(|error| BatchError::InvalidSpec(format!("stryker: {error}")))?;
+                mutant.file =
+                    artifacts::layout::RelativePath::parse(&prefixed).map_err(|error| {
+                        BatchError::InvalidMutationReport(format!("stryker: {error}"))
+                    })?;
             }
         }
         let base_size = serde_json::to_vec(&report)
-            .map_err(|error| BatchError::InvalidSpec(error.to_string()))?
+            .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?
             .len();
         if base_size > CRASH_ARTIFACT_BYTES_MAX {
             return Err(BatchError::LimitExceeded("mutation report exceeds size limit"));
@@ -1334,31 +1340,37 @@ pub(crate) fn collect_mutation(
             total,
         });
     }
-    let outcomes = read("outcomes.json", CRASH_ARTIFACT_BYTES_MAX)?;
-    let mut report = match outcomes.as_deref() {
+    let raw_outcomes = read("outcomes.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)?;
+    let (mut report, outcomes) = match raw_outcomes {
         Some(bytes) => {
-            let json = std::str::from_utf8(bytes)
-                .map_err(|error| BatchError::InvalidSpec(error.to_string()))?;
+            let json = std::str::from_utf8(&bytes)
+                .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?;
             match artifacts::mutants::parse_outcomes_json(json) {
-                Ok(report) => report,
+                Ok(report) => {
+                    let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
+                    (report, outcomes)
+                },
                 Err(artifacts::mutants::MutantsParseError::InvalidJson(error))
                     if interrupted && error.is_eof() =>
                 {
                     tracing::warn!(%error, "mutation outcomes truncated during stop");
-                    empty()
+                    let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
+                    (empty(), outcomes)
                 },
-                Err(error) => return Err(BatchError::InvalidSpec(error.to_string())),
+                Err(error) => return Err(BatchError::InvalidMutationReport(error.to_string())),
             }
         },
-        None if interrupted || allow_missing_outcomes => empty(),
-        None => return Err(BatchError::InvalidSpec("missing outcomes.json".to_owned())),
+        None if interrupted || allow_missing_outcomes => (empty(), None),
+        None => return Err(BatchError::InvalidMutationReport("missing outcomes.json".to_owned())),
     };
     let total = match read("mutants.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)? {
         Some(bytes) => match serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(&bytes) {
             Ok(inventory) => {
                 let count = u64::try_from(inventory.len()).unwrap_or_else(|_| unreachable!());
                 if count < report.total() {
-                    return Err(BatchError::InvalidSpec("more outcomes than mutants".to_owned()));
+                    return Err(BatchError::InvalidMutationReport(
+                        "more outcomes than mutants".to_owned(),
+                    ));
                 }
                 Some(count)
             },
@@ -1367,14 +1379,16 @@ pub(crate) fn collect_mutation(
                 None
             },
             Err(error) => {
-                return Err(BatchError::InvalidSpec(format!("invalid mutants.json: {error}")));
+                return Err(BatchError::InvalidMutationReport(format!(
+                    "invalid mutants.json: {error}"
+                )));
             },
         },
         None if interrupted => None,
         None => Some(report.total()),
     };
     let base_size = serde_json::to_vec(&report)
-        .map_err(|error| BatchError::InvalidSpec(error.to_string()))?
+        .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?
         .len();
     let mut remaining = CRASH_ARTIFACT_BYTES_MAX
         .checked_sub(base_size)
@@ -1400,7 +1414,7 @@ pub(crate) fn collect_mutation(
             };
             let diff = String::from_utf8_lossy(&bytes).into_owned();
             let encoded = serde_json::to_vec(&diff)
-                .map_err(|error| BatchError::InvalidSpec(error.to_string()))?;
+                .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?;
             let Some(left) = remaining.checked_sub(encoded.len()) else {
                 tracing::warn!(%path, "encoded mutation diff exceeds remaining report budget");
                 break;
@@ -1897,7 +1911,10 @@ mod tests {
         assert_eq!(partial.total, Some(2));
         assert_eq!(partial.report.total(), 0);
         assert!(partial.outcomes.is_none());
-        assert!(crate::batch::collect_mutation(&root, &spec, false, false).is_err());
+        let missing = crate::batch::collect_mutation(&root, &spec, false, false).unwrap_err();
+        assert!(matches!(missing, crate::batch::BatchError::InvalidMutationReport(_)));
+        assert_eq!(missing.to_string(), "missing outcomes.json");
+        assert!(!missing.to_string().contains("invalid batch spec"));
         std::fs::remove_file(&inventory).unwrap();
         let zero_diff = crate::batch::collect_mutation(&root, &spec, false, true).unwrap();
         assert_eq!(zero_diff.total, Some(0));
@@ -1909,7 +1926,9 @@ mod tests {
         let partial = crate::batch::collect_mutation(&root, &spec, true, false).unwrap();
         assert_eq!(partial.total, None);
         assert_eq!(partial.outcomes.unwrap(), br#"{"outcomes":["#);
-        assert!(crate::batch::collect_mutation(&root, &spec, false, false).is_err());
+        let truncated = crate::batch::collect_mutation(&root, &spec, false, false).unwrap_err();
+        assert!(matches!(truncated, crate::batch::BatchError::InvalidMutationReport(_)));
+        assert!(!truncated.to_string().contains("invalid batch spec"));
         std::fs::remove_file(&outcomes).unwrap();
         std::os::unix::fs::symlink(&inventory, &outcomes).unwrap();
         assert!(matches!(

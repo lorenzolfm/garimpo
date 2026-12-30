@@ -1380,17 +1380,38 @@ pub async fn recent_target_runs(
         .await
 }
 
-type MutationReportEligibleFilter = diesel::dsl::Or<
+type SummaryJsonField = database_schema::sql_functions::jsonb_extract_path_text<
+    crate::schema::jobs::summary_json,
+    &'static str,
+>;
+
+type PositiveTestedFilter = diesel::dsl::Eq<
+    database_schema::sql_functions::regexp_like_nullable<SummaryJsonField, &'static str>,
+    Option<bool>,
+>;
+
+type StoppedWithReportFilter = diesel::dsl::And<
     diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+    diesel::dsl::IsNotNull<SummaryJsonField>,
+>;
+
+type FailedWithTestedReportFilter = diesel::dsl::And<
     diesel::dsl::And<
-        diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
-        diesel::dsl::IsNotNull<
-            database_schema::sql_functions::jsonb_extract_path_text<
-                crate::schema::jobs::summary_json,
-                &'static str,
-            >,
+        diesel::dsl::And<
+            diesel::dsl::Eq<crate::schema::jobs::state, crate::types::JobState>,
+            diesel::dsl::IsNotNull<SummaryJsonField>,
         >,
+        diesel::dsl::NotEq<SummaryJsonField, &'static str>,
     >,
+    PositiveTestedFilter,
+>;
+
+type MutationReportEligibleFilter = diesel::dsl::Or<
+    diesel::dsl::Or<
+        diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+        StoppedWithReportFilter,
+    >,
+    FailedWithTestedReportFilter,
 >;
 
 fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
@@ -1403,9 +1424,36 @@ fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
             )
             .is_not_null(),
         );
+    let failed_with_tested_report = crate::schema::jobs::state
+        .eq(crate::types::JobState::Failed)
+        .and(
+            database_schema::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .is_not_null(),
+        )
+        .and(
+            database_schema::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .ne(""),
+        )
+        .and(
+            database_schema::sql_functions::regexp_like_nullable(
+                database_schema::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::summary_json,
+                    "tested",
+                ),
+                "^[1-9][0-9]*$",
+            )
+            .eq(Some(true)),
+        );
     crate::schema::jobs::state
         .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
         .or(stopped_with_report)
+        .or(failed_with_tested_report)
 }
 
 pub async fn latest_mutation_jobs(

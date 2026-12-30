@@ -2504,14 +2504,66 @@ fn mutation_stop_reason(
     }
 }
 
-fn out_of_memory_ending(spec: &runner::RunSpec, summary: &str) -> Ending {
-    failed(
-        None,
-        format!(
-            "The kernel stopped the run: it needed more than its {} MiB of memory. {summary}",
-            spec.memory_mib,
+fn fuzz_terminal_ending(
+    spec: &runner::RunSpec,
+    state: &runner::JobState,
+    elapsed: &str,
+    corpus_summary_text: &str,
+) -> Ending {
+    let target = sanitize_single_line(&spec.target_name, runner::spec::METADATA_VALUE_BYTES_MAX);
+    match state {
+        runner::JobState::Succeeded => {
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+                crate::proto::JobSucceededInput {
+                    summary_markdown: Some(format!(
+                        "Fuzz target `{target}` finished clean in {elapsed} \
+                         (corpus: {corpus_summary_text}).",
+                    )),
+                },
+            ))
+        },
+        runner::JobState::TimedOut => Ending::Complete(
+            crate::proto::complete_job_request::Outcome::TimedOut(crate::proto::JobTimedOutInput {
+                summary_markdown: Some(format!(
+                    "Fuzz target `{target}` reached its time budget after {elapsed}.",
+                )),
+            }),
         ),
-    )
+        runner::JobState::Cancelled => {
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Cancelled(
+                crate::proto::JobCancelledInput {
+                    summary_markdown: Some(format!(
+                        "Fuzz target `{target}` was cancelled after {elapsed}.",
+                    )),
+                },
+            ))
+        },
+        runner::JobState::Failed { .. } if crate::batch::ran_out_of_memory(state) => {
+            out_of_memory_ending(
+                spec,
+                &format!(
+                    "Fuzz target `{target}` ran for {elapsed} (corpus: {corpus_summary_text}).",
+                ),
+            )
+        },
+        runner::JobState::Failed { exit_code, reason } => failed(
+            exit_code.filter(|&code| code != 0),
+            format!("Fuzz target `{target}` failed after {elapsed}: {reason}."),
+        ),
+        runner::JobState::Pending | runner::JobState::Blocked(_) | runner::JobState::Running => {
+            unreachable!("execute_leased always returns a terminal state")
+        },
+    }
+}
+
+fn out_of_memory_ending(spec: &runner::RunSpec, summary: &str) -> Ending {
+    let text = format!(
+        "The kernel stopped the run: it needed more than its {} MiB of memory. {summary}",
+        spec.memory_mib,
+    );
+    assert!(!text.contains('\0'));
+    assert!(text.len() <= crate::secrets::CHECK_RUN_MAX_BYTES);
+    failed(None, text)
 }
 
 async fn finish_mutation(
@@ -2590,6 +2642,16 @@ async fn finish_mutation(
             if let Some(cause) = released {
                 tracing::warn!(%error, "a stopped mutation run left no readable report");
                 return (Ending::Abandon(cause), ExecutionStats::default());
+            }
+            if crate::batch::ran_out_of_memory(&batch.state) {
+                let detail =
+                    sanitize_single_line(&error.to_string(), BATCH_REFUSAL_SUMMARY_BYTES_MAX);
+                let summary = if detail.is_empty() {
+                    "Mutation report unavailable.".to_owned()
+                } else {
+                    format!("Mutation report unavailable: {detail}.")
+                };
+                return (out_of_memory_ending(spec, &summary), ExecutionStats::default());
             }
             return (failed(None, format!("Mutation report: {error}")), ExecutionStats::default());
         },
@@ -3199,44 +3261,7 @@ async fn execute_batch(
         );
     }
 
-    let ending = match report.state {
-        runner::JobState::Succeeded => {
-            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
-                crate::proto::JobSucceededInput {
-                    summary_markdown: Some(format!(
-                        "Fuzz target `{}` finished clean in {elapsed} \
-                         (corpus: {corpus_summary_text}).",
-                        spec.target_name,
-                    )),
-                },
-            ))
-        },
-        runner::JobState::TimedOut => Ending::Complete(
-            crate::proto::complete_job_request::Outcome::TimedOut(crate::proto::JobTimedOutInput {
-                summary_markdown: Some(format!(
-                    "Fuzz target `{}` reached its time budget after {elapsed}.",
-                    spec.target_name
-                )),
-            }),
-        ),
-        runner::JobState::Cancelled => {
-            Ending::Complete(crate::proto::complete_job_request::Outcome::Cancelled(
-                crate::proto::JobCancelledInput {
-                    summary_markdown: Some(format!(
-                        "Fuzz target `{}` was cancelled after {elapsed}.",
-                        spec.target_name
-                    )),
-                },
-            ))
-        },
-        runner::JobState::Failed { exit_code, reason } => failed(
-            exit_code.filter(|&code| code != 0),
-            format!("Fuzz target `{}` failed after {elapsed}: {reason}.", spec.target_name),
-        ),
-        runner::JobState::Pending | runner::JobState::Blocked(_) | runner::JobState::Running => {
-            unreachable!("execute_leased always returns a terminal state")
-        },
-    };
+    let ending = fuzz_terminal_ending(&spec, &report.state, &elapsed, &corpus_summary_text);
     (ending, stats)
 }
 
@@ -16063,5 +16088,76 @@ image = "alpine:3.21"
         .await
         .expect("execute_batch must not hang on corpus lock after shutdown");
         assert_eq!(ending, crate::job::Ending::Abandon(crate::process::StopCause::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn oom_killed_mutation_with_unreadable_outcomes_still_reports_memory_limit() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-mutation-oom").unwrap();
+        let (context, mut spec) = mutation_context(scratch.path());
+        spec.memory_mib = std::num::NonZeroU32::new(1_536).unwrap();
+        let reports =
+            scratch.path().join("data").join(format!("projects/elo/reports/{}", spec.run_id));
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(reports.join("outcomes.json"), "{not-valid-json}").unwrap();
+
+        let batch = mutation_report(
+            runner::JobState::Failed { exit_code: Some(137), reason: "OOMKilled".to_owned() },
+            None,
+        );
+        let (ending, _) = crate::job::finish_mutation(
+            &context,
+            7,
+            1,
+            &spec,
+            &batch,
+            std::time::Duration::from_mins(16),
+            None,
+            None,
+        )
+        .await;
+        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+            failed,
+        )) = ending
+        else {
+            panic!("expected Failed ending for OOMKilled mutation run, got {ending:?}");
+        };
+        let summary = failed.summary_markdown.expect("OOMKilled summary must be present");
+        assert!(summary.contains("1536 MiB"), "{summary}");
+        assert!(summary.contains("Mutation report unavailable:"), "{summary}");
+        assert!(!summary.contains("invalid batch spec"), "{summary}");
+    }
+
+    #[test]
+    fn oom_killed_fuzz_target_reports_memory_limit_and_corpus_summary() {
+        let spec = runner::RunSpec {
+            run_id: uuid::Uuid::new_v4(),
+            project_slug: "garimpo".to_owned(),
+            target_name: "fuzz_parser".to_owned(),
+            kind: runner::RunKind::Fuzz,
+            image: "ghcr.io/lorenzolfm/garimpo-fuzz:main".to_owned(),
+            command: vec!["garimpo-job-run".to_owned()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            commit_ref: "main".to_owned(),
+            cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(1_536).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(600).unwrap(),
+            data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
+        };
+        let state =
+            runner::JobState::Failed { exit_code: Some(137), reason: "OOMKilled".to_owned() };
+        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+            failed,
+        )) = crate::job::fuzz_terminal_ending(&spec, &state, "4m 12s", "12 files, 1024 bytes")
+        else {
+            panic!("expected Failed ending for OOMKilled fuzz run");
+        };
+        assert_eq!(failed.exit_code, None);
+        let summary = failed.summary_markdown.expect("OOMKilled summary must be present");
+        assert!(summary.contains("1536 MiB"), "{summary}");
+        assert!(summary.contains("fuzz_parser"), "{summary}");
+        assert!(summary.contains("4m 12s"), "{summary}");
+        assert!(summary.contains("12 files, 1024 bytes"), "{summary}");
     }
 }

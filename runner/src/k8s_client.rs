@@ -1122,9 +1122,16 @@ fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
         };
         for container in status.container_statuses.iter().take(POD_CONTAINERS_MAX) {
             if let Some(terminated) =
-                container.state.as_ref().and_then(|state| state.terminated.as_ref())
+                container.state.as_ref().and_then(|state| state.terminated.as_ref()).or_else(|| {
+                    container.last_state.as_ref().and_then(|state| state.terminated.as_ref())
+                })
             {
-                let reason = terminated.reason.clone().or_else(|| terminated.message.clone());
+                let reason = terminated
+                    .reason
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| terminated.message.as_deref().filter(|text| !text.is_empty()))
+                    .map(str::to_owned);
                 if container.name.as_deref() == Some(crate::k8s_manifest::RUNNER_CONTAINER_NAME) {
                     return (terminated.exit_code, reason);
                 }
@@ -1134,9 +1141,9 @@ fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
             }
         }
         if fallback_pod_reason.is_none()
-            && let Some(reason) = &status.reason
+            && let Some(reason) = status.reason.as_deref().filter(|text| !text.is_empty())
         {
-            fallback_pod_reason = Some(reason.clone());
+            fallback_pod_reason = Some(reason.to_owned());
         }
     }
 
@@ -1216,6 +1223,8 @@ struct K8sPodStatus {
 struct K8sContainerStatus {
     name: Option<String>,
     state: Option<K8sContainerState>,
+    #[serde(rename = "lastState")]
+    last_state: Option<K8sContainerState>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1377,6 +1386,7 @@ mod tests {
                                 message: None,
                             }),
                         }),
+                        last_state: None,
                     },
                     crate::k8s_client::K8sContainerStatus {
                         name: Some("runner".to_owned()),
@@ -1388,12 +1398,63 @@ mod tests {
                                 message: None,
                             }),
                         }),
+                        last_state: None,
                     },
                 ],
             }),
         }];
         assert_eq!(
             crate::k8s_client::extract_pod_failure(&pods),
+            (Some(137), Some("OOMKilled".to_owned())),
+        );
+
+        let last_state_pods = vec![crate::k8s_client::K8sPod {
+            metadata: None,
+            status: Some(crate::k8s_client::K8sPodStatus {
+                phase: Some("Failed".to_owned()),
+                reason: None,
+                conditions: Vec::new(),
+                container_statuses: vec![crate::k8s_client::K8sContainerStatus {
+                    name: Some("runner".to_owned()),
+                    state: None,
+                    last_state: Some(crate::k8s_client::K8sContainerState {
+                        waiting: None,
+                        terminated: Some(crate::k8s_client::K8sContainerTerminated {
+                            exit_code: Some(137),
+                            reason: Some("OOMKilled".to_owned()),
+                            message: None,
+                        }),
+                    }),
+                }],
+            }),
+        }];
+        assert_eq!(
+            crate::k8s_client::extract_pod_failure(&last_state_pods),
+            (Some(137), Some("OOMKilled".to_owned())),
+        );
+
+        let empty_reason_pods = vec![crate::k8s_client::K8sPod {
+            metadata: None,
+            status: Some(crate::k8s_client::K8sPodStatus {
+                phase: Some("Failed".to_owned()),
+                reason: Some(String::new()),
+                conditions: Vec::new(),
+                container_statuses: vec![crate::k8s_client::K8sContainerStatus {
+                    name: Some("runner".to_owned()),
+                    state: None,
+                    last_state: Some(crate::k8s_client::K8sContainerState {
+                        waiting: None,
+                        terminated: Some(crate::k8s_client::K8sContainerTerminated {
+                            exit_code: Some(137),
+                            reason: Some(String::new()),
+                            message: Some("OOMKilled".to_owned()),
+                        }),
+                    }),
+                }],
+            }),
+        }];
+        assert_eq!(
+            crate::k8s_client::extract_pod_failure(&empty_reason_pods),
             (Some(137), Some("OOMKilled".to_owned())),
         );
     }

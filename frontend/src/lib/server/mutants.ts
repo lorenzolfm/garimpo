@@ -57,13 +57,17 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
     const shard = validateJobShard(jobId, job.shardIndex, job.shardCount);
     return {
       rawJobId: job.jobId,
+      jobState: job.state,
       visible: position >= start && position < start + REPORTS_PER_PAGE,
       summary: {
         jobId,
         runId: job.runId.toString(),
         target: job.target,
         tool: validateJobTool(jobId, job.tool),
-        incomplete: job.state === JobState.INCOMPLETE,
+        incomplete:
+          job.state === JobState.INCOMPLETE ||
+          job.state === JobState.PREEMPTED ||
+          job.state === JobState.CANCELLED,
         shardIndex: shard.shardIndex,
         shardCount: shard.shardCount,
         offset,
@@ -71,7 +75,7 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
     };
   });
   return Promise.all(
-    entries.map(async ({ rawJobId, visible, summary }) => {
+    entries.map(async ({ rawJobId, jobState, visible, summary }) => {
       if (!visible) {
         return { ...summary, details: undefined };
       }
@@ -82,7 +86,12 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
         console.error("GetMutationReport failed", summary.jobId, caught);
         return null;
       });
-      return { ...summary, details };
+      const failedIncomplete =
+        jobState === JobState.FAILED &&
+        details !== null &&
+        (details.total === undefined ||
+          details.caught + details.missed + details.timeout + details.unviable < details.total);
+      return { ...summary, incomplete: summary.incomplete || failedIncomplete, details };
     }),
   );
 }

@@ -2394,3 +2394,143 @@ async fn homelab_2_downloads_a_job_that_it_could_never_build() -> TestResult {
     assert_eq!(leased.job.name.as_str(), "test");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_worker_never_leases_a_batch_job_larger_than_its_batch_lane() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let homelab = fleet.pair_any("homelab-2").await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    let set_lane = |worker: database::types::WorkerId, max_cpu: i32, max_mem: i32| {
+        let pool = fleet.pool.clone();
+        async move {
+            let hw = hardware()?;
+            let caps = capabilities().with_batch_lane(database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores: database::types::PositiveInteger::try_from(max_cpu)?,
+                max_memory_mib: database::types::PositiveInteger::try_from(max_mem)?,
+            });
+            let report =
+                database::queries::ci_workers::WorkerBudgetReport::Supported { limit: None };
+            let daemon = database::queries::ci_workers::NixDaemonMemoryReport::Unlimited;
+            let outcome = pool
+                .write(async |connection| {
+                    database::queries::ci_workers::heartbeat_with_gate_and_budget(
+                        connection, worker, hw, caps, true, None, None, None, report, daemon, None,
+                    )
+                    .await
+                })
+                .await?;
+            assert!(matches!(
+                outcome,
+                database::queries::ci_workers::HeartbeatOutcome::Recorded(_)
+            ));
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+    };
+    set_lane(homelab, 2_000, 1_536).await?;
+    set_lane(desktop, 24_000, 40_960).await?;
+
+    let mut mutants = job("mutation:garimpo-mutants", database::types::JobKind::Mutation, vec![])?;
+    mutants.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 8_000, "memory_mib": 4_096 }),
+    )?;
+    let mut fuzz = job("fuzz:parser", database::types::JobKind::Fuzz, vec![])?;
+    fuzz.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 1_000, "memory_mib": 1_024 }),
+    )?;
+
+    let mutation_run = fleet.run(1, vec![mutants]).await?;
+    let _fuzz_run = fleet.run(2, vec![fuzz]).await?;
+
+    let homelab_first = fleet.ask(homelab).await?.map(|(name, _)| name);
+    assert_eq!(
+        homelab_first.as_deref(),
+        Some("fuzz:parser"),
+        "homelab-2 skips the 4096 MiB mutation job and leases the smaller fuzz job",
+    );
+    assert_eq!(
+        fleet.ask(homelab).await?,
+        None,
+        "homelab-2 must never lease a batch job exceeding its batch lane",
+    );
+
+    fleet
+        .update(
+            desktop,
+            database::queries::ci_workers::WorkerUpdate {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let waits = fleet.waits(mutation_run).await?;
+    assert_eq!(waits, [Some("desktop is paused by an operator".to_owned())]);
+
+    let mut pinned = job(
+        "mutation:pinned-homelab",
+        database::types::JobKind::Mutation,
+        vec!["homelab-2".to_owned()],
+    )?;
+    pinned.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 8_000, "memory_mib": 4_096 }),
+    )?;
+    let pinned_run = fleet.run(3, vec![pinned]).await?;
+    assert_eq!(
+        fleet.waits(pinned_run).await?,
+        [Some(
+            "homelab-2: its batch lane (2000m CPU, 1536 MiB) is below 8000m CPU and 4096 MiB"
+                .to_owned()
+        )],
+    );
+
+    fleet
+        .update(
+            desktop,
+            database::queries::ci_workers::WorkerUpdate {
+                paused: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        fleet.ask(desktop).await?.map(|(name, _)| name).as_deref(),
+        Some("mutation:garimpo-mutants"),
+    );
+
+    let mut cpu_only =
+        job("mutation:cpu-only", database::types::JobKind::Mutation, vec!["homelab-2".to_owned()])?;
+    cpu_only.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 4_000, "memory_mib": 1_024 }),
+    )?;
+    let cpu_run = fleet.run(4, vec![cpu_only]).await?;
+    assert_eq!(
+        fleet.waits(cpu_run).await?,
+        [Some("homelab-2: its batch lane (2000m CPU) is below 4000m CPU".to_owned())],
+    );
+
+    let mut mem_only =
+        job("mutation:mem-only", database::types::JobKind::Mutation, vec!["homelab-2".to_owned()])?;
+    mem_only.spec_json = database::types::ci::JobSpecJson::try_new(
+        serde_json::json!({ "cpu_millicores": 1_000, "memory_mib": 2_048 }),
+    )?;
+    let mem_run = fleet.run(5, vec![mem_only]).await?;
+    assert_eq!(
+        fleet.waits(mem_run).await?,
+        [Some("homelab-2: its batch lane (1536 MiB) is below 2048 MiB".to_owned())],
+    );
+
+    let mut huge = job(
+        "mutation:huge-overflow",
+        database::types::JobKind::Mutation,
+        vec!["homelab-2".to_owned()],
+    )?;
+    huge.spec_json = database::types::ci::JobSpecJson::try_new(serde_json::from_str(
+        r#"{"cpu_millicores": 1000, "memory_mib": 1e30}"#,
+    )?)?;
+    let _huge_run = fleet.run(6, vec![huge]).await?;
+    assert_eq!(
+        fleet.ask(homelab).await?,
+        None,
+        "overflowing numeric memory_mib must fail closed against batch lane limits",
+    );
+    Ok(())
+}
