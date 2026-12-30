@@ -1003,6 +1003,48 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     log_failures.emit();
 
     let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
+    let salvage_fuzz_crashes = spec.kind == runner::RunKind::Fuzz
+        && matches!(
+            stopped_by,
+            Some(crate::process::StopCause::GateVetoed | crate::process::StopCause::Shutdown)
+        );
+    if salvage_fuzz_crashes {
+        let libfuzzer_report = Some(artifacts::libfuzzer::parse_log(&logs_text));
+        let fallback_kind = libfuzzer_report
+            .as_ref()
+            .and_then(|report| report.crash_kind)
+            .unwrap_or(artifacts::libfuzzer::CrashKind::Crash);
+        let scan_root = data_root.to_path_buf();
+        let scan_crashes_rel = dirs.crashes.as_str().to_owned();
+        let crashes = match tokio::task::spawn_blocking(move || {
+            verify_no_symlink_components(&scan_root, &scan_crashes_rel)?;
+            collect_crashes(&scan_root, &scan_root.join(&scan_crashes_rel), fallback_kind)
+        })
+        .await
+        {
+            Ok(Ok(crashes)) => crashes,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "failed to collect fuzz crashes on stop");
+                Vec::new()
+            },
+            Err(error) => {
+                tracing::warn!(%error, "fuzz crash collection task failed on stop");
+                Vec::new()
+            },
+        };
+        return Ok(StreamedBatchReport {
+            handle: handle.as_str().to_owned(),
+            state,
+            stopped_by,
+            logs: logs_text,
+            corpus_dir: dirs.corpus.as_str().to_owned(),
+            corpus_files: 0,
+            corpus_total_bytes: 0,
+            corpus_scan_truncated: false,
+            crashes,
+            libfuzzer_report,
+        });
+    }
     if abandoned || spec.kind == runner::RunKind::Mutation {
         return Ok(StreamedBatchReport {
             handle: handle.as_str().to_owned(),
@@ -3174,5 +3216,172 @@ mod tests {
         let stats = report.libfuzzer_report.unwrap().stats.unwrap();
         assert_eq!(stats.executions, 4096);
         assert_eq!(stats.coverage_edges, 4594);
+    }
+
+    #[tokio::test]
+    async fn fuzz_run_collects_crashes_on_gate_veto_and_shutdown_without_scanning_corpus() {
+        for cause in [crate::process::StopCause::GateVetoed, crate::process::StopCause::Shutdown] {
+            let dir = crate::nix::TempDirGuard::create("garimpo-worker-salvage-fuzz-stop").unwrap();
+            let spec = sample_spec(30);
+            let corpus_dir = dir
+                .path()
+                .join(format!("projects/{}/corpus/{}", spec.project_slug, spec.target_name));
+            let crashes_dir =
+                dir.path().join(format!("projects/{}/crashes/{}", spec.project_slug, spec.run_id));
+            std::fs::create_dir_all(&corpus_dir).unwrap();
+            std::fs::create_dir_all(&crashes_dir).unwrap();
+            std::fs::write(corpus_dir.join("seed-1"), b"corpus-bytes").unwrap();
+            std::fs::write(crashes_dir.join("crash-deadbeef"), b"boom").unwrap();
+
+            let log_line =
+                b"#1024\tDONE   cov: 120 ft: 240 corp: 5/64b exec/s: 512 rss: 64Mb\n".to_vec();
+            let backend = ScriptedBatchRunner::new(
+                vec![ScriptedPoll::State(runner::JobState::Running)],
+                vec![ScriptedLogRead::Ok(log_line, true)],
+            );
+            let (logs, _rx) = crate::upload::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let gate = tokio_util::sync::CancellationToken::new();
+            let mut stopper = crate::process::Stopper::new(
+                shutdown.clone(),
+                std::time::Duration::from_secs(60),
+                tokio::spawn(std::future::pending()),
+            )
+            .with_gate_cancel(gate.clone());
+            match cause {
+                crate::process::StopCause::GateVetoed => gate.cancel(),
+                crate::process::StopCause::Shutdown => shutdown.cancel(),
+                _ => unreachable!(),
+            }
+
+            let report = crate::batch::execute_leased_batch_job(
+                &backend,
+                &spec,
+                dir.path(),
+                crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(5)),
+                &logs,
+                &mut stopper,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.stopped_by, Some(cause));
+            assert_eq!(report.corpus_files, 0);
+            assert_eq!(report.corpus_total_bytes, 0);
+            assert!(!report.corpus_scan_truncated);
+            assert_eq!(report.crashes.len(), 1);
+            assert_eq!(report.crashes[0].payload, b"boom");
+            let stats = report.libfuzzer_report.unwrap().stats.unwrap();
+            assert_eq!(stats.executions, 1024);
+            assert_eq!(stats.coverage_edges, 120);
+        }
+    }
+
+    #[tokio::test]
+    async fn fuzz_run_stop_falls_back_to_empty_crashes_when_collection_fails() {
+        for cause in [crate::process::StopCause::GateVetoed, crate::process::StopCause::Shutdown] {
+            let dir = crate::nix::TempDirGuard::create("garimpo-worker-salvage-fuzz-err").unwrap();
+            let spec = sample_spec(30);
+            let crashes_dir =
+                dir.path().join(format!("projects/{}/crashes/{}", spec.project_slug, spec.run_id));
+            std::fs::create_dir_all(&crashes_dir).unwrap();
+            let oversized = std::fs::File::create(crashes_dir.join("crash-oversized")).unwrap();
+            let limit = u64::try_from(crate::batch::CRASH_ARTIFACT_BYTES_MAX).unwrap();
+            oversized.set_len(limit + 1).unwrap();
+
+            let backend = ScriptedBatchRunner::new(
+                vec![ScriptedPoll::State(runner::JobState::Running)],
+                Vec::new(),
+            );
+            let (logs, _rx) = crate::upload::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let gate = tokio_util::sync::CancellationToken::new();
+            let mut stopper = crate::process::Stopper::new(
+                shutdown.clone(),
+                std::time::Duration::from_secs(60),
+                tokio::spawn(std::future::pending()),
+            )
+            .with_gate_cancel(gate.clone());
+            match cause {
+                crate::process::StopCause::GateVetoed => gate.cancel(),
+                crate::process::StopCause::Shutdown => shutdown.cancel(),
+                _ => unreachable!(),
+            }
+
+            let report = crate::batch::execute_leased_batch_job(
+                &backend,
+                &spec,
+                dir.path(),
+                crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(5)),
+                &logs,
+                &mut stopper,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.stopped_by, Some(cause));
+            assert_eq!(report.crashes, Vec::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_lease_lost_and_mutation_stop_skip_crash_collection() {
+        let cases = [
+            (sample_spec(30), crate::process::StopCause::Cancelled),
+            (sample_spec(30), crate::process::StopCause::LeaseLost),
+            (mutation_spec(), crate::process::StopCause::GateVetoed),
+            (mutation_spec(), crate::process::StopCause::Shutdown),
+        ];
+        for (spec, cause) in cases {
+            let dir =
+                crate::nix::TempDirGuard::create("garimpo-worker-skip-crash-salvage").unwrap();
+            let crashes_dir =
+                dir.path().join(format!("projects/{}/crashes/{}", spec.project_slug, spec.run_id));
+            std::fs::create_dir_all(&crashes_dir).unwrap();
+            std::fs::write(crashes_dir.join("crash-deadbeef"), b"boom").unwrap();
+
+            let backend = ScriptedBatchRunner::new(
+                vec![ScriptedPoll::State(runner::JobState::Running)],
+                Vec::new(),
+            );
+            let (logs, _rx) = crate::upload::channel();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let gate = tokio_util::sync::CancellationToken::new();
+            let keeper = match cause {
+                crate::process::StopCause::Cancelled => {
+                    tokio::spawn(std::future::ready(crate::process::StopCause::Cancelled))
+                },
+                crate::process::StopCause::LeaseLost => {
+                    tokio::spawn(std::future::ready(crate::process::StopCause::LeaseLost))
+                },
+                _ => tokio::spawn(std::future::pending()),
+            };
+            let mut stopper = crate::process::Stopper::new(
+                shutdown.clone(),
+                std::time::Duration::from_secs(60),
+                keeper,
+            )
+            .with_gate_cancel(gate.clone());
+            match cause {
+                crate::process::StopCause::GateVetoed => gate.cancel(),
+                crate::process::StopCause::Shutdown => shutdown.cancel(),
+                _ => {},
+            }
+
+            let report = crate::batch::execute_leased_batch_job(
+                &backend,
+                &spec,
+                dir.path(),
+                crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(5)),
+                &logs,
+                &mut stopper,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.stopped_by, Some(cause));
+            assert_eq!(report.crashes, Vec::new());
+            assert!(report.libfuzzer_report.is_none());
+        }
     }
 }

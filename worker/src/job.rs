@@ -2161,7 +2161,7 @@ fn build_crash_metadata_json(
     serialized
 }
 
-async fn upload_fuzz_artifacts(
+async fn upload_fuzz_crashes(
     client: &crate::agent::Client,
     job_id: i64,
     lease_id: i64,
@@ -2187,6 +2187,17 @@ async fn upload_fuzz_artifacts(
             .await
             .map_err(|status| format!("crash artifact {}: {status}", crash.relative_path))?;
     }
+    Ok(())
+}
+
+async fn upload_fuzz_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    target_name: &str,
+    report: &crate::batch::StreamedBatchReport,
+) -> Result<(), String> {
+    upload_fuzz_crashes(client, job_id, lease_id, target_name, report).await?;
 
     let mut corpus_meta = serde_json::Map::new();
     corpus_meta.insert("target".to_owned(), serde_json::json!(target_name));
@@ -2564,6 +2575,130 @@ fn out_of_memory_ending(spec: &runner::RunSpec, summary: &str) -> Ending {
     assert!(!text.contains('\0'));
     assert!(text.len() <= crate::secrets::CHECK_RUN_MAX_BYTES);
     failed(None, text)
+}
+
+async fn finish_fuzz(
+    context: &crate::agent::Context,
+    job_id: i64,
+    lease_id: i64,
+    spec: &runner::RunSpec,
+    report: &crate::batch::StreamedBatchReport,
+    elapsed_duration: std::time::Duration,
+    timeout_limit: std::time::Duration,
+) -> (Ending, ExecutionStats) {
+    let elapsed = elapsed_text(elapsed_duration);
+    let corpus_summary_text = if report.corpus_scan_truncated {
+        format!(
+            ">={} files, >={} bytes; scan limit of {} entries reached",
+            report.corpus_files,
+            report.corpus_total_bytes,
+            crate::batch::DIR_ENTRIES_MAX,
+        )
+    } else {
+        format!("{} files, {} bytes", report.corpus_files, report.corpus_total_bytes)
+    };
+    let summary_json = Some(build_fuzz_summary_json(&spec.target_name, report));
+    let mut stats = ExecutionStats {
+        build_duration: Some(elapsed_duration),
+        summary_json,
+        ..ExecutionStats::default()
+    };
+
+    if let Some(cause) = report.stopped_by {
+        if cause == crate::process::StopCause::TimedOut {
+            if let Err(error) =
+                upload_fuzz_artifacts(&context.client, job_id, lease_id, &spec.target_name, report)
+                    .await
+            {
+                if !report.crashes.is_empty() {
+                    stats.summary_json = None;
+                    return (
+                        infra_failed(format!("failed to upload fuzz artifacts: {error}")),
+                        stats,
+                    );
+                }
+                tracing::warn!(%error, "failed to upload fuzz artifacts after timeout");
+            }
+            if !report.crashes.is_empty() {
+                let summary = format!(
+                    "Fuzz target `{}` found {} crash(es) before timing out after {elapsed} \
+                     (corpus: {corpus_summary_text}).",
+                    spec.target_name,
+                    report.crashes.len(),
+                );
+                return (
+                    Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
+                        crate::proto::JobCrashedInput {
+                            exit_code: None,
+                            summary_markdown: Some(summary),
+                        },
+                    )),
+                    stats,
+                );
+            }
+            return (stopped(cause, timeout_limit), stats);
+        }
+        if matches!(
+            cause,
+            crate::process::StopCause::GateVetoed | crate::process::StopCause::Shutdown
+        ) && !report.crashes.is_empty()
+        {
+            if let Err(error) =
+                upload_fuzz_crashes(&context.client, job_id, lease_id, &spec.target_name, report)
+                    .await
+            {
+                stats.summary_json = None;
+                return (infra_failed(format!("failed to upload fuzz artifacts: {error}")), stats);
+            }
+            let base = format!(
+                "Fuzz target `{}` found {} crash(es) in {elapsed}.",
+                spec.target_name,
+                report.crashes.len(),
+            );
+            let summary = match mutation_stop_reason(context, job_id, cause) {
+                Some(reason) => format!("{reason} {base}"),
+                None => base,
+            };
+            return (
+                Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
+                    crate::proto::JobCrashedInput {
+                        exit_code: None,
+                        summary_markdown: Some(summary),
+                    },
+                )),
+                stats,
+            );
+        }
+        return (Ending::Abandon(cause), ExecutionStats::default());
+    }
+
+    if let Err(error) =
+        upload_fuzz_artifacts(&context.client, job_id, lease_id, &spec.target_name, report).await
+    {
+        stats.summary_json = None;
+        return (infra_failed(format!("failed to upload fuzz artifacts: {error}")), stats);
+    }
+
+    if !report.crashes.is_empty() {
+        let exit_code = match report.state {
+            runner::JobState::Failed { exit_code, .. } => exit_code,
+            _ => None,
+        };
+        let summary = format!(
+            "Fuzz target `{}` found {} crash(es) in {elapsed} (corpus: {corpus_summary_text}).",
+            spec.target_name,
+            report.crashes.len(),
+        );
+        return (
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
+                crate::proto::JobCrashedInput { exit_code, summary_markdown: Some(summary) },
+            )),
+            stats,
+        );
+    }
+
+    let ending = fuzz_terminal_ending(spec, &report.state, &elapsed, &corpus_summary_text);
+    (ending, stats)
 }
 
 async fn finish_mutation(
@@ -3122,7 +3257,6 @@ async fn execute_batch(
             return (classify_batch_error(&spec, started.elapsed(), &error), stats);
         },
     };
-    let elapsed = elapsed_text(started.elapsed());
     if spec.kind == runner::RunKind::Mutation {
         drop(corpus_guard);
         return finish_mutation(
@@ -3189,80 +3323,7 @@ async fn execute_batch(
         ))
         .await;
     }
-    let corpus_summary_text = if report.corpus_scan_truncated {
-        format!(
-            ">={} files, >={} bytes; scan limit of {} entries reached",
-            report.corpus_files,
-            report.corpus_total_bytes,
-            crate::batch::DIR_ENTRIES_MAX,
-        )
-    } else {
-        format!("{} files, {} bytes", report.corpus_files, report.corpus_total_bytes)
-    };
-    let summary_json = Some(build_fuzz_summary_json(&spec.target_name, &report));
-    let mut stats = ExecutionStats {
-        build_duration: Some(started.elapsed()),
-        summary_json,
-        ..ExecutionStats::default()
-    };
-
-    if let Some(cause) = report.stopped_by {
-        if cause == crate::process::StopCause::TimedOut {
-            if let Err(error) =
-                upload_fuzz_artifacts(&context.client, job.id, lease_id, &spec.target_name, &report)
-                    .await
-            {
-                tracing::warn!(%error, "failed to upload fuzz artifacts after timeout");
-            }
-            if !report.crashes.is_empty() {
-                let summary = format!(
-                    "Fuzz target `{}` found {} crash(es) before timing out after {elapsed} \
-                     (corpus: {corpus_summary_text}).",
-                    spec.target_name,
-                    report.crashes.len(),
-                );
-                return (
-                    Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
-                        crate::proto::JobCrashedInput {
-                            exit_code: None,
-                            summary_markdown: Some(summary),
-                        },
-                    )),
-                    stats,
-                );
-            }
-            return (stopped(cause, stopper.limit()), stats);
-        }
-        return (Ending::Abandon(cause), ExecutionStats::default());
-    }
-
-    if let Err(error) =
-        upload_fuzz_artifacts(&context.client, job.id, lease_id, &spec.target_name, &report).await
-    {
-        stats.summary_json = None;
-        return (infra_failed(format!("failed to upload fuzz artifacts: {error}")), stats);
-    }
-
-    if !report.crashes.is_empty() {
-        let exit_code = match report.state {
-            runner::JobState::Failed { exit_code, .. } => exit_code,
-            _ => None,
-        };
-        let summary = format!(
-            "Fuzz target `{}` found {} crash(es) in {elapsed} (corpus: {corpus_summary_text}).",
-            spec.target_name,
-            report.crashes.len(),
-        );
-        return (
-            Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
-                crate::proto::JobCrashedInput { exit_code, summary_markdown: Some(summary) },
-            )),
-            stats,
-        );
-    }
-
-    let ending = fuzz_terminal_ending(&spec, &report.state, &elapsed, &corpus_summary_text);
-    (ending, stats)
+    finish_fuzz(context, job.id, lease_id, &spec, &report, started.elapsed(), stopper.limit()).await
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -14814,6 +14875,7 @@ image = "alpine:3.21"
     enum MockUploads {
         #[default]
         Accept,
+        Reject,
         Hang,
         HangExceptFailing {
             relative_path: String,
@@ -15122,6 +15184,9 @@ image = "alpine:3.21"
                 let uploads = state.uploads.lock().unwrap().clone();
                 match uploads {
                     MockUploads::Accept => {},
+                    MockUploads::Reject => {
+                        return Err(tonic::Status::invalid_argument("rejected test upload"));
+                    },
                     MockUploads::HangExceptFailing { relative_path } if relative_path == path => {
                         return Err(tonic::Status::invalid_argument("rejected test artifact"));
                     },
@@ -16159,5 +16224,243 @@ image = "alpine:3.21"
         assert!(summary.contains("fuzz_parser"), "{summary}");
         assert!(summary.contains("4m 12s"), "{summary}");
         assert!(summary.contains("12 files, 1024 bytes"), "{summary}");
+    }
+
+    fn fuzz_spec() -> runner::RunSpec {
+        runner::RunSpec {
+            run_id: uuid::Uuid::new_v4(),
+            project_slug: "garimpo".to_owned(),
+            target_name: "fuzz_parser".to_owned(),
+            kind: runner::RunKind::Fuzz,
+            image: "ghcr.io/lorenzolfm/garimpo-fuzz:main".to_owned(),
+            command: vec!["garimpo-job-run".to_owned()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            commit_ref: "main".to_owned(),
+            cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(1_536).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(600).unwrap(),
+            data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
+        }
+    }
+
+    fn sample_collected_crash() -> crate::batch::CollectedCrash {
+        use sha2::Digest as _;
+
+        let payload = b"crash-input".to_vec();
+        let sha256: [u8; 32] = sha2::Sha256::digest(&payload).into();
+        let mut sha256_hex = String::with_capacity(64);
+        for byte in sha256 {
+            std::fmt::Write::write_fmt(&mut sha256_hex, format_args!("{byte:02x}")).unwrap();
+        }
+        crate::batch::CollectedCrash {
+            relative_path: "projects/garimpo/crashes/run-1/crash-deadbeef".to_owned(),
+            filename: "crash-deadbeef".to_owned(),
+            size_bytes: u64::try_from(payload.len()).unwrap(),
+            sha256,
+            sha256_hex,
+            kind: artifacts::libfuzzer::CrashKind::Crash,
+            payload,
+        }
+    }
+
+    fn fuzz_report(
+        state: runner::JobState,
+        stopped_by: Option<crate::process::StopCause>,
+        crashes: Vec<crate::batch::CollectedCrash>,
+    ) -> crate::batch::StreamedBatchReport {
+        crate::batch::StreamedBatchReport {
+            handle: "garimpo-fuzz-run".to_owned(),
+            state,
+            stopped_by,
+            logs: String::new(),
+            corpus_dir: "projects/garimpo/corpus/fuzz_parser".to_owned(),
+            corpus_files: 4,
+            corpus_total_bytes: 256,
+            corpus_scan_truncated: false,
+            crashes,
+            libfuzzer_report: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_fuzz_timeout_upload_failure_fails_closed_only_when_crashes_exist() {
+        let scratch =
+            crate::nix::TempDirGuard::create("garimpo-worker-fuzz-timeout-upload").unwrap();
+        let harness = spawn_mock_artifact_server().await;
+        *harness.state.uploads.lock().unwrap() = MockUploads::Reject;
+        let mut context = test_context(
+            scratch.path(),
+            "https://github.com".to_owned(),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        context.client = harness.client.clone();
+        let spec = fuzz_spec();
+        let elapsed = std::time::Duration::from_secs(60);
+        let limit = std::time::Duration::from_secs(60);
+
+        let with_crash = fuzz_report(
+            runner::JobState::TimedOut,
+            Some(crate::process::StopCause::TimedOut),
+            vec![sample_collected_crash()],
+        );
+        let (ending, stats) =
+            crate::job::finish_fuzz(&context, 10, 1, &spec, &with_crash, elapsed, limit).await;
+        assert!(
+            matches!(
+                ending,
+                crate::job::Ending::Complete(
+                    crate::proto::complete_job_request::Outcome::InfraFailed(_)
+                )
+            ),
+            "expected InfraFailed when timeout crash upload fails, got {ending:?}",
+        );
+        assert!(stats.summary_json.is_none());
+
+        let without_crash = fuzz_report(
+            runner::JobState::TimedOut,
+            Some(crate::process::StopCause::TimedOut),
+            Vec::new(),
+        );
+        let (ending, stats) =
+            crate::job::finish_fuzz(&context, 10, 1, &spec, &without_crash, elapsed, limit).await;
+        assert!(
+            matches!(
+                ending,
+                crate::job::Ending::Complete(
+                    crate::proto::complete_job_request::Outcome::TimedOut(_)
+                )
+            ),
+            "expected TimedOut when upload fails without crashes, got {ending:?}",
+        );
+        assert!(stats.summary_json.is_some());
+    }
+
+    #[tokio::test]
+    async fn finish_fuzz_salvages_crashes_on_gate_veto_and_shutdown_without_corpus_summary() {
+        for cause in [crate::process::StopCause::GateVetoed, crate::process::StopCause::Shutdown] {
+            let scratch =
+                crate::nix::TempDirGuard::create("garimpo-worker-fuzz-salvage-ok").unwrap();
+            let harness = spawn_mock_artifact_server().await;
+            let mut context = test_context(
+                scratch.path(),
+                "https://github.com".to_owned(),
+                "nix".to_owned(),
+                "nix-eval-jobs".to_owned(),
+            );
+            context.client = harness.client.clone();
+            let running = context.running_jobs.register(
+                &context.gate.job_cancel_token(),
+                11,
+                crate::workstation::Lane::Batch,
+                None,
+            );
+            if cause == crate::process::StopCause::GateVetoed {
+                running.cancel_token().shed(crate::gate::GateVeto {
+                    kind: crate::proto::WorkerGateKind::Process,
+                    reason: "process `obs` is running".to_owned(),
+                });
+            }
+
+            let spec = fuzz_spec();
+            let crash = sample_collected_crash();
+            let crash_path = crash.relative_path.clone();
+            let report = fuzz_report(runner::JobState::Cancelled, Some(cause), vec![crash]);
+            let (ending, stats) = crate::job::finish_fuzz(
+                &context,
+                11,
+                1,
+                &spec,
+                &report,
+                std::time::Duration::from_secs(20),
+                std::time::Duration::from_secs(600),
+            )
+            .await;
+            let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
+                crashed,
+            )) = ending
+            else {
+                panic!("expected Crashed outcome for salvaged {cause:?}, got {ending:?}");
+            };
+            assert_eq!(crashed.exit_code, None);
+            let summary = crashed.summary_markdown.expect("crashed summary must be present");
+            assert!(summary.contains("fuzz_parser"), "{summary}");
+            assert!(!summary.contains("corpus:"), "{summary}");
+            match cause {
+                crate::process::StopCause::GateVetoed => {
+                    assert!(summary.contains("process `obs` is running"), "{summary}");
+                },
+                crate::process::StopCause::Shutdown => {
+                    assert!(summary.contains("the worker shut down"), "{summary}");
+                },
+                _ => unreachable!(),
+            }
+            assert!(stats.summary_json.is_some());
+
+            let uploaded: Vec<String> =
+                harness.state.uploaded.lock().unwrap().keys().cloned().collect();
+            assert_eq!(uploaded, vec![crash_path]);
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_fuzz_salvage_upload_failure_fails_closed_and_empty_or_other_causes_abandon() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-fuzz-salvage-fail").unwrap();
+        let harness = spawn_mock_artifact_server().await;
+        *harness.state.uploads.lock().unwrap() = MockUploads::Reject;
+        let mut context = test_context(
+            scratch.path(),
+            "https://github.com".to_owned(),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        context.client = harness.client.clone();
+        let spec = fuzz_spec();
+        let elapsed = std::time::Duration::from_secs(15);
+        let limit = std::time::Duration::from_secs(600);
+
+        for cause in [crate::process::StopCause::GateVetoed, crate::process::StopCause::Shutdown] {
+            let with_crash = fuzz_report(
+                runner::JobState::Cancelled,
+                Some(cause),
+                vec![sample_collected_crash()],
+            );
+            let (ending, stats) =
+                crate::job::finish_fuzz(&context, 12, 1, &spec, &with_crash, elapsed, limit).await;
+            assert!(
+                matches!(
+                    ending,
+                    crate::job::Ending::Complete(
+                        crate::proto::complete_job_request::Outcome::InfraFailed(_)
+                    )
+                ),
+                "expected InfraFailed when salvage upload fails for {cause:?}, got {ending:?}",
+            );
+            assert!(stats.summary_json.is_none());
+
+            let without_crash = fuzz_report(runner::JobState::Cancelled, Some(cause), Vec::new());
+            let (ending, stats) =
+                crate::job::finish_fuzz(&context, 12, 1, &spec, &without_crash, elapsed, limit)
+                    .await;
+            assert_eq!(ending, crate::job::Ending::Abandon(cause));
+            assert!(stats.summary_json.is_none());
+            assert!(stats.build_duration.is_none());
+        }
+
+        for cause in [crate::process::StopCause::Cancelled, crate::process::StopCause::LeaseLost] {
+            let with_crash = fuzz_report(
+                runner::JobState::Cancelled,
+                Some(cause),
+                vec![sample_collected_crash()],
+            );
+            let (ending, stats) =
+                crate::job::finish_fuzz(&context, 12, 1, &spec, &with_crash, elapsed, limit).await;
+            assert_eq!(ending, crate::job::Ending::Abandon(cause));
+            assert!(stats.summary_json.is_none());
+            assert!(stats.build_duration.is_none());
+        }
+        assert!(harness.state.uploaded.lock().unwrap().is_empty());
     }
 }
