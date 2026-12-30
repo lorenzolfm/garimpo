@@ -42,6 +42,15 @@ pub trait Outside: features::outbox::Message {
         id: database::queries::outbox::MessageId,
         message: Self,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    fn handle_attempt(
+        context: Context,
+        id: database::queries::outbox::MessageId,
+        _tries: database::queries::outbox::Try,
+        message: Self,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        Self::handle(context, id, message)
+    }
 }
 
 pub trait Prepared: features::outbox::Message {
@@ -242,12 +251,13 @@ fn deliver_outside<M: Outside>(
     deadline: tokio::time::Instant,
 ) -> Delivery {
     Box::pin(async move {
-        let (id, hold) = (claimed.id(), claimed.hold());
+        let (id, hold, tries) = (claimed.id(), claimed.hold(), claimed.tries());
         let message = match decoded::<M>(claimed.into_payload()) {
             Ok(message) => message,
             Err(failed) => return failed,
         };
-        let handled = database::within(M::TRANSACTIONS, M::handle(context, id, message));
+        let handled =
+            database::within(M::TRANSACTIONS, M::handle_attempt(context, id, tries, message));
         match tokio::time::timeout_at(deadline, handled).await {
             Err(_elapsed) => return timed_out(),
             Ok(Err(error)) => return Delivered::refused(&error),
@@ -290,6 +300,7 @@ pub const WRITE_PERMITS: std::num::NonZeroU16 = std::num::NonZeroU16::new(8).unw
 pub struct Outbox {
     handlers: Vec<&'static Handler>,
     poll_every: std::time::Duration,
+    defer_for: std::time::Duration,
     write_permits: std::num::NonZeroU16,
 }
 
@@ -353,6 +364,7 @@ impl Outbox {
         Ok(Self {
             handlers: handlers.iter().collect(),
             poll_every: POLL_EVERY,
+            defer_for: database::queries::outbox::DEFER_FOR,
             write_permits: WRITE_PERMITS,
         })
     }
@@ -362,6 +374,22 @@ impl Outbox {
         assert!(every >= POLL_EVERY_MIN, "a poll of 1ms at least: {every:?}");
         assert!(every <= POLL_EVERY_MAX, "a poll of a day at most: {every:?}");
         Self { poll_every: every, ..self }
+    }
+
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn deferring_for(self, delay: std::time::Duration) -> Self {
+        assert!(
+            delay >= database::queries::outbox::PAUSE_MIN,
+            "a defer of {delay:?}, short of {:?}",
+            database::queries::outbox::PAUSE_MIN
+        );
+        assert!(
+            delay <= database::queries::outbox::PAUSE_MAX,
+            "a defer of {delay:?}, past {:?}",
+            database::queries::outbox::PAUSE_MAX
+        );
+        Self { defer_for: delay, ..self }
     }
 
     #[cfg(feature = "testing")]
@@ -996,7 +1024,8 @@ pub async fn run(
                         job_id = tracing::field::Empty,
                         project = tracing::field::Empty,
                     );
-                    let (context, writes) = (context.clone(), writes.clone());
+                    let (context, writes, defer_for) =
+                        (context.clone(), writes.clone(), outbox.defer_for);
                     let delivery = async move {
                         let (hold, address) = (message.hold(), message.address());
                         let delivery =
@@ -1018,16 +1047,14 @@ pub async fn run(
                                 None
                             },
                             Delivered::Deferred(deferred) => {
-                                put_back(&writes, address, hold, Cause::Deferred(deferred)).await
+                                put_back_deferred(&writes, address, hold, defer_for, deferred).await
                             },
                             Delivered::Failed(error) => {
-                                let cause = Cause::Failed { recorded: &error, logged: &error };
-                                put_back(&writes, address, hold, cause).await
+                                put_back_failed(&writes, address, hold, &error, &error).await
                             },
                             Delivered::Undecoded { type_name, error } => {
                                 let (recorded, logged) = undecoded(type_name, &error);
-                                let cause = Cause::Failed { recorded: &recorded, logged: &logged };
-                                put_back(&writes, address, hold, cause).await
+                                put_back_failed(&writes, address, hold, &recorded, &logged).await
                             },
                         };
                         (slot, due_again.map(|at| at_instant(answered, claim_now, at)))
@@ -1251,36 +1278,52 @@ fn held(
     recorded.chain(unrecorded).collect()
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Cause<'a> {
-    Deferred(Deferred),
-    Failed { recorded: &'a str, logged: &'a str },
-}
-
-async fn put_back(
+async fn put_back_deferred(
     writes: &Writes,
     address: database::queries::outbox::Address,
     hold: database::queries::outbox::Hold,
-    cause: Cause<'_>,
+    delay: std::time::Duration,
+    Deferred(reason): Deferred,
 ) -> Option<time::OffsetDateTime> {
-    let (recorded, error) = match cause {
-        Cause::Deferred(Deferred(reason)) => (reason, reason),
-        Cause::Failed { recorded, logged } => (recorded, logged),
-    };
+    let cut = database::queries::outbox::OutboxError::cut(reason);
+    let put = writes.write(async move |connection| {
+        database::queries::outbox::defer(connection, hold, delay, &cut).await
+    });
+    match put.await {
+        Ok(database::queries::outbox::DeferredBack::Deferred { at }) => {
+            tracing::debug!(reason, "an outbox message waits for its turn, and goes back");
+            Some(at)
+        },
+        Ok(database::queries::outbox::DeferredBack::Expired) => {
+            features::outbox::count_processed(address, features::outbox::Outcome::Expired);
+            tracing::warn!(reason, "an outbox message waited past its expiry, and expired");
+            None
+        },
+        Ok(database::queries::outbox::DeferredBack::Lost) => {
+            tracing::warn!(reason, "an outbox message deferred, and its claim had passed on");
+            None
+        },
+        Err(put_error) => {
+            tracing::warn!(reason, %put_error, "an outbox message deferred, and wasn't put back");
+            None
+        },
+    }
+}
+
+async fn put_back_failed(
+    writes: &Writes,
+    address: database::queries::outbox::Address,
+    hold: database::queries::outbox::Hold,
+    recorded: &str,
+    error: &str,
+) -> Option<time::OffsetDateTime> {
     let cut = database::queries::outbox::OutboxError::cut(recorded);
     let put = writes.write(async move |connection| {
         database::queries::outbox::fail(connection, hold, &cut).await
     });
     match put.await {
         Ok(database::queries::outbox::PutBack::Retry { at }) => {
-            match cause {
-                Cause::Deferred(Deferred(reason)) => {
-                    tracing::debug!(reason, "an outbox message waits for its turn, and goes back");
-                },
-                Cause::Failed { .. } => {
-                    tracing::warn!(error, "an outbox message failed, and goes back");
-                },
-            }
+            tracing::warn!(error, "an outbox message failed, and goes back");
             Some(at)
         },
         Ok(database::queries::outbox::PutBack::Dead) => {

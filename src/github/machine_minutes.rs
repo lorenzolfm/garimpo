@@ -39,6 +39,7 @@ async fn send_report(
     github: &crate::github::Client,
     report: &features::machine_minutes::Report,
     target: features::github::CheckRunTarget,
+    is_retry: bool,
 ) -> Result<crate::github::SentCheckRun, crate::github::client::GithubError> {
     let labels =
         if report.depends_on_labels() { read_labels(github, report).await? } else { Vec::new() };
@@ -66,6 +67,7 @@ async fn send_report(
         crate::github::external_id(target),
         &report.run.head_sha,
         report.existing_check_run_id,
+        is_retry,
         &request,
     )
     .await
@@ -76,6 +78,7 @@ pub(super) async fn report(
     github: &crate::github::Client,
     id: database::queries::outbox::MessageId,
     run_id: database::types::RunId,
+    is_retry: bool,
 ) -> Result<(), crate::outbox::Error> {
     let stage = features::github::CheckRunStage::Completed;
     let loaded = match pool
@@ -96,7 +99,7 @@ pub(super) async fn report(
     tracing::Span::current().record("project", report.project.slug.as_str());
     let check_name = &*features::machine_minutes::METRIC_CHECK_NAME;
     let target = features::github::CheckRunTarget::MachineMinutes(run_id);
-    let outcome = send_report(github, &report, target).await;
+    let outcome = send_report(github, &report, target, is_retry).await;
     let persisted = crate::github::persist_check_run_outcome(
         pool,
         id,
@@ -108,13 +111,15 @@ pub(super) async fn report(
     )
     .await;
     if let Err(error) = persisted {
-        features::metrics::record_check_run_failure(
-            Some(features::metrics::CheckRunTarget {
-                project_slug: &report.project.slug,
-                check_name,
-            }),
-            stage,
-        );
+        if !error.is::<crate::outbox::Deferred>() {
+            features::metrics::record_check_run_failure(
+                Some(features::metrics::CheckRunTarget {
+                    project_slug: &report.project.slug,
+                    check_name,
+                }),
+                stage,
+            );
+        }
         return Err(error);
     }
     Ok(())

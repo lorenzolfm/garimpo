@@ -183,15 +183,40 @@ async fn send_check_run(
     external_id: String,
     head_sha: &database::types::Commit,
     existing_check_run_id: Option<database::types::PositiveBigint>,
+    is_retry: bool,
     request: &crate::github::client::UpdateCheckRunRequest,
 ) -> Result<SentCheckRun, crate::github::client::GithubError> {
-    let installation_id = project.installation_id;
+    let mut installation_id = project.installation_id;
     let owner = &project.github_owner;
     let repo = &project.github_repo;
     if let Some(check_run_id) = existing_check_run_id {
         let refreshed_installation_id =
             github.update_check_run(installation_id, owner, repo, check_run_id, request).await?;
         return Ok(SentCheckRun { check_run_id, created: false, refreshed_installation_id });
+    }
+    let mut listed_refreshed = None;
+    if is_retry {
+        let listed = github
+            .list_commit_check_runs(installation_id, owner, repo, head_sha, &request.name)
+            .await?;
+        if let Some(fresh_id) = listed.refreshed_installation_id {
+            installation_id = Some(fresh_id);
+            listed_refreshed = Some(fresh_id);
+        }
+        if let Some(found) = listed
+            .check_runs
+            .into_iter()
+            .filter(|run| run.external_id.as_deref() == Some(external_id.as_str()))
+            .max_by_key(|run| *run.id)
+        {
+            let updated_refreshed =
+                github.update_check_run(installation_id, owner, repo, found.id, request).await?;
+            return Ok(SentCheckRun {
+                check_run_id: found.id,
+                created: true,
+                refreshed_installation_id: updated_refreshed.or(listed_refreshed),
+            });
+        }
     }
     let request = crate::github::client::CreateCheckRunRequest {
         name: request.name.clone(),
@@ -203,7 +228,11 @@ async fn send_check_run(
     };
     let crate::github::client::CreatedCheckRun { check_run_id, refreshed_installation_id } =
         github.create_check_run(installation_id, owner, repo, &request).await?;
-    Ok(SentCheckRun { check_run_id, created: true, refreshed_installation_id })
+    Ok(SentCheckRun {
+        check_run_id,
+        created: true,
+        refreshed_installation_id: refreshed_installation_id.or(listed_refreshed),
+    })
 }
 
 async fn dispatch_followup_annotation_batches(
@@ -391,6 +420,51 @@ fn terminal_run_info(
     }
 }
 
+async fn handle_report_check_run(
+    context: crate::outbox::Context,
+    id: database::queries::outbox::MessageId,
+    is_retry: bool,
+    message: features::github::ReportCheckRun,
+) -> Result<(), crate::outbox::Error> {
+    let stage = message.stage();
+    match message.target() {
+        features::github::CheckRunTarget::Job(job_id) => {
+            tracing::Span::current().record("job_id", *job_id);
+        },
+        features::github::CheckRunTarget::Run(run_id)
+        | features::github::CheckRunTarget::MachineMinutes(run_id) => {
+            tracing::Span::current().record("run_id", *run_id);
+        },
+    }
+    let Some(github) = context.github else {
+        tracing::warn!(
+            outbox_id = *id,
+            target = ?message.target(),
+            ?stage,
+            "skipping GitHub Check Run report because GitHub App is not configured"
+        );
+        return Ok(());
+    };
+    let followups_deadline = tokio::time::Instant::now() + CHECK_RUN_FOLLOWUPS_WITHIN;
+    let pool = context.database.pool();
+    let target = message.target();
+    let target_guard = github.lock_check_run_target(target).await;
+    let result = match target {
+        features::github::CheckRunTarget::Job(job_id) => {
+            handle_job_check_run(&pool, &github, id, job_id, stage, is_retry, followups_deadline)
+                .await
+        },
+        features::github::CheckRunTarget::Run(run_id) => {
+            handle_run_check_run(&pool, &github, id, run_id, stage, is_retry).await
+        },
+        features::github::CheckRunTarget::MachineMinutes(run_id) => {
+            machine_minutes::report(&pool, &github, id, run_id, is_retry).await
+        },
+    };
+    drop(target_guard);
+    result
+}
+
 impl crate::outbox::Outside for features::github::ReportCheckRun {
     const TRANSACTIONS: database::Budget = database::Budget::of(2);
 
@@ -399,42 +473,16 @@ impl crate::outbox::Outside for features::github::ReportCheckRun {
         id: database::queries::outbox::MessageId,
         message: Self,
     ) -> Result<(), crate::outbox::Error> {
-        let stage = message.stage();
-        match message.target() {
-            features::github::CheckRunTarget::Job(job_id) => {
-                tracing::Span::current().record("job_id", *job_id);
-            },
-            features::github::CheckRunTarget::Run(run_id)
-            | features::github::CheckRunTarget::MachineMinutes(run_id) => {
-                tracing::Span::current().record("run_id", *run_id);
-            },
-        }
-        let Some(github) = context.github else {
-            tracing::warn!(
-                outbox_id = *id,
-                target = ?message.target(),
-                ?stage,
-                "skipping GitHub Check Run report because GitHub App is not configured"
-            );
-            return Ok(());
-        };
-        let followups_deadline = tokio::time::Instant::now() + CHECK_RUN_FOLLOWUPS_WITHIN;
-        let pool = context.database.pool();
-        let target = message.target();
-        let target_guard = github.lock_check_run_target(target).await;
-        let result = match target {
-            features::github::CheckRunTarget::Job(job_id) => {
-                handle_job_check_run(&pool, &github, id, job_id, stage, followups_deadline).await
-            },
-            features::github::CheckRunTarget::Run(run_id) => {
-                handle_run_check_run(&pool, &github, id, run_id, stage).await
-            },
-            features::github::CheckRunTarget::MachineMinutes(run_id) => {
-                machine_minutes::report(&pool, &github, id, run_id).await
-            },
-        };
-        drop(target_guard);
-        result
+        handle_report_check_run(context, id, false, message).await
+    }
+
+    async fn handle_attempt(
+        context: crate::outbox::Context,
+        id: database::queries::outbox::MessageId,
+        tries: database::queries::outbox::Try,
+        message: Self,
+    ) -> Result<(), crate::outbox::Error> {
+        handle_report_check_run(context, id, tries.get() > 1, message).await
     }
 }
 
@@ -1216,6 +1264,7 @@ async fn handle_job_check_run(
     id: database::queries::outbox::MessageId,
     job_id: database::types::JobId,
     stage: features::github::CheckRunStage,
+    is_retry: bool,
     followups_deadline: tokio::time::Instant,
 ) -> Result<(), crate::outbox::Error> {
     let need_logs = stage == features::github::CheckRunStage::Completed;
@@ -1279,19 +1328,22 @@ async fn handle_job_check_run(
         id,
         job_id,
         stage,
+        is_retry,
         &check_context,
         log_tail,
         followups_deadline,
     )
     .await;
     if let Err(error) = reported {
-        features::metrics::record_check_run_failure(
-            Some(features::metrics::CheckRunTarget {
-                project_slug: &check_context.project.slug,
-                check_name: &check_context.job.name,
-            }),
-            stage,
-        );
+        if !error.is::<crate::outbox::Deferred>() {
+            features::metrics::record_check_run_failure(
+                Some(features::metrics::CheckRunTarget {
+                    project_slug: &check_context.project.slug,
+                    check_name: &check_context.job.name,
+                }),
+                stage,
+            );
+        }
         return Err(error);
     }
     Ok(())
@@ -1303,6 +1355,7 @@ async fn handle_run_check_run(
     id: database::queries::outbox::MessageId,
     run_id: database::types::RunId,
     stage: features::github::CheckRunStage,
+    is_retry: bool,
 ) -> Result<(), crate::outbox::Error> {
     let wait_for_jobs = stage == features::github::CheckRunStage::Completed;
     let loaded = match pool
@@ -1371,15 +1424,17 @@ async fn handle_run_check_run(
     tracing::Span::current().record("project", check_context.project.slug.as_str());
 
     let reported =
-        report_run_check_run_inner(pool, github, id, run_id, stage, &check_context).await;
+        report_run_check_run_inner(pool, github, id, run_id, stage, is_retry, &check_context).await;
     if let Err(error) = reported {
-        features::metrics::record_check_run_failure(
-            Some(features::metrics::CheckRunTarget {
-                project_slug: &check_context.project.slug,
-                check_name: &features::github::AGGREGATE_JOB_NAME,
-            }),
-            stage,
-        );
+        if !error.is::<crate::outbox::Deferred>() {
+            features::metrics::record_check_run_failure(
+                Some(features::metrics::CheckRunTarget {
+                    project_slug: &check_context.project.slug,
+                    check_name: &features::github::AGGREGATE_JOB_NAME,
+                }),
+                stage,
+            );
+        }
         return Err(error);
     }
     Ok(())
@@ -1566,6 +1621,7 @@ async fn report_job_check_run_inner(
     id: database::queries::outbox::MessageId,
     job_id: database::types::JobId,
     stage: features::github::CheckRunStage,
+    is_retry: bool,
     check_context: &database::queries::ci_runs::JobCheckContext,
     log_tail: Option<database::queries::ci_runs::LogTail>,
     followups_deadline: tokio::time::Instant,
@@ -1692,6 +1748,7 @@ async fn report_job_check_run_inner(
         external_id(target),
         &check_context.run.head_sha,
         check_context.job.github_check_run_id,
+        is_retry,
         &request,
     )
     .await;
@@ -1713,6 +1770,7 @@ async fn report_job_check_run_inner(
             external_id(target),
             &check_context.run.head_sha,
             check_context.job.github_check_run_id,
+            is_retry,
             &request,
         )
         .await;
@@ -1751,6 +1809,7 @@ async fn report_run_check_run_inner(
     id: database::queries::outbox::MessageId,
     run_id: database::types::RunId,
     stage: features::github::CheckRunStage,
+    is_retry: bool,
     check_context: &database::queries::ci_runs::RunCheckContext,
 ) -> Result<(), crate::outbox::Error> {
     assert_eq!(check_context.run.id, run_id);
@@ -1855,6 +1914,7 @@ async fn report_run_check_run_inner(
         external_id(target),
         &check_context.run.head_sha,
         check_context.run.github_check_run_id,
+        is_retry,
         &request,
     )
     .await;

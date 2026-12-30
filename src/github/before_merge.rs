@@ -202,6 +202,7 @@ async fn report(
         format!("before-merge-{}", head.as_str()),
         &head,
         existing,
+        false,
         &request,
     )
     .await
