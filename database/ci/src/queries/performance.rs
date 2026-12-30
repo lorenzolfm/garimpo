@@ -561,6 +561,15 @@ pub async fn list_workers_for_performance(
         .collect())
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs)]
+struct CompletedProjectRunCountRow {
+    project_id: crate::types::ProjectId,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    count: i64,
+}
+
 pub async fn count_completed_project_runs_in_window(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -581,6 +590,44 @@ pub async fn count_completed_project_runs_in_window(
         .load_one(connection)
         .await?;
     Ok(u64::try_from(count).unwrap_or_else(|_| unreachable!("SQL count is non-negative")))
+}
+
+pub async fn count_completed_projects_runs_in_window(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> Result<std::collections::BTreeMap<crate::types::ProjectId, u64>, crate::Error> {
+    assert!(to >= from);
+    assert!(project_ids.len() <= usize::from(BATCH_WINDOW_PROJECTS_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let limit = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by BATCH_WINDOW_PROJECTS_MAX"));
+    let completed = [crate::types::RunState::Succeeded, crate::types::RunState::Failed];
+    let rows: Vec<CompletedProjectRunCountRow> = crate::schema::runs::table
+        .filter(
+            crate::schema::runs::project_id
+                .eq_any(project_ids)
+                .and(crate::schema::runs::created_at.ge(from))
+                .and(crate::schema::runs::created_at.le(to))
+                .and(crate::schema::runs::state.eq_any(completed)),
+        )
+        .group_by(crate::schema::runs::project_id)
+        .select(CompletedProjectRunCountRow::as_select())
+        .load_at_most(connection, limit)
+        .await?;
+    let mut by_project = std::collections::BTreeMap::new();
+    for row in rows {
+        let runs =
+            u64::try_from(row.count).unwrap_or_else(|_| unreachable!("SQL count is non-negative"));
+        assert!(runs >= 1, "GROUP BY count(*) is positive: {runs}");
+        assert!(by_project.insert(row.project_id, runs).is_none(), "grouped by project_id");
+    }
+    assert!(by_project.len() <= project_ids.len());
+    assert!(by_project.keys().all(|project_id| project_ids.contains(project_id)));
+    Ok(by_project)
 }
 
 #[cfg(feature = "testing")]

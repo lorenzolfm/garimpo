@@ -1843,6 +1843,315 @@ async fn settle_outcome(
     Insight::from_row(row)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartTrackingUpdate {
+    pub insight_id: crate::types::InsightId,
+    pub tracking_started_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordEvaluationUpdate {
+    pub insight_id: crate::types::InsightId,
+    pub expected: ExpectedEvaluationState,
+    pub outcome: crate::types::insights::InsightOutcomeState,
+    pub evaluation: crate::types::insights::InsightEvaluation,
+}
+
+struct StartTrackingInsightsBatch<'a> {
+    ids: &'a [crate::types::InsightId],
+    tracking_started_ats: &'a [time::OffsetDateTime],
+    now: crate::TransactionAt,
+    returning: diesel::dsl::AsSelect<InsightRow, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for StartTrackingInsightsBatch<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
+}
+
+impl diesel::query_builder::QueryId for StartTrackingInsightsBatch<'_> {
+    type QueryId = StartTrackingInsightsBatch<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for StartTrackingInsightsBatch<'_> {
+    type SqlType = diesel::dsl::AsSelect<InsightRow, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for StartTrackingInsightsBatch<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        assert_ne!(self.ids.len(), 0);
+        assert_eq!(self.tracking_started_ats.len(), self.ids.len());
+        out.push_sql(
+            "UPDATE \"insights\" \
+             SET state = 'tracking', \
+             tracking_started_at = u.tracking_started_at, \
+             updated_at = ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" FROM unnest(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            [crate::types::InsightId],
+        >(self.ids)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
+            [time::OffsetDateTime],
+        >(self.tracking_started_ats)?;
+        out.push_sql(
+            ") AS u(id, tracking_started_at) \
+             WHERE \"insights\".id = u.id \
+             AND \"insights\".state = 'open' \
+             AND \"insights\".github_issue_number IS NOT NULL \
+             RETURNING ",
+        );
+        self.returning.walk_ast(out)
+    }
+}
+
+pub async fn start_tracking_insights_batch(
+    connection: &mut crate::WriteConnection<'_>,
+    updates: &[StartTrackingUpdate],
+) -> Result<Vec<Insight>, crate::Error> {
+    assert!(updates.len() <= usize::from(LIST_LIMIT_MAX));
+    assert!(updates.windows(2).all(|pair| *pair[0].insight_id < *pair[1].insight_id));
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit =
+        u16::try_from(updates.len()).unwrap_or_else(|_| unreachable!("bounded by LIST_LIMIT_MAX"));
+    let now = connection.now();
+    let mut ids = Vec::with_capacity(updates.len());
+    let mut tracking_started_ats = Vec::with_capacity(updates.len());
+    for update in updates {
+        ids.push(update.insight_id);
+        tracking_started_ats.push(update.tracking_started_at);
+    }
+    let query = StartTrackingInsightsBatch {
+        ids: &ids,
+        tracking_started_ats: &tracking_started_ats,
+        now,
+        returning: InsightRow::as_select(),
+    };
+    let rows: Vec<InsightRow> = query.get_at_most(connection, limit).await?;
+    let mut started = Vec::with_capacity(rows.len());
+    for row in rows {
+        let insight = Insight::from_row(row)?;
+        assert_eq!(insight.lifecycle.state(), crate::types::insights::InsightState::Tracking);
+        started.push(insight);
+    }
+    assert!(started.len() <= updates.len());
+    Ok(started)
+}
+
+struct RecordEvaluationsBatch<'a> {
+    ids: &'a [crate::types::InsightId],
+    expected_states: &'a [crate::types::insights::InsightState],
+    expected_evaluated_ats: &'a [Option<time::OffsetDateTime>],
+    next_states: &'a [crate::types::insights::InsightState],
+    result_values: &'a [f64],
+    result_window_starts: &'a [time::OffsetDateTime],
+    result_window_ends: &'a [time::OffsetDateTime],
+    result_sample_counts: &'a [crate::types::NonNegativeInteger],
+    evaluated_ats: &'a [time::OffsetDateTime],
+    now: crate::TransactionAt,
+    improved_reason: crate::types::NonEmptyText,
+    returning: diesel::dsl::AsSelect<InsightRow, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for RecordEvaluationsBatch<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
+}
+
+impl diesel::query_builder::QueryId for RecordEvaluationsBatch<'_> {
+    type QueryId = RecordEvaluationsBatch<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for RecordEvaluationsBatch<'_> {
+    type SqlType = diesel::dsl::AsSelect<InsightRow, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for RecordEvaluationsBatch<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        let len = self.ids.len();
+        assert_ne!(len, 0);
+        assert_eq!(self.expected_states.len(), len);
+        assert_eq!(self.expected_evaluated_ats.len(), len);
+        assert_eq!(self.next_states.len(), len);
+        assert_eq!(self.result_values.len(), len);
+        assert_eq!(self.result_window_starts.len(), len);
+        assert_eq!(self.result_window_ends.len(), len);
+        assert_eq!(self.result_sample_counts.len(), len);
+        assert_eq!(self.evaluated_ats.len(), len);
+        out.push_sql(
+            "UPDATE \"insights\" \
+             SET state = u.next_state, \
+             result_value = u.result_value, \
+             result_window_start = u.result_window_start, \
+             result_window_end = u.result_window_end, \
+             result_sample_count = u.result_sample_count, \
+             evaluated_at = u.evaluated_at, \
+             resolved_at = CASE \
+             WHEN u.next_state = 'improved' AND \"insights\".resolved_at IS NULL THEN ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(
+            " WHEN u.next_state = 'worse' THEN NULL \
+             ELSE \"insights\".resolved_at END, \
+             resolved_reason = CASE \
+             WHEN u.next_state = 'improved' AND \"insights\".resolved_at IS NULL THEN ",
+        );
+        out.push_bind_param::<crate::schema::sql_types::NonEmptyText, crate::types::NonEmptyText>(
+            &self.improved_reason,
+        )?;
+        out.push_sql(
+            " WHEN u.next_state = 'worse' THEN NULL \
+             ELSE \"insights\".resolved_reason END, \
+             updated_at = ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" FROM unnest(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            [crate::types::InsightId],
+        >(self.ids)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::InsightState>,
+            [crate::types::insights::InsightState],
+        >(self.expected_states)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>>,
+            [Option<time::OffsetDateTime>],
+        >(self.expected_evaluated_ats)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::InsightState>,
+            [crate::types::insights::InsightState],
+        >(self.next_states)?;
+        out.push_sql(", ");
+        out.push_bind_param::<diesel::sql_types::Array<diesel::sql_types::Double>, [f64]>(
+            self.result_values,
+        )?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
+            [time::OffsetDateTime],
+        >(self.result_window_starts)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
+            [time::OffsetDateTime],
+        >(self.result_window_ends)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::NonNegativeInteger>,
+            [crate::types::NonNegativeInteger],
+        >(self.result_sample_counts)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
+            [time::OffsetDateTime],
+        >(self.evaluated_ats)?;
+        out.push_sql(
+            ") AS u(\
+             id, expected_state, expected_evaluated_at, next_state, result_value, \
+             result_window_start, result_window_end, result_sample_count, evaluated_at) \
+             WHERE \"insights\".id = u.id \
+             AND \"insights\".state = u.expected_state \
+             AND (u.expected_state = 'tracking' \
+             OR \"insights\".evaluated_at = u.expected_evaluated_at) \
+             RETURNING ",
+        );
+        self.returning.walk_ast(out)
+    }
+}
+
+pub async fn record_evaluations_batch(
+    connection: &mut crate::WriteConnection<'_>,
+    updates: &[RecordEvaluationUpdate],
+) -> Result<Vec<Insight>, crate::Error> {
+    assert!(updates.len() <= usize::from(LIST_LIMIT_MAX));
+    assert!(updates.windows(2).all(|pair| *pair[0].insight_id < *pair[1].insight_id));
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit =
+        u16::try_from(updates.len()).unwrap_or_else(|_| unreachable!("bounded by LIST_LIMIT_MAX"));
+    let now = connection.now();
+    let improved_reason = crate::types::NonEmptyText::try_from(IMPROVED.to_owned())
+        .unwrap_or_else(|_| unreachable!("resolutions explain themselves"));
+
+    let mut ids = Vec::with_capacity(updates.len());
+    let mut expected_states = Vec::with_capacity(updates.len());
+    let mut expected_evaluated_ats = Vec::with_capacity(updates.len());
+    let mut next_states = Vec::with_capacity(updates.len());
+    let mut result_values = Vec::with_capacity(updates.len());
+    let mut result_window_starts = Vec::with_capacity(updates.len());
+    let mut result_window_ends = Vec::with_capacity(updates.len());
+    let mut result_sample_counts = Vec::with_capacity(updates.len());
+    let mut evaluated_ats = Vec::with_capacity(updates.len());
+
+    for update in updates {
+        assert!(update.expected.allows_transition(update.outcome));
+        assert!(update.evaluation.window_end() > update.evaluation.window_start());
+        assert!(update.evaluation.evaluated_at() >= update.evaluation.window_end());
+        let expected_evaluated_at = match update.expected {
+            ExpectedEvaluationState::Tracking => None,
+            ExpectedEvaluationState::Evaluated { previous_evaluated_at, .. } => {
+                assert!(update.evaluation.evaluated_at() >= previous_evaluated_at);
+                Some(previous_evaluated_at)
+            },
+        };
+        ids.push(update.insight_id);
+        expected_states.push(update.expected.as_state());
+        expected_evaluated_ats.push(expected_evaluated_at);
+        next_states.push(update.outcome.as_state());
+        result_values.push(update.evaluation.result_value().get());
+        result_window_starts.push(update.evaluation.window_start());
+        result_window_ends.push(update.evaluation.window_end());
+        result_sample_counts.push(update.evaluation.sample_count());
+        evaluated_ats.push(update.evaluation.evaluated_at());
+    }
+
+    let query = RecordEvaluationsBatch {
+        ids: &ids,
+        expected_states: &expected_states,
+        expected_evaluated_ats: &expected_evaluated_ats,
+        next_states: &next_states,
+        result_values: &result_values,
+        result_window_starts: &result_window_starts,
+        result_window_ends: &result_window_ends,
+        result_sample_counts: &result_sample_counts,
+        evaluated_ats: &evaluated_ats,
+        now,
+        improved_reason,
+        returning: InsightRow::as_select(),
+    };
+    let rows: Vec<InsightRow> = query.get_at_most(connection, limit).await?;
+    let mut recorded = Vec::with_capacity(rows.len());
+    for row in rows {
+        let insight = Insight::from_row(row)?;
+        let index = updates
+            .binary_search_by_key(&*insight.id, |update| *update.insight_id)
+            .unwrap_or_else(|_| unreachable!("batch update only returns requested insight IDs"));
+        assert_eq!(insight.lifecycle.state(), updates[index].outcome.as_state());
+        recorded.push(insight);
+    }
+    assert!(recorded.len() <= updates.len());
+    Ok(recorded)
+}
+
 #[cfg(test)]
 mod tests {
     fn base_open_row() -> super::InsightRow {
