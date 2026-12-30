@@ -22,7 +22,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     UPLOAD_ARTIFACT_CHUNKS_MAX * features::runs::ARTIFACT_CHUNK_BYTES_MAX
-        >= features::runs::ARTIFACT_PAYLOAD_BYTES_MAX
+        >= features::runs::MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX
 );
 
 #[expect(
@@ -3422,8 +3422,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
 
         let payload = if meta.has_payload {
-            let max_bytes = u64::try_from(features::runs::ARTIFACT_PAYLOAD_BYTES_MAX)
-                .unwrap_or_else(|_| unreachable!("ARTIFACT_PAYLOAD_BYTES_MAX fits in u64"));
+            let max_bytes = u64::try_from(features::runs::artifact_payload_bytes_max(kind))
+                .unwrap_or_else(|_| unreachable!("artifact payload max fits in u64"));
             if meta.size_bytes > max_bytes {
                 return Err(tonic::Status::resource_exhausted(format!(
                     "artifact payload exceeds maximum of {max_bytes} bytes"
