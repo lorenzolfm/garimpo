@@ -1,3 +1,4 @@
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { formatDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { isStrictUuid as isValidUuid } from "$lib/uuid";
@@ -455,6 +456,23 @@ export function deltaToneClass(tone: MetricDeltaTone): string {
       return "text-status-error-text";
     case "neutral":
       return "text-fg-muted";
+  }
+}
+
+export function crashKindStatusTone(kind: CrashKindName): StatusTone {
+  switch (kind) {
+    case "panic":
+    case "asan":
+    case "crash":
+      return "error";
+    case "oom":
+    case "timeout":
+    case "leak":
+      return "warning";
+    case "slow_unit":
+      return "info";
+    default:
+      return assertNever(kind, "CrashKindName");
   }
 }
 

@@ -2,16 +2,17 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { afterNavigate } from "$app/navigation";
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import CopyButton from "$lib/components/ui/CopyButton.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     acknowledgeConfirmPrompt,
-    crashKindTone,
+    crashKindStatusTone,
     formatBytes,
     formatCount,
     sanitizeDownloadFilename,
@@ -57,7 +58,7 @@
   $effect(() => {
     void artifactPublicId;
     void groupAcknowledged;
-    if (ackState === "confirming") {
+    if (untrack(() => ackState) === "confirming") {
       ackState = "idle";
     }
   });
@@ -152,18 +153,16 @@
     </AlertBanner>
   {/if}
 
-  <SurfaceCard as="section" ariaLabelledby="crash-title" class="space-y-4">
-    <div class="flex flex-wrap items-start justify-between gap-4">
+  <SurfaceCard as="section" ariaLabelledby="crash-title" padding="none" class="overflow-hidden">
+    <div class="flex flex-wrap items-start justify-between gap-4 p-6 pb-4 sm:px-7 sm:pt-7 sm:pb-4">
       <div class="space-y-2">
         <div class="flex flex-wrap items-center gap-2.5">
-          <span
-            class={[
-              "rounded-control border px-2 py-0.5 font-mono text-xs uppercase",
-              crashKindTone(report.kind),
-            ]}
-          >
-            {report.kind}
-          </span>
+          <StatusBadge
+            tone={crashKindStatusTone(report.kind)}
+            label={report.kind}
+            size="sm"
+            live={false}
+          />
           <h2 id="crash-title" class="font-mono text-xl font-semibold text-fg-primary">
             {report.targetName}
           </h2>
@@ -178,7 +177,7 @@
         {/if}
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
         {#if hasPayload}
           <Button
             href={downloadHref}
@@ -192,104 +191,116 @@
         {/if}
 
         {#if !groupAcknowledged}
-          {#if ackState !== "idle"}
-            <span class="text-xs text-fg-secondary">
-              {acknowledgeConfirmPrompt(occurrenceCount)}
-            </span>
-            <form
-              method="POST"
-              action="?/acknowledge"
-              use:enhance={({ cancel }) => {
-                if (ackState === "submitting") {
-                  cancel();
-                  return;
-                }
-                const token = ++activeMutationToken;
-                const submittedArtifactId = artifactPublicId;
-                ackState = "submitting";
-                return async ({ result, update }) => {
-                  try {
-                    if (token !== activeMutationToken || artifactPublicId !== submittedArtifactId) {
-                      return;
-                    }
-                    await update();
-                  } finally {
-                    if (token === activeMutationToken && artifactPublicId === submittedArtifactId) {
-                      ackState = "idle";
-                    }
-                  }
-                  if (
-                    result.type === "redirect" ||
-                    token !== activeMutationToken ||
-                    artifactPublicId !== submittedArtifactId
-                  ) {
-                    return;
-                  }
-                  await tick();
-                  if (
-                    typeof document === "undefined" ||
-                    token !== activeMutationToken ||
-                    artifactPublicId !== submittedArtifactId
-                  ) {
-                    return;
-                  }
-                  if (result.type === "success") {
-                    const ackLink = document.getElementById(ackBannerLinkId);
-                    if (ackLink instanceof HTMLElement) {
-                      ackLink.focus();
-                      return;
-                    }
-                    const backLink = document.getElementById(backLinkId);
-                    if (backLink instanceof HTMLElement) {
-                      backLink.focus();
-                    }
-                    return;
-                  }
-                  const ackTrigger = document.getElementById(ackTriggerId);
-                  if (ackTrigger instanceof HTMLButtonElement && !ackTrigger.disabled) {
-                    ackTrigger.focus();
-                  }
-                };
-              }}
-            >
-              <Button
-                type="submit"
-                variant="primary"
-                size="sm"
-                class="min-h-9"
-                disabled={ackState === "submitting"}
-              >
-                {ackState === "submitting" ? "Acknowledging…" : "Confirm acknowledge"}
-              </Button>
-            </form>
-            <Button
-              id={ackCancelId}
-              type="button"
-              variant="secondary"
-              size="sm"
-              class="min-h-9"
-              disabled={ackState === "submitting"}
-              onclick={cancelConfirm}
-            >
-              Cancel
-            </Button>
-          {:else}
-            <Button
-              id={ackTriggerId}
-              type="button"
-              variant="success"
-              size="sm"
-              class="min-h-9"
-              onclick={openConfirm}
-            >
-              Acknowledge
-            </Button>
-          {/if}
+          <Button
+            id={ackTriggerId}
+            type="button"
+            variant="success"
+            size="sm"
+            class="min-h-9"
+            aria-expanded={ackState !== "idle"}
+            disabled={ackState !== "idle"}
+            onclick={openConfirm}
+          >
+            Acknowledge
+          </Button>
         {/if}
       </div>
     </div>
 
-    <dl class="grid gap-3 border-t border-border-subtle pt-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+    {#if !groupAcknowledged && ackState !== "idle"}
+      <div
+        class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle
+               bg-surface-subtle px-6 py-3 sm:px-7"
+      >
+        <span class="text-xs font-medium text-fg-primary">
+          {acknowledgeConfirmPrompt(occurrenceCount)}
+        </span>
+        <div class="flex flex-wrap items-center gap-2">
+          <form
+            method="POST"
+            action="?/acknowledge"
+            use:enhance={({ cancel }) => {
+              if (ackState === "submitting") {
+                cancel();
+                return;
+              }
+              const token = ++activeMutationToken;
+              const submittedArtifactId = artifactPublicId;
+              ackState = "submitting";
+              return async ({ result, update }) => {
+                try {
+                  if (token !== activeMutationToken || artifactPublicId !== submittedArtifactId) {
+                    return;
+                  }
+                  await update();
+                } finally {
+                  if (token === activeMutationToken && artifactPublicId === submittedArtifactId) {
+                    ackState = "idle";
+                  }
+                }
+                if (
+                  result.type === "redirect" ||
+                  token !== activeMutationToken ||
+                  artifactPublicId !== submittedArtifactId
+                ) {
+                  return;
+                }
+                await tick();
+                if (
+                  typeof document === "undefined" ||
+                  token !== activeMutationToken ||
+                  artifactPublicId !== submittedArtifactId
+                ) {
+                  return;
+                }
+                if (result.type === "success") {
+                  const ackLink = document.getElementById(ackBannerLinkId);
+                  if (ackLink instanceof HTMLElement) {
+                    ackLink.focus();
+                    return;
+                  }
+                  const backLink = document.getElementById(backLinkId);
+                  if (backLink instanceof HTMLElement) {
+                    backLink.focus();
+                  }
+                  return;
+                }
+                const ackTrigger = document.getElementById(ackTriggerId);
+                if (ackTrigger instanceof HTMLButtonElement && !ackTrigger.disabled) {
+                  ackTrigger.focus();
+                }
+              };
+            }}
+          >
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              class="min-h-9"
+              disabled={ackState === "submitting"}
+            >
+              {ackState === "submitting" ? "Acknowledging…" : "Confirm acknowledge"}
+            </Button>
+          </form>
+          <Button
+            id={ackCancelId}
+            type="button"
+            variant="secondary"
+            size="sm"
+            class="min-h-9"
+            disabled={ackState === "submitting"}
+            onclick={cancelConfirm}
+          >
+            Cancel
+          </Button>
+        </div>
+      </div>
+    {/if}
+
+    <dl
+      class="grid gap-3 border-t border-border-subtle p-6 pt-4 text-xs sm:grid-cols-2 sm:px-7
+             sm:pb-7 lg:grid-cols-4"
+    >
       <div>
         <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Target</dt>
         <dd class="mt-1 font-mono text-fg-primary">{report.targetName}</dd>
@@ -357,9 +368,7 @@
   <SurfaceCard as="section" ariaLabelledby="reproduce-heading" class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 id="reproduce-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
-          Reproduce locally
-        </h2>
+        <SectionHeading id="reproduce-heading" title="Reproduce locally" />
         <p class="mt-1 text-xs text-fg-secondary">
           Download
           <code class="font-mono text-fg-primary">{report.filename}</code>
@@ -372,7 +381,7 @@
           download={downloadFilename}
           variant="secondary"
           size="sm"
-          class="min-h-8 font-mono"
+          class="min-h-9 font-mono"
         >
           Download {report.filename}
         </Button>
@@ -422,9 +431,7 @@
 
   <SurfaceCard as="section" ariaLabelledby="stack-heading" class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 id="stack-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
-        Stack trace
-      </h2>
+      <SectionHeading id="stack-heading" title="Stack trace" />
       {#if stackText.length > 0}
         <CopyButton
           value={stackText}
@@ -456,12 +463,7 @@
   <SurfaceCard as="section" ariaLabelledby="regression-test-heading" class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2
-          id="regression-test-heading"
-          class="text-lg font-semibold tracking-tight text-fg-primary"
-        >
-          Rust regression test
-        </h2>
+        <SectionHeading id="regression-test-heading" title="Rust regression test" />
         <p class="mt-0.5 text-xs text-fg-secondary">
           Ready-to-paste Rust regression test reproducing this crash input.
         </p>
@@ -519,10 +521,8 @@
 
   <section aria-labelledby="occurrences-heading" class="space-y-3">
     <div class="flex flex-wrap items-baseline justify-between gap-2">
-      <h2 id="occurrences-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
-        Occurrences
-      </h2>
-      <span class="font-mono text-xs text-fg-muted">
+      <SectionHeading id="occurrences-heading" title="Occurrences" />
+      <span class="font-mono text-xs tabular-nums text-fg-muted">
         {#if report.occurrences.length < occurrenceCount}
           Showing {formatCount(report.occurrences.length)} of {formatCount(occurrenceCount)}
           occurrences with this signature
@@ -564,9 +564,9 @@
           </td>
           <td class="px-4 py-2.5 font-mono text-xs">
             {#if occurrence.acknowledgedAt}
-              <span class="text-status-ok-text">acknowledged</span>
+              <StatusBadge tone="ok" label="acknowledged" size="sm" live={false} />
             {:else}
-              <span class="text-status-error-text">unacknowledged</span>
+              <StatusBadge tone="error" label="unacknowledged" size="sm" live={false} />
             {/if}
           </td>
           <td class="px-4 py-2.5 text-right font-mono text-xs text-fg-muted">
