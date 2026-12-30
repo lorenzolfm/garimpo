@@ -9,6 +9,7 @@ use diesel::query_dsl::QueryDsl as _;
 pub const PAGE_LIMIT_DEFAULT: u16 = 25;
 pub const PAGE_LIMIT_MAX: u16 = 50;
 pub const LOG_CHUNKS_SCAN_MAX: u16 = 1024;
+pub const LOG_CHUNKS_BATCH_SCAN_MAX: u16 = 8192;
 pub const ACTIVE_JOBS_PER_PAGE_MAX: u16 = 2048;
 
 const _: () = assert!(PAGE_LIMIT_DEFAULT >= 1 && PAGE_LIMIT_DEFAULT <= PAGE_LIMIT_MAX);
@@ -21,6 +22,7 @@ const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
 }
 
 const LOG_CHUNKS_SCAN_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(LOG_CHUNKS_SCAN_MAX);
+const LOG_CHUNKS_BATCH_SCAN_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(LOG_CHUNKS_BATCH_SCAN_MAX);
 const ACTIVE_JOBS_PER_PAGE_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ACTIVE_JOBS_PER_PAGE_MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +113,23 @@ pub struct LogChunkRow {
     pub stream: crate::types::JobLogStream,
     pub byte_offset: crate::types::NonNegativeInteger,
     pub data: crate::types::ci::JobLogChunkData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobLogRange {
+    pub job_id: crate::types::JobId,
+    pub start_byte: u64,
+    pub end_byte: u64,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::job_log_chunks)]
+struct JobLogChunkRow {
+    job_id: crate::types::JobId,
+    #[diesel(embed)]
+    chunk: LogChunkRow,
 }
 
 #[expect(
@@ -512,6 +531,126 @@ pub async fn read_job_log_chunks_for_range(
         .await?;
     assert_chunks_monotonic(&chunks);
     Ok(chunks)
+}
+
+fn coalesce_job_log_ranges(
+    ranges: &[JobLogRange],
+) -> std::collections::BTreeMap<
+    crate::types::JobId,
+    Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)>,
+> {
+    let chunk_max_minus_one = u64::try_from(crate::types::ci::JOB_LOG_CHUNK_BYTES_MAX - 1)
+        .unwrap_or_else(|_| unreachable!("JOB_LOG_CHUNK_BYTES_MAX fits in u64"));
+    let mut by_job: std::collections::BTreeMap<
+        crate::types::JobId,
+        Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)>,
+    > = std::collections::BTreeMap::new();
+    for range in ranges {
+        if range.start_byte >= range.end_byte {
+            continue;
+        }
+        if i32::try_from(range.start_byte).is_err() {
+            continue;
+        }
+        let lower_bound = range.start_byte.saturating_sub(chunk_max_minus_one);
+        let start_raw = i32::try_from(lower_bound)
+            .unwrap_or_else(|_| unreachable!("saturating_sub of valid i32 fits in i32"));
+        let min_offset = crate::types::NonNegativeInteger::try_from(start_raw)
+            .unwrap_or_else(|_| unreachable!("u64 narrowed to i32 is non-negative"));
+        let end_i32 = i32::try_from(range.end_byte).unwrap_or(i32::MAX);
+        let end_offset = crate::types::NonNegativeInteger::try_from(end_i32)
+            .unwrap_or_else(|_| unreachable!("positive end_byte fits in NonNegativeInteger"));
+        by_job.entry(range.job_id).or_default().push((min_offset, end_offset));
+    }
+    for intervals in by_job.values_mut() {
+        intervals.sort_unstable_by_key(|&(start, end)| (*start, *end));
+        let mut merged: Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)> =
+            Vec::with_capacity(intervals.len());
+        for (start, end) in intervals.drain(..) {
+            match merged.last_mut() {
+                Some((_, last_end)) if *start <= **last_end => {
+                    if *end > **last_end {
+                        *last_end = end;
+                    }
+                },
+                Some(_) | None => merged.push((start, end)),
+            }
+        }
+        *intervals = merged;
+    }
+    by_job
+}
+
+pub async fn read_job_log_chunks_for_ranges(
+    connection: &mut crate::ReadConnection<'_>,
+    ranges: &[JobLogRange],
+) -> Result<std::collections::BTreeMap<crate::types::JobId, Vec<LogChunkRow>>, crate::Error> {
+    if ranges.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let coalesced = coalesce_job_log_ranges(ranges);
+    if coalesced.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut query = crate::schema::job_log_chunks::table
+        .select(JobLogChunkRow::as_select())
+        .order((
+            crate::schema::job_log_chunks::job_id.asc(),
+            crate::schema::job_log_chunks::seq.asc(),
+        ))
+        .into_boxed();
+    let mut first = true;
+    for (job_id, intervals) in coalesced {
+        for (min_offset, end_offset) in intervals {
+            let condition = crate::schema::job_log_chunks::job_id
+                .eq(job_id)
+                .and(crate::schema::job_log_chunks::byte_offset.ge(min_offset))
+                .and(crate::schema::job_log_chunks::byte_offset.lt(end_offset));
+            query = if first {
+                first = false;
+                query.filter(condition)
+            } else {
+                query.or_filter(condition)
+            };
+        }
+    }
+    let rows = query.load_up_to(connection, LOG_CHUNKS_BATCH_SCAN_MAX_NZ).await?;
+    if rows.len() < usize::from(LOG_CHUNKS_BATCH_SCAN_MAX) {
+        let mut by_job: std::collections::BTreeMap<crate::types::JobId, Vec<LogChunkRow>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            by_job.entry(row.job_id).or_default().push(row.chunk);
+        }
+        for chunks in by_job.values() {
+            assert_chunks_monotonic(chunks);
+        }
+        return Ok(by_job);
+    }
+    let mut deduped: std::collections::BTreeMap<
+        crate::types::JobId,
+        std::collections::BTreeMap<crate::types::NonNegativeBigint, LogChunkRow>,
+    > = std::collections::BTreeMap::new();
+    for range in ranges {
+        let chunks = read_job_log_chunks_for_range(
+            connection,
+            range.job_id,
+            range.start_byte,
+            range.end_byte,
+        )
+        .await?;
+        let job_chunks = deduped.entry(range.job_id).or_default();
+        for chunk in chunks {
+            job_chunks.insert(chunk.seq, chunk);
+        }
+    }
+    let mut by_job: std::collections::BTreeMap<crate::types::JobId, Vec<LogChunkRow>> =
+        std::collections::BTreeMap::new();
+    for (job_id, chunks) in deduped {
+        let ordered: Vec<LogChunkRow> = chunks.into_values().collect();
+        assert_chunks_monotonic(&ordered);
+        by_job.insert(job_id, ordered);
+    }
+    Ok(by_job)
 }
 
 pub async fn read_job_log_chunks_for_tail(
@@ -1040,4 +1179,27 @@ pub async fn list_insights_filtered(
         })
         .collect();
     Ok((insights, next_before_id))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn coalesce_job_log_ranges_merges_overlapping_and_skips_empty() {
+        let job_1 = crate::types::JobId::try_from(1).unwrap();
+        let job_2 = crate::types::JobId::try_from(2).unwrap();
+        let coalesced = super::coalesce_job_log_ranges(&[
+            super::JobLogRange { job_id: job_1, start_byte: 100, end_byte: 100 },
+            super::JobLogRange { job_id: job_1, start_byte: 200_000, end_byte: 201_000 },
+            super::JobLogRange { job_id: job_1, start_byte: 10, end_byte: 50 },
+            super::JobLogRange { job_id: job_1, start_byte: 40, end_byte: 90 },
+            super::JobLogRange { job_id: job_2, start_byte: 5, end_byte: 20 },
+        ]);
+        let job_1_intervals = coalesced.get(&job_1).unwrap();
+        assert_eq!(job_1_intervals.len(), 2);
+        assert_eq!((*job_1_intervals[0].0, *job_1_intervals[0].1), (0, 90));
+        assert_eq!((*job_1_intervals[1].0, *job_1_intervals[1].1), (200_000 - 65_535, 201_000));
+        let job_2_intervals = coalesced.get(&job_2).unwrap();
+        assert_eq!(job_2_intervals.len(), 1);
+        assert_eq!((*job_2_intervals[0].0, *job_2_intervals[0].1), (0, 20));
+    }
 }
