@@ -48,3 +48,22 @@ fn elo_example_parses_all_seven_fuzz_targets_and_mutation_config() {
     assert_eq!(mutation.cpu_millicores(), 2000);
     assert_eq!(mutation.memory_mib(), 2560);
 }
+
+const GARIMPO_CONFIG: &str = include_str!("../../garimpo.toml");
+
+#[test]
+fn garimpo_manifest_parses_expanded_mutation_targets_and_advisory_diff() {
+    let config = project_config::parse(GARIMPO_CONFIG).unwrap();
+    assert_eq!(config.project().slug(), "garimpo");
+    assert_eq!(config.mutation_targets().len(), 1);
+    let mutation = &config.mutation_targets()[0];
+    assert_eq!(mutation.name(), "garimpo-mutants");
+    assert_eq!(mutation.memory_mib(), 4096);
+    assert!(mutation.scope().windows(2).any(|pair| pair == ["--package", "garimpo-cli"]));
+    assert!(mutation.scope().windows(2).any(|pair| pair == ["--package", "garimpo-worker"]));
+    assert!(mutation.scope().windows(2).any(|pair| pair == ["--jobs", "2"]));
+    let diff = config.mutation_diff().expect("advisory mutation_diff configured");
+    assert!(diff.enabled());
+    assert_eq!(diff.target(), "garimpo-mutants");
+    assert!(!diff.fail_on_survivor());
+}
