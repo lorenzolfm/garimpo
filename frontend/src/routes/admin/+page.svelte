@@ -9,7 +9,7 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { createGuardedEnhance } from "$lib/form-submit";
   import { formatDuration, shortId } from "$lib/format";
-  import { assertNever } from "$lib/invariant";
+  import { assertInvariant, assertNever } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import type { ActionData, PageData } from "./$types";
 
@@ -20,12 +20,14 @@
   let togglingKey = $state<string | null>(null);
 
   function toggleCronEnhance(cronKey: string) {
+    assertInvariant(cronKey.trim().length > 0, "cronKey must be non-empty");
     return createGuardedEnhance({
       isPending: () => togglingKey !== null,
       onStart: () => {
         togglingKey = cronKey;
       },
       onFinish: () => {
+        assertInvariant(togglingKey === cronKey, "toggleCronEnhance must own togglingKey");
         togglingKey = null;
       },
     });

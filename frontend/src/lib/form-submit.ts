@@ -14,30 +14,68 @@ export interface GuardedEnhanceOptions {
   readonly updateOptions?: GuardedEnhanceUpdateOptions;
 }
 
+function cloneUpdateOptions(
+  updateOptions: GuardedEnhanceUpdateOptions | undefined,
+): GuardedEnhanceUpdateOptions | undefined {
+  if (updateOptions === undefined) {
+    return undefined;
+  }
+  assertInvariant(updateOptions !== null, "updateOptions must not be null");
+  assertInvariant(typeof updateOptions === "object", "updateOptions must be an object");
+  if (updateOptions.reset !== undefined) {
+    assertInvariant(
+      typeof updateOptions.reset === "boolean",
+      "updateOptions.reset must be boolean",
+    );
+  }
+  if (updateOptions.refreshAll !== undefined) {
+    assertInvariant(
+      typeof updateOptions.refreshAll === "boolean",
+      "updateOptions.refreshAll must be boolean",
+    );
+  }
+  if (updateOptions.navigate !== undefined) {
+    assertInvariant(
+      typeof updateOptions.navigate === "boolean",
+      "updateOptions.navigate must be boolean",
+    );
+  }
+  return {
+    ...(updateOptions.reset !== undefined ? { reset: updateOptions.reset } : {}),
+    ...(updateOptions.refreshAll !== undefined ? { refreshAll: updateOptions.refreshAll } : {}),
+    ...(updateOptions.navigate !== undefined ? { navigate: updateOptions.navigate } : {}),
+  };
+}
+
 export function createGuardedEnhance(options: GuardedEnhanceOptions): SubmitFunction {
-  assertInvariant(
-    options !== null && typeof options === "object",
-    "GuardedEnhanceOptions must be an object",
-  );
-  assertInvariant(typeof options.isPending === "function", "isPending must be a function");
-  assertInvariant(typeof options.onStart === "function", "onStart must be a function");
-  assertInvariant(typeof options.onFinish === "function", "onFinish must be a function");
+  assertInvariant(options !== null, "GuardedEnhanceOptions must not be null");
+  assertInvariant(typeof options === "object", "GuardedEnhanceOptions must be an object");
+  const { isPending, onStart, onFinish } = options;
+  assertInvariant(typeof isPending === "function", "isPending must be a function");
+  assertInvariant(typeof onStart === "function", "onStart must be a function");
+  assertInvariant(typeof onFinish === "function", "onFinish must be a function");
+  const updateOptions = cloneUpdateOptions(options.updateOptions);
 
   return ({ cancel }) => {
-    if (options.isPending()) {
+    assertInvariant(typeof cancel === "function", "cancel must be a function");
+    const pendingBefore = isPending();
+    assertInvariant(typeof pendingBefore === "boolean", "isPending must return a boolean");
+    if (pendingBefore) {
       cancel();
       return;
     }
-    options.onStart();
+    onStart();
+    assertInvariant(isPending() === true, "onStart must mark submission as pending");
     return async ({ update }) => {
+      assertInvariant(typeof update === "function", "update must be a function");
       try {
-        if (options.updateOptions === undefined) {
+        if (updateOptions === undefined) {
           await update();
         } else {
-          await update(options.updateOptions);
+          await update(updateOptions);
         }
       } finally {
-        options.onFinish();
+        onFinish();
       }
     };
   };

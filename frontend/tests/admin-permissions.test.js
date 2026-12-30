@@ -1088,6 +1088,33 @@ describe("step-up method availability", () => {
     );
     assert.throws(() => canTriggerStepUp(/** @type {any} */ (null)), /Invariant violation/);
     assert.throws(
+      () =>
+        canTriggerStepUp(
+          /** @type {any} */ ({
+            kind: "ready",
+            method: "passkey",
+            passkeyEnabled: false,
+            passwordEnabled: false,
+            totpEnabled: false,
+            notice: "none",
+          }),
+        ),
+      /ready StepUpResolution must enable at least one method/,
+    );
+    assert.throws(
+      () =>
+        canTriggerStepUp(
+          /** @type {any} */ ({
+            kind: "blocked",
+            passkeyEnabled: true,
+            passwordEnabled: false,
+            totpEnabled: false,
+            notice: "browser_unsupported_and_password_requires_totp",
+          }),
+        ),
+      /non-ready StepUpResolution must disable passkey/,
+    );
+    assert.throws(
       () => resolveStepUp(/** @type {any} */ ("invalid"), "none", false, "passkey"),
       /Invariant violation/,
     );

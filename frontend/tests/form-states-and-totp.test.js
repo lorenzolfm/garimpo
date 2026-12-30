@@ -410,6 +410,73 @@ describe("guarded enhance and passkey dismissal helpers", () => {
       () => createGuardedEnhance(/** @type {any} */ ({ isPending: null })),
       /Invariant violation/,
     );
+    assert.throws(
+      () =>
+        createGuardedEnhance({
+          isPending: () => false,
+          onStart: () => {},
+          onFinish: () => {},
+          updateOptions: /** @type {any} */ (null),
+        }),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        createGuardedEnhance({
+          isPending: () => false,
+          onStart: () => {},
+          onFinish: () => {},
+          updateOptions: /** @type {any} */ ({ refreshAll: "yes" }),
+        }),
+      /Invariant violation/,
+    );
+  });
+
+  it("snapshots updateOptions and enforces onStart pending postcondition", async () => {
+    let pending = false;
+    /** @type {unknown[][]} */
+    const updateCalls = [];
+    const mutableOptions = { refreshAll: true };
+
+    const enhanceFn = createGuardedEnhance({
+      isPending: () => pending,
+      onStart: () => {
+        pending = true;
+      },
+      onFinish: () => {
+        pending = false;
+      },
+      updateOptions: mutableOptions,
+    });
+
+    mutableOptions.refreshAll = false;
+    const callback = await enhanceFn(/** @type {any} */ ({ cancel: () => {} }));
+    await /** @type {Function} */ (callback)({
+      update: async (/** @type {unknown[]} */ ...args) => {
+        updateCalls.push(args);
+      },
+    });
+    assert.deepEqual(updateCalls, [[{ refreshAll: true }]]);
+
+    const brokenGuard = createGuardedEnhance({
+      isPending: () => false,
+      onStart: () => {},
+      onFinish: () => {},
+    });
+    assert.throws(
+      () => brokenGuard(/** @type {any} */ ({ cancel: () => {} })),
+      /onStart must mark submission as pending/,
+    );
+
+    const nonBooleanGuard = createGuardedEnhance({
+      isPending: /** @type {any} */ (() => "yes"),
+      onStart: () => {},
+      onFinish: () => {},
+    });
+    assert.throws(
+      () => nonBooleanGuard(/** @type {any} */ ({ cancel: () => {} })),
+      /isPending must return a boolean/,
+    );
   });
 
   it("locks passkey removal dismissal while removing is true", () => {
@@ -418,6 +485,7 @@ describe("guarded enhance and passkey dismissal helpers", () => {
     assert.equal(canDismissPasskeyRemove(null, false), false);
     assert.equal(canDismissPasskeyRemove(null, true), false);
 
+    assert.throws(() => canDismissPasskeyRemove("", false), /activeRemoveId must be non-empty/);
     assert.throws(
       () => canDismissPasskeyRemove(/** @type {any} */ (123), false),
       /Invariant violation/,

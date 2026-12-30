@@ -10,53 +10,43 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
   import { createGuardedEnhance } from "$lib/form-submit";
+  import { assertInvariant } from "$lib/invariant";
   import { encodeQrSvg } from "$lib/qr";
   import { tick } from "svelte";
   import type { ActionData, PageData } from "./$types";
 
   type EnrollmentData = NonNullable<NonNullable<ActionData>["enrollment"]>;
+  type PendingTotpAction = "idle" | "enrolling" | "confirming" | "removing";
+  type ActiveTotpAction = Exclude<PendingTotpAction, "idle">;
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  let persistedEnrollment = $state<EnrollmentData | null>(null);
+  let persistedEnrollment = $state.raw<EnrollmentData | null>(null);
   let lastFocusedEnrollment: EnrollmentData | null = null;
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
-  let enrolling = $state(false);
-  let confirming = $state(false);
-  let removing = $state(false);
+  let pendingAction = $state<PendingTotpAction>("idle");
 
-  const enrolEnhance = createGuardedEnhance({
-    isPending: () => enrolling || confirming,
-    onStart: () => {
-      enrolling = true;
-    },
-    onFinish: () => {
-      enrolling = false;
-    },
-    updateOptions: { refreshAll: true },
-  });
+  function createTotpEnhance(action: ActiveTotpAction) {
+    assertInvariant(
+      action === "enrolling" || action === "confirming" || action === "removing",
+      `unknown ActiveTotpAction ${String(action)}`,
+    );
+    return createGuardedEnhance({
+      isPending: () => pendingAction !== "idle",
+      onStart: () => {
+        pendingAction = action;
+      },
+      onFinish: () => {
+        assertInvariant(pendingAction === action, `createTotpEnhance must own ${action} state`);
+        pendingAction = "idle";
+      },
+      updateOptions: { refreshAll: true },
+    });
+  }
 
-  const confirmEnhance = createGuardedEnhance({
-    isPending: () => confirming || enrolling,
-    onStart: () => {
-      confirming = true;
-    },
-    onFinish: () => {
-      confirming = false;
-    },
-    updateOptions: { refreshAll: true },
-  });
-
-  const removeEnhance = createGuardedEnhance({
-    isPending: () => removing,
-    onStart: () => {
-      removing = true;
-    },
-    onFinish: () => {
-      removing = false;
-    },
-    updateOptions: { refreshAll: true },
-  });
+  const enrolEnhance = createTotpEnhance("enrolling");
+  const confirmEnhance = createTotpEnhance("confirming");
+  const removeEnhance = createTotpEnhance("removing");
 
   const totpEnabled = $derived(
     form?.removed
@@ -96,14 +86,19 @@
       lastFocusedEnrollment = null;
       return;
     }
-    if (current !== lastFocusedEnrollment) {
-      lastFocusedEnrollment = current;
-      void tick().then(() => {
-        if (activeEnrollment === current) {
-          document.getElementById("confirmPassword")?.focus();
-        }
-      });
+    if (current === lastFocusedEnrollment) {
+      return;
     }
+    lastFocusedEnrollment = current;
+    let cancelled = false;
+    void tick().then(() => {
+      if (!cancelled && activeEnrollment === current && typeof document !== "undefined") {
+        document.getElementById("confirmPassword")?.focus();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   });
 </script>
 
@@ -168,9 +163,9 @@
         <Button
           type="submit"
           variant={activeEnrollment ? "secondary" : "primary"}
-          disabled={enrolling || confirming}
+          disabled={pendingAction !== "idle"}
         >
-          {enrolling
+          {pendingAction === "enrolling"
             ? "Starting enrollment..."
             : activeEnrollment
               ? "Generate a new secret"
@@ -288,8 +283,8 @@
               />
             </FormField>
 
-            <Button type="submit" variant="primary" disabled={confirming || enrolling}>
-              {confirming ? "Confirming..." : "Confirm & Enable TOTP"}
+            <Button type="submit" variant="primary" disabled={pendingAction !== "idle"}>
+              {pendingAction === "confirming" ? "Confirming..." : "Confirm & Enable TOTP"}
             </Button>
           </form>
         </div>
@@ -342,8 +337,8 @@
           bind:kind={removeSecondFactorKind}
         />
 
-        <Button type="submit" variant="danger" disabled={removing}>
-          {removing ? "Removing TOTP..." : "Remove TOTP"}
+        <Button type="submit" variant="danger" disabled={pendingAction !== "idle"}>
+          {pendingAction === "removing" ? "Removing TOTP..." : "Remove TOTP"}
         </Button>
       </form>
     </SurfaceCard>

@@ -17,6 +17,7 @@
   } from "$lib/auth-ui";
   import { createGuardedEnhance } from "$lib/form-submit";
   import { shortId } from "$lib/format";
+  import { assertInvariant } from "$lib/invariant";
   import type { WebAuthnSupport } from "$lib/step-up";
   import {
     createPasskeyCredential,
@@ -70,6 +71,7 @@
       removing = true;
     },
     onFinish: () => {
+      assertInvariant(removing, "removeEnhance must own removing state");
       removing = false;
     },
     updateOptions: { refreshAll: true },
@@ -80,37 +82,44 @@
   });
 
   async function openRemovePanel(credentialId: string) {
+    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
     if (removing) {
       return;
     }
     removeOverride = { forForm: form, state: "open", credentialId };
     await tick();
-    document.getElementById(`rm-pwd-${credentialId}`)?.focus();
+    if (activeRemoveId === credentialId && !removing && typeof document !== "undefined") {
+      document.getElementById(`rm-pwd-${credentialId}`)?.focus();
+    }
   }
 
   async function closeRemovePanel(credentialId: string) {
-    if (!canDismissPasskeyRemove(activeRemoveId, removing)) {
+    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
+    if (activeRemoveId !== credentialId || !canDismissPasskeyRemove(activeRemoveId, removing)) {
       return;
     }
     removeOverride = { forForm: form, state: "closed" };
     await tick();
-    document.getElementById(`rm-trigger-${credentialId}`)?.focus();
+    if (activeRemoveId === null && typeof document !== "undefined") {
+      document.getElementById(`rm-trigger-${credentialId}`)?.focus();
+    }
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    const targetId = activeRemoveId;
     if (
-      !canDismissPasskeyRemove(activeRemoveId, removing) ||
-      activeRemoveId === null ||
+      targetId === null ||
+      !canDismissPasskeyRemove(targetId, removing) ||
       event.key !== "Escape" ||
       event.isComposing ||
       event.defaultPrevented
     ) {
       return;
     }
-    const row = document.getElementById(`rm-row-${activeRemoveId}`);
+    const row = document.getElementById(`rm-row-${targetId}`);
     if (row?.contains(document.activeElement)) {
       event.preventDefault();
-      void closeRemovePanel(activeRemoveId);
+      void closeRemovePanel(targetId);
     }
   }
 

@@ -7,6 +7,7 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
   import { createGuardedEnhance } from "$lib/form-submit";
+  import { assertInvariant } from "$lib/invariant";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -23,6 +24,7 @@
       submitting = true;
     },
     onFinish: () => {
+      assertInvariant(submitting, "passwordEnhance must own submitting state");
       submitting = false;
     },
     updateOptions: { refreshAll: true },
