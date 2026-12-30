@@ -91,17 +91,45 @@ fn format_cpu_cores(millicores: std::num::NonZeroU32) -> String {
     format!("{whole}.{frac:03}")
 }
 
-fn run_directories(spec: &crate::spec::RunSpec) -> Vec<String> {
+struct PodmanMount {
+    rel_path: String,
+    read_only: bool,
+    is_file: bool,
+}
+
+fn run_mounts(spec: &crate::spec::RunSpec) -> Vec<PodmanMount> {
+    if let Some(merge) = crate::corpus_merge::parse_merge_spec_paths(spec) {
+        let mut mounts = vec![
+            PodmanMount { rel_path: merge.source_rel, read_only: true, is_file: false },
+            PodmanMount { rel_path: merge.staging_rel, read_only: false, is_file: false },
+        ];
+        if let Some(control_rel) = merge.control_rel {
+            mounts.push(PodmanMount { rel_path: control_rel, read_only: false, is_file: true });
+        }
+        return mounts;
+    }
     let project = format!("projects/{}", spec.project_slug);
-    let mut directories = vec![format!("{project}/reports/{}", spec.run_id)];
+    let mut mounts = vec![PodmanMount {
+        rel_path: format!("{project}/reports/{}", spec.run_id),
+        read_only: false,
+        is_file: false,
+    }];
     match spec.kind {
         crate::spec::RunKind::Fuzz => {
-            directories.push(format!("{project}/corpus/{}", spec.target_name));
-            directories.push(format!("{project}/crashes/{}", spec.run_id));
+            mounts.push(PodmanMount {
+                rel_path: format!("{project}/corpus/{}", spec.target_name),
+                read_only: false,
+                is_file: false,
+            });
+            mounts.push(PodmanMount {
+                rel_path: format!("{project}/crashes/{}", spec.run_id),
+                read_only: false,
+                is_file: false,
+            });
         },
         crate::spec::RunKind::Mutation => {},
     }
-    directories
+    mounts
 }
 
 pub fn build_podman_run_args(
@@ -175,9 +203,11 @@ pub fn build_podman_run_args(
     if spec.kind == crate::spec::RunKind::Fuzz {
         args.push("--cgroup-conf=memory.oom.group=1".to_owned());
     }
-    for directory in run_directories(spec) {
+    for mount in run_mounts(spec) {
+        let access = if mount.read_only { "ro" } else { "rw" };
         args.push(format!(
-            "--volume={data_dir_str}/{directory}:{data_mount}/{directory}:rw,nodev,nosuid"
+            "--volume={data_dir_str}/{}:{data_mount}/{}:{access},nodev,nosuid",
+            mount.rel_path, mount.rel_path,
         ));
     }
 
@@ -508,13 +538,53 @@ impl crate::spec::Runner for PodmanRunner {
             return Err(crate::error::RunnerError::CapacityExceeded { active, max: max_jobs });
         }
 
-        for directory in run_directories(spec) {
-            tokio::fs::create_dir_all(self.config.data_dir.join(directory)).await.map_err(
-                |source| crate::error::RunnerError::Io {
-                    context: "create podman data_dir",
-                    source,
-                },
-            )?;
+        for mount in run_mounts(spec) {
+            let full = self.config.data_dir.join(&mount.rel_path);
+            if mount.is_file {
+                if let Some(parent) = full.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                        crate::error::RunnerError::Io {
+                            context: "create podman merge control parent dir",
+                            source,
+                        }
+                    })?;
+                }
+                match tokio::fs::symlink_metadata(&full).await {
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                        return Err(crate::error::RunnerError::Io {
+                            context: "refusing non-regular podman merge control file",
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "merge control path is not a regular file",
+                            ),
+                        });
+                    },
+                    Ok(_) => {},
+                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                        let file = tokio::fs::OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .write(true)
+                            .open(&full)
+                            .await
+                            .map_err(|source| crate::error::RunnerError::Io {
+                                context: "create podman merge control file",
+                                source,
+                            })?;
+                        drop(file);
+                    },
+                    Err(source) => {
+                        return Err(crate::error::RunnerError::Io {
+                            context: "stat podman merge control file",
+                            source,
+                        });
+                    },
+                }
+            } else {
+                tokio::fs::create_dir_all(&full).await.map_err(|source| {
+                    crate::error::RunnerError::Io { context: "create podman data_dir", source }
+                })?;
+            }
         }
         self.remove_old_containers().await;
 
@@ -822,5 +892,51 @@ mod tests {
         let mut injected_mount = sample_spec();
         injected_mount.data_mount_path = "/data:rw,z".to_owned();
         assert!(crate::podman::build_podman_run_args(&injected_mount, &config).is_err());
+    }
+
+    #[test]
+    fn merge_spec_mounts_source_read_only_and_staging_and_control_read_write() {
+        let run_id = uuid::Uuid::from_u128(0x0193_a1b2_c3d4_7000_8000_0123_4567_89ab);
+        let staging_rel = format!("projects/elo/corpus/.merge-{}-cbor_reader", run_id.simple());
+        let control_rel = format!("{staging_rel}.control");
+        let spec =
+            crate::corpus_merge::build_merge_run_spec(&crate::corpus_merge::CorpusMergeRequest {
+                run_id,
+                project_slug: "elo".to_owned(),
+                target_name: "cbor_reader".to_owned(),
+                image: "ghcr.io/lorenzolfm/elo-fuzz:main".to_owned(),
+                binary_path: "/targets/cbor_reader".to_owned(),
+                commit_ref: "deadbeef".to_owned(),
+                cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
+                memory_mib: std::num::NonZeroU32::new(1_024).unwrap(),
+                deadline_seconds: std::num::NonZeroU32::new(250).unwrap(),
+                data_mount_path: "/data".to_owned(),
+                source_corpus_path: "/data/projects/elo/corpus/cbor_reader".to_owned(),
+                staging_corpus_path: format!("/data/{staging_rel}"),
+                merge_control_file: Some(format!("/data/{control_rel}")),
+                budget: crate::spec::ResourceBudget::default(),
+            })
+            .unwrap();
+
+        let config =
+            crate::podman::PodmanRunnerConfig::new(std::path::PathBuf::from("/var/lib/garimpo"));
+        let args = crate::podman::build_podman_run_args(&spec, &config).unwrap();
+        let volumes: Vec<&str> =
+            args.iter().filter_map(|arg| arg.strip_prefix("--volume=")).collect();
+        let source_rel = "projects/elo/corpus/cbor_reader";
+        assert_eq!(
+            volumes,
+            [
+                format!("/var/lib/garimpo/{source_rel}:/data/{source_rel}:ro,nodev,nosuid"),
+                format!("/var/lib/garimpo/{staging_rel}:/data/{staging_rel}:rw,nodev,nosuid"),
+                format!("/var/lib/garimpo/{control_rel}:/data/{control_rel}:rw,nodev,nosuid"),
+            ],
+        );
+        assert!(args.contains(&"--network=none".to_owned()));
+        assert!(args.contains(&"--read-only".to_owned()));
+        assert!(args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(args.contains(&"--cpus=1.000".to_owned()));
+        assert!(args.contains(&"--memory=1024m".to_owned()));
+        assert!(args.contains(&"--timeout=250".to_owned()));
     }
 }

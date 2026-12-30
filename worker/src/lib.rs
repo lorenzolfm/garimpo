@@ -3,6 +3,7 @@ pub mod batch;
 pub mod changed_files;
 pub mod check_conditions;
 pub mod config;
+pub mod corpus_merge;
 pub mod daemon_observer;
 pub mod deploy_gates;
 pub mod gate;

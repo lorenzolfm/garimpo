@@ -139,12 +139,18 @@ let
         fi
       '';
 
+  binSh = pkgs.runCommand "garimpo-fuzz-bin-sh" { } ''
+    mkdir --parents "$out/bin"
+    ln --symbolic ${pkgs.runtimeShell} "$out/bin/sh"
+  '';
+
   uncheckedFuzzImage = pkgs.dockerTools.buildLayeredImage {
     name = "garimpo-fuzz";
     tag = "local";
     contents = [
       fuzzTargets
       runnerEntrypoint
+      binSh
     ];
     extraCommands = ''
       rm --recursive --force corpus
@@ -187,6 +193,12 @@ let
     checkJobRun = true;
     extraRuntimeInputs = [ pkgs.diffutils ];
     extraChecks = ''
+      resolved_sh="$(resolve_in_rootfs "$rootfs/bin/sh")"
+      if [ ! -x "$resolved_sh" ]; then
+        echo "fuzz image missing executable /bin/sh required by libFuzzer -merge=1" >&2
+        exit 1
+      fi
+
       resolved_targets_dir="$(resolve_in_rootfs "$rootfs/targets")"
       if [ ! -d "$resolved_targets_dir" ]; then
         echo "fuzz image missing /targets directory" >&2
@@ -271,6 +283,20 @@ let
             echo "garimpo-job-run smoke run left no corpus files for $smoke_target" >&2
             exit 1
           fi
+          merge_id="0193a1b2c3d4700080000123456789ab"
+          merge_stage="$data_dir/projects/garimpo/corpus/.merge-$merge_id-$smoke_target"
+          merge_control="$merge_stage.control"
+          mkdir --parents "$merge_stage"
+          "${fuzzTargets}/targets/$smoke_target" \
+            -merge=1 \
+            "-merge_control_file=$merge_control" \
+            "$merge_stage" \
+            "$corpus_out"
+          if [ -z "$(find "$merge_stage" -maxdepth 1 -type f -print -quit)" ]; then
+            echo "libFuzzer -merge=1 produced empty staging corpus for $smoke_target" >&2
+            exit 1
+          fi
+          rm --recursive --force "$merge_stage" "$merge_control"
         done
 
         touch "$out"

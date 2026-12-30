@@ -1637,6 +1637,7 @@ struct RawBatchJobSpec {
 
 struct ParsedBatchSpec {
     spec: runner::RunSpec,
+    fuzz_binary: Option<String>,
     diff_request: Option<MutationDiffRequest>,
     allows_overrun: bool,
     window_deadline_seconds: std::num::NonZeroU32,
@@ -1892,6 +1893,11 @@ fn parse_batch_job_spec(
             },
         }
     }
+    let fuzz_binary = if kind == runner::RunKind::Fuzz {
+        raw.binary.as_deref().filter(|bin| !bin.is_empty()).map(str::to_owned)
+    } else {
+        None
+    };
     let (command, args) = if let Some(command) = raw.command.filter(|cmd| !cmd.is_empty()) {
         (command, raw.args)
     } else if kind == runner::RunKind::Mutation {
@@ -2016,6 +2022,7 @@ fn parse_batch_job_spec(
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: raw.seed_corpus_dir,
         },
+        fuzz_binary,
         diff_request,
         allows_overrun,
         window_deadline_seconds,
@@ -2189,6 +2196,9 @@ async fn upload_fuzz_artifacts(
     corpus_meta.insert("files".to_owned(), serde_json::json!(report.corpus_files));
     corpus_meta.insert("total_bytes".to_owned(), serde_json::json!(report.corpus_total_bytes));
     corpus_meta.insert("corpus_dir".to_owned(), serde_json::json!(report.corpus_dir));
+    if report.corpus_scan_truncated {
+        corpus_meta.insert("corpus_scan_truncated".to_owned(), serde_json::json!(true));
+    }
     if let Some(stats) = report.libfuzzer_report.as_ref().and_then(|parsed| parsed.stats) {
         corpus_meta.insert("executions".to_owned(), serde_json::json!(stats.executions));
         corpus_meta.insert("execs_per_sec".to_owned(), serde_json::json!(stats.execs_per_sec));
@@ -2230,6 +2240,9 @@ fn build_fuzz_summary_json(
     summary.insert("corpus_dir".to_owned(), serde_json::json!(report.corpus_dir));
     summary.insert("corpus_files".to_owned(), serde_json::json!(report.corpus_files));
     summary.insert("corpus_total_bytes".to_owned(), serde_json::json!(report.corpus_total_bytes));
+    if report.corpus_scan_truncated {
+        summary.insert("corpus_scan_truncated".to_owned(), serde_json::json!(true));
+    }
     summary.insert("crash_count".to_owned(), serde_json::json!(report.crashes.len()));
     summary.insert("crashes".to_owned(), serde_json::Value::Array(Vec::new()));
     if let Some(stats) = report.libfuzzer_report.as_ref().and_then(|parsed| parsed.stats) {
@@ -2701,11 +2714,16 @@ async fn execute_batch(
             ExecutionStats::default(),
         );
     };
-    let ParsedBatchSpec { mut spec, diff_request, allows_overrun, window_deadline_seconds } =
-        match parse_batch_job_spec(job, run, project, lease_id) {
-            Ok(parsed) => parsed,
-            Err(reason) => return (failed(None, reason), ExecutionStats::default()),
-        };
+    let ParsedBatchSpec {
+        mut spec,
+        fuzz_binary,
+        diff_request,
+        allows_overrun,
+        window_deadline_seconds,
+    } = match parse_batch_job_spec(job, run, project, lease_id) {
+        Ok(parsed) => parsed,
+        Err(reason) => return (failed(None, reason), ExecutionStats::default()),
+    };
 
     let mut checkout_duration = None;
     let mut staged_src_to_clean: Option<std::path::PathBuf> = None;
@@ -2908,6 +2926,113 @@ async fn execute_batch(
     if matches!(batch.runner, crate::batch::BatchRunner::Kubernetes(_)) {
         turn.leave();
     }
+    let corpus_lock = (spec.kind == runner::RunKind::Fuzz)
+        .then(|| batch.corpus_locks.for_target(&spec.project_slug, &spec.target_name));
+    let corpus_guard = match &corpus_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    if spec.kind == runner::RunKind::Fuzz {
+        if let Some(binary_path) = fuzz_binary.as_deref() {
+            let params = crate::corpus_merge::MinimizationParams {
+                spec: &spec,
+                binary_path,
+                data_root: &batch.data_dir,
+                schedule: batch.schedule,
+                budget: batch.budget,
+                policy: batch.minimization_policy,
+                now: crate::corpus_merge::current_utc_time(),
+            };
+            match crate::corpus_merge::maybe_minimize_corpus_on_runner(
+                &batch.runner,
+                &params,
+                logs,
+                stopper,
+            )
+            .await
+            {
+                Ok(crate::corpus_merge::MinimizationOutcome::Stopped(cause)) => {
+                    drop(corpus_guard);
+                    if cause == crate::process::StopCause::TimedOut {
+                        return (stopped(cause, stopper.limit()), ExecutionStats::default());
+                    }
+                    return (Ending::Abandon(cause), ExecutionStats::default());
+                },
+                Ok(
+                    crate::corpus_merge::MinimizationOutcome::Minimized { elapsed, .. }
+                    | crate::corpus_merge::MinimizationOutcome::Failed { elapsed, .. },
+                ) => {
+                    spec.deadline_seconds = crate::corpus_merge::remaining_fuzz_deadline(
+                        spec.deadline_seconds,
+                        elapsed,
+                    );
+                },
+                Ok(
+                    crate::corpus_merge::MinimizationOutcome::Skipped(_)
+                    | crate::corpus_merge::MinimizationOutcome::SkippedSlotTooShort,
+                ) => {},
+                Err(error) => {
+                    if stopper.is_shutdown() {
+                        drop(corpus_guard);
+                        return (
+                            Ending::Abandon(crate::process::StopCause::Shutdown),
+                            ExecutionStats::default(),
+                        );
+                    }
+                    if stopper.is_gate_vetoed() {
+                        drop(corpus_guard);
+                        return (
+                            Ending::Abandon(crate::process::StopCause::GateVetoed),
+                            ExecutionStats::default(),
+                        );
+                    }
+                    logs.system(&format!(
+                        "corpus minimization check for `{}` failed ({error}); continuing with \
+                         existing corpus",
+                        spec.target_name,
+                    ))
+                    .await;
+                },
+            }
+        } else {
+            let recover_root = batch.data_dir.clone();
+            let recover_project = spec.project_slug.clone();
+            let recover_target = spec.target_name.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::corpus_merge::recover_target_corpus(
+                    &recover_root,
+                    &recover_project,
+                    &recover_target,
+                )
+            })
+            .await
+            {
+                Ok(Ok(recovered)) if recovered.any_action() => {
+                    logs.system(&format!(
+                        "recovered corpus state for `{}` (restored_backup={}, \
+                         removed_staging={}, removed_control={}, removed_backup={})",
+                        spec.target_name,
+                        recovered.restored_from_backup,
+                        recovered.removed_staging_dirs,
+                        recovered.removed_control_files,
+                        recovered.removed_backup_dirs,
+                    ))
+                    .await;
+                },
+                Ok(Ok(_)) => {},
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, target = %spec.target_name, "corpus recovery failed");
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        target = %spec.target_name,
+                        "corpus recovery task failed",
+                    );
+                },
+            }
+        }
+    }
     let report =
         batch.runner.execute_leased(&spec, &batch.data_dir, batch.schedule, logs, stopper).await;
     if let Some(staged_src) = staged_src_to_clean
@@ -2919,6 +3044,7 @@ async fn execute_batch(
     let report = match report {
         Ok(report) => report,
         Err(error) => {
+            drop(corpus_guard);
             let stats = ExecutionStats { checkout_duration, ..ExecutionStats::default() };
             if stopper.is_shutdown() {
                 return (Ending::Abandon(crate::process::StopCause::Shutdown), stats);
@@ -2931,6 +3057,7 @@ async fn execute_batch(
     };
     let elapsed = elapsed_text(started.elapsed());
     if spec.kind == runner::RunKind::Mutation {
+        drop(corpus_guard);
         return finish_mutation(
             context,
             job.id,
@@ -2943,6 +3070,68 @@ async fn execute_batch(
         )
         .await;
     }
+    let fuzz_completed = report.stopped_by.is_none()
+        || report.stopped_by == Some(crate::process::StopCause::TimedOut);
+    if fuzz_completed {
+        let record_root = batch.data_dir.clone();
+        let record_project = spec.project_slug.clone();
+        let record_target = spec.target_name.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::corpus_merge::record_completed_fuzz_run(
+                &record_root,
+                &record_project,
+                &record_target,
+            )
+        })
+        .await
+        {
+            Ok(Ok(_)) => {},
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    target = %spec.target_name,
+                    "failed to record completed fuzz run for corpus minimization",
+                );
+            },
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    target = %spec.target_name,
+                    "record completed fuzz run task failed",
+                );
+            },
+        }
+    }
+    drop(corpus_guard);
+    if report.corpus_scan_truncated {
+        tracing::warn!(
+            project = %spec.project_slug,
+            target = %spec.target_name,
+            limit = crate::batch::DIR_ENTRIES_MAX,
+            counted_files = report.corpus_files,
+            counted_bytes = report.corpus_total_bytes,
+            "fuzz corpus directory exceeded scan limit; reporting bounded counts",
+        );
+        logs.system(&format!(
+            "warning: corpus for `{}` exceeded the {} entry scan limit (counted >= {} files, >= \
+             {} bytes); run results preserved and minimization will shrink it",
+            spec.target_name,
+            crate::batch::DIR_ENTRIES_MAX,
+            report.corpus_files,
+            report.corpus_total_bytes,
+        ))
+        .await;
+    }
+    let corpus_summary_text = if report.corpus_scan_truncated {
+        format!(
+            ">={} files, >={} bytes; scan limit of {} entries reached",
+            report.corpus_files,
+            report.corpus_total_bytes,
+            crate::batch::DIR_ENTRIES_MAX,
+        )
+    } else {
+        format!("{} files, {} bytes", report.corpus_files, report.corpus_total_bytes)
+    };
     let summary_json = Some(build_fuzz_summary_json(&spec.target_name, &report));
     let mut stats = ExecutionStats {
         build_duration: Some(started.elapsed()),
@@ -2961,11 +3150,9 @@ async fn execute_batch(
             if !report.crashes.is_empty() {
                 let summary = format!(
                     "Fuzz target `{}` found {} crash(es) before timing out after {elapsed} \
-                     (corpus: {} files, {} bytes).",
+                     (corpus: {corpus_summary_text}).",
                     spec.target_name,
                     report.crashes.len(),
-                    report.corpus_files,
-                    report.corpus_total_bytes,
                 );
                 return (
                     Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
@@ -2995,11 +3182,9 @@ async fn execute_batch(
             _ => None,
         };
         let summary = format!(
-            "Fuzz target `{}` found {} crash(es) in {elapsed} (corpus: {} files, {} bytes).",
+            "Fuzz target `{}` found {} crash(es) in {elapsed} (corpus: {corpus_summary_text}).",
             spec.target_name,
             report.crashes.len(),
-            report.corpus_files,
-            report.corpus_total_bytes,
         );
         return (
             Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
@@ -3015,8 +3200,8 @@ async fn execute_batch(
                 crate::proto::JobSucceededInput {
                     summary_markdown: Some(format!(
                         "Fuzz target `{}` finished clean in {elapsed} \
-                         (corpus: {} files, {} bytes).",
-                        spec.target_name, report.corpus_files, report.corpus_total_bytes,
+                         (corpus: {corpus_summary_text}).",
+                        spec.target_name,
                     )),
                 },
             ))
@@ -15557,6 +15742,9 @@ image = "alpine:3.21"
             runner: crate::batch::BatchRunner::Local(runner::LocalRunner::new(config).unwrap()),
             data_dir,
             schedule: crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(50)),
+            budget: runner::ResourceBudget::default(),
+            corpus_locks: crate::corpus_merge::CorpusLocks::default(),
+            minimization_policy: artifacts::corpus::MinimizationPolicy::default(),
         });
         let spec = runner::RunSpec {
             run_id: uuid::Uuid::new_v4(),
@@ -15589,6 +15777,7 @@ image = "alpine:3.21"
             corpus_dir: String::new(),
             corpus_files: 0,
             corpus_total_bytes: 0,
+            corpus_scan_truncated: false,
             crashes: Vec::new(),
             libfuzzer_report: None,
         }
