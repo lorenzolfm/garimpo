@@ -5707,7 +5707,7 @@ async fn leased_checks(
     worker_id: database::types::WorkerId,
     lane: database::queries::ci_runs::LeaseRequestLane,
 ) -> Result<Vec<(database::types::ProjectId, String)>, Box<dyn std::error::Error>> {
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
     let mut leased = Vec::new();
     while let database::queries::ci_runs::LeaseJobOutcome::Leased(lease) =
         lease_in_lane(pool, worker_id, ttl, lane).await?
@@ -5844,7 +5844,7 @@ async fn a_newer_run_of_a_branch_never_goes_before_an_older_one()
         queue_run(pool, project, high, &branch, seed, jobs.collect::<Result<_, _>>()?).await?;
     }
     let mut leased = Vec::new();
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
     for _ in 0..5 {
         let lease = lease_ready_job(pool, worker.id, ttl).await?;
         succeed_leased_job(pool, worker.id, lease.job.id, lease.lease_id, ttl).await?;
@@ -5893,7 +5893,7 @@ async fn only_recent_successes_of_the_default_branch_make_a_job_look_short()
         let ref_name = format!("refs/pull/{number}/head");
         run_on_ref(pool, project, trigger, &ref_name, number, jobs).await
     };
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
     on_pull_request(1, "pull-request").await?;
     let own = lease_and_start_job(pool, worker.id, ttl).await?;
     setup.advance(std::time::Duration::from_secs(1));
@@ -5913,7 +5913,7 @@ async fn demote_next_download(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
     let lane = database::queries::ci_runs::LeaseRequestLane::CachedBuild;
     let outcome = lease_in_lane(pool, worker_id, ttl, lane).await?;
     let database::queries::ci_runs::LeaseJobOutcome::Leased(lease) = outcome else {
@@ -16210,5 +16210,212 @@ async fn the_retries_of_a_step_still_apply_and_are_listed_as_a_setting()
             (2, "automatic", "infrastructure", line, "worker"),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_mutation_jobs_keeps_failed_run_with_tested_mutants_and_skips_zero_tested()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "mutants-worker", vec![], 1).await?;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    client.execute("UPDATE workers SET cap_fuzz = TRUE WHERE id = $1", &[&*worker.id]).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
+    let run_mutation = |seed: u8,
+                        completion: database::queries::ci_runs::JobCompletion,
+                        summary_json: serde_json::Value| {
+        let pool = pool.clone();
+        let project_id = project.id;
+        let worker_id = worker.id;
+        async move {
+            let created = pool
+                .write(async |connection| {
+                    let run = database::queries::runs::insert_run(
+                        connection,
+                        &database::queries::runs::NewRun {
+                            project_id,
+                            trigger_event: database::types::RunTriggerEvent::Schedule,
+                            ref_name: "refs/heads/main".parse().unwrap(),
+                            head_sha: format!("{seed:040x}").parse().unwrap(),
+                            base_sha: None,
+                            pr_number: None,
+                            actor: "lorenzolfm".parse().unwrap(),
+                        },
+                    )
+                    .await?;
+                    let jobs = database::queries::runs::insert_jobs(
+                        connection,
+                        &[database::queries::runs::NewJob {
+                            run_id: run.id,
+                            target_id: None,
+                            name: "mutation:garimpo-mutants".parse().unwrap(),
+                            kind: database::types::JobKind::Mutation,
+                            depends_on: Vec::new(),
+                            required_arch: database::types::WorkerArch::X86_64,
+                            required_labels: Vec::new(),
+                            spec_json: serde_json::json!({ "target": "garimpo-mutants" }),
+                            max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                        }],
+                    )
+                    .await?;
+                    Ok::<_, database::Error>(jobs[0].clone())
+                })
+                .await?;
+            let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+                })
+                .await?
+            else {
+                panic!("expected mutation job to be leased");
+            };
+            assert_eq!(leased.job.id, created.id);
+            let started = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::renew_lease(
+                        connection,
+                        worker_id,
+                        created.id,
+                        leased.lease_id,
+                        ttl,
+                        true,
+                    )
+                    .await
+                })
+                .await?;
+            assert!(matches!(
+                started,
+                database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+            ));
+            let done = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::complete_job_with_summary(
+                        connection,
+                        worker_id,
+                        created.id,
+                        leased.lease_id,
+                        &completion,
+                        None,
+                        Some(&summary_json),
+                        None,
+                        None,
+                    )
+                    .await
+                })
+                .await?;
+            assert!(matches!(
+                done,
+                database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+            ));
+            Ok::<_, Box<dyn std::error::Error>>(created)
+        }
+    };
+
+    let succeeded = run_mutation(
+        1,
+        database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 10,
+            "total": 10,
+            "caught": 10,
+            "missed": 0,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r1/report.json",
+        }),
+    )
+    .await?;
+    let _failed_zero = run_mutation(
+        2,
+        database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: None,
+            summary_markdown: Some(
+                database::types::SummaryMarkdown::try_from(
+                    "The kernel stopped the run: it needed more than its 1536 MiB of memory."
+                        .to_owned(),
+                )
+                .unwrap(),
+            ),
+        },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 0,
+            "total": 874,
+            "caught": 0,
+            "missed": 0,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r2/report.json",
+        }),
+    )
+    .await?;
+    let latest_after_zero = pool
+        .read(async |connection| {
+            database::queries::runs::latest_mutation_jobs(connection, project.id).await
+        })
+        .await?;
+    assert_eq!(latest_after_zero.len(), 1);
+    assert_eq!(latest_after_zero[0].id, succeeded.id);
+
+    let failed_partial = run_mutation(
+        3,
+        database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: None,
+            summary_markdown: Some(
+                database::types::SummaryMarkdown::try_from(
+                    "The kernel stopped the run: it needed more than its 1536 MiB of memory."
+                        .to_owned(),
+                )
+                .unwrap(),
+            ),
+        },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 42,
+            "total": 874,
+            "caught": 0,
+            "missed": 42,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r3/report.json",
+        }),
+    )
+    .await?;
+    let latest_after_partial = pool
+        .read(async |connection| {
+            database::queries::runs::latest_mutation_jobs(connection, project.id).await
+        })
+        .await?;
+    assert_eq!(latest_after_partial.len(), 1);
+    assert_eq!(latest_after_partial[0].id, failed_partial.id);
+    assert_eq!(latest_after_partial[0].state, database::types::JobState::Failed);
+    assert_eq!(latest_after_partial[0].summary_json["missed"], 42);
+
+    let followup = run_mutation(
+        4,
+        database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 50,
+            "total": 874,
+            "caught": 8,
+            "missed": 42,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r4/report.json",
+        }),
+    )
+    .await?;
+    let previous = pool
+        .read(async |connection| {
+            database::queries::runs::previous_mutation_job(connection, project.id, &followup).await
+        })
+        .await?;
+    assert_eq!(previous.map(|job| job.id), Some(failed_partial.id));
     Ok(())
 }

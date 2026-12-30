@@ -2591,6 +2591,12 @@ async fn finish_mutation(
                 tracing::warn!(%error, "a stopped mutation run left no readable report");
                 return (Ending::Abandon(cause), ExecutionStats::default());
             }
+            if crate::batch::ran_out_of_memory(&batch.state) {
+                return (
+                    out_of_memory_ending(spec, &format!("Mutation report unavailable: {error}.")),
+                    ExecutionStats::default(),
+                );
+            }
             return (failed(None, format!("Mutation report: {error}")), ExecutionStats::default());
         },
         Err(error) => return (infra_failed(error.to_string()), ExecutionStats::default()),
@@ -3228,6 +3234,15 @@ async fn execute_batch(
                     )),
                 },
             ))
+        },
+        runner::JobState::Failed { .. } if crate::batch::ran_out_of_memory(&report.state) => {
+            out_of_memory_ending(
+                &spec,
+                &format!(
+                    "Fuzz target `{}` ran for {elapsed} (corpus: {corpus_summary_text}).",
+                    spec.target_name,
+                ),
+            )
         },
         runner::JobState::Failed { exit_code, reason } => failed(
             exit_code.filter(|&code| code != 0),
@@ -16063,5 +16078,42 @@ image = "alpine:3.21"
         .await
         .expect("execute_batch must not hang on corpus lock after shutdown");
         assert_eq!(ending, crate::job::Ending::Abandon(crate::process::StopCause::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn oom_killed_mutation_with_unreadable_outcomes_still_reports_memory_limit() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-mutation-oom").unwrap();
+        let (context, mut spec) = mutation_context(scratch.path());
+        spec.memory_mib = std::num::NonZeroU32::new(1_536).unwrap();
+        let reports =
+            scratch.path().join("data").join(format!("projects/elo/reports/{}", spec.run_id));
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(reports.join("outcomes.json"), "{not-valid-json}").unwrap();
+
+        let batch = mutation_report(
+            runner::JobState::Failed { exit_code: Some(137), reason: "OOMKilled".to_owned() },
+            None,
+        );
+        let (ending, _) = crate::job::finish_mutation(
+            &context,
+            7,
+            1,
+            &spec,
+            &batch,
+            std::time::Duration::from_mins(16),
+            None,
+            None,
+        )
+        .await;
+        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+            failed,
+        )) = ending
+        else {
+            panic!("expected Failed ending for OOMKilled mutation run, got {ending:?}");
+        };
+        let summary = failed.summary_markdown.expect("OOMKilled summary must be present");
+        assert!(summary.contains("1536 MiB"), "{summary}");
+        assert!(summary.contains("Mutation report unavailable:"), "{summary}");
+        assert!(!summary.contains("invalid batch spec"), "{summary}");
     }
 }
