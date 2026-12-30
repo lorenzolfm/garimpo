@@ -552,7 +552,7 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /zeroize, serde_json/);
     assert.match(body, /Failed/);
     assert.match(body, /Running/);
-    assert.match(body, /9s/);
+    assert.match(body, /9\.00s/);
     assert.match(body, /4 external crate builds or checks/);
     assert.doesNotMatch(body, /in total/);
     assert.match(body, /text-status-warning-text/);
