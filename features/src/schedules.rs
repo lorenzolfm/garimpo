@@ -3762,6 +3762,19 @@ memory_mib = 4096
         let job_0 = rotated_jobs[0].clone();
         let job_1 = rotated_jobs[1].clone();
         let job_2 = rotated_jobs[2].clone();
+        let latest = harness
+            .pool
+            .read(async move |connection| {
+                database::queries::runs::latest_completed_mutation_jobs(connection, project_row.id)
+                    .await
+            })
+            .await
+            .unwrap()
+            .into_rows();
+        assert_eq!(latest.len(), 3);
+        assert!(!latest.iter().any(|job| job.id == job_0.id));
+        assert!(latest.iter().any(|job| job.id == job_1.id));
+        assert!(latest.iter().any(|job| job.id == job_2.id));
         let (prev_for_1, prev_for_2, prev_for_ad_hoc) = harness
             .pool
             .read(async move |connection| {

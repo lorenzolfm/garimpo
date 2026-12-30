@@ -131,6 +131,10 @@ existing images require no changes):
 3. Runs the configured mutation command with `--output <mutants-out>` inserted right after
    `cargo mutants` (for `cargo` or `*/cargo` followed by `mutants`) or right after the executable
    name (when invoked as `cargo-mutants ...`), so any `-- <cargo-test-args>` remain intact.
+   For sharded `cargo mutants` runs outside diff mode, the wrapper first lists the target
+   without the shard filter and saves the file, function, span and replacement of each mutant
+   in `inventory.json`. The worker uploads this list alongside the report so Sentinel can tell
+   whether a survivor moved to another shard or disappeared.
 4. After the child exits (normally, with surviving mutants, or after `SIGTERM`), rejects any
    symlinked output files/directories, locates `outcomes.json` under `<mutants-out>/mutants.out/`
    (standard `cargo-mutants` layout) or `<mutants-out>/`, and atomically copies the candidate

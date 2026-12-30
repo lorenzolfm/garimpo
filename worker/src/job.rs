@@ -2636,6 +2636,7 @@ async fn finish_mutation(
     };
     for (name, payload) in [
         (raw_report_file, artifacts.outcomes.as_deref()),
+        ("inventory.json", artifacts.inventory.as_deref()),
         ("report.json", Some(serialized.as_slice())),
     ] {
         let Some(payload) = payload else {

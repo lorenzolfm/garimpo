@@ -75,6 +75,7 @@ let
       pkgs.coreutils
       pkgs.findutils
       pkgs.gnugrep
+      pkgs.jq
     ]
     ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.acl;
     passthru = { inherit mockFuzz mockMutants mockStryker; };
@@ -1394,6 +1395,25 @@ let
         cargo_bin="$1"
         shift 2
         mutation_cmd=("$cargo_bin" mutants --output "$mutants_out" "$@")
+        if [ ! -f "$report_dir/changes.diff" ]; then
+          inventory_args=()
+          sharded=false
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --) break ;;
+              --shard) sharded=true; shift ;;
+              --shard=*) sharded=true ;;
+              *) inventory_args+=("$1") ;;
+            esac
+            shift
+          done
+          if "$sharded"; then
+            "$cargo_bin" mutants --list --json "''${inventory_args[@]}" |
+              jq -c 'map({file, function: .function.function_name, replacement, span})' \
+                > "$run_tmp/inventory.json"
+            atomic_copy "$run_tmp/inventory.json" "$report_dir/inventory.json" worker
+          fi
+        fi
       else
         mutation_bin="$1"
         shift
@@ -1580,6 +1600,10 @@ let
 
   mockMutants = pkgs.writeShellScript "mock-mutants" ''
     set -euo pipefail
+    if [ "$*" = "--list --json --package elo" ]; then
+      printf '[{"file":"src/lib.rs","diff":"omit"}]\n'
+      exit 0
+    fi
     out_dir=""
     expect_output=0
     args_seen=""
@@ -2111,13 +2135,18 @@ let
           GARIMPO_DATA_DIR="$data" \
           MOCK_MODE="nested" \
           MOCK_ARGS_LOG="$args_log" \
-            garimpo-job-run cargo mutants --package elo -- --nocapture || status=$?
+            garimpo-job-run cargo mutants --package elo --shard 1/7 -- --nocapture || status=$?
 
           assert_eq "$status" "2" "mutation missed-mutants exit code"
           grep --quiet --extended-regexp "^out=$tmp/garimpo-run\.[^/]+/mutants-out$" "$args_log" ||
             fail "missing isolated --output arg"
-          grep --quiet --fixed-strings "args= --package elo -- --nocapture" "$args_log" ||
+          grep -qF "args= --package elo --shard 1/7 -- --nocapture" "$args_log" ||
             fail "extra mutation args not preserved"
+          inventory="$data/projects/elo/reports/mut-001/inventory.json"
+          grep --quiet 'src/lib.rs' "$inventory" || fail "missing full mutation inventory"
+          if grep --quiet omit "$inventory"; then
+            fail "inventory contains diffs"
+          fi
           [ -f "$data/projects/elo/reports/mut-001/mutants.json" ] ||
             fail "missing mutants.json"
           [ -f "$data/projects/elo/reports/mut-001/outcomes.json" ] ||

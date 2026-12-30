@@ -271,7 +271,62 @@ impl RawFunction {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MutationIdentity {
+    file: crate::layout::RelativePath,
+    function: Option<String>,
+    unnamed_location: Option<Location>,
+    replacement: String,
+}
+
+impl SurvivingMutant {
+    #[must_use]
+    pub fn identity(&self) -> MutationIdentity {
+        MutationIdentity {
+            file: self.file.clone(),
+            unnamed_location: self.function_name.is_none().then_some(self.span.start()),
+            function: self.function_name.clone(),
+            replacement: self.replacement.clone(),
+        }
+    }
+}
+
+pub fn parse_inventory(
+    bytes: &[u8],
+) -> Result<std::collections::BTreeSet<MutationIdentity>, MutantsParseError> {
+    if bytes.len() > OUTCOMES_JSON_BYTES_MAX {
+        return Err(MutantsParseError::InputTooLarge {
+            bytes: bytes.len(),
+            max: OUTCOMES_JSON_BYTES_MAX,
+        });
+    }
+    let mutants: Vec<RawMutant> =
+        serde_json::from_slice(bytes).map_err(MutantsParseError::InvalidJson)?;
+    if mutants.len() > OUTCOMES_MAX {
+        return Err(MutantsParseError::TooManyOutcomes { count: mutants.len(), max: OUTCOMES_MAX });
+    }
+    mutants
+        .into_iter()
+        .map(|mutant| {
+            Ok(MutationIdentity {
+                file: crate::layout::RelativePath::parse(&mutant.file)
+                    .map_err(MutantsParseError::InvalidFilePath)?,
+                unnamed_location: mutant.function.is_none().then_some(mutant.span.start),
+                function: mutant.function.map(RawFunction::into_name),
+                replacement: mutant.replacement,
+            })
+        })
+        .collect()
+}
+
 pub fn parse_outcomes_json(json: &str) -> Result<MutationReport, MutantsParseError> {
+    parse_outcomes_with_identities(json, |_, _| {})
+}
+
+pub fn parse_outcomes_with_identities(
+    json: &str,
+    mut observe: impl FnMut(MutationIdentity, bool),
+) -> Result<MutationReport, MutantsParseError> {
     if json.len() > OUTCOMES_JSON_BYTES_MAX {
         return Err(MutantsParseError::InputTooLarge {
             bytes: json.len(),
@@ -317,6 +372,17 @@ pub fn parse_outcomes_json(json: &str) -> Result<MutationReport, MutantsParseErr
                     .transpose()
                     .map_err(MutantsParseError::InvalidDiffPath)?;
 
+                let function_name = mutant.function.map(RawFunction::into_name);
+                observe(
+                    MutationIdentity {
+                        file: file.clone(),
+                        unnamed_location: function_name.is_none().then_some(span.start()),
+                        function: function_name.clone(),
+                        replacement: mutant.replacement.clone(),
+                    },
+                    summary == OutcomeSummary::CaughtMutant,
+                );
+
                 match summary {
                     OutcomeSummary::CaughtMutant => {
                         caught = caught.saturating_add(1);
@@ -326,7 +392,7 @@ pub fn parse_outcomes_json(json: &str) -> Result<MutationReport, MutantsParseErr
                             package: mutant.package,
                             file,
                             span,
-                            function_name: mutant.function.map(RawFunction::into_name),
+                            function_name,
                             replacement: mutant.replacement,
                             genre: mutant.genre,
                             diff_path,

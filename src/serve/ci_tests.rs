@@ -5258,7 +5258,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     drop(std::fs::remove_dir_all(&temp_root));
 }
 
-async fn wait_for_worker(
+pub(super) async fn wait_for_worker(
     control: &mut ControlClient,
     description: &str,
     is_ready: impl Fn(&crate::proto::Worker) -> bool,

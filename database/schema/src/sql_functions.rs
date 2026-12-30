@@ -564,3 +564,10 @@ mod tests {
         unreachable!("unexpected value {value}");
     }
 }
+
+diesel::define_sql_function! {
+    fn latest_mutation_shards(
+        project: diesel::sql_types::BigInt,
+        max_jobs: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::BigInt;
+}

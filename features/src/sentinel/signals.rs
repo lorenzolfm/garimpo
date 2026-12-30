@@ -129,6 +129,169 @@ async fn observe(
     Ok(())
 }
 
+type Survivors = std::collections::BTreeMap<
+    artifacts::mutants::MutationIdentity,
+    artifacts::mutants::SurvivingMutant,
+>;
+
+async fn sibling(
+    connection: &mut database::ReadConnection<'_>,
+    job: &database::queries::runs::JobRow,
+    name: &str,
+) -> Result<Option<Vec<u8>>, database::Error> {
+    let Some(dir) =
+        job.summary_json["report_path"].as_str().and_then(|path| path.strip_suffix("/report.json"))
+    else {
+        return Ok(None);
+    };
+    let Ok(path) = format!("{dir}/{name}").parse() else {
+        return Ok(None);
+    };
+    database::queries::runs::mutation_report_payload(connection, job.id, &path).await
+}
+
+async fn apply_report(
+    connection: &mut database::ReadConnection<'_>,
+    job: &database::queries::runs::JobRow,
+    survivors: &mut Survivors,
+) -> Result<bool, database::Error> {
+    let Some(report) = crate::mutants::load_report(connection, job).await? else {
+        return Ok(false);
+    };
+    if report.baseline_failed
+        || job.summary_json["total"].as_u64().is_some_and(|total| total != report.total())
+    {
+        return Ok(false);
+    }
+    let sharded = database::types::MutationShard::from_spec_json(&job.spec_json)
+        .is_some_and(|shard| shard.count().get() > 1)
+        || job.spec_json["scope"].as_array().is_some_and(|args| {
+            args.iter()
+                .filter_map(serde_json::Value::as_str)
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--shard" || arg.starts_with("--shard="))
+        });
+    if !survivors.is_empty() {
+        if crate::mutants::job_tool(job) == project_config::MutationTool::Stryker
+            || (!sharded && report.timeout == 0 && report.unviable == 0)
+        {
+            survivors.clear();
+        } else {
+            let Some(bytes) = sibling(connection, job, "outcomes.json").await? else {
+                return Ok(false);
+            };
+            let Ok(json) = std::str::from_utf8(&bytes) else {
+                return Ok(false);
+            };
+            let mut caught = std::collections::BTreeSet::new();
+            let mut tested = std::collections::BTreeSet::new();
+            let Ok(raw) =
+                artifacts::mutants::parse_outcomes_with_identities(json, |key, killed| {
+                    if killed {
+                        caught.insert(key.clone());
+                    }
+                    tested.insert(key);
+                })
+            else {
+                return Ok(false);
+            };
+            if raw.baseline_failed
+                || raw.total() != report.total()
+                || raw.caught != report.caught
+                || raw.missed() != report.missed()
+            {
+                return Ok(false);
+            }
+            let inventory = if sharded {
+                sibling(connection, job, "inventory.json")
+                    .await?
+                    .and_then(|bytes| artifacts::mutants::parse_inventory(&bytes).ok())
+                    .filter(|all| tested.is_subset(all))
+            } else {
+                Some(tested)
+            };
+            survivors.retain(|key, _| {
+                !caught.contains(key) && inventory.as_ref().is_none_or(|all| all.contains(key))
+            });
+        }
+    }
+    for mut mutant in report.missed_mutants {
+        if mutant.replacement.contains('\0')
+            || mutant.function_name.as_ref().is_some_and(|name| name.contains('\0'))
+        {
+            return Ok(false);
+        }
+        mutant.package = None;
+        mutant.genre = None;
+        mutant.diff = None;
+        mutant.diff_path = None;
+        survivors.insert(mutant.identity(), mutant);
+    }
+    Ok(survivors.len() <= artifacts::mutants::OUTCOMES_MAX)
+}
+
+async fn target_survivors(
+    connection: &mut database::ReadConnection<'_>,
+    jobs: &[database::queries::runs::JobRow],
+) -> Result<Option<Survivors>, database::Error> {
+    let Some(latest) = jobs.last() else {
+        return Ok(None);
+    };
+    let mut survivors = Survivors::new();
+    let mut pending = jobs;
+    if let Some(target) = latest.target_id
+        && let Some(snapshot) =
+            database::queries::runs::survivor_snapshot(connection, target).await?
+    {
+        let Ok(saved) =
+            serde_json::from_value::<Vec<artifacts::mutants::SurvivingMutant>>(snapshot.survivors)
+        else {
+            return Ok(None);
+        };
+        for mutant in saved {
+            survivors.insert(mutant.identity(), mutant);
+        }
+        pending = &jobs[jobs.partition_point(|job| job.id <= snapshot.job_id)..];
+    }
+    for job in pending {
+        if !apply_report(connection, job, &mut survivors).await? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(survivors))
+}
+
+pub(crate) async fn record_survivors(
+    connection: &mut database::WriteConnection<'_>,
+    project: database::types::ProjectId,
+    job_id: database::types::JobId,
+) -> Result<(), database::Error> {
+    let Some(job) = database::queries::fuzz::get_job_by_id(connection, job_id).await? else {
+        return Ok(());
+    };
+    let Some(target) = job.target_id else {
+        return Ok(());
+    };
+    database::queries::runs::lock_mutation_target(connection, target).await?;
+    let page = database::queries::runs::latest_completed_mutation_jobs(connection, project).await?;
+    if page.more_after().is_some() {
+        return Ok(());
+    }
+    let jobs: Vec<_> =
+        page.into_rows().into_iter().filter(|row| row.target_id == Some(target)).collect();
+    if jobs.last().is_none_or(|row| row.id != job_id) {
+        return Ok(());
+    }
+    if let Some(survivors) = target_survivors(connection, &jobs).await?
+        && let Ok(bytes) = serde_json::to_vec(&survivors.into_values().collect::<Vec<_>>())
+        && bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX
+        && let Ok(value) = serde_json::from_slice(&bytes)
+    {
+        database::queries::runs::save_survivors(connection, target, job_id, &value).await?;
+    }
+    Ok(())
+}
+
 async fn observe_mutants(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,
@@ -139,18 +302,17 @@ async fn observe_mutants(
         database::queries::runs::latest_completed_mutation_jobs(connection, project_id).await?;
     let mut groups = std::collections::BTreeMap::new();
     let mut incomplete = jobs.more_after().is_some();
-    'jobs: for job in jobs.into_rows() {
-        let Some(report) = crate::mutants::load_report(connection, &job).await? else {
+    let mut targets = std::collections::BTreeMap::new();
+    for job in jobs.into_rows() {
+        let name = job.target_id.is_none().then(|| job.name.to_string());
+        targets.entry((job.target_id, name)).or_insert_with(Vec::new).push(job);
+    }
+    'jobs: for jobs in targets.into_values() {
+        let Some(survivors) = target_survivors(connection, &jobs).await? else {
             incomplete = true;
             continue;
         };
-        if report.baseline_failed
-            || job.summary_json["total"].as_u64().is_some_and(|total| total != report.total())
-        {
-            incomplete = true;
-            continue;
-        }
-        for mutant in report.missed_mutants {
+        for mutant in survivors.into_values() {
             let location = format!("{}:{}", mutant.line(), mutant.column());
             let function = mutant.function_name.unwrap_or_else(|| format!("at {location}"));
             if function.chars().count() > sentinel::finding::EVIDENCE_TEXT_MAX_CHARS
