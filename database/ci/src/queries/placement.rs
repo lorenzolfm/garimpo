@@ -346,6 +346,7 @@ struct Seat {
     builds: BuildSeats,
     evals_free: usize,
     cached_builds_free: usize,
+    batch_free: usize,
     rooted_nix_runs: i32,
 }
 
@@ -495,6 +496,8 @@ impl Seat {
                 .saturating_sub(in_lane(crate::types::JobLeaseLane::NixEval)),
             cached_builds_free: crate::queries::ci_runs::NIX_CACHED_BUILD_CONCURRENCY_MAX
                 .saturating_sub(in_lane(crate::types::JobLeaseLane::CachedBuild)),
+            batch_free: crate::queries::ci_runs::BATCH_CONCURRENCY_MAX
+                .saturating_sub(in_lane(crate::types::JobLeaseLane::Batch)),
             rooted_nix_runs,
             worker,
         }
@@ -1353,7 +1356,7 @@ fn refusal(worker: &crate::queries::ci_workers::Worker, origin: &CommitOrigin) -
     format!("{} does not accept this commit: {why}", worker.name.as_str())
 }
 
-fn unavailable(worker: &crate::queries::ci_workers::Worker) -> String {
+pub(super) fn unavailable(worker: &crate::queries::ci_workers::Worker) -> String {
     let name = worker.name.as_str();
     match &worker.lifecycle {
         crate::queries::ci_workers::WorkerLifecycle::Offline { .. } => {
@@ -1464,27 +1467,96 @@ impl WaitingJob<'_> {
         size: Option<scheduler::PlacementHeadroom>,
         seats: &[&Seat],
     ) -> Option<String> {
-        let size = size?;
-        let seat = seats.first()?;
-        let BuildSeats::Budget { budget, free, jobs_free, .. } = seat.builds else {
-            return None;
-        };
-        if seats.len() > 1 || seat.worker.owner_budget.is_none() {
+        if seats.is_empty() {
             return None;
         }
-        let name = seat.worker.name.as_str();
-        let needs = format!(
-            "{} GiB and {} cores",
-            tenths_rounded_up(size.memory_mib, 1_024),
-            tenths_rounded_up(size.cores_millicores, 1_000),
-        );
-        if size.memory_mib > budget.memory_mib_u32()
-            || size.cores_millicores > budget.cores_millicores_u32()
-        {
-            let owner = if seat.worker.runs_oversized_jobs_alone() { "away" } else { "present" };
-            return Some(format!("{name}: its budget with its owner {owner} is below {needs}"));
+        let needs = size.map(|needed| {
+            format!(
+                "{} GiB and {} cores",
+                tenths_rounded_up(needed.memory_mib, 1_024),
+                tenths_rounded_up(needed.cores_millicores, 1_000),
+            )
+        });
+        let mut occupied: Vec<&Seat> = Vec::new();
+        let mut owner_undersized: Vec<String> = Vec::new();
+        let mut below_floor: Vec<&Seat> = Vec::new();
+        let mut fixed_full: Vec<&Seat> = Vec::new();
+        let mut lacked_room: Vec<&Seat> = Vec::new();
+        let mut no_jobs_free: Vec<&Seat> = Vec::new();
+        for &seat in seats {
+            if seat.batch_free == 0 {
+                occupied.push(seat);
+                continue;
+            }
+            match seat.builds {
+                BuildSeats::Fixed { free: 0, .. } => {
+                    fixed_full.push(seat);
+                },
+                BuildSeats::Fixed { .. } => return None,
+                BuildSeats::Budget { budget, free, jobs_free, above_floor, .. } => {
+                    if let Some(needed) = size
+                        && seat.worker.owner_budget.is_some()
+                        && (needed.memory_mib > budget.memory_mib_u32()
+                            || needed.cores_millicores > budget.cores_millicores_u32())
+                    {
+                        let owner = if seat.worker.runs_oversized_jobs_alone() {
+                            "away"
+                        } else {
+                            "present"
+                        };
+                        let needs = needs.as_deref().unwrap_or("enough headroom");
+                        owner_undersized.push(format!(
+                            "{}: its budget with its owner {owner} is below {needs}",
+                            seat.worker.name.as_str(),
+                        ));
+                    } else if !above_floor {
+                        below_floor.push(seat);
+                    } else if let Some(needed) = size
+                        && (jobs_free == 0 || !free.fits(needed))
+                    {
+                        lacked_room.push(seat);
+                    } else if jobs_free == 0 {
+                        no_jobs_free.push(seat);
+                    } else {
+                        return None;
+                    }
+                },
+            }
         }
-        (jobs_free == 0 || !free.fits(size)).then(|| format!("{name} does not have {needs} free"))
+        let mut reasons: Vec<String> = Vec::new();
+        if !occupied.is_empty() {
+            reasons.push(format!("no free batch slot on {}", names(&occupied)));
+        }
+        reasons.extend(owner_undersized);
+        if !below_floor.is_empty() {
+            reasons.push(format!("paused below memory floor on {}", names(&below_floor)));
+        }
+        if !fixed_full.is_empty() {
+            reasons.push(format!("no free slot on {}", names(&fixed_full)));
+        }
+        if !lacked_room.is_empty() {
+            let needs = needs.as_deref().unwrap_or("enough headroom");
+            if lacked_room.len() == 1 {
+                reasons.push(format!("{} does not have {needs} free", names(&lacked_room)));
+            } else {
+                reasons.push(format!("{} do not have {needs} free", names(&lacked_room)));
+            }
+        }
+        if !no_jobs_free.is_empty() {
+            reasons.push(format!("no free batch slot on {}", names(&no_jobs_free)));
+        }
+        (!reasons.is_empty()).then(|| reasons.join("; "))
+    }
+
+    fn queue_or_poll_wait(&self, seats: &[&Seat], queue_ahead: usize) -> String {
+        if queue_ahead > 0 {
+            let noun = if queue_ahead == 1 { "earlier job" } else { "earlier jobs" };
+            return format!("waiting behind {queue_ahead} {noun} for {}", names(seats));
+        }
+        if let Some(lost) = self.job.lost_on_workers.as_ref() {
+            return crate::queries::ci_runs::describe_lost_lease_wait(lost);
+        }
+        format!("waiting for next worker poll on {}", names(seats))
     }
 
     fn no_match(&self) -> String {
@@ -1601,12 +1673,13 @@ impl WaitingJob<'_> {
         seats: &[Seat],
         facts: &JobFacts,
         sizes: &JobSizes,
+        queue_ahead: usize,
         now: time::OffsetDateTime,
-    ) -> Option<String> {
+    ) -> String {
         let matching: Vec<&Seat> =
             seats.iter().filter(|seat| self.job.matches(&seat.worker)).collect();
         if matching.is_empty() {
-            return Some(self.no_match());
+            return self.no_match();
         }
         let matching = if matches!(self.lane, ReadyLane::Batch { .. }) {
             let mut fitting = Vec::with_capacity(matching.len());
@@ -1618,7 +1691,7 @@ impl WaitingJob<'_> {
                 }
             }
             if fitting.is_empty() {
-                return Some(Self::batch_lane_too_small(&undersized));
+                return Self::batch_lane_too_small(&undersized);
             }
             fitting
         } else {
@@ -1629,7 +1702,7 @@ impl WaitingJob<'_> {
         let refusals: Vec<String> =
             refusing.iter().map(|seat| refusal(&seat.worker, facts.origin(self.job))).collect();
         if accepting.is_empty() {
-            return Some(refusals.join("; "));
+            return refusals.join("; ");
         }
         let with_refusals = |reason: String| {
             std::iter::once(reason).chain(refusals.iter().cloned()).collect::<Vec<_>>().join("; ")
@@ -1640,12 +1713,8 @@ impl WaitingJob<'_> {
             .filter(|seat| seat.takes_ci_jobs() && !facts.is_held(&seat.worker, self.job))
             .collect();
         if running.is_empty() {
-            if matches!(self.lane, ReadyLane::Batch { .. }) {
-                let why: Vec<String> =
-                    accepting.iter().map(|seat| unavailable(&seat.worker)).collect();
-                return Some(with_refusals(why.join("; ")));
-            }
-            return Some(with_refusals(format!("not taking jobs: {}", names(&accepting))));
+            let why: Vec<String> = accepting.iter().map(|seat| unavailable(&seat.worker)).collect();
+            return with_refusals(why.join("; "));
         }
         let lease_lane = self.lane.lease_lane();
         let holds_it = |seat: &Seat| {
@@ -1662,7 +1731,10 @@ impl WaitingJob<'_> {
             running.retain(|seat| seat.worker.fallback);
         }
         if let ReadyLane::Batch { size, .. } = self.lane {
-            return Self::no_batch_room(size, &running).map(with_refusals);
+            if let Some(reason) = Self::no_batch_room(size, &running) {
+                return with_refusals(reason);
+            }
+            return with_refusals(self.queue_or_poll_wait(&running, queue_ahead));
         }
         let has_room = running.iter().any(|seat| {
             let size = seat.size(self.job, lease_lane, sizes);
@@ -1676,19 +1748,70 @@ impl WaitingJob<'_> {
                 reason.push_str(", ");
                 reason.push_str(&kill.reason());
             }
-            return Some(with_refusals(reason));
+            return with_refusals(reason);
         }
-        if !self.job.offer_is_open(now) {
-            return None;
+        if self.job.offer_is_open(now)
+            && let Some(offered_to) =
+                running.iter().find(|seat| Some(seat.worker.id) == self.job.offered_to_worker_id)
+        {
+            return format!(
+                "offered to {} for up to {} s",
+                offered_to.worker.name.as_str(),
+                OFFER_MAX.as_secs(),
+            );
         }
-        let offered_to =
-            running.iter().find(|seat| Some(seat.worker.id) == self.job.offered_to_worker_id)?;
-        Some(format!(
-            "offered to {} for up to {} s",
-            offered_to.worker.name.as_str(),
-            OFFER_MAX.as_secs(),
-        ))
+        with_refusals(self.queue_or_poll_wait(&running, queue_ahead))
     }
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs)]
+struct ReadyQueueEntryRow {
+    id: crate::types::JobId,
+    kind: crate::types::JobKind,
+    required_arch: crate::types::WorkerArch,
+    #[diesel(select_expression = crate::schema::runs::priority)]
+    priority: crate::types::ci::RunPriority,
+}
+
+const fn priority_rank(priority: crate::types::ci::RunPriority) -> u8 {
+    match priority {
+        crate::types::ci::RunPriority::High => 2,
+        crate::types::ci::RunPriority::Normal => 1,
+        crate::types::ci::RunPriority::Low => 0,
+    }
+}
+
+fn count_jobs_ahead(job: &PlacementJob, entries: &[ReadyQueueEntryRow]) -> usize {
+    let target_rank = priority_rank(job.priority);
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.id != job.id
+                && entry.required_arch == job.required_arch
+                && entry.kind.is_batch() == job.kind.is_batch()
+                && (entry.kind == crate::types::JobKind::NixEval)
+                    == (job.kind == crate::types::JobKind::NixEval)
+                && (priority_rank(entry.priority) > target_rank
+                    || (priority_rank(entry.priority) == target_rank && entry.id < job.id))
+        })
+        .count()
+}
+
+async fn load_ready_queue_entries(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<ReadyQueueEntryRow>, crate::Error> {
+    crate::schema::runs::table
+        .inner_join(
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
+        .filter(crate::queries::ci_runs::job_ready(connection.now().get()))
+        .filter(crate::queries::ci_runs::declares_no_secrets())
+        .select(ReadyQueueEntryRow::as_select())
+        .load_up_to(connection, FLEET_ACTIVE_JOBS_MAX)
+        .await
 }
 
 #[derive(Default)]
@@ -1711,12 +1834,12 @@ pub(super) async fn load_placement_waits(
     let job_refs: Vec<&PlacementJob> = jobs.iter().map(|job| &job.placement).collect();
     let facts = JobFacts::load(connection, &job_refs).await?;
     let sizes = JobSizes::load(connection, &job_refs).await?;
+    let queue_entries = load_ready_queue_entries(connection).await?;
     let mut waits = PlacementWaits::default();
     for ReadyJob { placement: job, lane } in jobs {
         let waiting = WaitingJob { job, lane: *lane };
-        if let Some(reason) = waiting.reason(&seats, &facts, &sizes, now) {
-            waits.reasons.insert(job.id, reason);
-        }
+        let ahead = count_jobs_ahead(job, &queue_entries);
+        waits.reasons.insert(job.id, waiting.reason(&seats, &facts, &sizes, ahead, now));
         waits.refusals.extend(
             workers
                 .iter()
@@ -1827,8 +1950,43 @@ mod tests {
             },
             evals_free: 1,
             cached_builds_free: 1,
+            batch_free: 1,
             rooted_nix_runs: 0,
         }
+    }
+
+    fn fixed_seat(
+        worker: crate::queries::ci_workers::Worker,
+        free: usize,
+        batch_free: usize,
+    ) -> super::Seat {
+        super::Seat {
+            worker,
+            builds: super::BuildSeats::Fixed {
+                free,
+                cores: super::SlotCores { free_millicores: 8_000, is_building: false },
+                unmeasured_cores: 2_000,
+                live: None,
+                daemon_memory_free_mib: None,
+            },
+            evals_free: 1,
+            cached_builds_free: 1,
+            batch_free,
+            rooted_nix_runs: 0,
+        }
+    }
+
+    fn sample_facts(job: &super::PlacementJob) -> super::JobFacts {
+        let mut facts = super::JobFacts::default();
+        facts.origins.insert(
+            job.run_id,
+            super::CommitOrigin {
+                project: crate::types::ProjectSlug::try_from("demo-project".to_owned()).unwrap(),
+                pusher: crate::types::CommitPusher::Person,
+                vouched_by_person: None,
+            },
+        );
+        facts
     }
 
     fn sample_sizes(job: &super::PlacementJob) -> super::JobSizes {
@@ -1924,5 +2082,94 @@ mod tests {
         let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
         let reason = waiting.no_room(&[&seat], &sample_sizes(&job));
         assert_eq!(reason, "no free build slot on nix-builder-01");
+    }
+
+    #[test]
+    fn ci_lane_reports_offline_paused_and_draining_workers() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let job = sample_job(600);
+        let facts = sample_facts(&job);
+        let sizes = sample_sizes(&job);
+        let roomy = scheduler::PlacementHeadroom { memory_mib: 16_384, cores_millicores: 8_000 };
+
+        let mut offline_worker = sample_worker(1, "nix-offline");
+        offline_worker.lifecycle =
+            crate::queries::ci_workers::WorkerLifecycle::Offline { paused: false };
+        offline_worker.last_heartbeat_at = now;
+
+        let mut paused_worker = sample_worker(2, "nix-paused");
+        paused_worker.lifecycle = crate::queries::ci_workers::WorkerLifecycle::Online {
+            paused: true,
+            accepting_work: true,
+        };
+
+        let mut draining_worker = sample_worker(3, "nix-draining");
+        draining_worker.lifecycle =
+            crate::queries::ci_workers::WorkerLifecycle::Draining { paused: false };
+
+        let seats = [
+            budget_seat(offline_worker, roomy, 2, true, None),
+            budget_seat(paused_worker, roomy, 2, true, None),
+            budget_seat(draining_worker, roomy, 2, true, None),
+        ];
+        let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
+        let reason = waiting.reason(&seats, &facts, &sizes, 0, now);
+        assert!(reason.contains("nix-offline is offline since "), "unexpected: {reason}");
+        assert!(reason.contains("nix-paused is paused by an operator"), "unexpected: {reason}");
+        assert!(reason.contains("nix-draining is draining"), "unexpected: {reason}");
+    }
+
+    #[test]
+    fn generalized_no_batch_room_covers_fixed_multi_worker_and_occupied_lane() {
+        let size =
+            Some(scheduler::PlacementHeadroom { memory_mib: 8_192, cores_millicores: 4_000 });
+        let occupied = fixed_seat(sample_worker(1, "batch-busy"), 2, 0);
+        assert_eq!(
+            super::WaitingJob::no_batch_room(size, &[&occupied]).as_deref(),
+            Some("no free batch slot on batch-busy"),
+        );
+
+        let fixed_full = fixed_seat(sample_worker(2, "batch-fixed"), 0, 1);
+        assert_eq!(
+            super::WaitingJob::no_batch_room(size, &[&fixed_full]).as_deref(),
+            Some("no free slot on batch-fixed"),
+        );
+
+        let cramped = scheduler::PlacementHeadroom { memory_mib: 1_024, cores_millicores: 1_000 };
+        let budget_a = budget_seat(sample_worker(3, "batch-a"), cramped, 2, true, None);
+        let budget_b = budget_seat(sample_worker(4, "batch-b"), cramped, 2, true, None);
+        let multi = super::WaitingJob::no_batch_room(size, &[&budget_a, &budget_b]).unwrap();
+        assert_eq!(multi, "batch-a, batch-b do not have 8.0 GiB and 4.0 cores free");
+
+        let free_fixed = fixed_seat(sample_worker(5, "batch-free"), 1, 1);
+        assert_eq!(super::WaitingJob::no_batch_room(size, &[&occupied, &free_fixed]), None);
+    }
+
+    #[test]
+    fn reason_reports_queue_depth_and_next_poll_when_workers_have_room() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let job = sample_job(601);
+        let facts = sample_facts(&job);
+        let sizes = sample_sizes(&job);
+        let roomy = scheduler::PlacementHeadroom { memory_mib: 16_384, cores_millicores: 8_000 };
+        let seat = budget_seat(sample_worker(1, "nix-builder-01"), roomy, 2, true, None);
+        let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
+
+        assert_eq!(
+            waiting.reason(&[seat], &facts, &sizes, 3, now),
+            "waiting behind 3 earlier jobs for nix-builder-01",
+        );
+
+        let seat = budget_seat(sample_worker(1, "nix-builder-01"), roomy, 2, true, None);
+        assert_eq!(
+            waiting.reason(&[seat], &facts, &sizes, 1, now),
+            "waiting behind 1 earlier job for nix-builder-01",
+        );
+
+        let seat = budget_seat(sample_worker(1, "nix-builder-01"), roomy, 2, true, None);
+        assert_eq!(
+            waiting.reason(&[seat], &facts, &sizes, 0, now),
+            "waiting for next worker poll on nix-builder-01",
+        );
     }
 }
