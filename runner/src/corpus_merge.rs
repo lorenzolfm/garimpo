@@ -52,6 +52,12 @@ pub fn parse_merge_spec_paths(spec: &crate::spec::RunSpec) -> Option<MergeSpecPa
     if spec.kind != crate::spec::RunKind::Fuzz {
         return None;
     }
+    if spec.seed_corpus_dir.is_some() {
+        return None;
+    }
+    let [binary_path] = spec.command.as_slice() else {
+        return None;
+    };
     if spec.args.first().map(String::as_str) != Some(MERGE_FLAG) {
         return None;
     }
@@ -64,6 +70,7 @@ pub fn parse_merge_spec_paths(spec: &crate::spec::RunSpec) -> Option<MergeSpecPa
         crate::spec::DATA_MOUNT_PATH_BYTES_MAX,
     )
     .ok()?;
+    validate_binary_path(binary_path, &spec.data_mount_path).ok()?;
 
     let (control_arg, staging_arg, source_arg) = match spec.args.as_slice() {
         [_, staging, source] => (None, staging.as_str(), source.as_str()),
@@ -115,7 +122,13 @@ pub fn parse_merge_spec_paths(spec: &crate::spec::RunSpec) -> Option<MergeSpecPa
         },
     };
 
+    assert_ne!(source_rel, "");
+    assert_ne!(staging_rel, "");
     assert_ne!(source_rel, staging_rel);
+    if let Some(control) = control_rel.as_deref() {
+        assert_ne!(control, source_rel);
+        assert_ne!(control, staging_rel);
+    }
     Some(MergeSpecPaths { source_rel, staging_rel, control_rel })
 }
 

@@ -170,30 +170,6 @@ impl BatchRunner {
             },
         }
     }
-    pub async fn execute_merge(
-        &self,
-        spec: &runner::RunSpec,
-        data_root: &std::path::Path,
-        staging_rel: &artifacts::layout::RelativePath,
-        schedule: PollSchedule,
-        logs: &crate::upload::Sender,
-        stopper: &mut crate::process::Stopper,
-    ) -> Result<MergeExecutionOutcome, BatchError> {
-        match self {
-            Self::Kubernetes(client) => {
-                execute_merge_job(client, spec, data_root, staging_rel, schedule, logs, stopper)
-                    .await
-            },
-            Self::Podman(podman) => {
-                execute_merge_job(podman, spec, data_root, staging_rel, schedule, logs, stopper)
-                    .await
-            },
-            Self::Local(local) => {
-                execute_merge_job(local, spec, data_root, staging_rel, schedule, logs, stopper)
-                    .await
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -864,30 +840,16 @@ async fn poll_until_terminal<R: runner::Runner>(
             },
             Err(error) => return Err(BatchError::Runner(error)),
         };
-        if let Some(limit) = sub_deadline
-            && now >= limit
-        {
-            end = PollEnd::SubDeadlineReached;
-            break;
-        }
-        let effective_deadline = match sub_deadline {
-            Some(limit) => poll_deadline.min(limit),
-            None => poll_deadline,
+        let (effective_deadline, expired_end) = match sub_deadline {
+            Some(limit) if limit <= poll_deadline => (limit, PollEnd::SubDeadlineReached),
+            _ => (poll_deadline, PollEnd::OutOfTime),
         };
         let Some(remaining) = effective_deadline.checked_duration_since(now) else {
-            end = if sub_deadline.is_some() {
-                PollEnd::SubDeadlineReached
-            } else {
-                PollEnd::OutOfTime
-            };
+            end = expired_end;
             break;
         };
         if remaining.is_zero() {
-            end = if sub_deadline.is_some() {
-                PollEnd::SubDeadlineReached
-            } else {
-                PollEnd::OutOfTime
-            };
+            end = expired_end;
             break;
         }
         let wake_at = now + wait.min(remaining);
@@ -904,16 +866,16 @@ async fn poll_until_terminal<R: runner::Runner>(
         }
     }
 
-    let (state, stopped_by) = match end {
-        PollEnd::Finished(state) => (state, None),
+    let (state, stopped_by, already_cancelled) = match end {
+        PollEnd::Finished(state) => (state, None, false),
         PollEnd::Stopped(cause) => {
-            (stop_job(backend, spec, handle, cause, leased.as_mut()).await?, Some(cause))
+            (stop_job(backend, spec, handle, cause, leased.as_mut()).await?, Some(cause), true)
         },
         PollEnd::SubDeadlineReached => {
             if let Err(cancel_error) = backend.cancel(handle).await {
                 tracing::warn!(%cancel_error, %handle, "corpus merge cancel at deadline failed");
             }
-            (runner::JobState::TimedOut, None)
+            (runner::JobState::TimedOut, None, true)
         },
         PollEnd::OutOfTime => {
             backend.cancel(handle).await.map_err(BatchError::Runner)?;
@@ -921,6 +883,9 @@ async fn poll_until_terminal<R: runner::Runner>(
         },
     };
     if let Some(block) = start.timed_out_before_start(&state) {
+        if already_cancelled {
+            return Err(BatchError::NeverStarted(block));
+        }
         return Err(abandon_unstarted(backend, handle, block).await);
     }
     Ok((state, stopped_by))
@@ -1490,7 +1455,13 @@ pub(crate) fn scan_corpus_dir_with_limit(
             total_bytes = total_bytes.saturating_add(metadata.len());
         }
     }
-    let truncated = entries.next().is_some();
+    let truncated = match entries.next() {
+        Some(Ok(_)) => true,
+        Some(Err(source)) => {
+            return Err(BatchError::Io { context: "read corpus entry", source });
+        },
+        None => false,
+    };
     assert!(count <= limit);
     Ok(CorpusScan { files: count, total_bytes, truncated })
 }

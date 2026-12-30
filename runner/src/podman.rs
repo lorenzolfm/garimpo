@@ -91,44 +91,58 @@ fn format_cpu_cores(millicores: std::num::NonZeroU32) -> String {
     format!("{whole}.{frac:03}")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PodmanMountKind {
+    ReadOnlyDir,
+    WritableDir,
+    WritableFile,
+}
+
+impl PodmanMountKind {
+    const fn access_flag(self) -> &'static str {
+        match self {
+            Self::ReadOnlyDir => "ro",
+            Self::WritableDir | Self::WritableFile => "rw",
+        }
+    }
+}
+
 struct PodmanMount {
     rel_path: String,
-    read_only: bool,
-    is_file: bool,
+    kind: PodmanMountKind,
 }
 
 fn run_mounts(spec: &crate::spec::RunSpec) -> Vec<PodmanMount> {
     if let Some(merge) = crate::corpus_merge::parse_merge_spec_paths(spec) {
         let mut mounts = vec![
-            PodmanMount { rel_path: merge.source_rel, read_only: true, is_file: false },
-            PodmanMount { rel_path: merge.staging_rel, read_only: false, is_file: false },
+            PodmanMount { rel_path: merge.source_rel, kind: PodmanMountKind::ReadOnlyDir },
+            PodmanMount { rel_path: merge.staging_rel, kind: PodmanMountKind::WritableDir },
         ];
         if let Some(control_rel) = merge.control_rel {
-            mounts.push(PodmanMount { rel_path: control_rel, read_only: false, is_file: true });
+            mounts.push(PodmanMount { rel_path: control_rel, kind: PodmanMountKind::WritableFile });
         }
+        assert!((2..=3).contains(&mounts.len()));
         return mounts;
     }
     let project = format!("projects/{}", spec.project_slug);
     let mut mounts = vec![PodmanMount {
         rel_path: format!("{project}/reports/{}", spec.run_id),
-        read_only: false,
-        is_file: false,
+        kind: PodmanMountKind::WritableDir,
     }];
     match spec.kind {
         crate::spec::RunKind::Fuzz => {
             mounts.push(PodmanMount {
                 rel_path: format!("{project}/corpus/{}", spec.target_name),
-                read_only: false,
-                is_file: false,
+                kind: PodmanMountKind::WritableDir,
             });
             mounts.push(PodmanMount {
                 rel_path: format!("{project}/crashes/{}", spec.run_id),
-                read_only: false,
-                is_file: false,
+                kind: PodmanMountKind::WritableDir,
             });
         },
         crate::spec::RunKind::Mutation => {},
     }
+    assert!((1..=3).contains(&mounts.len()));
     mounts
 }
 
@@ -204,7 +218,7 @@ pub fn build_podman_run_args(
         args.push("--cgroup-conf=memory.oom.group=1".to_owned());
     }
     for mount in run_mounts(spec) {
-        let access = if mount.read_only { "ro" } else { "rw" };
+        let access = mount.kind.access_flag();
         args.push(format!(
             "--volume={data_dir_str}/{}:{data_mount}/{}:{access},nodev,nosuid",
             mount.rel_path, mount.rel_path,
@@ -540,50 +554,54 @@ impl crate::spec::Runner for PodmanRunner {
 
         for mount in run_mounts(spec) {
             let full = self.config.data_dir.join(&mount.rel_path);
-            if mount.is_file {
-                if let Some(parent) = full.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|source| {
-                        crate::error::RunnerError::Io {
-                            context: "create podman merge control parent dir",
-                            source,
-                        }
-                    })?;
-                }
-                match tokio::fs::symlink_metadata(&full).await {
-                    Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-                        return Err(crate::error::RunnerError::Io {
-                            context: "refusing non-regular podman merge control file",
-                            source: std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "merge control path is not a regular file",
-                            ),
-                        });
-                    },
-                    Ok(_) => {},
-                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                        let file = tokio::fs::OpenOptions::new()
-                            .create(true)
-                            .truncate(true)
-                            .write(true)
-                            .open(&full)
-                            .await
-                            .map_err(|source| crate::error::RunnerError::Io {
+            match mount.kind {
+                PodmanMountKind::WritableFile => {
+                    if let Some(parent) = full.parent() {
+                        tokio::fs::create_dir_all(parent).await.map_err(|source| {
+                            crate::error::RunnerError::Io {
+                                context: "create podman merge control parent dir",
+                                source,
+                            }
+                        })?;
+                    }
+                    match tokio::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&full)
+                        .await
+                    {
+                        Ok(file) => drop(file),
+                        Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta =
+                                tokio::fs::symlink_metadata(&full).await.map_err(|stat_err| {
+                                    crate::error::RunnerError::Io {
+                                        context: "stat podman merge control file",
+                                        source: stat_err,
+                                    }
+                                })?;
+                            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                                return Err(crate::error::RunnerError::Io {
+                                    context: "refusing non-regular podman merge control file",
+                                    source: std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "merge control path is not a regular file",
+                                    ),
+                                });
+                            }
+                        },
+                        Err(source) => {
+                            return Err(crate::error::RunnerError::Io {
                                 context: "create podman merge control file",
                                 source,
-                            })?;
-                        drop(file);
-                    },
-                    Err(source) => {
-                        return Err(crate::error::RunnerError::Io {
-                            context: "stat podman merge control file",
-                            source,
-                        });
-                    },
-                }
-            } else {
-                tokio::fs::create_dir_all(&full).await.map_err(|source| {
-                    crate::error::RunnerError::Io { context: "create podman data_dir", source }
-                })?;
+                            });
+                        },
+                    }
+                },
+                PodmanMountKind::ReadOnlyDir | PodmanMountKind::WritableDir => {
+                    tokio::fs::create_dir_all(&full).await.map_err(|source| {
+                        crate::error::RunnerError::Io { context: "create podman data_dir", source }
+                    })?;
+                },
             }
         }
         self.remove_old_containers().await;

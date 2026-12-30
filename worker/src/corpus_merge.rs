@@ -4,6 +4,7 @@ use std::io::Write as _;
 pub const BACKUP_DIR_PREFIX: &str = ".merge-backup-";
 pub const STATE_FILE_PREFIX: &str = ".minimization-";
 pub const STATE_FILE_SUFFIX: &str = ".json";
+pub const STATE_TMP_SUFFIX: &str = ".tmp";
 pub const MIN_SLOT_SECONDS_FOR_MERGE: u32 = 2;
 
 const STATE_FILE_BYTES_MAX: usize = 4_096;
@@ -18,8 +19,21 @@ const _: () = assert!(STATE_FILE_BYTES_MAX > 0);
 const _: () = assert!(RECOVERY_PROJECTS_MAX > 0);
 const _: () = assert!(RECOVERY_CORPUS_ENTRIES_MAX > 0);
 const _: () = assert!(EMPTY_CHECK_ENTRIES_MAX > 0);
+const _: () = assert!(STATE_TMP_SUFFIX.len() <= STATE_FILE_SUFFIX.len());
 const _: () = assert!(
     BACKUP_DIR_PREFIX.len() + SIMPLE_UUID_HEX_LEN + 1 < artifacts::layout::SEGMENT_BYTES_MAX
+);
+const _: () = assert!(
+    BACKUP_DIR_PREFIX.len()
+        <= artifacts::corpus::STAGING_DIR_PREFIX.len()
+            + artifacts::corpus::MERGE_CONTROL_SUFFIX.len()
+);
+const _: () = assert!(
+    runner::corpus_merge::STAGING_DIR_PREFIX.len() == artifacts::corpus::STAGING_DIR_PREFIX.len()
+);
+const _: () = assert!(
+    runner::corpus_merge::MERGE_CONTROL_SUFFIX.len()
+        == artifacts::corpus::MERGE_CONTROL_SUFFIX.len()
 );
 
 type CorpusLockMap =
@@ -73,6 +87,7 @@ pub struct RecoveryReport {
     pub removed_staging_dirs: usize,
     pub removed_control_files: usize,
     pub removed_backup_dirs: usize,
+    pub removed_temp_files: usize,
 }
 
 impl RecoveryReport {
@@ -82,6 +97,7 @@ impl RecoveryReport {
             || self.removed_staging_dirs > 0
             || self.removed_control_files > 0
             || self.removed_backup_dirs > 0
+            || self.removed_temp_files > 0
     }
 
     fn merge(&mut self, other: Self) {
@@ -93,12 +109,13 @@ impl RecoveryReport {
             self.removed_control_files.saturating_add(other.removed_control_files);
         self.removed_backup_dirs =
             self.removed_backup_dirs.saturating_add(other.removed_backup_dirs);
+        self.removed_temp_files = self.removed_temp_files.saturating_add(other.removed_temp_files);
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwapOutcome {
-    Swapped { staged_files: usize, staged_bytes: u64, truncated: bool },
+    Swapped { staged_files: std::num::NonZeroUsize, staged_bytes: u64 },
     RejectedEmpty,
     RejectedUnsafe(String),
 }
@@ -111,7 +128,7 @@ pub enum MinimizationOutcome {
         before_files: usize,
         before_bytes: u64,
         before_truncated: bool,
-        after_files: usize,
+        after_files: std::num::NonZeroUsize,
         after_bytes: u64,
         elapsed: std::time::Duration,
         triggers: Vec<artifacts::corpus::MinimizationTrigger>,
@@ -185,6 +202,8 @@ pub fn remaining_fuzz_deadline(
 ) -> std::num::NonZeroU32 {
     let elapsed_secs = u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX);
     let remaining = slot_deadline.get().saturating_sub(elapsed_secs).max(1);
+    assert!(remaining >= 1);
+    assert!(remaining <= slot_deadline.get());
     std::num::NonZeroU32::new(remaining)
         .unwrap_or_else(|| unreachable!("max(1) is always non-zero"))
 }
@@ -194,6 +213,17 @@ enum MergeArtifactKind<'a> {
     Staging { target: &'a str },
     Control { target: &'a str },
     Backup { target: &'a str },
+    StateTemp { target: &'a str },
+}
+
+fn is_valid_target_component(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= artifacts::layout::SEGMENT_BYTES_MAX
+        && !target.starts_with('.')
+        && !target.starts_with('-')
+        && target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 fn strip_uuid_dash_prefix(rest: &str) -> Option<&str> {
@@ -216,23 +246,22 @@ fn strip_uuid_dash_prefix(rest: &str) -> Option<&str> {
 fn parse_merge_artifact_name(name: &str) -> Option<MergeArtifactKind<'_>> {
     if let Some(rest) = name.strip_prefix(BACKUP_DIR_PREFIX) {
         let target = strip_uuid_dash_prefix(rest)?;
-        if target.is_empty() || target.starts_with('.') {
-            return None;
-        }
-        return Some(MergeArtifactKind::Backup { target });
+        return is_valid_target_component(target).then_some(MergeArtifactKind::Backup { target });
     }
     if let Some(rest) = name.strip_prefix(artifacts::corpus::STAGING_DIR_PREFIX) {
         let tail = strip_uuid_dash_prefix(rest)?;
         if let Some(target) = tail.strip_suffix(artifacts::corpus::MERGE_CONTROL_SUFFIX) {
-            if target.is_empty() || target.starts_with('.') {
-                return None;
-            }
-            return Some(MergeArtifactKind::Control { target });
+            return is_valid_target_component(target)
+                .then_some(MergeArtifactKind::Control { target });
         }
-        if tail.is_empty() || tail.starts_with('.') {
-            return None;
-        }
-        return Some(MergeArtifactKind::Staging { target: tail });
+        return is_valid_target_component(tail)
+            .then_some(MergeArtifactKind::Staging { target: tail });
+    }
+    if let Some(rest) = name.strip_prefix(STATE_FILE_PREFIX)
+        && let Some(target) = rest.strip_suffix(STATE_TMP_SUFFIX)
+    {
+        return is_valid_target_component(target)
+            .then_some(MergeArtifactKind::StateTemp { target });
     }
     None
 }
@@ -276,6 +305,7 @@ fn dir_has_any_regular_file(dir: &std::path::Path) -> Result<bool, crate::batch:
 }
 
 fn remove_dir_safe(path: &std::path::Path) -> Result<bool, crate::batch::BatchError> {
+    assert!(!path.as_os_str().is_empty());
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -298,6 +328,7 @@ fn remove_dir_safe(path: &std::path::Path) -> Result<bool, crate::batch::BatchEr
 }
 
 fn remove_file_safe(path: &std::path::Path) -> Result<bool, crate::batch::BatchError> {
+    assert!(!path.as_os_str().is_empty());
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -322,14 +353,16 @@ fn remove_file_safe(path: &std::path::Path) -> Result<bool, crate::batch::BatchE
 fn state_file_rel(
     project_slug: &str,
     target_name: &str,
+    suffix: &str,
 ) -> Result<artifacts::layout::RelativePath, crate::batch::BatchError> {
+    assert_ne!(suffix, "");
     let layout = artifacts::layout::Layout::for_project(project_slug)
         .map_err(crate::batch::BatchError::Layout)?;
     let target_dir = layout.corpus_dir(target_name).map_err(crate::batch::BatchError::Layout)?;
     drop(target_dir);
     let corpus_root =
         layout.project_dir().join_segment("corpus").map_err(crate::batch::BatchError::Layout)?;
-    let name = format!("{STATE_FILE_PREFIX}{target_name}{STATE_FILE_SUFFIX}");
+    let name = format!("{STATE_FILE_PREFIX}{target_name}{suffix}");
     corpus_root.join_segment(&name).map_err(crate::batch::BatchError::Layout)
 }
 
@@ -338,7 +371,7 @@ pub fn load_minimization_state(
     project_slug: &str,
     target_name: &str,
 ) -> Result<MinimizationState, crate::batch::BatchError> {
-    let rel = state_file_rel(project_slug, target_name)?;
+    let rel = state_file_rel(project_slug, target_name, STATE_FILE_SUFFIX)?;
     crate::batch::verify_no_symlink_components(data_root, rel.as_str())?;
     let path = data_root.join(rel.as_str());
     match std::fs::symlink_metadata(&path) {
@@ -376,7 +409,19 @@ pub fn load_minimization_state(
         },
     };
     match serde_json::from_str::<MinimizationState>(&raw) {
-        Ok(state) => Ok(state),
+        Ok(mut state) => {
+            if let Some(seconds) = state.last_minimized_at_unix_seconds
+                && time::OffsetDateTime::from_unix_timestamp(seconds).is_err()
+            {
+                tracing::warn!(
+                    seconds,
+                    path = %path.display(),
+                    "out-of-range minimization timestamp; clearing cooldown",
+                );
+                state.last_minimized_at_unix_seconds = None;
+            }
+            Ok(state)
+        },
         Err(error) => {
             tracing::warn!(%error, path = %path.display(), "corrupt minimization state; resetting");
             Ok(MinimizationState::default())
@@ -390,12 +435,17 @@ pub fn save_minimization_state(
     target_name: &str,
     state: MinimizationState,
 ) -> Result<(), crate::batch::BatchError> {
-    let rel = state_file_rel(project_slug, target_name)?;
+    let rel = state_file_rel(project_slug, target_name, STATE_FILE_SUFFIX)?;
+    let tmp_rel = state_file_rel(project_slug, target_name, STATE_TMP_SUFFIX)?;
+    assert_ne!(rel, tmp_rel);
     crate::batch::verify_no_symlink_components(data_root, rel.as_str())?;
+    crate::batch::verify_no_symlink_components(data_root, tmp_rel.as_str())?;
     let path = data_root.join(rel.as_str());
+    let tmp_path = data_root.join(tmp_rel.as_str());
     let Some(parent) = path.parent() else {
         unreachable!("minimization state path always has a parent directory");
     };
+    assert_eq!(tmp_path.parent(), Some(parent));
     std::fs::create_dir_all(parent).map_err(|source| crate::batch::BatchError::Io {
         context: "create corpus root for minimization state",
         source,
@@ -404,17 +454,6 @@ pub fn save_minimization_state(
         crate::batch::BatchError::InvalidSpec(format!("serialize minimization state: {error}"))
     })?;
     assert!(encoded.len() <= STATE_FILE_BYTES_MAX);
-    let tmp_name = format!(
-        "{STATE_FILE_PREFIX}{target_name}.tmp.{}",
-        uuid::Uuid::from_u128(
-            u128::from(state.runs_since_last_merge)
-                ^ u128::from(std::process::id())
-                ^ (u128::from(state.last_minimized_at_unix_seconds.unwrap_or(0).cast_unsigned(),)
-                    << 32)
-        )
-        .simple(),
-    );
-    let tmp_path = parent.join(tmp_name);
     if let Ok(meta) = std::fs::symlink_metadata(&tmp_path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(crate::batch::BatchError::UnsafePath(format!(
@@ -460,6 +499,7 @@ pub fn record_completed_fuzz_run(
 ) -> Result<MinimizationState, crate::batch::BatchError> {
     let mut state = load_minimization_state(data_root, project_slug, target_name)?;
     state.runs_since_last_merge = state.runs_since_last_merge.saturating_add(1);
+    assert!(state.runs_since_last_merge >= 1);
     save_minimization_state(data_root, project_slug, target_name, state)?;
     Ok(state)
 }
@@ -498,6 +538,7 @@ pub fn recover_target_corpus(
     let mut backups = Vec::new();
     let mut stagings = Vec::new();
     let mut controls = Vec::new();
+    let mut state_temps = Vec::new();
     let entries = std::fs::read_dir(&corpus_root)
         .map_err(|source| crate::batch::BatchError::Io { context: "read corpus root", source })?;
     for (seen, entry) in entries.enumerate() {
@@ -522,7 +563,10 @@ pub fn recover_target_corpus(
         };
         match kind {
             MergeArtifactKind::Backup { target } if target == target_name => {
-                backups.push(entry.path());
+                let modified = std::fs::symlink_metadata(entry.path())
+                    .ok()
+                    .and_then(|meta| meta.modified().ok());
+                backups.push((modified, entry.path()));
             },
             MergeArtifactKind::Staging { target } if target == target_name => {
                 stagings.push(entry.path());
@@ -530,15 +574,22 @@ pub fn recover_target_corpus(
             MergeArtifactKind::Control { target } if target == target_name => {
                 controls.push(entry.path());
             },
+            MergeArtifactKind::StateTemp { target } if target == target_name => {
+                state_temps.push(entry.path());
+            },
             MergeArtifactKind::Backup { .. }
             | MergeArtifactKind::Staging { .. }
-            | MergeArtifactKind::Control { .. } => {},
+            | MergeArtifactKind::Control { .. }
+            | MergeArtifactKind::StateTemp { .. } => {},
         }
     }
 
-    backups.sort();
+    backups.sort_by(|(mod_a, path_a), (mod_b, path_b)| {
+        mod_b.cmp(mod_a).then_with(|| path_a.cmp(path_b))
+    });
     stagings.sort();
     controls.sort();
+    state_temps.sort();
 
     let mut report = RecoveryReport::default();
     let live_path = data_root.join(live_rel.as_str());
@@ -560,7 +611,7 @@ pub fn recover_target_corpus(
 
     let mut restored_index: Option<usize> = None;
     if !live_has_files {
-        for (index, backup) in backups.iter().enumerate() {
+        for (index, (_, backup)) in backups.iter().enumerate() {
             let Ok(meta) = std::fs::symlink_metadata(backup) else {
                 continue;
             };
@@ -585,7 +636,7 @@ pub fn recover_target_corpus(
         }
     }
 
-    for (index, backup) in backups.iter().enumerate() {
+    for (index, (_, backup)) in backups.iter().enumerate() {
         if restored_index == Some(index) {
             continue;
         }
@@ -601,6 +652,11 @@ pub fn recover_target_corpus(
     for control in &controls {
         if remove_file_safe(control)? {
             report.removed_control_files = report.removed_control_files.saturating_add(1);
+        }
+    }
+    for temp in &state_temps {
+        if remove_file_safe(temp)? {
+            report.removed_temp_files = report.removed_temp_files.saturating_add(1);
         }
     }
 
@@ -647,8 +703,16 @@ pub fn recover_all_corpora(
             context: "read project entry",
             source,
         })?;
-        let Ok(file_type) = project_entry.file_type() else {
-            continue;
+        let file_type = match project_entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %project_entry.path().display(),
+                    "skipping unreadable project entry during startup corpus recovery",
+                );
+                continue;
+            },
         };
         if !file_type.is_dir() {
             continue;
@@ -661,22 +725,56 @@ pub fn recover_all_corpora(
             continue;
         }
         let corpus_root = project_entry.path().join("corpus");
-        let Ok(corpus_meta) = std::fs::symlink_metadata(&corpus_root) else {
-            continue;
+        let corpus_meta = match std::fs::symlink_metadata(&corpus_root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %corpus_root.display(),
+                    "skipping unreadable corpus root during startup recovery",
+                );
+                continue;
+            },
         };
         if corpus_meta.file_type().is_symlink() || !corpus_meta.file_type().is_dir() {
+            tracing::warn!(
+                path = %corpus_root.display(),
+                "skipping non-regular corpus root during startup recovery",
+            );
             continue;
         }
-        let Ok(corpus_entries) = std::fs::read_dir(&corpus_root) else {
-            continue;
+        let corpus_entries = match std::fs::read_dir(&corpus_root) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %corpus_root.display(),
+                    "skipping unreadable corpus directory during startup recovery",
+                );
+                continue;
+            },
         };
         let mut targets = std::collections::BTreeSet::new();
         for (seen, entry) in corpus_entries.enumerate() {
             if seen >= RECOVERY_CORPUS_ENTRIES_MAX {
+                tracing::warn!(
+                    limit = RECOVERY_CORPUS_ENTRIES_MAX,
+                    path = %corpus_root.display(),
+                    "corpus root entry count reached startup recovery scan cap",
+                );
                 break;
             }
-            let Ok(entry) = entry else {
-                continue;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %corpus_root.display(),
+                        "skipping unreadable corpus entry during startup recovery",
+                    );
+                    continue;
+                },
             };
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
@@ -688,13 +786,23 @@ pub fn recover_all_corpora(
             let target = match kind {
                 MergeArtifactKind::Backup { target }
                 | MergeArtifactKind::Staging { target }
-                | MergeArtifactKind::Control { target } => target,
+                | MergeArtifactKind::Control { target }
+                | MergeArtifactKind::StateTemp { target } => target,
             };
             targets.insert(target.to_owned());
         }
         for target_name in targets {
-            let recovered = recover_target_corpus(data_root, project_slug, &target_name)?;
-            total.merge(recovered);
+            match recover_target_corpus(data_root, project_slug, &target_name) {
+                Ok(recovered) => total.merge(recovered),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        project = project_slug,
+                        target = %target_name,
+                        "failed to recover target corpus during startup; continuing",
+                    );
+                },
+            }
         }
     }
     Ok(total)
@@ -746,6 +854,13 @@ pub fn validate_and_swap_staging(
         },
     };
     if staging_meta.file_type().is_symlink() || !staging_meta.file_type().is_dir() {
+        if let Err(error) = remove_file_safe(&control_path) {
+            tracing::warn!(
+                %error,
+                path = %control_path.display(),
+                "failed to clean merge control file after unsafe staging check",
+            );
+        }
         return Ok(SwapOutcome::RejectedUnsafe(format!(
             "merge staging path is not a regular directory: {}",
             staging_path.display(),
@@ -757,7 +872,6 @@ pub fn validate_and_swap_staging(
     let mut entries = std::fs::read_dir(&staging_path).map_err(|source| {
         crate::batch::BatchError::Io { context: "read merge staging dir", source }
     })?;
-    let mut truncated = false;
     for _ in 0..crate::batch::DIR_ENTRIES_MAX {
         let Some(entry) = entries.next() else {
             break;
@@ -787,18 +901,36 @@ pub fn validate_and_swap_staging(
         staged_files = staged_files.saturating_add(1);
         staged_bytes = staged_bytes.saturating_add(metadata.len());
     }
-    if entries.next().is_some() {
-        truncated = true;
+    match entries.next() {
+        Some(Ok(_)) => {
+            cleanup_merge_plan_artifacts(data_root, plan);
+            return Ok(SwapOutcome::RejectedUnsafe(format!(
+                "merge staging directory exceeded {} entry validation limit",
+                crate::batch::DIR_ENTRIES_MAX,
+            )));
+        },
+        Some(Err(source)) => {
+            cleanup_merge_plan_artifacts(data_root, plan);
+            return Err(crate::batch::BatchError::Io {
+                context: "read merge staging entry",
+                source,
+            });
+        },
+        None => {},
     }
 
-    if staged_files == 0 {
+    let Some(staged_files) = std::num::NonZeroUsize::new(staged_files) else {
         cleanup_merge_plan_artifacts(data_root, plan);
         return Ok(SwapOutcome::RejectedEmpty);
-    }
+    };
 
-    let live_meta = std::fs::symlink_metadata(&live_path).map_err(|source| {
-        crate::batch::BatchError::Io { context: "stat live corpus dir", source }
-    })?;
+    let live_meta = match std::fs::symlink_metadata(&live_path) {
+        Ok(meta) => meta,
+        Err(source) => {
+            cleanup_merge_plan_artifacts(data_root, plan);
+            return Err(crate::batch::BatchError::Io { context: "stat live corpus dir", source });
+        },
+    };
     if live_meta.file_type().is_symlink() || !live_meta.file_type().is_dir() {
         cleanup_merge_plan_artifacts(data_root, plan);
         return Err(crate::batch::BatchError::UnsafePath(format!(
@@ -808,6 +940,10 @@ pub fn validate_and_swap_staging(
     }
 
     let backup_segment = format!("{BACKUP_DIR_PREFIX}{}-{target_name}", merge_run_id.simple());
+    artifacts::layout::RelativePath::parse(&backup_segment).map_err(|error| {
+        cleanup_merge_plan_artifacts(data_root, plan);
+        crate::batch::BatchError::Layout(error)
+    })?;
     let backup_path = corpus_root.join(&backup_segment);
     if std::fs::symlink_metadata(&backup_path).is_ok() {
         cleanup_merge_plan_artifacts(data_root, plan);
@@ -817,11 +953,18 @@ pub fn validate_and_swap_staging(
         )));
     }
 
+    assert_ne!(live_path, staging_path);
+    assert_ne!(live_path, backup_path);
+    assert_ne!(staging_path, backup_path);
+
     sync_dir_best_effort(&staging_path);
-    std::fs::rename(&live_path, &backup_path).map_err(|source| crate::batch::BatchError::Io {
-        context: "move live corpus to backup during swap",
-        source,
-    })?;
+    if let Err(source) = std::fs::rename(&live_path, &backup_path) {
+        cleanup_merge_plan_artifacts(data_root, plan);
+        return Err(crate::batch::BatchError::Io {
+            context: "move live corpus to backup during swap",
+            source,
+        });
+    }
 
     if let Err(swap_err) = std::fs::rename(&staging_path, &live_path) {
         if let Err(rollback_err) = std::fs::rename(&backup_path, &live_path) {
@@ -858,8 +1001,7 @@ pub fn validate_and_swap_staging(
         );
     }
 
-    assert!(staged_files > 0);
-    Ok(SwapOutcome::Swapped { staged_files, staged_bytes, truncated })
+    Ok(SwapOutcome::Swapped { staged_files, staged_bytes })
 }
 
 fn format_job_state(state: &runner::JobState) -> String {
@@ -878,6 +1020,8 @@ fn format_job_state(state: &runner::JobState) -> String {
 }
 
 fn format_triggers(triggers: &[artifacts::corpus::MinimizationTrigger]) -> String {
+    assert_ne!(triggers, []);
+    assert!(triggers.len() <= 3);
     let mut parts = Vec::with_capacity(triggers.len());
     for trigger in triggers {
         let label = match trigger {
@@ -913,12 +1057,13 @@ pub async fn maybe_minimize_corpus<R: runner::Runner>(
     if recovery.any_action() {
         logs.system(&format!(
             "recovered corpus state for `{}` (restored_backup={}, removed_staging={}, \
-             removed_control={}, removed_backup={})",
+             removed_control={}, removed_backup={}, removed_temp={})",
             spec.target_name,
             recovery.restored_from_backup,
             recovery.removed_staging_dirs,
             recovery.removed_control_files,
             recovery.removed_backup_dirs,
+            recovery.removed_temp_files,
         ))
         .await;
     }
@@ -1110,17 +1255,34 @@ pub async fn maybe_minimize_corpus<R: runner::Runner>(
     let swap_root = params.data_root.to_path_buf();
     let swap_plan = plan.clone();
     let swap_target = spec.target_name.clone();
-    let swap = tokio::task::spawn_blocking(move || {
+    let swap = match tokio::task::spawn_blocking(move || {
         validate_and_swap_staging(&swap_root, &swap_plan, merge_run_id, &swap_target)
     })
     .await
-    .map_err(|error| crate::batch::BatchError::Io {
-        context: "join corpus merge swap",
-        source: std::io::Error::other(error),
-    })??;
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            let reason = format!("corpus swap failed: {error}");
+            logs.system(&format!(
+                "corpus minimization for `{}` failed ({reason}); keeping existing corpus",
+                spec.target_name,
+            ))
+            .await;
+            return Ok(MinimizationOutcome::Failed { reason, elapsed });
+        },
+        Err(error) => {
+            let reason = format!("corpus swap task failed: {error}");
+            logs.system(&format!(
+                "corpus minimization for `{}` failed ({reason}); keeping existing corpus",
+                spec.target_name,
+            ))
+            .await;
+            return Ok(MinimizationOutcome::Failed { reason, elapsed });
+        },
+    };
 
     match swap {
-        SwapOutcome::Swapped { staged_files, staged_bytes, .. } => {
+        SwapOutcome::Swapped { staged_files, staged_bytes } => {
             let save_root = params.data_root.to_path_buf();
             let save_project = spec.project_slug.clone();
             let save_target = spec.target_name.clone();
@@ -1128,15 +1290,21 @@ pub async fn maybe_minimize_corpus<R: runner::Runner>(
                 runs_since_last_merge: 0,
                 last_minimized_at_unix_seconds: Some(params.now.unix_timestamp()),
             };
-            if let Err(error) = tokio::task::spawn_blocking(move || {
+            match tokio::task::spawn_blocking(move || {
                 save_minimization_state(&save_root, &save_project, &save_target, new_state)
             })
             .await
-            .map_err(|error| crate::batch::BatchError::Io {
-                context: "join save minimization state",
-                source: std::io::Error::other(error),
-            })? {
-                tracing::warn!(%error, "failed to persist minimization state after swap");
+            {
+                Ok(Ok(())) => {},
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "failed to persist minimization state after swap");
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "save minimization state task failed after swap",
+                    );
+                },
             }
             logs.system(&format!(
                 "minimized corpus for `{}`: {count_prefix}{} -> {staged_files} files \
@@ -1496,7 +1664,7 @@ mod tests {
             } => {
                 assert_eq!(before_files, 12);
                 assert!(!before_truncated);
-                assert_eq!(after_files, 2);
+                assert_eq!(after_files.get(), 2);
                 assert_eq!(after_bytes, 12);
                 assert_eq!(
                     triggers,
@@ -1590,7 +1758,7 @@ mod tests {
             } => {
                 assert_eq!(before_files, crate::batch::DIR_ENTRIES_MAX);
                 assert!(before_truncated);
-                assert_eq!(after_files, 3);
+                assert_eq!(after_files.get(), 3);
             },
             other => panic!("expected Minimized for >100k corpus, got {other:?}"),
         }
@@ -1966,7 +2134,8 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             outcome,
-            crate::corpus_merge::MinimizationOutcome::Minimized { after_files: 2, .. }
+            crate::corpus_merge::MinimizationOutcome::Minimized { after_files, .. }
+                if after_files.get() == 2
         ));
 
         std::fs::write(corpus_dir.join("discovered-by-fuzz"), b"brand-new-edge").unwrap();
@@ -1979,5 +2148,117 @@ mod tests {
         assert!(!scan.truncated);
         assert_eq!(scan.files, 3);
         assert_eq!(list_regular_names(&corpus_dir), vec!["discovered-by-fuzz", "min-a", "min-b"],);
+    }
+
+    #[test]
+    fn save_state_handles_max_length_target_and_recovery_cleans_stale_temp() {
+        let temp = TempDir::new("max-len-state");
+        let max_target_len = artifacts::layout::SEGMENT_BYTES_MAX
+            - crate::corpus_merge::STATE_FILE_PREFIX.len()
+            - crate::corpus_merge::STATE_FILE_SUFFIX.len();
+        let long_target = "t".repeat(max_target_len);
+        let state = crate::corpus_merge::MinimizationState {
+            runs_since_last_merge: 7,
+            last_minimized_at_unix_seconds: Some(1_767_000_000),
+        };
+        crate::corpus_merge::save_minimization_state(temp.path(), "proj", &long_target, state)
+            .unwrap();
+        let loaded =
+            crate::corpus_merge::load_minimization_state(temp.path(), "proj", &long_target)
+                .unwrap();
+        assert_eq!(loaded, state);
+
+        let corpus_root = temp.path().join("projects/proj/corpus");
+        let stale_tmp = corpus_root.join(format!(
+            "{}{long_target}{}",
+            crate::corpus_merge::STATE_FILE_PREFIX,
+            crate::corpus_merge::STATE_TMP_SUFFIX,
+        ));
+        std::fs::write(&stale_tmp, b"partial-write").unwrap();
+
+        let report = crate::corpus_merge::recover_all_corpora(temp.path()).unwrap();
+        assert_eq!(report.removed_temp_files, 1);
+        assert!(!stale_tmp.exists());
+    }
+
+    #[test]
+    fn recover_all_corpora_ignores_malformed_artifacts_and_continues_other_targets() {
+        let temp = TempDir::new("malformed-recovery");
+        let corpus_root = temp.path().join("projects/garimpo/corpus");
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let malformed = corpus_root.join(format!(".merge-{id}--bad-leading-dash"));
+        let valid_staging = corpus_root.join(format!(".merge-{id}-valid_target"));
+        populate_corpus(&corpus_root.join("valid_target"), 2, b"keep");
+        populate_corpus(&malformed, 1, b"ignored");
+        populate_corpus(&valid_staging, 1, b"clean-me");
+
+        let report = crate::corpus_merge::recover_all_corpora(temp.path()).unwrap();
+        assert_eq!(report.removed_staging_dirs, 1);
+        assert!(!valid_staging.exists());
+        assert!(malformed.exists());
+    }
+
+    #[test]
+    fn recovery_prefers_newest_backup_by_mtime() {
+        let temp = TempDir::new("newest-backup");
+        let corpus_root = temp.path().join("projects/garimpo/corpus");
+        let older_backup =
+            corpus_root.join(".merge-backup-00000000000000000000000000000001-target_a");
+        let newer_backup =
+            corpus_root.join(".merge-backup-ffffffffffffffffffffffffffffffff-target_a");
+        populate_corpus(&older_backup, 1, b"older-data");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        populate_corpus(&newer_backup, 1, b"newer-data");
+
+        let report =
+            crate::corpus_merge::recover_target_corpus(temp.path(), "garimpo", "target_a").unwrap();
+        assert_eq!(report.restored_from_backup, 1);
+        assert_eq!(report.removed_backup_dirs, 1);
+        let live = corpus_root.join("target_a");
+        assert_eq!(std::fs::read(live.join("seed-000000")).unwrap(), b"newer-data");
+        assert_eq!(list_dot_entries(&corpus_root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn validate_and_swap_staging_rejects_entries_over_scan_limit() {
+        let temp = TempDir::new("staging-over-limit");
+        let live_dir = temp.path().join("projects/garimpo/corpus/garimpo_toml");
+        populate_corpus(&live_dir, 2, b"existing-live");
+
+        let merge_run_id = uuid::Uuid::new_v4();
+        let merge_id_str = merge_run_id.simple().to_string();
+        let stats = artifacts::corpus::CorpusStats {
+            project: "garimpo".to_owned(),
+            target: "garimpo_toml".to_owned(),
+            entry_count: 100_000,
+            total_bytes: 1_000_000,
+            runs_since_last_merge: 10,
+            last_minimized_at: None,
+        };
+        let policy = artifacts::corpus::MinimizationPolicy::default();
+        let now = time::OffsetDateTime::from_unix_timestamp(1_767_000_000).unwrap();
+        let artifacts::corpus::MinimizationDecision::Minimize(plan) =
+            artifacts::corpus::plan_minimization(policy, &stats, now, &merge_id_str).unwrap()
+        else {
+            panic!("expected Minimize plan");
+        };
+
+        let staging_dir = temp.path().join(plan.staging_corpus_dir().as_str());
+        populate_corpus(&staging_dir, crate::batch::DIR_ENTRIES_MAX + 1, b"s");
+        let control_path = temp.path().join(plan.merge_control_file().as_str());
+        std::fs::write(&control_path, b"ctrl").unwrap();
+
+        let outcome = crate::corpus_merge::validate_and_swap_staging(
+            temp.path(),
+            &plan,
+            merge_run_id,
+            "garimpo_toml",
+        )
+        .unwrap();
+        assert!(matches!(outcome, crate::corpus_merge::SwapOutcome::RejectedUnsafe(_)));
+        assert_eq!(list_regular_names(&live_dir).len(), 2);
+        assert_eq!(std::fs::read(live_dir.join("seed-000000")).unwrap(), b"existing-live");
+        assert!(!staging_dir.exists());
+        assert!(!control_path.exists());
     }
 }

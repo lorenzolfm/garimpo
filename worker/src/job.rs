@@ -1893,11 +1893,7 @@ fn parse_batch_job_spec(
             },
         }
     }
-    let fuzz_binary = if kind == runner::RunKind::Fuzz {
-        raw.binary.as_deref().filter(|bin| !bin.is_empty()).map(str::to_owned)
-    } else {
-        None
-    };
+    let mut fuzz_binary = None;
     let (command, args) = if let Some(command) = raw.command.filter(|cmd| !cmd.is_empty()) {
         (command, raw.args)
     } else if kind == runner::RunKind::Mutation {
@@ -1958,6 +1954,7 @@ fn parse_batch_job_spec(
             args.push(format!("-timeout={timeout_seconds}"));
         }
         args.extend(raw.args);
+        fuzz_binary = Some(binary.clone());
         (vec!["garimpo-job-run".to_owned(), binary], args)
     } else {
         return Err("fuzz job spec must set binary or command".to_owned());
@@ -2929,7 +2926,15 @@ async fn execute_batch(
     let corpus_lock = (spec.kind == runner::RunKind::Fuzz)
         .then(|| batch.corpus_locks.for_target(&spec.project_slug, &spec.target_name));
     let corpus_guard = match &corpus_lock {
-        Some(lock) => Some(lock.lock().await),
+        Some(lock) => {
+            tokio::select! {
+                biased;
+                cause = stopper.wait() => {
+                    return (stopped(cause, stopper.limit()), ExecutionStats::default());
+                },
+                guard = lock.lock() => Some(guard),
+            }
+        },
         None => None,
     };
     if spec.kind == runner::RunKind::Fuzz {
@@ -2953,10 +2958,7 @@ async fn execute_batch(
             {
                 Ok(crate::corpus_merge::MinimizationOutcome::Stopped(cause)) => {
                     drop(corpus_guard);
-                    if cause == crate::process::StopCause::TimedOut {
-                        return (stopped(cause, stopper.limit()), ExecutionStats::default());
-                    }
-                    return (Ending::Abandon(cause), ExecutionStats::default());
+                    return (stopped(cause, stopper.limit()), ExecutionStats::default());
                 },
                 Ok(
                     crate::corpus_merge::MinimizationOutcome::Minimized { elapsed, .. }
@@ -3010,12 +3012,14 @@ async fn execute_batch(
                 Ok(Ok(recovered)) if recovered.any_action() => {
                     logs.system(&format!(
                         "recovered corpus state for `{}` (restored_backup={}, \
-                         removed_staging={}, removed_control={}, removed_backup={})",
+                         removed_staging={}, removed_control={}, removed_backup={}, \
+                         removed_temp={})",
                         spec.target_name,
                         recovered.restored_from_backup,
                         recovered.removed_staging_dirs,
                         recovered.removed_control_files,
                         recovered.removed_backup_dirs,
+                        recovered.removed_temp_files,
                     ))
                     .await;
                 },
@@ -15959,5 +15963,104 @@ image = "alpine:3.21"
             ..stryker_job
         };
         assert!(crate::job::build_batch_run_spec(&positional_stryker, &run, &project, 1).is_err());
+    }
+
+    #[test]
+    fn parse_batch_job_spec_clears_fuzz_binary_when_command_overrides_it() {
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let run = crate::proto::Run {
+            id: 10,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let with_binary_only = crate::proto::Job {
+            id: 100,
+            public_id: Some(uuid::Uuid::new_v4().to_string()),
+            name: "fuzz:parser".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Fuzz),
+            spec_json: serde_json::json!({
+                "target": "parser",
+                "image": "ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary": "/targets/parser",
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_binary =
+            crate::job::parse_batch_job_spec(&with_binary_only, &run, &project, 1).unwrap();
+        assert_eq!(parsed_binary.fuzz_binary.as_deref(), Some("/targets/parser"));
+
+        let with_command_override = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "parser",
+                "image": "ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary": "/targets/parser",
+                "command": ["/usr/local/bin/custom-wrapper"],
+            })
+            .to_string(),
+            ..with_binary_only
+        };
+        let parsed_override =
+            crate::job::parse_batch_job_spec(&with_command_override, &run, &project, 1).unwrap();
+        assert_eq!(parsed_override.fuzz_binary, None);
+    }
+
+    #[tokio::test]
+    async fn execute_batch_interrupts_corpus_lock_wait_on_shutdown() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-corpus-lock-stop").unwrap();
+        let (context, _) = mutation_context(scratch.path());
+        let held_lock = context.batch.as_ref().unwrap().corpus_locks.for_target("garimpo", "t1");
+        let _guard = held_lock.lock().await;
+
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let run = crate::proto::Run {
+            id: 2,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let job = crate::proto::Job {
+            id: 3,
+            public_id: Some(uuid::Uuid::new_v4().to_string()),
+            name: "fuzz:t1".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Fuzz),
+            spec_json: serde_json::json!({
+                "target": "t1",
+                "image": "ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary": "/targets/t1",
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown.clone(),
+            std::time::Duration::from_secs(60),
+            tokio::spawn(std::future::pending()),
+        );
+        let (logs, _rx) = crate::upload::channel();
+        let work = crate::local_work::LocalWork::contain();
+        let mut turn = work.share().await;
+        shutdown.cancel();
+
+        let (ending, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::job::execute_batch(
+                &context,
+                1,
+                None,
+                &job,
+                &run,
+                &project,
+                scratch.path(),
+                &mut turn,
+                &logs,
+                &mut stopper,
+            ),
+        )
+        .await
+        .expect("execute_batch must not hang on corpus lock after shutdown");
+        assert_eq!(ending, crate::job::Ending::Abandon(crate::process::StopCause::Shutdown));
     }
 }

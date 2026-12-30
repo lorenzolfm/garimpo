@@ -1449,6 +1449,7 @@ pub async fn serve_with_runtime(
                         removed_staging_dirs = recovered.removed_staging_dirs,
                         removed_control_files = recovered.removed_control_files,
                         removed_backup_dirs = recovered.removed_backup_dirs,
+                        removed_temp_files = recovered.removed_temp_files,
                         "recovered corpus directories on worker startup",
                     );
                 },
