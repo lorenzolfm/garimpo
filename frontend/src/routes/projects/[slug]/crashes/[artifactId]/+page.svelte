@@ -3,15 +3,12 @@
   import { enhance } from "$app/forms";
   import { afterNavigate } from "$app/navigation";
   import { tick } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    DataTable,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
-  import type { DataTableColumns } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     acknowledgeConfirmPrompt,
     crashKindTone,

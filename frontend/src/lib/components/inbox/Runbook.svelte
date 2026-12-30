@@ -1,6 +1,6 @@
 <script lang="ts">
   import InlineCode from "$lib/components/InlineCode.svelte";
-  import { CopyButton } from "$lib/components/ui";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
   import { isCommand, runbookSteps, stepLink, textParts } from "$lib/inbox-item";
 
   let { text }: { text: string } = $props();

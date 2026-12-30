@@ -1,51 +1,26 @@
 <script module lang="ts">
-  import type { PasskeyAssertionPayload } from "$lib/webauthn";
-
-  export type StepUpPayload =
-    | {
-        kind: "password";
-        password: string;
-        secondFactorKind: "none";
-      }
-    | {
-        kind: "password";
-        password: string;
-        secondFactorKind: "totp" | "recovery";
-        secondFactorCode: string;
-      }
-    | {
-        kind: "passkey";
-        assertion: PasskeyAssertionPayload;
-      };
-
-  export type StepUpSummaryItem = { label: string; mono?: boolean } & (
-    { value: string; timestamp?: never } | { value?: string; timestamp: string }
-  );
-
-  export class StepUpActionError extends Error {
-    requiredPermission?: string;
-
-    constructor(message: string, requiredPermission?: string) {
-      super(message);
-      this.name = "StepUpActionError";
-      this.requiredPermission = requiredPermission;
-    }
-  }
+  export { StepUpActionError, type StepUpPayload, type StepUpSummaryItem } from "$lib/step-up";
 </script>
 
 <script lang="ts">
   import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
-  import { AlertBanner, Button, OverlaySurface, TextInput } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { assertInvariant } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import { shortRpcName } from "$lib/permissions";
   import {
+    StepUpActionError,
     isMethodEnabled,
     resolveStepUp,
     type PasskeyEnrollment,
     type StepUpMethod,
+    type StepUpPayload,
+    type StepUpSummaryItem,
     type WebAuthnSupport,
   } from "$lib/step-up";
   import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";

@@ -3,7 +3,8 @@
   import { formatTimeZoneSuffix, utcFullTitle } from "$lib/format";
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
-  import { Button, TextInput } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { resolveHorizontalLogNav, resolveRovingNavKey } from "$lib/log-keyboard-nav";
   import { isLineSelected, selectJobLine, type JobLineSelection } from "$lib/log-line-links";
   import { LogPages, pageForLine } from "$lib/log-pages";

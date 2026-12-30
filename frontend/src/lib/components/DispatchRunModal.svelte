@@ -1,15 +1,13 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { untrack } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    HiddenInput,
-    OverlaySurface,
-    SelectInput,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { assertInvariant } from "$lib/invariant";
   import {
     DISPATCH_INPUTS_LOAD_FALLBACK,

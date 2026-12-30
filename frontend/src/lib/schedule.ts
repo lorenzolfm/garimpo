@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { runCancelReasonLabel, runStateLabel, workerArchLabel } from "$lib/labels";

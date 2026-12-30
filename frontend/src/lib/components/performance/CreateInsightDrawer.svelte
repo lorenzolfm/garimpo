@@ -1,15 +1,13 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import {
-    AlertBanner,
-    Button,
-    FormField,
-    HiddenInput,
-    OverlaySurface,
-    SelectInput,
-    TextInput,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     ALL_INSIGHT_METRICS,
     buildScopeOptions,

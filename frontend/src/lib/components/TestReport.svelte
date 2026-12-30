@@ -1,13 +1,10 @@
 <script lang="ts">
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    DataTable,
-    StatusBadge,
-    TextInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import type { JunitTestReport } from "$lib/proto/garimpo/v1/control";
   import { assertInvariant } from "$lib/invariant";
   import {

@@ -476,20 +476,23 @@ describe("design system token and primitive guard", () => {
 
   it("keeps visual-system primitives and typed token constants in sync with app.css", async () => {
     const tokensPath = path.join(SRC_DIR, "lib", "visual-system.ts");
-    const uiIndexPath = path.join(SRC_DIR, "lib", "components", "ui", "index.ts");
-    const [css, tokenSource, uiIndex] = await Promise.all([
+    const uiDir = path.join(SRC_DIR, "lib", "components", "ui");
+    const [css, tokenSource, stateIcon, skeleton, overlaySurface, pageHeader] = await Promise.all([
       readFile(APP_CSS_PATH, "utf8"),
       readFile(tokensPath, "utf8"),
-      readFile(uiIndexPath, "utf8"),
+      readFile(path.join(uiDir, "StateIcon.svelte"), "utf8"),
+      readFile(path.join(uiDir, "Skeleton.svelte"), "utf8"),
+      readFile(path.join(uiDir, "OverlaySurface.svelte"), "utf8"),
+      readFile(path.join(uiDir, "PageHeader.svelte"), "utf8"),
     ]);
     assert.match(css, /^\s*--color-accent\s*:/m);
-    assert.match(uiIndex, /export \{ default as StateIcon \} from "\.\/StateIcon\.svelte";/);
-    assert.match(uiIndex, /export \{ default as Skeleton \} from "\.\/Skeleton\.svelte";/);
-    assert.match(
-      uiIndex,
-      /export \{ default as OverlaySurface \} from "\.\/OverlaySurface\.svelte";/,
+    assert.ok(stateIcon.length > 0, "expected StateIcon.svelte to exist and be non-empty");
+    assert.ok(skeleton.length > 0, "expected Skeleton.svelte to exist and be non-empty");
+    assert.ok(
+      overlaySurface.length > 0,
+      "expected OverlaySurface.svelte to exist and be non-empty",
     );
-    assert.match(uiIndex, /export \{ default as PageHeader \} from "\.\/PageHeader\.svelte";/);
+    assert.ok(pageHeader.length > 0, "expected PageHeader.svelte to exist and be non-empty");
     assert.match(tokenSource, /COMPACT_ROW_MAX_HEIGHT_PX = 40/);
     assert.match(tokenSource, /SKELETON_DELAY_MS = 200/);
     assert.match(tokenSource, /LIFECYCLE_VISUALS/);

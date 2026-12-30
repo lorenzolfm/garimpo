@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { AlertBanner, Button, SegmentedToggle, SurfaceCard } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     FAILURE_TREND_RUNS,
     causesPresent,

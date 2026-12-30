@@ -5,25 +5,23 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { navigating } from "$app/state";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    HiddenInput,
-    LiveRefreshControl,
-    PageHeader,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { failureCauseLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import {
     RUN_TRIGGERS,
+    buildRunsFilterLinkUrl,
     buildRunsUrl,
     formatRunSeconds,
-    isTerminalRun,
     isValidActorFilter,
     isValidBranchFilter,
     isValidShaFilter,
@@ -40,7 +38,6 @@
     type RunsFilters,
   } from "$lib/runs";
   import { SvelteSet } from "svelte/reactivity";
-  import { startVisibilityPoll } from "$lib/visibility-poll";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -78,8 +75,6 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let now = $state(new Date());
-  let paused = $state(false);
-  let refreshing = false;
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let filterError = $state<string | null>(null);
@@ -123,6 +118,13 @@
       shaInput !== "",
   );
   const currentFilters = $derived({ ...data.filters, projectId: projectFilter });
+  function filterLinkUrl(overrides: Partial<RunsFilters>): string {
+    return buildRunsFilterLinkUrl(
+      currentFilters,
+      { branch: branchInput, actor: actorInput, sha: shaInput },
+      overrides,
+    );
+  }
   const hasUnknownProjectFilter = $derived(
     data.filters.projectId !== null &&
       !data.projects.some((project) => project.id === data.filters.projectId),
@@ -229,45 +231,14 @@
     filterError = null;
   });
 
-  async function refresh() {
-    if (applyingFilters || refreshing || loadingOlder) {
-      return;
-    }
-    now = new Date();
-    refreshing = true;
-    try {
-      await invalidate("garimpo:runs");
-    } catch (caught) {
-      console.error("Refreshing runs failed:", caught);
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function togglePause() {
-    paused = !paused;
-    if (!paused) {
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
       now = new Date();
-      void refresh();
-    }
-  }
-
-  $effect(() => {
-    if (paused) {
-      return;
-    }
-    return startVisibilityPoll({
-      intervalMs: REFRESH_MS,
-      tick: async () => {
-        now = new Date();
-        if (
-          (hasMetadataFilters && data.problem === null && !data.unknownProjectSlug) ||
-          data.runs.some((run) => !isTerminalRun(run.state))
-        ) {
-          await refresh();
-        }
-      },
-    });
+      await invalidate("garimpo:runs");
+    },
+    errorMessage: "Refreshing runs failed:",
+    canRefresh: () => !applyingFilters && !loadingOlder,
   });
 </script>
 
@@ -298,7 +269,13 @@
     {/if}
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
-        <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+        <LiveRefreshControl
+          paused={poll.paused}
+          status={poll.status}
+          refreshing={poll.refreshing}
+          onToggle={poll.togglePause}
+          onRefresh={() => void poll.refresh()}
+        />
         {#if activeProjectSlug}
           <Button
             href={`/performance?project=${encodeURIComponent(activeProjectSlug)}`}
@@ -319,7 +296,7 @@
       {@const active = stateFilter === preset.value}
       {@const nextState = preset.value !== null && active ? null : preset.value}
       <Button
-        href={buildRunsUrl({ ...currentFilters, state: nextState })}
+        href={filterLinkUrl({ state: nextState })}
         variant="plain"
         aria-current={active ? "page" : undefined}
         class={[
@@ -585,7 +562,7 @@
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
             <span class="inline-flex items-center gap-1.5">
               <a
-                href={buildRunsUrl({ ...currentFilters, projectId: run.projectId })}
+                href={filterLinkUrl({ projectId: run.projectId })}
                 title={`Filter by project ${project?.slug ?? run.projectId}`}
                 class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
@@ -615,7 +592,7 @@
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
             {#if isValidBranchFilter(refLabel)}
               <a
-                href={buildRunsUrl({ ...currentFilters, branch: refLabel })}
+                href={filterLinkUrl({ branch: refLabel })}
                 title={`Filter by ref ${refLabel}`}
                 class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
@@ -629,7 +606,7 @@
           <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
             {#if isValidShaFilter(commitFilter)}
               <a
-                href={buildRunsUrl({ ...currentFilters, sha: commitFilter })}
+                href={filterLinkUrl({ sha: commitFilter })}
                 title={`Filter by commit ${commitShort}`}
                 class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
@@ -643,7 +620,7 @@
           <td class="px-4 py-3 text-xs text-fg-secondary">
             {#if parsedTrigger !== null}
               <a
-                href={buildRunsUrl({ ...currentFilters, trigger: parsedTrigger })}
+                href={filterLinkUrl({ trigger: parsedTrigger })}
                 title={`Filter by trigger ${runTriggerLabel(run.trigger)}`}
                 class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"
@@ -656,7 +633,7 @@
             {" · "}
             {#if isValidActorFilter(run.actor)}
               <a
-                href={buildRunsUrl({ ...currentFilters, actor: run.actor })}
+                href={filterLinkUrl({ actor: run.actor })}
                 title={`Filter by actor ${run.actor}`}
                 class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
                        hover:underline"

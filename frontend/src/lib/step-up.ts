@@ -1,5 +1,39 @@
-import type { SegmentedToggleOption } from "$lib/components/ui";
+import type { SegmentedToggleOption } from "$lib/components/ui/SegmentedToggle.svelte";
 import { assertInvariant as invariant, assertNever } from "$lib/invariant";
+import type { PasskeyAssertionPayload } from "$lib/webauthn";
+
+export type StepUpPayload =
+  | {
+      kind: "password";
+      password: string;
+      secondFactorKind: "none";
+    }
+  | {
+      kind: "password";
+      password: string;
+      secondFactorKind: "totp" | "recovery";
+      secondFactorCode: string;
+    }
+  | {
+      kind: "passkey";
+      assertion: PasskeyAssertionPayload;
+    };
+
+export type StepUpSummaryItem = { label: string; mono?: boolean } & (
+  { value: string; timestamp?: never } | { value?: string; timestamp: string }
+);
+
+export type StepUpModalComponent = typeof import("$lib/components/StepUpModal.svelte").default;
+
+export class StepUpActionError extends Error {
+  readonly requiredPermission?: string;
+
+  constructor(message: string, requiredPermission?: string) {
+    super(message);
+    this.name = "StepUpActionError";
+    this.requiredPermission = requiredPermission;
+  }
+}
 
 export type StepUpMethod = "passkey" | "password";
 

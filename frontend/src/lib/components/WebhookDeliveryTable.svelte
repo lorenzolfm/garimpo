@@ -390,15 +390,13 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { tick, untrack } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
     WEBHOOK_EVENT_OPTIONS,

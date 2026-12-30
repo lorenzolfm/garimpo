@@ -1,7 +1,11 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
-  import { AlertBanner, Button, FormField, SurfaceCard, TextInput } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();

@@ -171,10 +171,18 @@ pub(crate) fn enrich_batch_spec(
         if let Some(config) =
             project.mutation_targets().iter().find(|item| item.name() == &*target.name)
         {
+            if missing_or_null(&object, "tool") {
+                object.insert("tool".to_owned(), serde_json::json!(config.tool()));
+            }
             if missing_or_null(&object, "package")
                 && let Some(package) = config.package()
             {
                 object.insert("package".to_owned(), serde_json::json!(package));
+            }
+            if missing_or_null(&object, "directory")
+                && let Some(directory) = config.directory()
+            {
+                object.insert("directory".to_owned(), serde_json::json!(directory));
             }
             if missing_or_null(&object, "scope") && !config.scope().is_empty() {
                 object.insert("scope".to_owned(), serde_json::json!(config.scope()));

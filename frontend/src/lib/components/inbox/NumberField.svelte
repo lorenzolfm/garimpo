@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { TextInput } from "$lib/components/ui";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
 
   interface Props {
     label?: string;

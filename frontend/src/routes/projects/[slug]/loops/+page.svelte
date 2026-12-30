@@ -3,18 +3,16 @@
   import { tick } from "svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import LoopForm from "$lib/components/loops/LoopForm.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    HiddenInput,
-    SectionHeading,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import { analysisStateBadge } from "$lib/analyses";
   import {
     ALL_TEMPLATES,

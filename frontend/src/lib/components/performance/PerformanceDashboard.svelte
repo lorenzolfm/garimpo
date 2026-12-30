@@ -3,15 +3,12 @@
   import { afterNavigate } from "$app/navigation";
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
-  import {
-    Button,
-    DataTable,
-    SectionHeading,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { failureCauseColor } from "$lib/failures";
   import { itemHref, kindHref } from "$lib/inbox";
   import { workerStatusTone } from "$lib/machines";

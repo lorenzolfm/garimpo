@@ -18,22 +18,20 @@
     type SlotBookingFormComponent,
     type SlotDetailPanelComponent,
   } from "$lib/schedule-ssr-drawers";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    HiddenInput,
-    LiveRefreshControl,
-    OverlaySurface,
-    PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { runStateLabel } from "$lib/labels";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import { stateTone } from "$lib/runs";
   import {
     SLOT_STATE_VISUALS,
@@ -107,8 +105,6 @@
 
   let browserTimeZone = $state("UTC");
   let now = $state(untrack(() => new Date(data.loadedAt)));
-  let paused = $state(false);
-  let refreshing = false;
   let togglingScheduleId = $state<string | null>(null);
   let expandedFailures = $state<Record<string, boolean>>({});
   let dismissedFeedback = $state(false);
@@ -243,31 +239,13 @@
     }
   });
 
-  async function refreshNow() {
-    if (refreshing) {
-      return;
-    }
-    refreshing = true;
-    try {
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
       await invalidate("app:schedule");
       now = new Date();
-    } catch (caught) {
-      console.error("Schedule refresh failed:", caught);
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  $effect(() => {
-    if (paused) {
-      return;
-    }
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void refreshNow();
-      }
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    },
+    errorMessage: "Schedule refresh failed:",
   });
 
   const selectedSlotDetail = $derived(
@@ -847,9 +825,11 @@
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
         <LiveRefreshControl
-          {paused}
-          onToggle={() => (paused = !paused)}
-          onRefresh={() => void refreshNow()}
+          paused={poll.paused}
+          status={poll.status}
+          refreshing={poll.refreshing}
+          onToggle={poll.togglePause}
+          onRefresh={() => void poll.refresh()}
         />
         <Button
           bind:element={newSlotButton}

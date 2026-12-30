@@ -1,18 +1,15 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { untrack } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    ChoiceInput,
-    DataTable,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
     COMMON_TIME_ZONES,
     DURATION_PRESETS_MINUTES,

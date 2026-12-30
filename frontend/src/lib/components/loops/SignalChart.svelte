@@ -1,7 +1,7 @@
 <script lang="ts">
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { DataTable } from "$lib/components/ui";
+  import DataTable from "$lib/components/ui/DataTable.svelte";
   import { formatTimestamp, utcTitle } from "$lib/format";
   import {
     chartOf,

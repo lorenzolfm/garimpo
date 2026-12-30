@@ -1,24 +1,19 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { invalidateAll } from "$app/navigation";
+  import LazyDialogFallback from "$lib/components/LazyDialogFallback.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
-  import StepUpModal, {
-    StepUpActionError,
-    type StepUpPayload,
-    type StepUpSummaryItem,
-  } from "$lib/components/StepUpModal.svelte";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    SegmentedToggle,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    type DataTableColumns,
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SegmentedToggle, {
     type SegmentedToggleOption,
-  } from "$lib/components/ui";
+  } from "$lib/components/ui/SegmentedToggle.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { shortId } from "$lib/format";
   import { permissionLabel } from "$lib/labels";
   import {
@@ -32,14 +27,18 @@
     type PermissionedAdminMethod,
   } from "$lib/permissions";
   import {
+    StepUpActionError,
     isMethodEnabled,
     resolveStepUp,
     stepUpMethodLabel,
     type StepUpMethod,
+    type StepUpModalComponent,
+    type StepUpPayload,
+    type StepUpSummaryItem,
     type WebAuthnSupport,
   } from "$lib/step-up";
   import { isWebAuthnSupported } from "$lib/webauthn";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import type { PageData } from "./$types";
 
   type ExpiryPreset = "never" | "24h" | "7d" | "30d" | "custom";
@@ -96,6 +95,51 @@
   let nowTick = $state(Date.now());
   let pendingAction = $state<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
+  let stepUpTriggerEl: HTMLElement | null = null;
+  const stepUpModalLoader = createLazyComponentController<StepUpModalComponent>({
+    label: "verification dialog",
+    load: () => import("$lib/components/StepUpModal.svelte"),
+    onStateChange: (next) => {
+      stepUpModalState = next;
+    },
+  });
+  let stepUpModalState = $state.raw<LazyComponentState<StepUpModalComponent>>(
+    stepUpModalLoader.getState(),
+  );
+
+  onDestroy(() => {
+    stepUpModalLoader.dispose();
+  });
+
+  $effect(() => {
+    if (pendingAction !== null) {
+      stepUpModalLoader.ensure();
+    } else if (stepUpModalState.kind === "failed") {
+      stepUpModalLoader.resetFailed();
+    }
+  });
+
+  function captureStepUpTrigger() {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      stepUpTriggerEl = document.activeElement;
+    } else {
+      stepUpTriggerEl = null;
+    }
+  }
+
+  function closePendingAction() {
+    const trigger = stepUpTriggerEl;
+    stepUpTriggerEl = null;
+    pendingAction = null;
+    stepUpModalLoader.resetFailed();
+    if (trigger !== null) {
+      void tick().then(() => {
+        if (pendingAction === null && trigger.isConnected && document.activeElement !== trigger) {
+          trigger.focus();
+        }
+      });
+    }
+  }
 
   const totpEnabled = $derived(data.totpEnabled);
   const stepUpResolution = $derived(
@@ -189,6 +233,7 @@
     nowTick = Date.now();
     if (expiryPreview.kind === "invalid") return;
     statusMessage = null;
+    captureStepUpTrigger();
     pendingAction = {
       kind: "grant",
       publicId: data.targetPublicId,
@@ -202,6 +247,7 @@
       return;
     }
     statusMessage = null;
+    captureStepUpTrigger();
     pendingAction = {
       kind: "revoke",
       publicId: data.targetPublicId,
@@ -594,22 +640,30 @@
   </div>
 </section>
 
-<StepUpModal
-  open={pendingAction !== null}
-  title={pendingAction?.kind === "revoke"
-    ? "Confirm Permission Revocation"
-    : "Confirm Permission Grant"}
-  description={pendingAction?.kind === "revoke"
-    ? "Verify your identity to revoke this active permission immediately."
-    : "Verify your identity to grant this permission."}
-  summaryItems={modalSummary}
-  confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
-  confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
-  passkeyEnrollment={data.passkeyEnrollment}
-  {totpEnabled}
-  initialMethod={preferredStepUp}
-  onConfirm={handleConfirmStepUp}
-  onClose={() => {
-    pendingAction = null;
-  }}
-/>
+{#if stepUpModalState.kind === "loaded"}
+  {@const StepUpModalView = stepUpModalState.component}
+  <StepUpModalView
+    open={pendingAction !== null}
+    title={pendingAction?.kind === "revoke"
+      ? "Confirm Permission Revocation"
+      : "Confirm Permission Grant"}
+    description={pendingAction?.kind === "revoke"
+      ? "Verify your identity to revoke this active permission immediately."
+      : "Verify your identity to grant this permission."}
+    summaryItems={modalSummary}
+    confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
+    confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
+    passkeyEnrollment={data.passkeyEnrollment}
+    {totpEnabled}
+    initialMethod={preferredStepUp}
+    onConfirm={handleConfirmStepUp}
+    onClose={closePendingAction}
+  />
+{:else if pendingAction !== null}
+  <LazyDialogFallback
+    label="verification dialog"
+    mode={stepUpModalState.kind === "failed" ? "failed" : "loading"}
+    onClose={closePendingAction}
+    onRetry={stepUpModalLoader.retry}
+  />
+{/if}

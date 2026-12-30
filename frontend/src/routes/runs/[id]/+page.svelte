@@ -29,18 +29,16 @@
     type MutantClusterView,
     type MutationClusterInsightDraft,
   } from "$lib/mutants";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    LiveRefreshControl,
-    OverlaySurface,
-    PageHeader,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { itemHref } from "$lib/inbox";
   import {
     jobStateLabel,

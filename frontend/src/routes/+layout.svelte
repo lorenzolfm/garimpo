@@ -2,7 +2,8 @@
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { page } from "$app/state";
   import BrandMark from "$lib/components/BrandMark.svelte";
-  import { Button, TextInput } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { ACT_NOW_KEY, ACT_NOW_REFRESH_MS, actNowText, isAway } from "$lib/inbox";
   import { assertNever } from "$lib/invariant";
   import {

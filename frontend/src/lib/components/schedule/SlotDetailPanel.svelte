@@ -2,15 +2,12 @@
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    HiddenInput,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { formatDuration as formatRunDuration } from "$lib/runs";
   import {
     SLOT_STATE_VISUALS,
