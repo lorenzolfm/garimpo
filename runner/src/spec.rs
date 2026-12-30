@@ -31,13 +31,14 @@ const ENV_KEY_COMMIT_REF: &str = "GARIMPO_COMMIT_REF";
 const ENV_KEY_COMMIT_SHA: &str = "GARIMPO_COMMIT_SHA";
 const ENV_KEY_TIME_BUDGET_SECONDS: &str = "GARIMPO_TIME_BUDGET_SECONDS";
 const ENV_KEY_SEED_CORPUS_DIR: &str = "GARIMPO_SEED_CORPUS_DIR";
+const ENV_KEY_DICT_PATH: &str = "GARIMPO_DICT_PATH";
 const ENV_KEY_DATA_DIR: &str = "GARIMPO_DATA_DIR";
 const ENV_KEY_TMPDIR: &str = "TMPDIR";
 const ENV_KEY_HOME: &str = "HOME";
 
 pub(crate) const ENV_KEY_WORKER_UID: &str = "GARIMPO_WORKER_UID";
 
-const RESERVED_ENV_KEYS: [&str; 12] = [
+const RESERVED_ENV_KEYS: [&str; 13] = [
     ENV_KEY_WORKER_UID,
     ENV_KEY_RUN_ID,
     ENV_KEY_PROJECT,
@@ -47,6 +48,7 @@ const RESERVED_ENV_KEYS: [&str; 12] = [
     ENV_KEY_COMMIT_SHA,
     ENV_KEY_TIME_BUDGET_SECONDS,
     ENV_KEY_SEED_CORPUS_DIR,
+    ENV_KEY_DICT_PATH,
     ENV_KEY_DATA_DIR,
     ENV_KEY_TMPDIR,
     ENV_KEY_HOME,
@@ -175,6 +177,8 @@ pub struct RunSpec {
     pub data_mount_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_corpus_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictionary: Option<String>,
 }
 
 impl RunSpec {
@@ -216,7 +220,10 @@ impl RunSpec {
 
         validate_data_mount_path(&self.data_mount_path)?;
         if let Some(seed_dir) = self.seed_corpus_dir.as_deref() {
-            validate_seed_corpus_dir(seed_dir)?;
+            validate_container_path("seed_corpus_dir", seed_dir)?;
+        }
+        if let Some(dictionary) = self.dictionary.as_deref() {
+            validate_container_path("dictionary", dictionary)?;
         }
         validate_command_and_args(&self.command, &self.args)?;
         validate_env_map(&self.env)?;
@@ -378,36 +385,39 @@ pub(crate) fn validate_data_mount_path(path: &str) -> Result<(), crate::error::R
     Ok(())
 }
 
-fn validate_seed_corpus_dir(path: &str) -> Result<(), crate::error::RunnerError> {
+fn validate_container_path(
+    field: &'static str,
+    path: &str,
+) -> Result<(), crate::error::RunnerError> {
     if !path.starts_with('/') {
         return Err(crate::error::RunnerError::InvalidSpec {
-            field: "seed_corpus_dir",
+            field,
             reason: "must be an absolute path starting with '/'".to_owned(),
         });
     }
     if path.len() > SEED_CORPUS_DIR_BYTES_MAX {
         return Err(crate::error::RunnerError::InvalidSpec {
-            field: "seed_corpus_dir",
+            field,
             reason: format!("must be at most {SEED_CORPUS_DIR_BYTES_MAX} bytes"),
         });
     }
     if path.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\') {
         return Err(crate::error::RunnerError::InvalidSpec {
-            field: "seed_corpus_dir",
+            field,
             reason: "must not contain control characters, whitespace, or '\\'".to_owned(),
         });
     }
     let remainder = path.strip_prefix('/').unwrap_or("");
     if remainder.is_empty() {
         return Err(crate::error::RunnerError::InvalidSpec {
-            field: "seed_corpus_dir",
+            field,
             reason: "must not be root '/'".to_owned(),
         });
     }
     for segment in remainder.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(crate::error::RunnerError::InvalidSpec {
-                field: "seed_corpus_dir",
+                field,
                 reason: "must be a normalized absolute path without '.', '..', or empty segments"
                     .to_owned(),
             });
@@ -560,6 +570,12 @@ pub(crate) fn build_runtime_env<V: From<String> + AsRef<std::ffi::OsStr>>(
         assert!(is_reserved_env_key(ENV_KEY_SEED_CORPUS_DIR));
         let previous =
             env_map.insert(ENV_KEY_SEED_CORPUS_DIR.to_owned(), V::from(seed_dir.clone()));
+        assert!(previous.is_none());
+        expected_count += 1;
+    }
+    if let Some(dictionary) = &spec.dictionary {
+        assert!(is_reserved_env_key(ENV_KEY_DICT_PATH));
+        let previous = env_map.insert(ENV_KEY_DICT_PATH.to_owned(), V::from(dictionary.clone()));
         assert!(previous.is_none());
         expected_count += 1;
     }
@@ -874,6 +890,7 @@ mod tests {
             deadline_seconds: budget.max_deadline_seconds,
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: None,
+            dictionary: None,
         };
         assert!(base.validate_for_k8s(&budget).is_ok());
         assert!(base.validate_for_local(&budget).is_ok());
@@ -963,6 +980,20 @@ mod tests {
         let mut nul_env_val = base.clone();
         nul_env_val.env.insert("NUL".to_owned(), "bad\0val".to_owned());
         assert!(nul_env_val.validate_common(&budget).is_err());
+
+        let mut valid_dict = base.clone();
+        valid_dict.dictionary = Some("/dict/cbor.dict".to_owned());
+        assert!(valid_dict.validate_common(&budget).is_ok());
+
+        for bad_dict in ["dict/cbor.dict", "/", "/dict/../cbor.dict", "/dict/cbor .dict"] {
+            let mut invalid_dict = base.clone();
+            invalid_dict.dictionary = Some(bad_dict.to_owned());
+            assert!(invalid_dict.validate_common(&budget).is_err(), "{bad_dict:?}");
+        }
+
+        let mut reserved_dict_env = base;
+        reserved_dict_env.env.insert("GARIMPO_DICT_PATH".to_owned(), "/dict/cbor.dict".to_owned());
+        assert!(reserved_dict_env.validate_common(&budget).is_err());
     }
 
     #[test]
@@ -1020,7 +1051,27 @@ mod tests {
             deadline_seconds: std::num::NonZeroU32::new(600).unwrap(),
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: None,
+            dictionary: None,
         }
+    }
+
+    #[test]
+    fn build_runtime_env_includes_dictionary_path_when_configured() {
+        let mut spec = helper_spec();
+        spec.dictionary = Some("/dict/cbor_reader.dict".to_owned());
+        let env = crate::spec::build_runtime_env(
+            &spec,
+            crate::spec::RuntimeEnvPaths {
+                home: "/tmp".to_owned(),
+                tmp_dir: "/tmp".to_owned(),
+                data_dir: spec.data_mount_path.clone(),
+            },
+        );
+        assert_eq!(env.len(), 11);
+        assert_eq!(
+            env.get("GARIMPO_DICT_PATH").map(String::as_str),
+            Some("/dict/cbor_reader.dict"),
+        );
     }
 
     #[test]

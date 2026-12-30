@@ -1627,6 +1627,8 @@ struct RawBatchJobSpec {
     #[serde(default)]
     seed_corpus_dir: Option<String>,
     #[serde(default)]
+    dictionary: Option<String>,
+    #[serde(default)]
     max_len: Option<u32>,
     #[serde(default)]
     timeout_seconds: Option<u32>,
@@ -2025,6 +2027,7 @@ fn parse_batch_job_spec(
             deadline_seconds,
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: raw.seed_corpus_dir,
+            dictionary: raw.dictionary,
         },
         fuzz_binary,
         diff_request,
@@ -13174,6 +13177,7 @@ command = \"true\"
             "image": "ghcr.io/lorenzolfm/fuzzdemo:latest",
             "binary": "/usr/local/bin/fuzz_cbor_reader",
             "seed_corpus_dir": "/seeds/cbor_reader",
+            "dictionary": "/dict/cbor_reader.dict",
             "max_len": 4096,
             "timeout_seconds": 10,
             "duration_seconds": 900,
@@ -13214,6 +13218,7 @@ command = \"true\"
         assert_eq!(spec.memory_mib.get(), 2048);
         assert_eq!(spec.deadline_seconds.get(), 900);
         assert_eq!(spec.seed_corpus_dir.as_deref(), Some("/seeds/cbor_reader"));
+        assert_eq!(spec.dictionary.as_deref(), Some("/dict/cbor_reader.dict"));
 
         let podman_args = runner::build_podman_run_args(
             &spec,
@@ -16219,6 +16224,7 @@ image = "alpine:3.21"
             deadline_seconds: std::num::NonZeroU32::new(3_600).unwrap(),
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: None,
+            dictionary: None,
         };
         (context, spec)
     }
@@ -16588,6 +16594,7 @@ image = "alpine:3.21"
             deadline_seconds: std::num::NonZeroU32::new(600).unwrap(),
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: None,
+            dictionary: None,
         }
     }
 

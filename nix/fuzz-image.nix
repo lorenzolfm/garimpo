@@ -16,6 +16,11 @@ let
   declaredTargets = lib.sort builtins.lessThan (
     map (target: target.name) (manifest.fuzz_targets or [ ])
   );
+  declaredDictTargets = lib.sort builtins.lessThan (
+    map (target: target.name) (
+      builtins.filter (target: (target.dictionary or null) != null) (manifest.fuzz_targets or [ ])
+    )
+  );
 
   fuzzRustflags = lib.concatStringsSep " " [
     "-C passes=sancov-module"
@@ -63,6 +68,7 @@ let
         installPhaseCommand = ''
           mkdir --parents "$out/targets"
           cp --recursive fuzz/corpus "$out/corpus"
+          cp --recursive fuzz/dict "$out/dict"
           shopt -s nullglob
           built_count=0
           for file in fuzz/fuzz_targets/*.rs; do
@@ -77,7 +83,11 @@ let
               echo "garimpo-fuzz: missing seed corpus $out/corpus/$name" >&2
               exit 1
             fi
-            "$bin" -runs=0 "$out/corpus/$name"
+            if [ -f "$out/dict/$name.dict" ]; then
+              "$bin" -runs=0 "-dict=$out/dict/$name.dict" "$out/corpus/$name"
+            else
+              "$bin" -runs=0 "$out/corpus/$name"
+            fi
             install -m 0755 "$bin" "$out/targets/$name"
             built_count=$((built_count + 1))
           done
@@ -129,7 +139,11 @@ let
         verified_count=0
         for target in "$out"/targets/*; do
           name="''${target##*/}"
-          "$target" -runs=0 "$out/corpus/$name"
+          if [ -f "$out/dict/$name.dict" ]; then
+            "$target" -runs=0 "-dict=$out/dict/$name.dict" "$out/corpus/$name"
+          else
+            "$target" -runs=0 "$out/corpus/$name"
+          fi
           "$target" -help=1 >/dev/null 2>&1
           verified_count=$((verified_count + 1))
         done
@@ -153,8 +167,9 @@ let
       binSh
     ];
     extraCommands = ''
-      rm --recursive --force corpus
+      rm --recursive --force corpus dict
       cp --recursive --dereference --no-preserve=mode ${fuzzTargets}/corpus corpus
+      cp --recursive --dereference --no-preserve=mode ${fuzzTargets}/dict dict
       mkdir --parents data tmp
       chmod 1777 tmp
     '';
@@ -175,6 +190,9 @@ let
 
   expectedTargetsFile = pkgs.writeText "garimpo-fuzz-expected-targets" (
     lib.concatMapStrings (name: "${name}\n") declaredTargets
+  );
+  expectedDictFilesFile = pkgs.writeText "garimpo-fuzz-expected-dicts" (
+    lib.concatMapStrings (name: "${name}.dict\n") declaredDictTargets
   );
 
   verified = import ./verify-image.nix {
@@ -241,6 +259,29 @@ let
           exit 1
         fi
       done < ${expectedTargetsFile}
+
+      if [ ! -d "$rootfs/dict" ] || [ -L "$rootfs/dict" ]; then
+        echo "fuzz image /dict must be a real directory, not a symlink" >&2
+        exit 1
+      fi
+      (
+        cd "$rootfs/dict"
+        find . -maxdepth 1 -mindepth 1 -type f -printf '%f\n' | LC_ALL=C sort
+      ) > "$work/actual-dicts"
+      if ! diff -u ${expectedDictFilesFile} "$work/actual-dicts"; then
+        echo "fuzz image /dict differs from garimpo.toml" >&2
+        exit 1
+      fi
+      while IFS= read -r dict_file; do
+        if [ ! -f "$rootfs/dict/$dict_file" ] || [ -L "$rootfs/dict/$dict_file" ]; then
+          echo "fuzz image dictionary must be a regular file: /dict/$dict_file" >&2
+          exit 1
+        fi
+        if [ ! -s "$rootfs/dict/$dict_file" ]; then
+          echo "fuzz image dictionary is empty: /dict/$dict_file" >&2
+          exit 1
+        fi
+      done < ${expectedDictFilesFile}
     '';
   };
   inherit (verified) verifyScript image;
@@ -262,6 +303,10 @@ let
         mkdir -p "$data_dir" "$tmp_dir"
         for smoke_target in cbor_reader garimpo_toml; do
           smoke_start="$SECONDS"
+          smoke_dict=""
+          if [ -f "${fuzzTargets}/dict/$smoke_target.dict" ]; then
+            smoke_dict="${fuzzTargets}/dict/$smoke_target.dict"
+          fi
           GARIMPO_RUN_ID="smoke-$smoke_target" \
           GARIMPO_PROJECT="garimpo" \
           GARIMPO_TARGET="$smoke_target" \
@@ -269,6 +314,7 @@ let
           GARIMPO_COMMIT_SHA="0123456789abcdef0123456789abcdef01234567" \
           GARIMPO_TIME_BUDGET_SECONDS="1" \
           GARIMPO_SEED_CORPUS_DIR="${fuzzTargets}/corpus/$smoke_target" \
+          GARIMPO_DICT_PATH="$smoke_dict" \
           GARIMPO_DATA_DIR="$data_dir" \
           TMPDIR="$tmp_dir" \
           HOME="$tmp_dir" \

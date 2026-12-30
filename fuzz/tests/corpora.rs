@@ -114,6 +114,40 @@ fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
         assert_eq!(target.seed_corpus_dir(), Some(format!("/corpus/{}", target.name())).as_deref());
     }
 
+    let dict_dir = fuzz_directory().join("dict");
+    let mut referenced_dicts = std::collections::BTreeSet::new();
+    for target in config.fuzz_targets() {
+        if let Some(dict_path) = target.dictionary() {
+            let expected_path = format!("/dict/{}.dict", target.name());
+            assert_eq!(
+                dict_path,
+                expected_path,
+                "{}: dictionary path must match /dict/<target>.dict",
+                target.name()
+            );
+            let file_name = format!("{}.dict", target.name());
+            let disk_path = dict_dir.join(&file_name);
+            assert!(
+                disk_path.is_file(),
+                "{}: configured dictionary must exist in fuzz/dict/",
+                disk_path.display()
+            );
+            let contents = std::fs::read_to_string(&disk_path)
+                .unwrap_or_else(|error| panic!("{}: {error}", disk_path.display()));
+            assert!(
+                !contents.trim().is_empty(),
+                "{}: dictionary file must not be empty",
+                disk_path.display()
+            );
+            referenced_dicts.insert(file_name);
+        }
+    }
+    let disk_dicts = names_in(&dict_dir);
+    assert_eq!(
+        disk_dicts, referenced_dicts,
+        "every file in fuzz/dict/ must be referenced by a fuzz target in garimpo.toml"
+    );
+
     assert_eq!(config.mutation_targets().len(), 1);
     let mutation = &config.mutation_targets()[0];
     assert_eq!(mutation.name(), "garimpo-mutants");

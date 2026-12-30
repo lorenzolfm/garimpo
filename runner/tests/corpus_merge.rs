@@ -493,7 +493,11 @@ fn parse_merge_spec_paths_rejects_entrypoint_commands_and_seed_corpus_dir() {
     relative_cmd.command = vec!["garimpo-job-run".to_owned()];
     assert_eq!(runner::parse_merge_spec_paths(&relative_cmd), None);
 
-    let mut with_seed = canonical;
+    let mut with_seed = canonical.clone();
     with_seed.seed_corpus_dir = Some("/corpus/cbor_reader".to_owned());
     assert_eq!(runner::parse_merge_spec_paths(&with_seed), None);
+
+    let mut with_dict = canonical;
+    with_dict.dictionary = Some("/dict/cbor_reader.dict".to_owned());
+    assert_eq!(runner::parse_merge_spec_paths(&with_dict), None);
 }

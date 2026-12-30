@@ -322,7 +322,7 @@ let
       }
 
       verify_no_symlink_ancestors() {
-        local current="$1" rel="$2" segment rest
+        local current="$1" rel="$2" exit_code="''${3:-1}" segment rest
         rest="$rel/"
         while [ -n "$rest" ]; do
           segment="''${rest%%/*}"
@@ -330,7 +330,7 @@ let
           [ -n "$segment" ] || continue
           current="$current/$segment"
           if [ -L "$current" ]; then
-            die 1 "refusing symlink directory component: $current"
+            die "$exit_code" "refusing symlink directory component: $current"
           fi
         done
       }
@@ -940,6 +940,7 @@ let
       commit_raw="''${GARIMPO_COMMIT_SHA:-''${GARIMPO_COMMIT_REF:-}}"
       budget="''${GARIMPO_TIME_BUDGET_SECONDS:-}"
       seed_corpus_raw="''${GARIMPO_SEED_CORPUS_DIR:-}"
+      dict_path_raw="''${GARIMPO_DICT_PATH:-}"
       mutation_tool="''${GARIMPO_MUTATION_TOOL:-cargo_mutants}"
       mutation_dir_raw="''${GARIMPO_MUTATION_DIR:-}"
       mutation_dir=""
@@ -968,6 +969,13 @@ let
       seed_corpus=""
       if [ -n "$seed_corpus_raw" ]; then
         seed_corpus="$(normalize_abs_dir "GARIMPO_SEED_CORPUS_DIR" "$seed_corpus_raw")"
+      fi
+      dict_path=""
+      if [ -n "$dict_path_raw" ]; then
+        if [[ "$dict_path_raw" == */ ]]; then
+          die 64 "GARIMPO_DICT_PATH must not end with '/': $dict_path_raw"
+        fi
+        dict_path="$(normalize_abs_dir "GARIMPO_DICT_PATH" "$dict_path_raw")"
       fi
 
       commit=""
@@ -1236,6 +1244,13 @@ let
             fuzzer_args+=("$seed_corpus")
           fi
         fi
+        if [ -n "$dict_path" ]; then
+          verify_no_symlink_ancestors "" "''${dict_path#/}" 64
+          if [ -L "$dict_path" ] || [ ! -f "$dict_path" ]; then
+            die 64 "GARIMPO_DICT_PATH must be a regular file and not a symlink: $dict_path"
+          fi
+          fuzzer_args+=("-dict=$dict_path")
+        fi
         fuzzer_args+=(
           "-max_total_time=$fuzz_budget"
           "-artifact_prefix=$crash_tmp/"
@@ -1479,12 +1494,14 @@ let
 
     artifact_prefix=""
     max_total_time=""
+    dict_arg=""
     saw_extra_flag=0
     seed_dir=""
     for arg in "$@"; do
       case "$arg" in
         -artifact_prefix=*) artifact_prefix="''${arg#-artifact_prefix=}" ;;
         -max_total_time=*) max_total_time="''${arg#-max_total_time=}" ;;
+        -dict=*) dict_arg="''${arg#-dict=}" ;;
         -max_len=4096) saw_extra_flag=1 ;;
         -*) ;;
         *) seed_dir="$arg" ;;
@@ -1492,8 +1509,8 @@ let
     done
 
     if [ -n "''${MOCK_ARGS_LOG:-}" ]; then
-      printf 'work=%s\npersistent=%s\nseed=%s\nbudget=%s\nprefix=%s\nextra=%s\n' \
-        "$work_corpus" "$persistent_corpus" "$seed_dir" \
+      printf 'work=%s\npersistent=%s\nseed=%s\ndict=%s\nbudget=%s\nprefix=%s\nextra=%s\n' \
+        "$work_corpus" "$persistent_corpus" "$seed_dir" "$dict_arg" \
         "$max_total_time" "$artifact_prefix" "$saw_extra_flag" > "$MOCK_ARGS_LOG"
     fi
 
@@ -2865,7 +2882,64 @@ let
             || fail "stryker SIGTERM did not persist report"
         }
 
+        test_fuzz_dictionary_validation_and_forwarding() {
+          local root data tmp dict_dir dict_file dict_link dir_link args_log status
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-dict.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          dict_dir="$root/dict"
+          dict_file="$dict_dir/target.dict"
+          dict_link="$dict_dir/link.dict"
+          dir_link="$root/dict-link"
+          args_log="$root/args.log"
+          mkdir --parents "$data" "$tmp" "$dict_dir"
+          printf '"token"\n' > "$dict_file"
+          ln --symbolic "$dict_file" "$dict_link"
+          ln --symbolic "$dict_dir" "$dir_link"
+
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="dict-ok" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="machines" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="a1b2c3d4" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="45" \
+          GARIMPO_DICT_PATH="$dict_file" \
+          MOCK_MODE="normal" \
+          MOCK_ARGS_LOG="$args_log" \
+            garimpo-job-run ${mockFuzz} -max_len=4096 || status=$?
+          assert_eq "$status" "0" "valid dictionary exit code"
+          grep --quiet --fixed-strings "dict=$dict_file" "$args_log" ||
+            fail "missing -dict argument"
+
+          local bad_dict
+          for bad_dict in \
+            "relative.dict" \
+            "$dict_file/" \
+            "$dict_link" \
+            "$dir_link/target.dict" \
+            "$dict_dir" \
+            "$dict_dir/missing.dict"; do
+            status=0
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="dict-bad" \
+            GARIMPO_PROJECT="elo" \
+            GARIMPO_TARGET="machines" \
+            GARIMPO_KIND="fuzz" \
+            GARIMPO_COMMIT_SHA="a1b2c3d4" \
+            GARIMPO_DATA_DIR="$data" \
+            GARIMPO_TIME_BUDGET_SECONDS="45" \
+            GARIMPO_DICT_PATH="$bad_dict" \
+            MOCK_MODE="normal" \
+              garimpo-job-run ${mockFuzz} -max_len=4096 2>/dev/null || status=$?
+            assert_eq "$status" "64" "invalid dictionary must exit 64: $bad_dict"
+          done
+        }
+
         test_fuzz_normal_and_corpus_merge
+        test_fuzz_dictionary_validation_and_forwarding
         test_fuzz_crashes_hashing_and_classification
         test_fuzz_sigterm_forwarding
         test_fuzz_budget_watchdog_and_merge_reserve

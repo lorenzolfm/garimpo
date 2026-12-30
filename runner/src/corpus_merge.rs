@@ -52,7 +52,7 @@ pub fn parse_merge_spec_paths(spec: &crate::spec::RunSpec) -> Option<MergeSpecPa
     if spec.kind != crate::spec::RunKind::Fuzz {
         return None;
     }
-    if spec.seed_corpus_dir.is_some() {
+    if spec.seed_corpus_dir.is_some() || spec.dictionary.is_some() {
         return None;
     }
     let [binary_path] = spec.command.as_slice() else {
@@ -237,6 +237,7 @@ pub fn build_merge_run_spec(
         deadline_seconds: request.deadline_seconds,
         data_mount_path: request.data_mount_path.clone(),
         seed_corpus_dir: None,
+        dictionary: None,
     };
 
     spec.validate_for_k8s(&request.budget)?;

@@ -184,6 +184,7 @@ pub(crate) fn validate(
                 binary: target.binary,
                 nix_flake_attr: target.nix_flake_attr,
                 seed_corpus_dir: target.seed_corpus_dir,
+                dictionary: target.dictionary,
                 max_len: target.max_len,
                 timeout_seconds: target.timeout_seconds,
                 default_duration_seconds: target.default_duration_seconds,
@@ -438,6 +439,14 @@ fn validate_fuzz_target(
         errors.push(crate::error::ValidationError::InvalidSeedCorpusDir {
             path: format!("{prefix}.seed_corpus_dir"),
             value: dir.clone(),
+        });
+    }
+    if let Some(dict) = &target.dictionary
+        && !is_valid_container_path(dict)
+    {
+        errors.push(crate::error::ValidationError::InvalidDictionaryPath {
+            path: format!("{prefix}.dictionary"),
+            value: dict.clone(),
         });
     }
     if let Some(max_len) = target.max_len {

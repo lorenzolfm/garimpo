@@ -77,6 +77,7 @@ pub enum ValidationError {
     InvalidImage { path: String, value: String },
     InvalidBinaryPath { path: String, value: String },
     InvalidSeedCorpusDir { path: String, value: String },
+    InvalidDictionaryPath { path: String, value: String },
     InvalidNixFlakeAttr { path: String, value: String },
     InvalidPackageName { path: String, value: String },
     InvalidMutationDirectory { path: String, value: String },
@@ -221,6 +222,11 @@ impl std::fmt::Display for ValidationError {
             Self::InvalidSeedCorpusDir { path, value } => write!(
                 formatter,
                 "{path} {:?} must be an absolute container directory path",
+                preview_value(value),
+            ),
+            Self::InvalidDictionaryPath { path, value } => write!(
+                formatter,
+                "{path} {:?} must be an absolute container file path",
                 preview_value(value),
             ),
             Self::InvalidNixFlakeAttr { path, value } => write!(
