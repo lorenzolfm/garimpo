@@ -4,7 +4,9 @@
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
+  import { assertInvariant, assertNever } from "$lib/invariant";
   import {
+    performanceRouteId,
     resolveActiveCheck,
     runRetryInvalidation,
     syncSelectedCheckQuery,
@@ -13,70 +15,140 @@
     type ProjectPerformanceView,
     type WindowDays,
   } from "$lib/performance";
-  import type { Snippet } from "svelte";
+  import { onDestroy, type Snippet } from "svelte";
 
   export type PerformanceDashboardHostHeaderContext = {
     statusIndicator: Snippet;
     windowButtons: Snippet;
-    activeCheckName: string | null;
-    isPending: boolean;
   };
 
   export type PerformanceDashboardHostBodyContext = {
     activeCheckName: string | null;
   };
 
+  export type PerformanceDashboardHostState =
+    | {
+        readonly kind: "ready";
+        readonly performance: ProjectPerformanceView;
+        readonly selectedCheck: string | null;
+      }
+    | {
+        readonly kind: "error";
+        readonly problem: string;
+        readonly selectedCheck: string | null;
+      }
+    | {
+        readonly kind: "empty";
+        readonly content: Snippet;
+      };
+
   type Props = {
     dependency: PerformanceDependency;
-    routeId: string;
     dataToken: unknown;
     windowDays: WindowDays;
-    selectedCheck: string | null;
-    performance: ProjectPerformanceView | null;
-    errorProblem: string | null;
+    state: PerformanceDashboardHostState;
     onSelectWindow: (days: WindowDays, activeCheckName: string | null) => void;
     header: Snippet<[PerformanceDashboardHostHeaderContext]>;
     beforeDashboard?: Snippet<[PerformanceDashboardHostBodyContext]>;
-    empty?: Snippet;
   };
 
   let {
     dependency,
-    routeId,
     dataToken,
     windowDays,
-    selectedCheck,
-    performance,
-    errorProblem,
+    state: hostState,
     onSelectWindow,
     header,
     beforeDashboard,
-    empty,
   }: Props = $props();
 
   let localCheckSelection = $state<string | null>(null);
   let retryFailure = $state.raw<{ token: unknown; message: string } | null>(null);
+  let retrying = $state(false);
+  let retryAttempt = 0;
 
   afterNavigate(() => {
     localCheckSelection = null;
     retryFailure = null;
+    retryAttempt += 1;
+    retrying = false;
   });
 
-  const serverSelectedCheck = $derived(selectedCheck);
-  const selectedCheckName = $derived(localCheckSelection ?? serverSelectedCheck);
+  onDestroy(() => {
+    retryAttempt += 1;
+  });
+
+  function assertSelectedCheck(value: string | null): void {
+    assertInvariant(
+      value === null || (typeof value === "string" && value.trim().length > 0),
+      "selectedCheck must be null or a non-empty string",
+    );
+  }
+
+  const routeId = $derived(performanceRouteId(dependency));
+
+  const validatedState = $derived.by((): PerformanceDashboardHostState => {
+    assertInvariant(
+      windowOptions().includes(windowDays),
+      `invalid windowDays: ${String(windowDays)}`,
+    );
+    assertInvariant(
+      hostState !== null && typeof hostState === "object",
+      "host state must be an object",
+    );
+    switch (hostState.kind) {
+      case "ready":
+        assertInvariant(
+          hostState.performance !== null && typeof hostState.performance === "object",
+          "ready host state requires performance data",
+        );
+        assertSelectedCheck(hostState.selectedCheck);
+        return hostState;
+      case "error":
+        assertInvariant(
+          typeof hostState.problem === "string" && hostState.problem.trim().length > 0,
+          "error host state requires a non-empty problem message",
+        );
+        assertSelectedCheck(hostState.selectedCheck);
+        return hostState;
+      case "empty":
+        assertInvariant(
+          typeof hostState.content === "function",
+          "empty host state requires a content snippet",
+        );
+        return hostState;
+      default:
+        return assertNever(hostState, "PerformanceDashboardHostState");
+    }
+  });
+
+  const selectedCheckName = $derived.by((): string | null => {
+    if (validatedState.kind === "empty") return null;
+    return localCheckSelection ?? validatedState.selectedCheck;
+  });
+
   const activeCheck = $derived(
-    performance ? resolveActiveCheck(performance.checkDurationSeries, selectedCheckName) : null,
+    validatedState.kind === "ready"
+      ? resolveActiveCheck(validatedState.performance.checkDurationSeries, selectedCheckName)
+      : null,
   );
+
   const resolvedCheckName = $derived(activeCheck?.checkName ?? selectedCheckName);
 
-  let retrying = $state(false);
   const isPending = $derived(navigating.to?.route.id === routeId || retrying);
 
   function selectCheck(checkName: string): void {
-    if (performance === null) return;
+    assertInvariant(
+      validatedState.kind === "ready",
+      "selectCheck is only valid when host state is ready",
+    );
+    assertInvariant(
+      typeof checkName === "string" && checkName.trim().length > 0,
+      "checkName must be a non-empty string",
+    );
     syncSelectedCheckQuery({
       checkName,
-      checkDurationSeries: performance.checkDurationSeries,
+      checkDurationSeries: validatedState.performance.checkDurationSeries,
       selectedCheckName,
       currentUrl: page.url,
       pageState: page.state,
@@ -88,19 +160,29 @@
   }
 
   async function retry(): Promise<void> {
+    assertInvariant(
+      validatedState.kind === "error",
+      "retry is only valid when host state is error",
+    );
+    if (isPending) return;
+    const attempt = ++retryAttempt;
     const attemptToken = dataToken;
     await runRetryInvalidation({
       isPending,
       dependency,
       invalidate,
       setRetrying: (value) => {
-        retrying = value;
+        if (retryAttempt === attempt) {
+          retrying = value;
+        }
       },
       clearFailure: () => {
-        retryFailure = null;
+        if (retryAttempt === attempt) {
+          retryFailure = null;
+        }
       },
       onFailure: (message) => {
-        if (dataToken === attemptToken) {
+        if (retryAttempt === attempt && dataToken === attemptToken) {
           retryFailure = { token: attemptToken, message };
         }
       },
@@ -137,22 +219,17 @@
 {/snippet}
 
 <section class="space-y-8" aria-busy={isPending}>
-  {@render header({
-    statusIndicator,
-    windowButtons,
-    activeCheckName: resolvedCheckName,
-    isPending,
-  })}
+  {@render header({ statusIndicator, windowButtons })}
 
   {#if beforeDashboard}
     {@render beforeDashboard({ activeCheckName: resolvedCheckName })}
   {/if}
 
-  {#if errorProblem !== null}
+  {#if validatedState.kind === "error"}
     {@const activeProblem =
       retryFailure !== null && retryFailure.token === dataToken
         ? retryFailure.message
-        : errorProblem}
+        : validatedState.problem}
     <AlertBanner tone="error">
       Could not load performance data: {activeProblem}
       {#snippet action()}
@@ -168,9 +245,14 @@
         </Button>
       {/snippet}
     </AlertBanner>
-  {:else if performance !== null}
-    <PerformanceDashboard {performance} {activeCheck} {isPending} onSelectCheck={selectCheck} />
-  {:else if empty}
-    {@render empty()}
+  {:else if validatedState.kind === "ready"}
+    <PerformanceDashboard
+      performance={validatedState.performance}
+      {activeCheck}
+      {isPending}
+      onSelectCheck={selectCheck}
+    />
+  {:else}
+    {@render validatedState.content()}
   {/if}
 </section>

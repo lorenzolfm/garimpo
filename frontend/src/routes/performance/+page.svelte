@@ -1,14 +1,22 @@
 <script lang="ts">
   import { goto } from "$app/navigation";
   import FailureCauseChart from "$lib/components/performance/FailureCauseChart.svelte";
-  import DashboardHost from "$lib/components/performance/PerformanceDashboardHost.svelte";
+  import DashboardHost, {
+    type PerformanceDashboardHostState,
+  } from "$lib/components/performance/PerformanceDashboardHost.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { writeFailureTrendFilter, type FailureTrendFilter } from "$lib/failures";
-  import { PERFORMANCE_DEPENDENCY, type WindowDays } from "$lib/performance";
+  import { assertNever } from "$lib/invariant";
+  import {
+    PERFORMANCE_DEPENDENCY,
+    type PerformancePageState,
+    type WindowDays,
+  } from "$lib/performance";
+  import type { Snippet } from "svelte";
   import type { PageData } from "./$types";
 
   let { data }: { data: PageData } = $props();
@@ -16,16 +24,43 @@
   const projectControls = $derived(
     data.state.kind === "ready" || data.state.kind === "performance_error" ? data.state : null,
   );
-  const readyPerformance = $derived(data.state.kind === "ready" ? data.state.performance : null);
-  const errorProblem = $derived(
-    data.state.kind === "projects_error" || data.state.kind === "performance_error"
-      ? data.state.problem
-      : null,
-  );
 
   const selectedProject = $derived(
     projectControls?.projects.find((project) => project.slug === projectControls?.selectedSlug),
   );
+
+  function toHostState(
+    pageState: PerformancePageState,
+    emptyContent: Snippet,
+  ): PerformanceDashboardHostState {
+    switch (pageState.kind) {
+      case "ready":
+        return {
+          kind: "ready",
+          performance: pageState.performance,
+          selectedCheck: pageState.selectedCheck,
+        };
+      case "performance_error":
+        return {
+          kind: "error",
+          problem: pageState.problem,
+          selectedCheck: pageState.selectedCheck,
+        };
+      case "projects_error":
+        return {
+          kind: "error",
+          problem: pageState.problem,
+          selectedCheck: null,
+        };
+      case "empty":
+        return {
+          kind: "empty",
+          content: emptyContent,
+        };
+      default:
+        return assertNever(pageState, "PerformancePageState");
+    }
+  }
 
   function navigatePerformance(params: URLSearchParams, filter?: FailureTrendFilter): void {
     const failures = filter ?? data.failures;
@@ -71,14 +106,23 @@
   }
 </script>
 
+{#snippet emptyState()}
+  <SurfaceCard as="section" padding="lg" class="flex flex-wrap items-center justify-between gap-4">
+    <div class="space-y-1">
+      <p class="text-sm font-medium text-fg-primary">No projects registered yet.</p>
+      <p class="text-xs text-fg-secondary">
+        Once a project has runs, CI performance trends will appear here.
+      </p>
+    </div>
+    <Button href="/projects" variant="secondary" size="sm">Manage projects</Button>
+  </SurfaceCard>
+{/snippet}
+
 <DashboardHost
   dependency={PERFORMANCE_DEPENDENCY}
-  routeId="/performance"
   dataToken={data}
   windowDays={data.windowDays}
-  selectedCheck={projectControls?.selectedCheck ?? null}
-  performance={readyPerformance}
-  {errorProblem}
+  state={toHostState(data.state, emptyState)}
   onSelectWindow={selectWindow}
 >
   {#snippet header({ statusIndicator, windowButtons })}
@@ -142,21 +186,5 @@
         onFilter={(filter) => filterFailures(filter, activeCheckName)}
       />
     {/if}
-  {/snippet}
-
-  {#snippet empty()}
-    <SurfaceCard
-      as="section"
-      padding="lg"
-      class="flex flex-wrap items-center justify-between gap-4"
-    >
-      <div class="space-y-1">
-        <p class="text-sm font-medium text-fg-primary">No projects registered yet.</p>
-        <p class="text-xs text-fg-secondary">
-          Once a project has runs, CI performance trends will appear here.
-        </p>
-      </div>
-      <Button href="/projects" variant="secondary" size="sm">Manage projects</Button>
-    </SurfaceCard>
   {/snippet}
 </DashboardHost>

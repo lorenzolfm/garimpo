@@ -14,6 +14,8 @@ let ciServer;
 /** @type {import("svelte").Component<any>} */
 let performancePage;
 /** @type {import("svelte").Component<any>} */
+let performanceDashboardHost;
+/** @type {import("svelte").Component<any>} */
 let observabilityPage;
 /** @type {import("svelte").Component<any>} */
 let projectLayout;
@@ -39,6 +41,9 @@ before(async () => {
   trendChart = (await vite.ssrLoadModule("/src/lib/components/performance/TrendChart.svelte"))
     .default;
   performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
+  performanceDashboardHost = (
+    await vite.ssrLoadModule("/src/lib/components/performance/PerformanceDashboardHost.svelte")
+  ).default;
   observabilityPage = (
     await vite.ssrLoadModule("/src/routes/projects/[slug]/observability/+page.svelte")
   ).default;
@@ -1829,5 +1834,91 @@ describe("project observability route and layout", () => {
       assert.match(html, /role="group" aria-label="Time window"/);
       assert.match(html, alertPattern);
     }
+  });
+
+  it("enforces PerformanceDashboardHost state and boundary invariants", () => {
+    const header = createRawSnippet(() => ({
+      render: () => "<header>Performance</header>",
+    }));
+    const emptyContent = createRawSnippet(() => ({
+      render: () => "<p>No projects yet</p>",
+    }));
+    const baseProps = {
+      dependency: perfLib.PERFORMANCE_DEPENDENCY,
+      dataToken: {},
+      windowDays: 30,
+      onSelectWindow: () => {},
+      header,
+    };
+
+    const { body: emptyBody } = render(performanceDashboardHost, {
+      props: {
+        ...baseProps,
+        state: { kind: "empty", content: emptyContent },
+      },
+    });
+    assert.match(emptyBody, /No projects yet/);
+
+    const { body: errorBody } = render(performanceDashboardHost, {
+      props: {
+        ...baseProps,
+        dependency: perfLib.PROJECT_OBSERVABILITY_DEPENDENCY,
+        state: { kind: "error", problem: "upstream error", selectedCheck: "clippy" },
+      },
+    });
+    assert.match(errorBody, /Could not load performance data: upstream error/);
+
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            dependency: "garimpo:unknown",
+            state: { kind: "empty", content: emptyContent },
+          },
+        }).body,
+      /Invariant violation: unknown performance dependency/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            windowDays: 45,
+            state: { kind: "empty", content: emptyContent },
+          },
+        }).body,
+      /Invariant violation: invalid windowDays/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            state: { kind: "error", problem: "   ", selectedCheck: null },
+          },
+        }).body,
+      /Invariant violation: error host state requires a non-empty problem message/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            state: { kind: "error", problem: "timeout", selectedCheck: "   " },
+          },
+        }).body,
+      /Invariant violation: selectedCheck must be null or a non-empty string/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            state: { kind: "bogus" },
+          },
+        }).body,
+      /Invariant violation: unexpected PerformanceDashboardHostState/,
+    );
   });
 });

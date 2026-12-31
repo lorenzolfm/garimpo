@@ -2,7 +2,9 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { afterNavigate, goto } from "$app/navigation";
   import AnalysisPanel from "$lib/components/analyses/AnalysisPanel.svelte";
-  import DashboardHost from "$lib/components/performance/PerformanceDashboardHost.svelte";
+  import DashboardHost, {
+    type PerformanceDashboardHostState,
+  } from "$lib/components/performance/PerformanceDashboardHost.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
@@ -41,6 +43,7 @@
   import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { itemHref, severityLabel } from "$lib/inbox";
+  import { assertNever } from "$lib/invariant";
   import { PROJECT_OBSERVABILITY_DEPENDENCY, type WindowDays } from "$lib/performance";
   import { tick, untrack } from "svelte";
   import type { PageProps } from "./$types";
@@ -70,8 +73,24 @@
 
   const slug = $derived(data.project.slug);
   const perfState = $derived(data.state);
-  const readyPerformance = $derived(perfState.kind === "ready" ? perfState.performance : null);
-  const errorProblem = $derived(perfState.kind === "performance_error" ? perfState.problem : null);
+  const hostState = $derived.by((): PerformanceDashboardHostState => {
+    switch (perfState.kind) {
+      case "ready":
+        return {
+          kind: "ready",
+          performance: perfState.performance,
+          selectedCheck: perfState.selectedCheck,
+        };
+      case "performance_error":
+        return {
+          kind: "error",
+          problem: perfState.problem,
+          selectedCheck: perfState.selectedCheck,
+        };
+      default:
+        return assertNever(perfState, "ProjectObservabilityState");
+    }
+  });
   const windowDays = $derived(data.windowDays);
 
   let confirmDeleteProbeId = $state<string | null>(null);
@@ -440,12 +459,9 @@
 <div class="space-y-8">
   <DashboardHost
     dependency={PROJECT_OBSERVABILITY_DEPENDENCY}
-    routeId="/projects/[slug]/observability"
     dataToken={data}
     {windowDays}
-    selectedCheck={perfState.selectedCheck}
-    performance={readyPerformance}
-    {errorProblem}
+    state={hostState}
     onSelectWindow={selectWindow}
   >
     {#snippet header({ statusIndicator, windowButtons })}
