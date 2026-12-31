@@ -109,6 +109,10 @@ pub struct FuzzRunSummary {
 pub enum ListFuzzTargetsAndRunsOutcome {
     Listed {
         targets: Vec<database::queries::mcp_read::TargetWithProjectRow>,
+        admissibility: std::collections::BTreeMap<
+            database::types::TargetId,
+            crate::batch::BatchTargetAdmissibility,
+        >,
         recent_runs: Vec<FuzzRunSummary>,
         crashes: Vec<database::queries::mcp_read::UnacknowledgedCrashRow>,
         next_before_job_id: Option<database::types::JobId>,
@@ -463,8 +467,15 @@ pub async fn list_fuzz_targets_and_runs(
         )
         .await?;
 
+        let admissibility = crate::batch::evaluate_targets_admissibility_for_projects(
+            connection,
+            targets.iter().map(|row| &row.target),
+        )
+        .await?;
+
         Ok(ListFuzzTargetsAndRunsOutcome::Listed {
             targets,
+            admissibility,
             recent_runs,
             crashes,
             next_before_job_id,

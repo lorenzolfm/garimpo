@@ -549,6 +549,7 @@ describe("MutationReport and project mutants page SSR", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [report],
           schedules: [],
         },
@@ -654,6 +655,7 @@ describe("MutationReport and project mutants page SSR", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [],
           schedules: [
             {
@@ -964,6 +966,7 @@ describe("MutationReport and project mutants page SSR", () => {
           },
           fuzzing: { unacknowledgedCrashes: [] },
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [report],
           schedules: [
             {

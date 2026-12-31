@@ -163,9 +163,27 @@ fn proto_project(
     }
 }
 
+fn proto_target_admissibility(
+    value: &features::batch::BatchTargetAdmissibility,
+) -> crate::proto::TargetAdmissibility {
+    let status = match value {
+        features::batch::BatchTargetAdmissibility::Admissible => {
+            crate::proto::TargetAdmissibilityStatus::Admissible.into()
+        },
+        features::batch::BatchTargetAdmissibility::Inadmissible(_) => {
+            crate::proto::TargetAdmissibilityStatus::Inadmissible.into()
+        },
+        features::batch::BatchTargetAdmissibility::Unknown => {
+            crate::proto::TargetAdmissibilityStatus::Unknown.into()
+        },
+    };
+    crate::proto::TargetAdmissibility { status, reason: value.reason().map(str::to_owned) }
+}
+
 fn proto_target(
     project_public_id: database::types::Uuidv7,
     row: &database::queries::projects::TargetRow,
+    admissibility: Option<&features::batch::BatchTargetAdmissibility>,
 ) -> crate::proto::Target {
     crate::proto::Target {
         public_id: row.public_id.to_string(),
@@ -179,6 +197,7 @@ fn proto_target(
         enabled: row.enabled,
         created_at: Some(crate::grpc::timestamp(row.created_at)),
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
+        admissibility: admissibility.map(proto_target_admissibility),
     }
 }
 
@@ -458,7 +477,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
                     project: Some(proto_project(&project, &self.state.indexes)),
                     targets: targets
                         .iter()
-                        .map(|target| proto_target(project_public_id, target))
+                        .map(|target| proto_target(project_public_id, target, None))
                         .collect(),
                 }))
             },
@@ -497,7 +516,13 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
                     targets: item
                         .targets
                         .iter()
-                        .map(|target| proto_target(project_public_id, target))
+                        .map(|target| {
+                            proto_target(
+                                project_public_id,
+                                target,
+                                item.admissibility.get(&target.id),
+                            )
+                        })
                         .collect(),
                 }
             })
@@ -524,13 +549,15 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
         }
         .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
-            features::projects::GetProjectOutcome::Found { project, targets } => {
+            features::projects::GetProjectOutcome::Found { project, targets, admissibility } => {
                 let project_public_id = project.public_id;
                 Ok(tonic::Response::new(crate::proto::GetProjectResponse {
                     project: Some(proto_project(&project, &self.state.indexes)),
                     targets: targets
                         .iter()
-                        .map(|target| proto_target(project_public_id, target))
+                        .map(|target| {
+                            proto_target(project_public_id, target, admissibility.get(&target.id))
+                        })
                         .collect(),
                 }))
             },
@@ -588,7 +615,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
         match outcome {
             features::projects::SetTargetEnabledOutcome::Updated { project_public_id, target } => {
                 Ok(tonic::Response::new(crate::proto::SetTargetEnabledResponse {
-                    target: Some(proto_target(project_public_id, &target)),
+                    target: Some(proto_target(project_public_id, &target, None)),
                 }))
             },
             features::projects::SetTargetEnabledOutcome::NotFound => {
@@ -1460,7 +1487,11 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     targets: targets
                         .iter()
                         .map(|summary| crate::proto::FuzzTargetSummary {
-                            target: Some(proto_target(project_public_id, &summary.target)),
+                            target: Some(proto_target(
+                                project_public_id,
+                                &summary.target,
+                                Some(&summary.admissibility),
+                            )),
                             last_run: summary.last_run.as_ref().map(|last| {
                                 crate::proto::TargetLastRun {
                                     run_id: *last.run_id,
@@ -1680,4 +1711,50 @@ fn encode_mutant_clusters(
     }
     assert!(encoded.len() <= clusters_max);
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn proto_target_admissibility_maps_garimpo_mutants_inadmissible_against_2000m_1536mi_lane() {
+        let workers = [database::queries::ci_workers::ActiveBatchLaneWorker {
+            name: database::types::WorkerName::try_from("homelab-2".to_owned()).unwrap(),
+            lane: database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores: database::types::PositiveInteger::try_from(2000).unwrap(),
+                max_memory_mib: database::types::PositiveInteger::try_from(1536).unwrap(),
+            },
+        }];
+        let admissibility = features::batch::evaluate_target_admissibility(
+            features::batch::BatchTargetResources {
+                name: "garimpo-mutants",
+                kind: database::types::BatchKind::Mutation,
+                resources: features::batch::BatchResourceRequest {
+                    cpu_millicores: database::types::PositiveInteger::try_from(8000).unwrap(),
+                    memory_mib: database::types::PositiveInteger::try_from(4096).unwrap(),
+                },
+            },
+            &database::queries::ci_workers::ActiveBatchFleet {
+                lane_workers: workers.to_vec(),
+                truncated: false,
+            },
+            &[],
+        );
+        let proto = super::proto_target_admissibility(&admissibility);
+        assert_eq!(proto.status, i32::from(crate::proto::TargetAdmissibilityStatus::Inadmissible));
+        let reason = proto.reason.as_deref().unwrap();
+        assert!(reason.contains("garimpo-mutants"), "unexpected reason: {reason}");
+        assert!(reason.contains("2000m CPU"), "unexpected reason: {reason}");
+        assert!(reason.contains("1536 MiB memory"), "unexpected reason: {reason}");
+
+        let ok = super::proto_target_admissibility(
+            &features::batch::BatchTargetAdmissibility::Admissible,
+        );
+        assert_eq!(ok.status, i32::from(crate::proto::TargetAdmissibilityStatus::Admissible));
+        assert_eq!(ok.reason, None);
+
+        let unknown =
+            super::proto_target_admissibility(&features::batch::BatchTargetAdmissibility::Unknown);
+        assert_eq!(unknown.status, i32::from(crate::proto::TargetAdmissibilityStatus::Unknown));
+        assert_eq!(unknown.reason, None);
+    }
 }

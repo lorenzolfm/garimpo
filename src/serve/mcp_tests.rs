@@ -2009,7 +2009,11 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
                 database::types::ci::NixCapability::Available { eval_jobs: true },
                 true,
                 false,
-            ),
+            )
+            .with_batch_lane(database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores: database::types::PositiveInteger::try_from(1_000).unwrap(),
+                max_memory_mib: database::types::PositiveInteger::try_from(4_096).unwrap(),
+            }),
             database::types::ci::Labels::parse(Vec::new()).unwrap(),
             database::types::ci::MaxConcurrency::try_new(2).unwrap(),
             true,
@@ -2231,6 +2235,17 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     );
     assert_eq!(fuzz_default["targets"].as_array().unwrap().len(), 1);
     assert_eq!(fuzz_default["targets"][0]["name"], serde_json::json!("parser"));
+    let parser = &fuzz_default["targets"][0];
+    assert_eq!(parser["admissibility_status"], "inadmissible");
+    let reason = parser["admissibility_reason"].as_str().unwrap();
+    assert!(reason.contains("batch-worker"), "{reason}");
+    assert!(reason.contains("1000m CPU"), "{reason}");
+    let listed =
+        tool_json(&call_tool(&router, &reader, "list_projects", serde_json::json!({})).await);
+    let targets = listed["projects"][0]["targets"].as_array().unwrap();
+    let listed_parser = targets.iter().find(|item| item["name"] == "parser").unwrap();
+    assert_eq!(listed_parser["admissibility_status"], "inadmissible");
+    assert_eq!(listed_parser["admissibility_reason"], reason);
     assert_eq!(fuzz_default["recent_runs"].as_array().unwrap().len(), 1);
     assert_eq!(fuzz_default["recent_runs"][0]["executions"], serde_json::json!(1_500_000));
     assert_eq!(fuzz_default["recent_runs"][0]["execs_per_sec"], serde_json::json!(5_000));

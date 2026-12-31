@@ -855,6 +855,8 @@ pub(crate) struct McpTargetOutput {
     pub(crate) name: String,
     pub(crate) kind: String,
     pub(crate) enabled: bool,
+    pub(crate) admissibility_status: Option<String>,
+    pub(crate) admissibility_reason: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1240,6 +1242,8 @@ pub(crate) struct McpFuzzTargetOutput {
     pub(crate) memory_mib: i32,
     pub(crate) default_duration_seconds: i32,
     pub(crate) enabled: bool,
+    pub(crate) admissibility_status: Option<String>,
+    pub(crate) admissibility_reason: Option<String>,
     pub(crate) updated_at: String,
 }
 
@@ -2052,11 +2056,18 @@ async fn execute_json(
                         targets: item
                             .targets
                             .into_iter()
-                            .map(|target| McpTargetOutput {
-                                public_id: target.public_id.to_string(),
-                                name: target.name.into_string(),
-                                kind: target.kind.as_str().to_owned(),
-                                enabled: target.enabled,
+                            .map(|target| {
+                                let admissibility = item.admissibility.get(&target.id);
+                                McpTargetOutput {
+                                    public_id: target.public_id.to_string(),
+                                    name: target.name.into_string(),
+                                    kind: target.kind.as_str().to_owned(),
+                                    enabled: target.enabled,
+                                    admissibility_status: admissibility
+                                        .map(|entry| entry.status().to_owned()),
+                                    admissibility_reason: admissibility
+                                        .and_then(|entry| entry.reason().map(str::to_owned)),
+                                }
                             })
                             .collect(),
                         created_at: format_timestamp(item.project.created_at),
@@ -2537,6 +2548,7 @@ async fn execute_json(
                 },
                 features::mcp::ListFuzzTargetsAndRunsOutcome::Listed {
                     targets,
+                    admissibility,
                     recent_runs,
                     crashes,
                     next_before_job_id,
@@ -2544,16 +2556,23 @@ async fn execute_json(
                     let output = ListFuzzTargetsAndRunsOutput {
                         targets: targets
                             .into_iter()
-                            .map(|row| McpFuzzTargetOutput {
-                                public_id: row.target.public_id.to_string(),
-                                project_public_id: row.project_public_id.to_string(),
-                                project_slug: row.project_slug.into_string(),
-                                name: row.target.name.into_string(),
-                                cpu_millicores: *row.target.cpu_millicores,
-                                memory_mib: *row.target.memory_mib,
-                                default_duration_seconds: *row.target.default_duration_seconds,
-                                enabled: row.target.enabled,
-                                updated_at: format_timestamp(row.target.updated_at),
+                            .map(|row| {
+                                let entry = admissibility.get(&row.target.id);
+                                McpFuzzTargetOutput {
+                                    public_id: row.target.public_id.to_string(),
+                                    project_public_id: row.project_public_id.to_string(),
+                                    project_slug: row.project_slug.into_string(),
+                                    name: row.target.name.into_string(),
+                                    cpu_millicores: *row.target.cpu_millicores,
+                                    memory_mib: *row.target.memory_mib,
+                                    default_duration_seconds: *row.target.default_duration_seconds,
+                                    enabled: row.target.enabled,
+                                    admissibility_status: entry
+                                        .map(|value| value.status().to_owned()),
+                                    admissibility_reason: entry
+                                        .and_then(|value| value.reason().map(str::to_owned)),
+                                    updated_at: format_timestamp(row.target.updated_at),
+                                }
                             })
                             .collect(),
                         recent_runs: recent_runs
