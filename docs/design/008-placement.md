@@ -614,7 +614,8 @@ lease order, aging, and budget reservations.
   with desktop at 7.0 job slots, kept by the fallback worker`, or `offered to desktop, which did not
   take it within 15 s`.
 - Each queued job says what it waits for, as `wait_reason` in MCP `get_run` and in the summary of
-  its GitHub check at the time garimpo publishes it. The run page shows the first two kinds:
+  its GitHub check at the time garimpo publishes it. The run page shows the first two kinds and
+  offers:
   - No worker has room: `no able worker has 6.0 GiB and 2.0 cores free`,
     `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
     `no able worker has 6.0 cores that no other job has reserved`, or
