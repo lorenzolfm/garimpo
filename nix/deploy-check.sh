@@ -547,6 +547,21 @@ for image in "${deployed[@]}"; do
   expect_stop "these images were not pushed: $image"
 done
 
+current="the registry shows the images late"
+homelab old old
+deploy server LAG_TAG=":${commits[server]}$" LAG_TRIES=2
+expect server old
+expect_merges 1
+expect_tags deployed "${commits[server]}" "sha-${commits[server]}"
+
+current="the registry never shows an image"
+homelab old old
+deploy server LAG_TAG="/garimpo-web:${commits[server]}$" LAG_TRIES=99
+expect_stop "these images were not pushed: garimpo-web"
+if [ "$(paste --serial --delimiters=' ' "$FAKES/sleeps")" != "1 2 4 8 16" ]; then
+  fail "it waited $(paste --serial --delimiters=' ' "$FAKES/sleeps")"
+fi
+
 current="a main tag fails"
 homelab edited edited
 deploy tip FAIL_PUSH='/garimpo-web:main$'

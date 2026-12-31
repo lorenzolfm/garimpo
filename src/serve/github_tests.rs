@@ -944,6 +944,18 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
     )
     .await
     .unwrap();
+    for (id, trigger_event) in [(5, "idle"), (6, "schedule"), (7, "manual")] {
+        db.execute(
+            "INSERT INTO runs \
+             (public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version, \
+              created_at, started_at, finished_at, updated_at) \
+             VALUES ($1::text::uuid, $2, $3::text::run_trigger_event, 'refs/heads/stable', \
+                     repeat('a', 40), 'alice', 'failed', 1, now(), now(), now(), now())",
+            &[&format!("018f0000-0000-7000-8000-{id:012}"), &public.id, &trigger_event],
+        )
+        .await
+        .unwrap();
+    }
 
     for path in [
         "/badges/demo.svg",

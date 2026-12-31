@@ -457,8 +457,9 @@ See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` re
 ## Build status badges
 
 `GET /badges/{slug}.svg` on `WEBHOOK_SOCKET` (port 8081) returns an SVG for a public
-project's latest run on its default branch. The badge shows `unknown` until that branch
-has a run. Pull requests and other refs do not count. Send no request body or query string.
+project's latest push run on its default branch. The badge shows `unknown` until that branch
+has one. Pull requests, other refs, and scheduled, idle and manual runs do not count. Send no
+request body or query string.
 The listener ignores all query parameters, including `branch` and `token`. Private projects,
 unknown projects and invalid slugs all return the same 404.
 
