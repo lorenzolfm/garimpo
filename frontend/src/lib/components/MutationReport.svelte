@@ -23,21 +23,19 @@
     type PriorityTierFilter,
   } from "$lib/mutants";
   import { formatShardLabel } from "$lib/shard-label";
-  import { formatMutationShareSummary, type ProjectVisibility } from "$lib/shareSummary";
+  import { formatMutationShareSummary, type ShareProject } from "$lib/share-summary";
   import type { MutationReportView } from "$lib/server/mutants";
   import { untrack } from "svelte";
 
   let {
     report,
     projectPage = false,
-    projectVisibility,
-    projectRepository,
+    project,
     onCreateInsight,
   }: {
     report: MutationReportView;
     projectPage?: boolean;
-    projectVisibility?: ProjectVisibility;
-    projectRepository?: string;
+    project?: ShareProject;
     onCreateInsight?: (cluster: MutantClusterView, target: string) => void;
   } = $props();
 
@@ -52,12 +50,14 @@
   const isStryker = $derived(tool === "stryker");
   const shardLabel = $derived(formatShardLabel(report.shardIndex, report.shardCount));
   const shareableSummary = $derived(
-    projectVisibility === "public" && projectRepository && details
+    project && details
       ? formatMutationShareSummary({
-          visibility: projectVisibility,
-          repository: projectRepository,
+          project,
           target: report.target,
-          toolLabel: mutationToolLabel(tool),
+          tool,
+          shardIndex: report.shardIndex,
+          shardCount: report.shardCount,
+          incomplete: report.incomplete,
           caught: details.caught,
           missed: details.missed,
           timeout: details.timeout,

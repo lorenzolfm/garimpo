@@ -20,7 +20,7 @@
     type AcknowledgeStateKind,
   } from "$lib/fuzz";
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
-  import { formatCrashShareSummary } from "$lib/shareSummary";
+  import { formatCrashShareSummary } from "$lib/share-summary";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -43,15 +43,12 @@
   const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
   const hasPayload = $derived(report.payloadPreview !== null);
   const shareableSummary = $derived(
-    data.project.visibility === "public"
-      ? formatCrashShareSummary({
-          visibility: data.project.visibility,
-          repository: data.project.repository,
-          targetName: report.targetName,
-          kind: report.kind,
-          commitSha: shortCommit(report.commitSha),
-        })
-      : null,
+    formatCrashShareSummary({
+      project: data.project,
+      targetName: report.targetName,
+      kind: report.kind,
+      commitSha: report.commitSha,
+    }),
   );
 
   const occurrenceColumns: DataTableColumns = [

@@ -149,8 +149,7 @@
       <MutationReport
         {report}
         projectPage
-        projectVisibility={data.project.visibility}
-        projectRepository={data.project.repository}
+        project={data.project}
         onCreateInsight={openInsightDrawer}
       />
     {:else}

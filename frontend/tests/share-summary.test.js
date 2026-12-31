@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
-/** @type {typeof import("../src/lib/shareSummary")} */
+/** @type {typeof import("../src/lib/share-summary")} */
 let shareSummary;
 /** @type {import("svelte").Component<any>} */
 let crashDetailPage;
@@ -16,14 +16,10 @@ let mutationReportComponent;
 let projectMutantsPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   shareSummary = /** @type {typeof shareSummary} */ (
-    await vite.ssrLoadModule("/src/lib/shareSummary.ts")
+    await vite.ssrLoadModule("/src/lib/share-summary.ts")
   );
   crashDetailPage = (
     await vite.ssrLoadModule("/src/routes/projects/[slug]/crashes/[artifactId]/+page.svelte")
@@ -116,6 +112,7 @@ function sampleMutationReport(withDetails) {
           timeout: 1n,
           unviable: 2n,
           total: 50n,
+          survivorsTruncated: false,
           newlyMissed: 1n,
           previousRunId: undefined,
           nextOffset: undefined,
@@ -127,191 +124,163 @@ function sampleMutationReport(withDetails) {
   };
 }
 
+const PUBLIC_PROJECT = Object.freeze({
+  repository: "lorenzolfm/garimpo",
+  visibility: /** @type {const} */ ("public"),
+});
+const COMMIT_SHA = "05ad1983590598ab802aa941133d5ca4a2bb9cb2";
+
+/**
+ * @param {Partial<import("../src/lib/share-summary").CrashShareSummaryInput>} [overrides]
+ */
+function crashSummary(overrides = {}) {
+  return shareSummary.formatCrashShareSummary({
+    project: PUBLIC_PROJECT,
+    targetName: "cbor_reader",
+    kind: "panic",
+    commitSha: COMMIT_SHA,
+    ...overrides,
+  });
+}
+
+/**
+ * @param {Partial<import("../src/lib/share-summary").MutationShareSummaryInput>} [overrides]
+ */
+function mutationSummary(overrides = {}) {
+  return shareSummary.formatMutationShareSummary({
+    project: PUBLIC_PROJECT,
+    target: "mutants-workspace",
+    tool: "cargo_mutants",
+    shardIndex: null,
+    shardCount: null,
+    incomplete: false,
+    caught: 42n,
+    missed: 3n,
+    timeout: 1n,
+    unviable: 2n,
+    total: 50n,
+    ...overrides,
+  });
+}
+
 describe("shareSummary unit formatting", () => {
   it("formats a public crash summary in Markdown and plain text", () => {
-    const markdown = shareSummary.formatCrashShareSummary({
-      visibility: "public",
-      repository: "lorenzolfm/garimpo",
-      targetName: "cbor_reader",
-      kind: "panic",
-      commitSha: "05ad1983590598ab802aa941133d5ca4a2bb9cb2",
-    });
     assert.equal(
-      markdown,
+      crashSummary(),
       "Fuzz crash caught on `lorenzolfm/garimpo`: `cbor_reader` (`panic`) " +
         "at commit `05ad19835905`.\n— garimpo.lorenzo.sh",
     );
-
-    const text = shareSummary.formatCrashShareSummary({
-      visibility: "public",
-      repository: "lorenzolfm/garimpo",
-      targetName: "cbor_reader",
-      kind: "panic",
-      commitSha: "05ad1983590598ab802aa941133d5ca4a2bb9cb2",
-      format: "text",
-    });
     assert.equal(
-      text,
+      crashSummary({ format: "text" }),
       "Fuzz crash caught on lorenzolfm/garimpo: cbor_reader (panic) " +
         "at commit 05ad19835905.\n— garimpo.lorenzo.sh",
     );
   });
 
   it("formats a public mutation report summary with and without total", () => {
-    const markdownWithTotal = shareSummary.formatMutationShareSummary({
-      visibility: "public",
-      repository: "lorenzolfm/garimpo",
-      target: "mutants-workspace",
-      toolLabel: "cargo-mutants",
-      caught: 42n,
-      missed: 3n,
-      timeout: 1n,
-      unviable: 2n,
-      total: 50n,
-    });
     assert.equal(
-      markdownWithTotal,
+      mutationSummary(),
       "Mutation testing on `lorenzolfm/garimpo` (`mutants-workspace`, cargo-mutants): " +
         "42 killed / 48 tested (50 total).\n— garimpo.lorenzo.sh",
     );
-
-    const textWithoutTotal = shareSummary.formatMutationShareSummary({
-      visibility: "public",
-      repository: "lorenzolfm/garimpo",
-      target: "frontend-unit",
-      toolLabel: "stryker",
-      caught: 1200,
-      missed: 50,
-      timeout: 0,
-      unviable: 10,
-      format: "text",
-    });
     assert.equal(
-      textWithoutTotal,
+      mutationSummary({
+        target: "frontend-unit",
+        tool: "stryker",
+        caught: 1200n,
+        missed: 50n,
+        timeout: 0n,
+        unviable: 10n,
+        total: undefined,
+        format: "text",
+      }),
       "Mutation testing on lorenzolfm/garimpo (frontend-unit, stryker): " +
         "1,200 killed / 1,260 tested.\n— garimpo.lorenzo.sh",
     );
   });
 
-  it("returns null for private or non-public projects", () => {
-    for (const visibility of ["private", "", "internal", null, undefined]) {
-      assert.equal(
-        shareSummary.formatCrashShareSummary({
-          visibility,
-          repository: "lorenzolfm/secret-repo",
-          targetName: "cbor_reader",
-          kind: "panic",
-          commitSha: "05ad19835905",
-        }),
-        null,
-      );
-      assert.equal(
-        shareSummary.formatMutationShareSummary({
-          visibility,
-          repository: "lorenzolfm/secret-repo",
-          target: "mutants-workspace",
-          toolLabel: "cargo-mutants",
-          caught: 10n,
-          missed: 0n,
-          timeout: 0n,
-          unviable: 0n,
-          total: 10n,
-        }),
-        null,
-      );
+  it("says when the counts cover one shard or an incomplete run", () => {
+    assert.equal(
+      mutationSummary({ shardIndex: 0, shardCount: 7 }),
+      "Mutation testing on `lorenzolfm/garimpo` " +
+        "(`mutants-workspace`, cargo-mutants, shard 0/7): " +
+        "42 killed / 48 tested (50 total).\n— garimpo.lorenzo.sh",
+    );
+    assert.equal(
+      mutationSummary({ shardIndex: 6, shardCount: 7, incomplete: true, total: undefined }),
+      "Mutation testing on `lorenzolfm/garimpo` " +
+        "(`mutants-workspace`, cargo-mutants, shard 6/7, incomplete run): " +
+        "42 killed / 48 tested.\n— garimpo.lorenzo.sh",
+    );
+  });
+
+  it("returns null for private projects", () => {
+    const project = { ...PUBLIC_PROJECT, visibility: /** @type {const} */ ("private") };
+    assert.equal(crashSummary({ project }), null);
+    assert.equal(mutationSummary({ project }), null);
+  });
+
+  it("accepts every repository and target name that the database accepts", () => {
+    for (const repository of ["octo/dotfiles.local", "octo/site.home", "o-1/.github", "o/a..b"]) {
+      const project = { ...PUBLIC_PROJECT, repository };
+      assert.ok(crashSummary({ project })?.includes(`\`${repository}\``), repository);
+      assert.ok(mutationSummary({ project })?.includes(`\`${repository}\``), repository);
+    }
+    for (const name of ["a", "localhost-proxy", "runs_1", "a".repeat(64)]) {
+      assert.ok(crashSummary({ targetName: name })?.includes(`\`${name}\``), name);
+      assert.ok(mutationSummary({ target: name })?.includes(`\`${name}\``), name);
     }
   });
 
-  it("strips non-newline control characters and rejects unsafe strings", () => {
-    const stripped = shareSummary.formatCrashShareSummary({
-      visibility: "public",
-      repository: "lorenzolfm/garimpo",
-      targetName: "cbor_\u0000reader\u0007",
-      kind: "panic",
-      commitSha: "05AD19835905",
-      format: "text",
-    });
-    assert.equal(
-      stripped,
-      "Fuzz crash caught on lorenzolfm/garimpo: cbor_reader (panic) " +
-        "at commit 05ad19835905.\n— garimpo.lorenzo.sh",
-    );
-
+  it("refuses text that is not a repository, target name or commit", () => {
     const unsafeTargets = [
+      "",
+      "a".repeat(65),
       "https://garimpo.tail1234.ts.net/runs/42",
+      "https:\u200b//garimpo.tail1234.ts\u200b.net",
       "garimpo.tail1234.ts.net",
       "http://localhost:8080/runs/1",
       "worker.internal",
+      "10.0.0.5",
       "/runs/42",
+      "/var/lib/garimpo",
       "Bearer super-secret-token",
       "token=abc123",
-      "ghp_1234567890abcdef",
+      "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+      "@everyone",
+      "<img src=x>",
       "cbor_reader\n0: panic::trace",
+      "cbor_reader\n",
+      "cbor_\u0000reader",
+      "cbor_\u202ereader",
       "[click](https://evil.example)",
       "target`injected`",
-      "\u0000\u0007",
     ];
     for (const unsafe of unsafeTargets) {
-      assert.equal(
-        shareSummary.formatCrashShareSummary({
-          visibility: "public",
-          repository: "lorenzolfm/garimpo",
-          targetName: unsafe,
-          kind: "panic",
-          commitSha: "05ad19835905",
-        }),
-        null,
-        `expected unsafe crash target to be rejected: ${JSON.stringify(unsafe)}`,
-      );
-      assert.equal(
-        shareSummary.formatMutationShareSummary({
-          visibility: "public",
-          repository: "lorenzolfm/garimpo",
-          target: unsafe,
-          toolLabel: "cargo-mutants",
-          caught: 5,
-          missed: 1,
-          timeout: 0,
-          unviable: 0,
-        }),
-        null,
-        `expected unsafe mutation target to be rejected: ${JSON.stringify(unsafe)}`,
-      );
+      const label = JSON.stringify(unsafe);
+      assert.equal(crashSummary({ targetName: unsafe }), null, `crash target ${label}`);
+      assert.equal(mutationSummary({ target: unsafe }), null, `mutation target ${label}`);
     }
 
-    assert.equal(
-      shareSummary.formatCrashShareSummary({
-        visibility: "public",
-        repository: "https://garimpo.tail1234.ts.net/lorenzolfm/garimpo",
-        targetName: "cbor_reader",
-        kind: "panic",
-        commitSha: "05ad19835905",
-      }),
-      null,
-    );
-    assert.equal(
-      shareSummary.formatCrashShareSummary({
-        visibility: "public",
-        repository: "lorenzolfm/garimpo",
-        targetName: "cbor_reader",
-        kind: "panic",
-        commitSha: "not-a-sha",
-      }),
-      null,
-    );
-    assert.equal(
-      shareSummary.formatMutationShareSummary({
-        visibility: "public",
-        repository: "lorenzolfm/garimpo",
-        target: "mutants-workspace",
-        toolLabel: "cargo-mutants",
-        caught: -1,
-        missed: 0,
-        timeout: 0,
-        unviable: 0,
-      }),
-      null,
-    );
+    const unsafeRepositories = [
+      "",
+      "garimpo",
+      "lorenzolfm/..",
+      "../garimpo",
+      "lorenzolfm/garimpo/runs",
+      "lorenzolfm/garimpo\n",
+      "https://garimpo.tail1234.ts.net/lorenzolfm/garimpo",
+    ];
+    for (const repository of unsafeRepositories) {
+      const label = JSON.stringify(repository);
+      const project = { ...PUBLIC_PROJECT, repository };
+      assert.equal(crashSummary({ project }), null, `crash repository ${label}`);
+      assert.equal(mutationSummary({ project }), null, `mutation repository ${label}`);
+    }
+
+    for (const commitSha of ["", "not-a-sha", "05ad19835905", `${COMMIT_SHA}\n`]) {
+      assert.equal(crashSummary({ commitSha }), null, `commit ${JSON.stringify(commitSha)}`);
+    }
   });
 });
 
@@ -335,8 +304,7 @@ describe("shareSummary SSR rendering", () => {
       props: {
         report: sampleMutationReport(true),
         projectPage: true,
-        projectVisibility: "public",
-        projectRepository: "lorenzolfm/garimpo",
+        project: sampleProject("public"),
       },
     }).body;
     assert.match(publicLoadedHtml, /Copy shareable summary/);
@@ -350,8 +318,7 @@ describe("shareSummary SSR rendering", () => {
       props: {
         report: sampleMutationReport(false),
         projectPage: true,
-        projectVisibility: "public",
-        projectRepository: "lorenzolfm/garimpo",
+        project: sampleProject("public"),
       },
     }).body;
     assert.doesNotMatch(publicUnloadedHtml, /Copy shareable summary/);
@@ -360,21 +327,20 @@ describe("shareSummary SSR rendering", () => {
       props: {
         report: sampleMutationReport(true),
         projectPage: true,
-        projectVisibility: "private",
-        projectRepository: "lorenzolfm/garimpo",
+        project: sampleProject("private"),
       },
     }).body;
     assert.doesNotMatch(privateLoadedHtml, /Copy shareable summary/);
 
-    const omittedVisibilityHtml = render(mutationReportComponent, {
+    const omittedProjectHtml = render(mutationReportComponent, {
       props: {
         report: sampleMutationReport(true),
       },
     }).body;
-    assert.doesNotMatch(omittedVisibilityHtml, /Copy shareable summary/);
+    assert.doesNotMatch(omittedProjectHtml, /Copy shareable summary/);
   });
 
-  it("wires project visibility and repository through the project mutants page", () => {
+  it("passes the project through the project mutants page", () => {
     const publicPageHtml = render(projectMutantsPage, {
       props: {
         data: {
@@ -382,6 +348,7 @@ describe("shareSummary SSR rendering", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [sampleMutationReport(true)],
           schedules: [],
         },
@@ -397,6 +364,7 @@ describe("shareSummary SSR rendering", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [sampleMutationReport(true)],
           schedules: [],
         },
