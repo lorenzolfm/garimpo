@@ -95,9 +95,6 @@ impl Served {
             schedule,
             commit: COMMIT.parse()?,
         };
-        let connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
-            garimpo::github::client::SharedTls::default(),
-        ));
         let state = handlers::state::AppState {
             database: pool.clone(),
             cipher,
@@ -110,17 +107,11 @@ impl Served {
             accessible_repo_lister: None,
             repo_file_fetcher: None,
             issue_opener: None,
-            data_source_connector: std::sync::Arc::<garimpo::data_sources::GrafanaConnector>::clone(
-                &connector,
-            ),
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),

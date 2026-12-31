@@ -118,6 +118,7 @@ function sampleReportView() {
     shardCount: 4,
     details: {
       caught: 120n,
+      survivorsTruncated: false,
       missed: 3n,
       timeout: 0n,
       unviable: 4n,
@@ -458,6 +459,20 @@ describe("parseCreateInsightForm", () => {
 });
 
 describe("MutationReport and project mutants page SSR", () => {
+  it("shows survivors from earlier shards even if this job missed none", () => {
+    const report = sampleReportView();
+    report.details.missed = 0n;
+    report.details.newlyMissed = 0n;
+    report.details.total = 124n;
+    report.details.survivorsTruncated = true;
+    const { body } = render(mutationReportComponent, { props: { report, projectPage: true } });
+    assert.match(body, /124 \/ 124 tested/);
+    assert.match(body, /also include survivors from earlier shards/);
+    assert.match(body, /report reached its limit/);
+    assert.match(body, /verify_token/);
+    assert.doesNotMatch(body, /No survivors/);
+  });
+
   it("renders inline diffs, flat disclosures, header copy actions, and filters", () => {
     const report = sampleReportView();
     const { body } = render(mutationReportComponent, {
@@ -549,6 +564,7 @@ describe("MutationReport and project mutants page SSR", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [report],
           schedules: [],
         },
@@ -654,6 +670,7 @@ describe("MutationReport and project mutants page SSR", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [],
           schedules: [
             {
@@ -964,6 +981,7 @@ describe("MutationReport and project mutants page SSR", () => {
           },
           fuzzing: { unacknowledgedCrashes: [] },
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [report],
           schedules: [
             {

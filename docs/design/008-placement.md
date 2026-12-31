@@ -973,8 +973,7 @@ connection to the daemon breaks and the count went up, the job's summary says "o
 during the same job can be the wrong reason when the daemon restarts for another one.
 
 The attempt runs again like after any [infrastructure failure](../worker.md#automatic-retries).
-`garimpo.jobs.out_of_memory` counts it for the worker and the check, and the Sentinel probe
-`garimpo-out-of-memory` opens one inbox item per worker.
+`garimpo.jobs.out_of_memory` counts it for the worker and the check.
 
 For a build on a limited daemon, the server saves the limit and worker name at lease time.
 If the worker reports a memory kill, the limit becomes a floor on the job's expected memory

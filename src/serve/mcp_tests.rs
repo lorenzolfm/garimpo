@@ -177,9 +177,6 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
         "book_slot",
         "cancel_slot",
         "set_schedule_enabled",
-        "set_project_observability",
-        "upsert_project_probe",
-        "delete_project_probe",
     ] {
         let response = call_tool(&router, &active_token, write_tool, serde_json::json!({})).await;
         assert_eq!(
@@ -201,7 +198,7 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
         .query_one("SELECT count(*) FROM admin_log_answers WHERE code = 7", &[])
         .await
         .unwrap();
-    assert_eq!(refused.get::<_, i64>(0), 12);
+    assert_eq!(refused.get::<_, i64>(0), 9);
 
     let (status, _, bytes) = post_mcp(
         &router,
@@ -277,7 +274,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let listed_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 12);
 
     let cipher = seal::testing::cipher();
     let features::projects::UpsertProjectOutcome::Upserted(project_enabled) = database::within(
@@ -1079,7 +1076,7 @@ async fn schedule_create_slot_booking_conflict_cancellation_and_audit_attributio
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let writer_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 20);
 
     let project = upsert_test_project(&pool, "garimpo", 301, true).await;
     let disabled = upsert_test_project(&pool, "archived", 302, false).await;
@@ -2009,7 +2006,11 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
                 database::types::ci::NixCapability::Available { eval_jobs: true },
                 true,
                 false,
-            ),
+            )
+            .with_batch_lane(database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores: database::types::PositiveInteger::try_from(1_000).unwrap(),
+                max_memory_mib: database::types::PositiveInteger::try_from(4_096).unwrap(),
+            }),
             database::types::ci::Labels::parse(Vec::new()).unwrap(),
             database::types::ci::MaxConcurrency::try_new(2).unwrap(),
             true,
@@ -2231,6 +2232,17 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     );
     assert_eq!(fuzz_default["targets"].as_array().unwrap().len(), 1);
     assert_eq!(fuzz_default["targets"][0]["name"], serde_json::json!("parser"));
+    let parser = &fuzz_default["targets"][0];
+    assert_eq!(parser["admissibility_status"], "inadmissible");
+    let reason = parser["admissibility_reason"].as_str().unwrap();
+    assert!(reason.contains("batch-worker"), "{reason}");
+    assert!(reason.contains("1000m CPU"), "{reason}");
+    let listed =
+        tool_json(&call_tool(&router, &reader, "list_projects", serde_json::json!({})).await);
+    let targets = listed["projects"][0]["targets"].as_array().unwrap();
+    let listed_parser = targets.iter().find(|item| item["name"] == "parser").unwrap();
+    assert_eq!(listed_parser["admissibility_status"], "inadmissible");
+    assert_eq!(listed_parser["admissibility_reason"], reason);
     assert_eq!(fuzz_default["recent_runs"].as_array().unwrap().len(), 1);
     assert_eq!(fuzz_default["recent_runs"][0]["executions"], serde_json::json!(1_500_000));
     assert_eq!(fuzz_default["recent_runs"][0]["execs_per_sec"], serde_json::json!(5_000));
@@ -2327,262 +2339,6 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     assert_eq!(mrun_fallback["surviving"], serde_json::json!(3));
     assert_eq!(mrun_fallback["top_surviving_mutants"], serde_json::json!([]));
     assert_eq!(mrun_fallback["surviving_mutants_truncated"], serde_json::json!(true));
-
-    closer.close();
-}
-
-async fn seed_feeds(client: &tokio_postgres::Client) {
-    client
-        .batch_execute(
-            "INSERT INTO data_sources (public_id, name, kind, base_url, token, token_access,
-                 enabled, last_checked_at, last_check_outcome, created_at, updated_at)
-             VALUES ('01900000-0000-7000-8000-000000000001'::uuidv7, 'homelab', 'grafana',
-                 'https://grafana.example.com', decode('0001' || repeat('00', 40), 'hex'), 'viewer',
-                 true, now(), 'healthy', now(), now());
-             INSERT INTO data_source_feeds (public_id, data_source_id, uid, name, feed_type,
-                 created_at, updated_at)
-             SELECT feed.public_id::uuidv7, source.id, feed.uid, feed.uid,
-                 feed.feed_type::data_source_feed_type, now(), now()
-               FROM data_sources source, (VALUES
-                 ('01900000-0000-7000-8000-000000000002', 'mimir', 'prometheus'),
-                 ('01900000-0000-7000-8000-000000000003', 'loki', 'loki')
-               ) AS feed (public_id, uid, feed_type);",
-        )
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
-    let test_database = database::testing::test_database().await;
-    let (pool, closer, client) = pool_of(&test_database).await;
-    let cipher = std::sync::Arc::new(seal::testing::cipher());
-    let router = handlers::mcp::router(
-        handlers::mcp::McpState::new(pool.clone(), std::sync::Arc::clone(&cipher)).with_writes(
-            features::mcp::WriteSettings {
-                runs_per_hour: std::num::NonZeroU16::new(4).unwrap(),
-                trigger: None,
-                commit: crate::testing::COMMIT.parse().unwrap(),
-            },
-        ),
-    );
-    let reader = mint_read_token(&pool, "obs-reader", "7d").await;
-    let writer = mint_writer(&pool, "obs-writer").await;
-    let project = upsert_test_project(&pool, "garimpo", 401, true).await;
-    assert_eq!(project.slug.as_str(), "garimpo");
-
-    let nothing_connected = call_tool(
-        &router,
-        &writer,
-        "upsert_project_probe",
-        serde_json::json!({
-            "project": "garimpo",
-            "name": "http-5xx",
-            "kind": "metrics",
-            "query": "up"
-        }),
-    )
-    .await;
-    assert_eq!(nothing_connected["result"]["isError"], serde_json::json!(true));
-    assert!(
-        nothing_connected["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("connect a Grafana first"),
-        "{nothing_connected}"
-    );
-    seed_feeds(&client).await;
-
-    let initial = tool_json(
-        &call_tool(
-            &router,
-            &reader,
-            "get_project_observability",
-            serde_json::json!({ "project": "garimpo" }),
-        )
-        .await,
-    );
-    assert_eq!(initial["project_slug"], serde_json::json!("garimpo"));
-    assert_eq!(initial["observability"], serde_json::Value::Null);
-    assert_eq!(initial["probes"], serde_json::json!([]));
-    let feeds = initial["feeds"].as_array().unwrap();
-    let feed_of = |uid: &str| {
-        let found = feeds.iter().find(|feed| feed["datasource_uid"] == uid).unwrap();
-        assert_eq!(found["data_source"], serde_json::json!("homelab"));
-        found["feed_public_id"].clone()
-    };
-    let (mimir, loki) = (feed_of("mimir"), feed_of("loki"));
-
-    let denied = call_tool(
-        &router,
-        &reader,
-        "set_project_observability",
-        serde_json::json!({ "project": "garimpo", "namespace": "default" }),
-    )
-    .await;
-    assert_eq!(denied["error"]["code"], serde_json::json!(-32_003));
-
-    let saved_scope = tool_json(
-        &call_tool(
-            &router,
-            &writer,
-            "set_project_observability",
-            serde_json::json!({
-                "project": "garimpo",
-                "namespace": "prod-ci",
-                "service_names": ["garimpo", "garimpo-web"],
-                "tempo_service": "garimpo",
-                "enabled": true
-            }),
-        )
-        .await,
-    );
-    assert_eq!(saved_scope["actor"], serde_json::json!("mcp:obs-writer"));
-    assert_eq!(saved_scope["observability"]["namespace"], serde_json::json!("prod-ci"));
-    assert_eq!(
-        saved_scope["observability"]["effective_loki_selector"],
-        serde_json::json!(r#"{namespace="prod-ci", service_name=~"garimpo|garimpo-web"}"#)
-    );
-
-    let created_probe = tool_json(
-        &call_tool(
-            &router,
-            &writer,
-            "upsert_project_probe",
-            serde_json::json!({
-                "project": "garimpo",
-                "name": "http-5xx",
-                "kind": "metrics",
-                "query": "sum(rate(http_5xx[5m]))",
-                "threshold": { "comparator": ">", "value": 0.05 },
-                "window_seconds": 900,
-                "severity": "high",
-                "enabled": true
-            }),
-        )
-        .await,
-    );
-    assert_eq!(created_probe["created"], serde_json::json!(true));
-    let probe_id = created_probe["probe"]["public_id"].as_str().unwrap().to_owned();
-    assert_eq!(created_probe["probe"]["threshold"]["comparator"], serde_json::json!(">"));
-
-    let updated_probe = tool_json(
-        &call_tool(
-            &router,
-            &writer,
-            "upsert_project_probe",
-            serde_json::json!({
-                "project": "garimpo",
-                "probe_id": probe_id,
-                "name": "http-5xx",
-                "kind": "metrics",
-                "feed_public_id": mimir,
-                "query": "sum(rate(http_5xx[15m]))",
-                "threshold": { "comparator": ">=", "value": 1.0 },
-                "window_seconds": 1800,
-                "severity": "critical",
-                "enabled": true
-            }),
-        )
-        .await,
-    );
-    assert_eq!(updated_probe["created"], serde_json::json!(false));
-    assert_eq!(updated_probe["probe"]["severity"], serde_json::json!("critical"));
-
-    let invalid_probe = call_tool(
-        &router,
-        &writer,
-        "upsert_project_probe",
-        serde_json::json!({
-            "project": "garimpo",
-            "name": "bad-log-probe",
-            "kind": "logs",
-            "feed_public_id": loki,
-            "query": r#"{namespace="prod-ci"}"#,
-            "threshold": { "comparator": ">", "value": 1.0 }
-        }),
-    )
-    .await;
-    assert_eq!(invalid_probe["result"]["isError"], serde_json::json!(true));
-
-    let empty_probe_id = call_tool(
-        &router,
-        &writer,
-        "upsert_project_probe",
-        serde_json::json!({
-            "project": "garimpo",
-            "probe_id": "",
-            "name": "empty-id-probe",
-            "kind": "metrics",
-            "query": "up"
-        }),
-    )
-    .await;
-    assert_eq!(empty_probe_id["result"]["isError"], serde_json::json!(true));
-
-    let read_back = tool_json(
-        &call_tool(
-            &router,
-            &reader,
-            "get_project_observability",
-            serde_json::json!({ "project": "garimpo" }),
-        )
-        .await,
-    );
-    assert_eq!(read_back["observability"]["namespace"], serde_json::json!("prod-ci"));
-    assert_eq!(read_back["probes"].as_array().unwrap().len(), 1);
-    assert_eq!(read_back["probes"][0]["name"], serde_json::json!("http-5xx"));
-
-    let deleted = tool_json(
-        &call_tool(
-            &router,
-            &writer,
-            "delete_project_probe",
-            serde_json::json!({ "project": "garimpo", "name": "http-5xx" }),
-        )
-        .await,
-    );
-    assert_eq!(deleted["deleted_probe"]["public_id"], serde_json::json!(probe_id));
-
-    let exhausted = call_tool(
-        &router,
-        &writer,
-        "set_project_observability",
-        serde_json::json!({ "project": "garimpo", "namespace": "prod-ci" }),
-    )
-    .await;
-    assert_eq!(exhausted["result"]["isError"], serde_json::json!(true));
-    assert!(
-        exhausted["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("hourly budget exhausted")
-    );
-
-    let audit_rows = client
-        .query(
-            "SELECT l.method, a.code, l.commit::text FROM admin_logs l
-             JOIN admin_log_answers a ON a.admin_log_id = l.id
-             WHERE l.method IN (
-               '/garimpo.admin.v1.AdminService/McpSetProjectObservability',
-               '/garimpo.admin.v1.AdminService/McpUpsertProjectProbe',
-               '/garimpo.admin.v1.AdminService/McpDeleteProjectProbe'
-             )
-             ORDER BY l.id ASC",
-            &[],
-        )
-        .await
-        .unwrap();
-    assert_eq!(audit_rows.len(), 9);
-    for row in &audit_rows {
-        assert_eq!(row.get::<_, Option<&str>>(2), Some(crate::testing::COMMIT));
-    }
-    let action_count: i64 = client
-        .query_one("SELECT count(*) FROM mcp_observability_actions", &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(action_count, 4);
 
     closer.close();
 }
@@ -3408,7 +3164,7 @@ async fn a_stored_analyst_token_cannot_list_or_call_any_tool() {
     let (_, _, bytes) = post_mcp(&router, Some(&writer), &list).await;
     let listed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 20);
     for tool in tools {
         denied(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
             "params":{"name":tool["name"],"arguments":{}}}))

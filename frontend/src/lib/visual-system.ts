@@ -31,6 +31,7 @@ export const HEADING_CLASSES = {
 } as const;
 
 export type ExtraLifecycleState =
+  | "held"
   | "in-progress"
   | "done"
   | "failed"
@@ -87,7 +88,6 @@ export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>
   waiting: visual("suggested", "warning", "Waiting"),
 
   "in-progress": visual("in-progress", "info", "In progress"),
-  filing: visual("in-progress", "info", "Being filed"),
   filed: visual("in-progress", "info", "Issue open"),
   measuring: visual("in-progress", "info", "Measuring the fix"),
   verifying: visual("in-progress", "info", "Verifying"),
@@ -102,11 +102,9 @@ export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>
   ok: visual("ready-for-review", "ok", "Healthy"),
 
   done: visual("done", "neutral", "Done"),
-  closed: visual("done", "neutral", "Closed"),
   resolved: visual("done", "neutral", "Resolved"),
   dismissed: visual("done", "neutral", "Dismissed"),
   snoozed: visual("done", "neutral", "Snoozed"),
-  muted: visual("done", "neutral", "Muted"),
   stopped: visual("done", "neutral", "Stopped by itself"),
   cancelled: visual("done", "neutral", "Cancelled"),
   preempted: visual("done", "neutral", "Preempted"),

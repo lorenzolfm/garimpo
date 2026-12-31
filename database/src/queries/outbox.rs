@@ -22,6 +22,11 @@ pub const PAUSE_MIN: std::time::Duration = std::time::Duration::from_millis(1);
 
 pub const PAUSE_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
+pub const DEFER_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+const _: () = assert!(DEFER_FOR.as_nanos() >= PAUSE_MIN.as_nanos());
+const _: () = assert!(DEFER_FOR.as_nanos() <= PAUSE_MAX.as_nanos());
+
 pub const HANDLING_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub const CLAIM_FOR: std::time::Duration =
@@ -1832,6 +1837,112 @@ pub async fn fail(
         },
     };
     Ok(if put { ended } else { PutBack::Lost })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredBack {
+    Deferred { at: time::OffsetDateTime },
+    Expired,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterDefer {
+    Defer { at: time::OffsetDateTime },
+    Expired { by: time::OffsetDateTime, attempts: i16 },
+}
+
+fn after_defer(
+    tries: Try,
+    expiry: Expiry,
+    delay: std::time::Duration,
+    now: time::OffsetDateTime,
+) -> AfterDefer {
+    assert!(delay >= PAUSE_MIN, "a defer of {delay:?}, short of {PAUSE_MIN:?}");
+    assert!(delay <= PAUSE_MAX, "a defer of {delay:?}, past {PAUSE_MAX:?}");
+    let at = now + delay;
+    assert!(at > now, "a defer at {at}, at {now}");
+    let after = match expiry {
+        Expiry::Lasting => AfterDefer::Defer { at },
+        Expiry::Expiring(expires_at) => {
+            if at < expires_at {
+                AfterDefer::Defer { at }
+            } else if now >= expires_at {
+                AfterDefer::Expired { by: now, attempts: (tries.get() - 1).max(1) }
+            } else if tries.policy().tries_max() > 1 {
+                AfterDefer::Expired { by: at, attempts: (tries.get() - 1).max(1) }
+            } else {
+                let before_expiry = (expires_at - time::Duration::microseconds(1)).max(now);
+                AfterDefer::Defer { at: before_expiry }
+            }
+        },
+    };
+    match after {
+        AfterDefer::Defer { at } => {
+            assert!(at >= now, "a defer at {at}, before {now}");
+            if let Expiry::Expiring(expires_at) = expiry {
+                assert!(at < expires_at, "a defer at {at}, past its expiry at {expires_at}");
+            }
+        },
+        AfterDefer::Expired { by, attempts } => {
+            assert!(by >= now, "expired by {by}, before {now}");
+            assert!(attempts >= 1, "expired attempts {attempts} must be positive");
+            if let Expiry::Expiring(expires_at) = expiry {
+                assert!(by >= expires_at, "expired by {by}, before its expiry at {expires_at}");
+                if now < expires_at {
+                    assert!(
+                        attempts < tries.policy().tries_max().cast_signed(),
+                        "early expired attempts {attempts} reached tries_max {}",
+                        tries.policy().tries_max()
+                    );
+                }
+            }
+        },
+    }
+    after
+}
+
+pub async fn defer(
+    connection: &mut crate::WriteConnection<'_>,
+    hold: Hold,
+    delay: std::time::Duration,
+    reason: &OutboxError,
+) -> Result<DeferredBack, crate::Error> {
+    let now = connection.now();
+    let ours = crate::schema::outbox::table
+        .find(hold.id)
+        .filter(crate::schema::outbox::claim.eq(hold.token))
+        .filter(crate::schema::outbox::available_at.gt(now));
+    let prior_attempts = crate::types::NonNegativeSmallint::try_from(hold.tries.get() - 1)
+        .unwrap_or_else(|_| unreachable!("claimed tries {} is at least 1", hold.tries.get()));
+    let (put, ended) = match after_defer(hold.tries, hold.expiry, delay, now.get()) {
+        AfterDefer::Defer { at } => {
+            let living = crate::schema::outbox::kind
+                .eq(crate::types::OutboxKind::Lasting)
+                .or(crate::schema::outbox::expires_at.gt(at));
+            let back = diesel::update(ours.filter(living)).set((
+                crate::schema::outbox::attempts.eq(prior_attempts),
+                crate::schema::outbox::available_at.eq(at),
+                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+            ));
+            (back.execute_at_most_one(connection).await?, DeferredBack::Deferred { at })
+        },
+        AfterDefer::Expired { by, attempts } => {
+            let expired_attempts = crate::types::NonNegativeSmallint::try_from(attempts)
+                .unwrap_or_else(|_| unreachable!("expired attempts {attempts} is at least 1"));
+            let expired = crate::schema::outbox::kind
+                .eq(crate::types::OutboxKind::Expiring)
+                .and(crate::schema::outbox::expires_at.le(by));
+            let end = diesel::update(ours.filter(expired)).set((
+                crate::schema::outbox::attempts.eq(expired_attempts),
+                crate::schema::outbox::expired_at.eq(Some(now)),
+                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
+                crate::schema::outbox::last_error.eq(Some(reason)),
+            ));
+            (end.execute_at_most_one(connection).await?, DeferredBack::Expired)
+        },
+    };
+    Ok(if put { ended } else { DeferredBack::Lost })
 }
 
 #[cfg(feature = "testing")]

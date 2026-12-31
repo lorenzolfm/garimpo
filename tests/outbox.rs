@@ -198,12 +198,7 @@ impl Worker {
         let (stop, guard) = stop::new();
         let running = tokio::spawn(garimpo::outbox::run(
             outbox,
-            garimpo::outbox::Context {
-                database,
-                github: None,
-                sentinel: None,
-                notifications: None,
-            },
+            garimpo::outbox::Context { database, github: None, notifications: None },
             sessions,
             stop,
         ));
@@ -2300,4 +2295,116 @@ async fn an_outside_message_finishes_while_a_slow_in_database_handler_runs() {
 
     until_empty(&client).await;
     worker.stop().await;
+}
+
+static DEFERRED_MANY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeferredMany;
+
+impl garimpo::outbox::Message for DeferredMany {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("deferred-many");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::Serial;
+}
+
+impl garimpo::outbox::Outside for DeferredMany {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
+    fn handle(
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
+        let seen = DEFERRED_MANY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tries_max = usize::from(database::queries::outbox::Policy::DEFAULT.tries_max());
+        std::future::ready(if seen < tries_max + 3 {
+            Err(garimpo::outbox::Deferred("waiting for prerequisite").into())
+        } else {
+            Ok(())
+        })
+    }
+}
+
+static DEFERRED_MANY: [garimpo::outbox::Handler; 1] =
+    [garimpo::outbox::Handler::outside::<DeferredMany>()];
+
+#[tokio::test]
+async fn a_deferred_message_does_not_burn_attempts_or_dead_letter_past_tries_max() {
+    DEFERRED_MANY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let outbox = garimpo::outbox::Outbox::new(&DEFERRED_MANY)
+        .unwrap()
+        .polling_every(std::time::Duration::from_millis(20))
+        .deferring_for(std::time::Duration::from_millis(20));
+    let worker = Worker::start_with_outbox(outbox, test_database.url(), database.clone());
+    until_listening(&client, 1).await;
+
+    send(&database, &DeferredMany).await;
+    until_empty(&client).await;
+    worker.stop().await;
+
+    let tries_max = usize::from(database::queries::outbox::Policy::DEFAULT.tries_max());
+    assert_eq!(DEFERRED_MANY_CALLS.load(std::sync::atomic::Ordering::SeqCst), tries_max + 4);
+    counted.expect(<DeferredMany as garimpo::outbox::Message>::ADDRESS.get(), 1, [0, 0, 1]);
+}
+
+static EXPIRING_DEFERRED_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExpiringDeferred;
+
+impl garimpo::outbox::Message for ExpiringDeferred {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("expiring-deferred");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Expiring(
+        garimpo::outbox::TimeToLive::new(std::time::Duration::from_secs(1)),
+    );
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::Serial;
+}
+
+impl garimpo::outbox::Outside for ExpiringDeferred {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
+    fn handle(
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
+        EXPIRING_DEFERRED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(Err(garimpo::outbox::Deferred("still waiting").into()))
+    }
+}
+
+static EXPIRING_DEFERRED: [garimpo::outbox::Handler; 1] =
+    [garimpo::outbox::Handler::outside::<ExpiringDeferred>()];
+
+#[tokio::test]
+async fn an_expiring_deferred_message_expires_once_its_deadline_passes() {
+    EXPIRING_DEFERRED_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let outbox = garimpo::outbox::Outbox::new(&EXPIRING_DEFERRED)
+        .unwrap()
+        .polling_every(std::time::Duration::from_millis(20))
+        .deferring_for(std::time::Duration::from_millis(600));
+    let worker = Worker::start_with_outbox(outbox, test_database.url(), database.clone());
+    until_listening(&client, 1).await;
+
+    send(&database, &ExpiringDeferred).await;
+    let expired = until("the deferred expiring message expires", async || {
+        let current = rows(&client).await;
+        current.iter().any(|row| row.expired).then_some(current)
+    })
+    .await;
+    worker.stop().await;
+
+    assert_eq!(expired.len(), 1);
+    assert!(expired[0].expired);
+    assert!(!expired[0].dead);
+    assert!(EXPIRING_DEFERRED_CALLS.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    counted.expect(<ExpiringDeferred as garimpo::outbox::Message>::ADDRESS.get(), 1, [0, 1, 0]);
 }

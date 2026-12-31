@@ -1296,7 +1296,7 @@ pub fn run_check_run_output(
 
 #[must_use]
 pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
-    sentinel::config::ConsoleUrl::parse(base_url).map_or_else(
+    crate::console::ConsoleUrl::parse(base_url).map_or_else(
         |_| format!("{}/runs/{}", base_url.trim_end_matches('/'), *run_id),
         |console| console.run(*run_id),
     )
@@ -1677,7 +1677,7 @@ fn format_junit_check_summary(
         lines.extend([String::new(), "Failing tests:".to_owned()]);
         let shown = report.failures.len().min(crate::junit::GITHUB_CHECK_FAILING_TESTS_MAX);
         for failure in &report.failures[..shown] {
-            let name = sentinel::render::code(&strip_ansi(&failure.display_name()));
+            let name = crate::text::code(&strip_ansi(&failure.display_name()));
             lines.push(format!("- {name}"));
         }
         let omitted = report

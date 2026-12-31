@@ -2890,45 +2890,6 @@ mod tests {
     }
 
     #[test]
-    fn the_old_copy_of_a_finding_expires_and_its_started_twin_is_kept() {
-        let inputs = inputs_for(Vec::new(), Vec::new());
-        let findings = super::derivations::BuildFindings::of(&inputs);
-        let confirmed = std::collections::BTreeSet::new();
-        for source in ["logs", "metrics", "traces"] {
-            let card = database::queries::insights::OpenSuggestion {
-                id: database::types::InsightId::try_from(1).unwrap(),
-                fingerprint: database::types::insights::InsightFingerprint::parse(format!(
-                    "{source}:sentinel:0123456789abcdef"
-                ))
-                .unwrap(),
-                scope_value: None,
-            };
-            assert_eq!(
-                super::recheck::judge_open(&inputs, &findings, &confirmed, &card),
-                database::queries::insights::RecheckVerdict::Expire(
-                    "The inbox shows its Sentinel finding instead of this copy.".into()
-                )
-            );
-            assert_eq!(
-                super::recheck::judge_check(&inputs, &findings, &confirmed, &card),
-                database::queries::insights::RecheckVerdict::Keep
-            );
-        }
-        let other = database::queries::insights::OpenSuggestion {
-            id: database::types::InsightId::try_from(1).unwrap(),
-            fingerprint: database::types::insights::InsightFingerprint::parse(
-                "traces:anomaly:0123456789abcdef".to_owned(),
-            )
-            .unwrap(),
-            scope_value: None,
-        };
-        assert_eq!(
-            super::recheck::judge_open(&inputs, &findings, &confirmed, &other),
-            database::queries::insights::RecheckVerdict::Keep
-        );
-    }
-
-    #[test]
     fn a_flaky_card_expires_once_the_check_stopped_flaking() {
         let jobs = [("lint", 0, 600, false)];
         let mut inputs = inputs_for((1..=36).map(|id| completed_run(id, &jobs)).collect(), vec![]);

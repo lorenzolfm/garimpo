@@ -425,8 +425,8 @@ fn last_words<'a>(lines: &[Line<'a>]) -> &'a str {
 }
 
 fn kept(line: &str) -> Option<database::types::NonEmptyText> {
-    let redacted = sentinel::redact::redact(&line.replace('\0', "")).text;
-    let masked = sentinel::redact::mask_personal(&redacted);
+    let redacted = crate::redact::redact(&line.replace('\0', "")).text;
+    let masked = crate::redact::mask_personal(&redacted);
     let clipped = &masked[..masked.floor_char_boundary(LINE_BYTES_MAX)];
     database::types::NonEmptyText::try_from(clipped.trim().to_owned()).ok()
 }

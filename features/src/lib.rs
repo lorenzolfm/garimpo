@@ -20,7 +20,6 @@ pub mod ci_watch;
 pub mod ci_workers;
 pub mod cron;
 pub mod crons;
-pub mod data_sources;
 pub mod delivery;
 pub mod failures;
 pub mod fixes;
@@ -40,7 +39,6 @@ pub mod nextest;
 pub mod nix_cache;
 pub mod nix_cache_machines;
 pub mod notifications;
-pub mod observability;
 pub mod outbox;
 pub mod performance;
 pub mod ping;
@@ -48,10 +46,17 @@ pub mod projects;
 pub mod pull_request_sync;
 pub mod runs;
 pub mod schedules;
-pub mod sentinel;
-pub mod signals;
 pub mod watch;
 pub mod webhook_recovery;
 
 #[cfg(doctest)]
 mod doctests;
+
+pub mod check;
+pub mod console;
+pub mod grade;
+pub mod redact;
+pub mod solution;
+mod survivors;
+pub mod text;
+pub mod vague;
