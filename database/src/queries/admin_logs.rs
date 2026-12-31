@@ -11,9 +11,7 @@ pub const OBSERVABILITY_SERVICE: &str = "garimpo.v1.ObservabilityService";
 
 pub const DATA_SOURCES_SERVICE: &str = "garimpo.v1.DataSourcesService";
 
-pub const PROJECT_ANALYSIS_SERVICE: &str = "garimpo.v1.ProjectAnalysisService";
-
-pub const LOOPS_SERVICE: &str = "garimpo.v1.LoopsService";
+pub const INBOX_SERVICE: &str = "garimpo.v1.LoopsService";
 
 pub const METHOD_NAME_BYTES_MAX: usize = 64;
 
@@ -23,8 +21,7 @@ enum Service {
     Schedules,
     Observability,
     DataSources,
-    ProjectAnalysis,
-    Loops,
+    Inbox,
 }
 
 impl Service {
@@ -34,8 +31,7 @@ impl Service {
             Self::Schedules => SCHEDULES_SERVICE,
             Self::Observability => OBSERVABILITY_SERVICE,
             Self::DataSources => DATA_SOURCES_SERVICE,
-            Self::ProjectAnalysis => PROJECT_ANALYSIS_SERVICE,
-            Self::Loops => LOOPS_SERVICE,
+            Self::Inbox => INBOX_SERVICE,
         }
     }
 }
@@ -61,7 +57,7 @@ impl std::fmt::Display for NotAMethod {
                     formatter,
                     "a method of a service other than {SERVICE}, {SCHEDULES_SERVICE}, \
                      {OBSERVABILITY_SERVICE}, {DATA_SOURCES_SERVICE}, \
-                     {PROJECT_ANALYSIS_SERVICE}, or {LOOPS_SERVICE}"
+                     or {INBOX_SERVICE}"
                 )
             },
             Self::Name => write!(
@@ -79,8 +75,7 @@ const SERVICE_BYTES: &[u8] = SERVICE.as_bytes();
 const SCHEDULES_SERVICE_BYTES: &[u8] = SCHEDULES_SERVICE.as_bytes();
 const OBSERVABILITY_SERVICE_BYTES: &[u8] = OBSERVABILITY_SERVICE.as_bytes();
 const DATA_SOURCES_SERVICE_BYTES: &[u8] = DATA_SOURCES_SERVICE.as_bytes();
-const PROJECT_ANALYSIS_SERVICE_BYTES: &[u8] = PROJECT_ANALYSIS_SERVICE.as_bytes();
-const LOOPS_SERVICE_BYTES: &[u8] = LOOPS_SERVICE.as_bytes();
+const INBOX_SERVICE_BYTES: &[u8] = INBOX_SERVICE.as_bytes();
 
 impl Method {
     pub const fn new(service: &str, name: &'static str) -> Result<Self, NotAMethod> {
@@ -89,8 +84,7 @@ impl Method {
             SCHEDULES_SERVICE_BYTES => Service::Schedules,
             OBSERVABILITY_SERVICE_BYTES => Service::Observability,
             DATA_SOURCES_SERVICE_BYTES => Service::DataSources,
-            PROJECT_ANALYSIS_SERVICE_BYTES => Service::ProjectAnalysis,
-            LOOPS_SERVICE_BYTES => Service::Loops,
+            INBOX_SERVICE_BYTES => Service::Inbox,
             _ => return Err(NotAMethod::OtherService),
         };
         match Self::check(service, name) {
@@ -106,8 +100,7 @@ impl Method {
                 | SCHEDULES_SERVICE_BYTES
                 | OBSERVABILITY_SERVICE_BYTES
                 | DATA_SOURCES_SERVICE_BYTES
-                | PROJECT_ANALYSIS_SERVICE_BYTES
-                | LOOPS_SERVICE_BYTES
+                | INBOX_SERVICE_BYTES
         ) {
             return Err(NotAMethod::OtherService);
         }

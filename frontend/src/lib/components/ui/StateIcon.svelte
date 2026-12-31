@@ -15,10 +15,6 @@
 
   let { state, colored = true, title, label, class: className = "h-4 w-4" }: Props = $props();
 
-  const EYE = [
-    "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z",
-    "M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
-  ] as const;
   const LIGHTBULB = [
     "M9 18h6",
     "M10 22h4",
@@ -36,7 +32,6 @@
   const X_CIRCLE = ["M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0", "M15 9l-6 6", "M9 9l6 6"] as const;
 
   const PATHS: Readonly<Record<StateIconName, readonly string[]>> = {
-    "ready-for-review": EYE,
     suggested: LIGHTBULB,
     "got-worse": ["M3 7l6 6 4-4 8 8", "M21 11v6h-6"],
     "not-fixed": ["M3 12a9 9 0 1 0 3-6.7L3 8", "M3 3v5h5", "M12 8v4", "M12 16h.01"],
@@ -45,18 +40,10 @@
     verifying: ["M4 11a7 7 0 1 0 14 0 7 7 0 1 0-14 0", "M16 16l5 5", "M8 11l2 2 4-4"],
     fixed: ["M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z", "M8 12l3 3 5-6"],
     held: PAUSE_CIRCLE,
-    reflect: [
-      "M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0",
-      "M9.1 9a3 3 0 0 1 5.8 1c0 2-2.9 2.5-2.9 4",
-      "M12 17.5h.01",
-    ],
-    filing: ["M12 19V5", "M6 11l6-6 6 6"],
     filed: ["M2 12a10 10 0 1 0 20 0 10 10 0 1 0-20 0", "M11 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0"],
     "in-progress": CLOCK,
     measuring: ["M3 3v18h18", "M7 15l4-5 3 3 5-7"],
     snoozed: ["M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z"],
-    muted: ["M11 5 6 9H2v6h4l5 4z", "M22 9l-6 6", "M16 9l6 6"],
-    closed: CHECK_CIRCLE,
     stopped: STOP_CIRCLE,
     resolved: ["M20 6 9 17l-5-5"],
     dismissed: X_CIRCLE,

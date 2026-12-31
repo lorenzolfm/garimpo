@@ -218,7 +218,7 @@ fn each_refusal_says_what_a_value_has_to_be() {
         database::queries::admin_logs::NotAMethod::OtherService.to_string(),
         "a method of a service other than garimpo.admin.v1.AdminService, \
          garimpo.v1.SchedulesService, garimpo.v1.ObservabilityService, \
-         garimpo.v1.DataSourcesService, garimpo.v1.ProjectAnalysisService, or \
+         garimpo.v1.DataSourcesService, or \
          garimpo.v1.LoopsService"
     );
     assert_eq!(

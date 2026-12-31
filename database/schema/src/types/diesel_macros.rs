@@ -640,10 +640,6 @@ mod tests {
 
     #[test]
     fn stored_text_decodes_or_is_refused_with_the_error_of_its_type() {
-        type Namespace = crate::types::observability::KubernetesNamespace;
-        type NamespaceSql = crate::schema::sql_types::KubernetesNamespace;
-        type Fingerprint = crate::types::sentinel::SentinelFingerprint;
-        type FingerprintSql = crate::schema::sql_types::SentinelFingerprint;
         type Login = crate::types::GithubLogin;
         type LoginSql = crate::schema::sql_types::GithubLogin;
         type Secret = crate::types::ci::SecretName;
@@ -658,19 +654,6 @@ mod tests {
         type Preview = crate::types::notifications::TargetPreview;
         type ChatId = crate::types::notifications::TelegramChatId;
         type TextSql = diesel::sql_types::Text;
-
-        assert_eq!(decode::<NamespaceSql, Namespace>(b"prod-1").unwrap().as_str(), "prod-1");
-        assert_eq!(
-            refused::<NamespaceSql, Namespace>(b"BAD"),
-            "namespace must start and end with a lowercase ASCII letter or digit"
-        );
-
-        let fingerprint = decode::<FingerprintSql, Fingerprint>(b"0123456789abcdef").unwrap();
-        assert_eq!(fingerprint.as_str(), "0123456789abcdef");
-        assert_eq!(
-            refused::<FingerprintSql, Fingerprint>(b"bad"),
-            "fingerprint must be 16 lowercase hex characters"
-        );
 
         assert_eq!(decode::<LoginSql, Login>(b"octocat").unwrap().as_str(), "octocat");
         assert_eq!(
@@ -770,8 +753,6 @@ mod tests {
     fn a_stored_label_decodes_or_is_refused_with_the_error_of_its_type() {
         type Priority = crate::types::ci::RunPriority;
         type PrioritySql = crate::schema::sql_types::RunPriority;
-        type Analysis = crate::types::analyses::AnalysisKind;
-        type AnalysisSql = crate::schema::sql_types::AnalysisKind;
         type Metric = crate::types::insights::InsightMetric;
         type MetricSql = crate::schema::sql_types::InsightMetric;
         type Status = crate::types::WorkerStatus;
@@ -780,8 +761,6 @@ mod tests {
         type ScopeSql = crate::schema::sql_types::McpTokenScope;
         type ScheduleTool = crate::types::mcp::McpScheduleTool;
         type ScheduleToolSql = crate::schema::sql_types::McpScheduleTool;
-        type ObservabilityTool = crate::types::mcp::McpObservabilityTool;
-        type ObservabilityToolSql = crate::schema::sql_types::McpObservabilityTool;
         type BatchKind = crate::types::schedules::BatchKind;
         type BatchKindSql = crate::schema::sql_types::BatchKind;
         type SlotStatus = crate::types::schedules::SlotStatus;
@@ -789,9 +768,6 @@ mod tests {
 
         assert_eq!(decode::<PrioritySql, Priority>(b"high"), Ok(Priority::High));
         assert_eq!(refused::<PrioritySql, Priority>(b"\xff"), "a run_priority of \"\u{fffd}\"");
-
-        assert_eq!(decode::<AnalysisSql, Analysis>(b"observe"), Ok(Analysis::Observe));
-        assert_eq!(refused::<AnalysisSql, Analysis>(b"other"), "an analysis_kind of \"other\"");
 
         assert_eq!(decode::<MetricSql, Metric>(b"failure_rate"), Ok(Metric::FailureRate));
         assert_eq!(refused::<MetricSql, Metric>(b"nope"), "unknown insight_metric value");
@@ -801,12 +777,7 @@ mod tests {
         assert_eq!(refused::<StatusSql, Status>(b"nope"), "unknown worker_status value \"nope\"");
         assert!(refused::<StatusSql, Status>(b"\xff").contains("invalid utf-8"));
 
-        assert_eq!(decode::<ScopeSql, Scope>(b"analyst"), Ok(Scope::Analyst));
-        assert_encodes::<ScopeSql, Scope>(&Scope::Analyst);
-        assert_eq!(
-            refused::<ScopeSql, Scope>(b"admin"),
-            "scope must be 'read', 'write' or 'analyst'"
-        );
+        assert_eq!(refused::<ScopeSql, Scope>(b"analyst"), "scope must be 'read' or 'write'");
 
         assert_eq!(
             decode::<ScheduleToolSql, ScheduleTool>(b"book_slot"),
@@ -817,19 +788,6 @@ mod tests {
             refused::<ScheduleToolSql, ScheduleTool>(b"bad"),
             "schedule tool must be 'create_schedule', 'book_slot', 'cancel_slot', or \
              'set_schedule_enabled'"
-        );
-
-        assert_eq!(
-            decode::<ObservabilityToolSql, ObservabilityTool>(b"upsert_project_probe"),
-            Ok(ObservabilityTool::UpsertProjectProbe)
-        );
-        assert_encodes::<ObservabilityToolSql, ObservabilityTool>(
-            &ObservabilityTool::UpsertProjectProbe,
-        );
-        assert_eq!(
-            refused::<ObservabilityToolSql, ObservabilityTool>(b"bad"),
-            "observability tool must be 'set_project_observability', \
-             'upsert_project_probe', or 'delete_project_probe'"
         );
 
         assert_eq!(decode::<BatchKindSql, BatchKind>(b"mutation"), Ok(BatchKind::Mutation));

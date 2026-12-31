@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 // Every page sits behind admin sign-in, so the shell renders only for a session the admin
 // service accepts. A stand-in AdminService answers WhoAmI for this token and no other call.
@@ -63,10 +63,7 @@ before(async () => {
   process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
   process.env.GARIMPO_GRPC_URL = "http://invalid-grpc-target";
 
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   http = createHttpServer(vite.middlewares);
   // `once` rejects on "error", so a failed bind fails the suite instead of hanging it.
   http.listen(0, "127.0.0.1");

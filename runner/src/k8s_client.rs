@@ -414,6 +414,24 @@ impl K8sClient {
         })
     }
 
+    async fn within_request_timeout<T>(
+        &self,
+        work: impl Future<Output = Result<T, crate::error::RunnerError>> + Send,
+    ) -> Result<T, crate::error::RunnerError> {
+        #[cfg(feature = "testing")]
+        let request_timeout = self.request_timeout;
+        #[cfg(not(feature = "testing"))]
+        let request_timeout = DEFAULT_REQUEST_TIMEOUT;
+        assert!(!request_timeout.is_zero());
+
+        tokio::time::timeout(request_timeout, work).await.map_err(|_elapsed| {
+            crate::error::RunnerError::Http {
+                context: "kubernetes api request",
+                message: format!("timed out after {request_timeout:?}"),
+            }
+        })?
+    }
+
     async fn send_request(
         &self,
         method: http::Method,
@@ -421,44 +439,54 @@ impl K8sClient {
         accept: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(http::StatusCode, bytes::Bytes), crate::error::RunnerError> {
-        #[cfg(feature = "testing")]
-        let request_timeout = self.request_timeout;
-        #[cfg(not(feature = "testing"))]
-        let request_timeout = DEFAULT_REQUEST_TIMEOUT;
-        assert!(path_and_query.starts_with('/'));
-        assert!(!request_timeout.is_zero());
-
-        let authority = self.endpoint.authority();
         let body_bytes = body.map(bytes::Bytes::from);
-
-        tokio::time::timeout(
-            request_timeout,
-            self.execute_http1(authority, &method, path_and_query, accept, body_bytes.as_ref()),
-        )
+        self.within_request_timeout(async {
+            let mut response =
+                self.open_response(&method, path_and_query, accept, body_bytes.as_ref()).await?;
+            let response_body = collect_body(&mut response.body).await?;
+            let status = response.status;
+            self.release(response).await;
+            Ok((status, response_body))
+        })
         .await
-        .map_err(|_elapsed| crate::error::RunnerError::Http {
-            context: "kubernetes api request",
-            message: format!("timed out after {request_timeout:?}"),
-        })?
     }
 
-    async fn execute_http1(
+    async fn send_log_request(
         &self,
-        authority: &str,
+        path_and_query: &str,
+        start: u64,
+        bytes_max: usize,
+    ) -> Result<LogResponse, crate::error::RunnerError> {
+        self.within_request_timeout(async {
+            let mut response =
+                self.open_response(&http::Method::GET, path_and_query, "*/*", None).await?;
+            let log_response = if response.status.is_success() {
+                LogResponse::Window(read_log_window(&mut response.body, start, bytes_max).await?)
+            } else {
+                LogResponse::Error {
+                    status: response.status,
+                    body: collect_body(&mut response.body).await?,
+                }
+            };
+            self.release(response).await;
+            Ok(log_response)
+        })
+        .await
+    }
+
+    async fn open_response(
+        &self,
         method: &http::Method,
         path_and_query: &str,
         accept: &str,
         body: Option<&bytes::Bytes>,
-    ) -> Result<(http::StatusCode, bytes::Bytes), crate::error::RunnerError> {
+    ) -> Result<OpenResponse, crate::error::RunnerError> {
+        assert!(path_and_query.starts_with('/'));
+        let authority = self.endpoint.authority();
         if let Some(pooled) = self.pool.checkout().await {
             let request = self.build_request(authority, method, path_and_query, accept, body)?;
-            match send_on_connection(pooled, request).await {
-                Ok((status, response_body, reusable)) => {
-                    if let Some(conn) = reusable {
-                        self.pool.checkin(conn, tokio::time::Instant::now()).await;
-                    }
-                    return Ok((status, response_body));
-                },
+            match open_on_connection(pooled, request).await {
+                Ok(response) => return Ok(response),
                 Err(SendFailure::StaleConnection(_)) if *method == http::Method::GET => {
                     tracing::debug!(
                         path = path_and_query,
@@ -471,12 +499,14 @@ impl K8sClient {
 
         let fresh = self.connect_and_handshake(authority).await?;
         let request = self.build_request(authority, method, path_and_query, accept, body)?;
-        let (status, response_body, reusable) =
-            send_on_connection(fresh, request).await.map_err(SendFailure::into_error)?;
-        if let Some(conn) = reusable {
+        open_on_connection(fresh, request).await.map_err(SendFailure::into_error)
+    }
+
+    async fn release(&self, response: OpenResponse) {
+        let OpenResponse { mut conn, keep_alive, .. } = response;
+        if keep_alive && conn.sender.ready().await.is_ok() && conn.sender.is_ready() {
             self.pool.checkin(conn, tokio::time::Instant::now()).await;
         }
-        Ok((status, response_body))
     }
 
     async fn connect_and_handshake(
@@ -727,8 +757,10 @@ impl crate::spec::Runner for K8sClient {
         offset: u64,
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
-        if let Some(cached) = self.log_cache.get(handle) {
-            return Ok(crate::spec::slice_log_buffer(&cached, offset, max_bytes, true));
+        if let Some(chunk) =
+            self.log_cache.get(handle).and_then(|window| window.read(offset, max_bytes))
+        {
+            return Ok(chunk);
         }
         let pods = self.list_job_pods(handle).await?;
         let Some(pod) = pods.first() else {
@@ -758,26 +790,52 @@ impl crate::spec::Runner for K8sClient {
             self.config.namespace,
             crate::k8s_manifest::RUNNER_CONTAINER_NAME,
         );
-        let (status, body) = self.send_request(http::Method::GET, &path, "*/*", None).await?;
-        if status == http::StatusCode::BAD_REQUEST && !pod_terminal {
-            return Ok(crate::spec::LogChunk {
-                bytes: Vec::new(),
-                next_offset: offset,
-                complete: false,
-            });
+        let window_bytes_max = if pod_terminal {
+            RESPONSE_BODY_MAX_BYTES
+        } else {
+            max_bytes.clamp(1, crate::spec::LOG_READ_MAX_BYTES)
+        };
+        match self.send_log_request(&path, offset, window_bytes_max).await? {
+            LogResponse::Error { status, body } => {
+                if status == http::StatusCode::BAD_REQUEST && !pod_terminal {
+                    return Ok(crate::spec::LogChunk {
+                        bytes: Vec::new(),
+                        next_offset: offset,
+                        complete: false,
+                    });
+                }
+                if status == http::StatusCode::NOT_FOUND {
+                    return Err(crate::error::RunnerError::NotFound {
+                        handle: handle.as_str().to_owned(),
+                    });
+                }
+                Err(parse_api_error(status, &body))
+            },
+            LogResponse::Window(window) => {
+                let Some(mut chunk) = window.read(offset, max_bytes) else {
+                    unreachable!();
+                };
+                if pod_terminal {
+                    self.log_cache.insert(handle.clone(), window);
+                } else {
+                    chunk.complete = false;
+                }
+                Ok(chunk)
+            },
         }
-        if status == http::StatusCode::NOT_FOUND {
-            return Err(crate::error::RunnerError::NotFound { handle: handle.as_str().to_owned() });
-        }
-        if !status.is_success() {
-            return Err(parse_api_error(status, &body));
-        }
-
-        if pod_terminal {
-            self.log_cache.insert(handle.clone(), body.clone());
-        }
-        Ok(crate::spec::slice_log_buffer(&body, offset, max_bytes, pod_terminal))
     }
+}
+
+enum LogResponse {
+    Error { status: http::StatusCode, body: bytes::Bytes },
+    Window(crate::log_cache::LogWindow),
+}
+
+struct OpenResponse {
+    conn: PooledConnection,
+    keep_alive: bool,
+    status: http::StatusCode,
+    body: hyper::body::Incoming,
 }
 
 enum SendFailure {
@@ -815,10 +873,10 @@ where
     Ok(PooledConnection { sender, _driver: driver, last_used: tokio::time::Instant::now() })
 }
 
-async fn send_on_connection(
+async fn open_on_connection(
     mut conn: PooledConnection,
     request: http::Request<http_body_util::Full<bytes::Bytes>>,
-) -> Result<(http::StatusCode, bytes::Bytes, Option<PooledConnection>), SendFailure> {
+) -> Result<OpenResponse, SendFailure> {
     let response = conn.sender.send_request(request).await.map_err(|error| {
         if error.is_parse() {
             return SendFailure::Fatal(crate::error::RunnerError::Parse {
@@ -839,27 +897,63 @@ async fn send_on_connection(
     let status = response.status();
     let keep_alive =
         response.version() == http::Version::HTTP_11 && !has_connection_close(response.headers());
-    let limited = http_body_util::Limited::new(response.into_body(), RESPONSE_BODY_MAX_BYTES);
+    Ok(OpenResponse { conn, keep_alive, status, body: response.into_body() })
+}
+
+async fn collect_body(
+    body: &mut hyper::body::Incoming,
+) -> Result<bytes::Bytes, crate::error::RunnerError> {
+    let limited = http_body_util::Limited::new(body, RESPONSE_BODY_MAX_BYTES);
     let collected = limited.collect().await.map_err(|error| {
         let message = error.to_string();
-        SendFailure::Fatal(if error.is::<http_body_util::LengthLimitError>() {
+        if error.is::<http_body_util::LengthLimitError>() {
             crate::error::RunnerError::Parse { context: "kubernetes api response body", message }
         } else {
             crate::error::RunnerError::Http {
                 context: "read kubernetes api response body",
                 message,
             }
-        })
+        }
     })?;
-    let body = collected.to_bytes();
-    assert!(body.len() <= RESPONSE_BODY_MAX_BYTES);
+    let bytes = collected.to_bytes();
+    assert!(bytes.len() <= RESPONSE_BODY_MAX_BYTES);
+    Ok(bytes)
+}
 
-    let reusable = if keep_alive && conn.sender.ready().await.is_ok() && conn.sender.is_ready() {
-        Some(conn)
-    } else {
-        None
-    };
-    Ok((status, body, reusable))
+async fn read_log_window(
+    body: &mut hyper::body::Incoming,
+    start: u64,
+    bytes_max: usize,
+) -> Result<crate::log_cache::LogWindow, crate::error::RunnerError> {
+    assert!(bytes_max > 0);
+    assert!(bytes_max <= RESPONSE_BODY_MAX_BYTES);
+    let mut skip_left = start;
+    let mut window = Vec::new();
+    let mut reaches_end = true;
+
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|error| crate::error::RunnerError::Http {
+            context: "read kubernetes api response body",
+            message: error.to_string(),
+        })?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        let skipped = usize::try_from(skip_left).unwrap_or(usize::MAX).min(data.len());
+        let Ok(skipped_u64) = u64::try_from(skipped) else {
+            unreachable!();
+        };
+        skip_left -= skipped_u64;
+        let wanted = &data[skipped..];
+        let taken = wanted.len().min(bytes_max - window.len());
+        window.extend_from_slice(&wanted[..taken]);
+        if taken < wanted.len() {
+            reaches_end = false;
+        }
+    }
+
+    assert!(window.len() <= bytes_max);
+    Ok(crate::log_cache::LogWindow::new(start, window.into_boxed_slice().into(), reaches_end))
 }
 
 fn has_connection_close(headers: &http::HeaderMap) -> bool {

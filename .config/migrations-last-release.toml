@@ -84,4 +84,6 @@ migrations = [
   "2026-12-28-110000-0000_mcp_set_schedule_enabled",
   "2026-12-28-121600-0000_before_merge",
   "2026-12-29-131500-0000_loop_context_files",
+  "2026-12-30-185500-0000_daemon_memory_kills",
+  "2026-12-30-194113-0000_retire_loops",
 ]

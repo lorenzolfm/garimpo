@@ -660,12 +660,8 @@ describe("log colors", () => {
   let ansi;
 
   before(async () => {
-    const { createServer } = await import("vite");
-    vite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    const { createTestViteServer } = await import("./vite-server.js");
+    vite = await createTestViteServer({ appType: "custom" });
     ansi = /** @type {typeof ansi} */ (await vite.ssrLoadModule("/src/lib/ansi.ts"));
   });
 

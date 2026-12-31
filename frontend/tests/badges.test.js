@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("node:http").Server | undefined} */
 let mockRest;
@@ -90,11 +90,7 @@ before(async () => {
   process.env.GARIMPO_GRPC_URL = "127.0.0.1:1";
   process.env.GARIMPO_ADMIN_GRPC_URL = "127.0.0.1:1";
 
-  vite = await createServer({
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-    logLevel: "error",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   badges = /** @type {typeof import("../src/lib/badges")} */ (
     await vite.ssrLoadModule("/src/lib/badges.ts")
   );

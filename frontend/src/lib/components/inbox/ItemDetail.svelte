@@ -1,21 +1,14 @@
 <script lang="ts">
-  import { deserialize, enhance, type SubmitFunction } from "$app/forms";
-  import { goto, invalidate } from "$app/navigation";
-  import LazyDialogFallback from "$lib/components/LazyDialogFallback.svelte";
-  import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { goto } from "$app/navigation";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TabList from "$lib/components/ui/TabList.svelte";
-  import { versionToStart, type DesignVersionView } from "$lib/design-canvas";
   import { canCheckNow, planEdit, type PlanEdit } from "$lib/fix-check";
-  import { INBOX_KINDS, itemHref, labelIn } from "$lib/inbox";
+  import { itemHref } from "$lib/inbox";
   import {
     ITEM_TABS,
-    RUNBOOK_SOURCE,
-    STARTED_POLLS_MAX,
-    STARTED_POLL_MS,
-    needsStepUp,
     neighbourOfKey,
     originText,
     startText,
@@ -27,48 +20,24 @@
   import { assertInvariant } from "$lib/invariant";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
   import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
-  import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
-  import { readFilingOutcome } from "$lib/sentinel";
-  import {
-    StepUpActionError,
-    type PasskeyEnrollment,
-    type StepUpModalComponent,
-    type StepUpPayload,
-  } from "$lib/step-up";
-  import { startVisibilityPoll } from "$lib/visibility-poll";
+  import { optionOfKey } from "$lib/solutions";
   import { onDestroy, tick, untrack } from "svelte";
   import ItemHeader from "./ItemHeader.svelte";
   import SolutionCard, { type PromptDraft } from "./SolutionCard.svelte";
 
   interface Props {
     item: ItemView;
-    suggestion: SuggestionDetailView | null;
-    hasFailed: boolean;
     now: number;
-    passkeyEnrollment: PasskeyEnrollment | null;
-    totpEnabled: boolean;
     preloadedPanels?: PreloadedInboxPanels;
     problem?: string;
     message?: string;
   }
 
-  let {
-    item,
-    suggestion,
-    hasFailed,
-    now,
-    passkeyEnrollment,
-    totpEnabled,
-    preloadedPanels,
-    problem,
-    message,
-  }: Props = $props();
+  let { item, now, preloadedPanels, problem, message }: Props = $props();
 
   const uid = $props.id();
-  const design = $derived(suggestion?.design ?? null);
   const ready = $derived(item.start.kind === "ready" ? item.start.ready : null);
-  const isQueued = $derived(item.start.kind === "queued");
-  const issue = $derived(suggestion === null ? item.member.issueUrl : null);
+  const issue = $derived(item.member.issueUrl);
   const hasIssue = $derived(item.member.issueUrl !== null);
   const plan = $derived.by(() => {
     if (item.plan === null) {
@@ -76,32 +45,16 @@
     }
     return planEdits?.digest === item.plan.digest ? planEdits : planEdit(item.plan);
   });
-  const runbook = $derived(item.sources.find(({ id }) => id === RUNBOOK_SOURCE) ?? null);
-  const isRunbookASolution = $derived(item.solutions.some((solution) => solution.isRunbook));
-  const facts = $derived(item.sources.filter((source) => source !== runbook));
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
+  const facts = $derived(item.sources);
   let tab = $state<ItemTabName>("solutions");
   let edits = $state<Record<string, Partial<PromptDraft>>>({});
   let startingOption = $state<number | null>(null);
   let isCheckingNow = $state(false);
   let planEdits = $state<PlanEdit | null>(null);
-  let toConfirm = $state<{ action: "start" | "answerFix"; form: FormData; title: string } | null>(
-    null,
-  );
   let pendingSourceFocusId = $state<string | null>(null);
   let sourceFocusGeneration = 0;
-  let stepUpTriggerEl: HTMLElement | null = null;
-  let isPollingPaused = $state(false);
-  let pickedOption = $state(untrack(() => item.chosen ?? item.recommended));
-  let picks = $state<Record<number, string>>(
-    untrack(() => {
-      const first =
-        design && (design.chosenVersion ?? versionToStart(design, pickedOption, {})?.publicId);
-      return first ? { [pickedOption]: first } : {};
-    }),
-  );
-
   function createReactiveLazyComponent<T>(
     label: string,
     load: () => Promise<{ readonly default: T }>,
@@ -131,21 +84,6 @@
 
   const initialOptionalPanels = untrack(() => preloadedPanels ?? ssrOptionalInboxPanels);
 
-  const designCanvasLoader = createReactiveLazyComponent(
-    "design canvas",
-    () => import("$lib/components/loops/DesignCanvas.svelte"),
-    initialOptionalPanels.designCanvas,
-  );
-  const designSystemLoader = createReactiveLazyComponent(
-    "design system",
-    () => import("$lib/components/loops/DesignSystem.svelte"),
-    initialOptionalPanels.designSystem,
-  );
-  const suggestionEvidenceLoader = createReactiveLazyComponent(
-    "suggestion evidence",
-    () => import("$lib/components/loops/SuggestionEvidence.svelte"),
-    ssrOptionalInboxPanels.suggestionEvidence,
-  );
   const fixPlanLoader = createReactiveLazyComponent(
     "fix plan",
     () => import("./FixPlan.svelte"),
@@ -166,26 +104,11 @@
     () => import("./ItemEvidence.svelte"),
     ssrOptionalInboxPanels.itemEvidence,
   );
-  const runbookLoader = createReactiveLazyComponent(
-    "runbook",
-    () => import("./Runbook.svelte"),
-    initialOptionalPanels.runbook,
-  );
-  const stepUpModalLoader = createReactiveLazyComponent<StepUpModalComponent>(
-    "verification dialog",
-    () => import("$lib/components/StepUpModal.svelte"),
-  );
-
   const allLazyLoaders = [
-    designCanvasLoader,
-    designSystemLoader,
-    suggestionEvidenceLoader,
     fixPlanLoader,
     fixResultLoader,
     itemActivityLoader,
     itemEvidenceLoader,
-    runbookLoader,
-    stepUpModalLoader,
   ] as const;
 
   onDestroy(() => {
@@ -194,46 +117,12 @@
     }
   });
 
-  function captureStepUpTrigger() {
-    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
-      stepUpTriggerEl = document.activeElement;
-    } else {
-      stepUpTriggerEl = null;
-    }
-  }
-
-  function closeStepUpConfirm() {
-    const trigger = stepUpTriggerEl;
-    stepUpTriggerEl = null;
-    toConfirm = null;
-    stepUpModalLoader.resetFailed();
-    if (trigger !== null) {
-      void tick().then(() => {
-        if (toConfirm === null && trigger.isConnected && document.activeElement !== trigger) {
-          trigger.focus();
-        }
-      });
-    }
-  }
-
   $effect.pre(() => {
     if (!preloadedPanels) {
       return;
     }
-    designCanvasLoader.seed(preloadedPanels.designCanvas);
-    designSystemLoader.seed(preloadedPanels.designSystem);
     fixPlanLoader.seed(preloadedPanels.fixPlan);
     fixResultLoader.seed(preloadedPanels.fixResult);
-    runbookLoader.seed(preloadedPanels.runbook);
-  });
-
-  $effect(() => {
-    if (design && suggestion) {
-      designCanvasLoader.ensure();
-    }
-    if (design) {
-      designSystemLoader.ensure();
-    }
   });
 
   $effect(() => {
@@ -249,29 +138,11 @@
   });
 
   $effect(() => {
-    if (runbook) {
-      runbookLoader.ensure();
-    }
-  });
-
-  $effect(() => {
     if (tab === "activity") {
       itemActivityLoader.ensure();
     }
     if (tab === "evidence") {
       itemEvidenceLoader.ensure();
-      if (suggestion) {
-        suggestionEvidenceLoader.ensure();
-      }
-    }
-  });
-
-  $effect(() => {
-    const modalState = stepUpModalLoader.state;
-    if (passkeyEnrollment !== null && toConfirm !== null) {
-      stepUpModalLoader.ensure();
-    } else if (modalState.kind === "failed") {
-      stepUpModalLoader.resetFailed();
     }
   });
 
@@ -296,45 +167,13 @@
     });
   });
 
-  function versionOf({ option }: SolutionView): DesignVersionView | null {
-    return design && versionToStart(design, option, picks);
-  }
-
-  function pick(version: DesignVersionView) {
-    pickedOption = version.option;
-    picks[version.option] = version.publicId;
-  }
-
-  function pickSolution(solution: SolutionView) {
-    const version = versionOf(solution);
-    if (version !== null) {
-      pick(version);
-    }
-  }
-
-  function keyOf(solution: SolutionView): string {
-    return `${solution.option}:${versionOf(solution)?.publicId ?? ""}`;
-  }
-
   function draftOf(solution: SolutionView): PromptDraft {
-    const { issueTitle, issueBody } = versionOf(solution) ?? solution;
-    return { title: issueTitle, body: issueBody, ...edits[keyOf(solution)] };
-  }
-
-  function problemOf(solution: SolutionView): string | null {
-    return design !== null && versionOf(solution) === null
-      ? "No version of this design passes the checks. Ask for a revision first."
-      : null;
+    const { issueTitle, issueBody } = solution;
+    return { title: issueTitle, body: issueBody, ...edits[solution.option] };
   }
 
   function submitting(solution: SolutionView): SubmitFunction {
-    return ({ formData, cancel }) => {
-      if (needsStepUp(item.member.kind)) {
-        cancel();
-        captureStepUpTrigger();
-        toConfirm = { action: "start", form: formData, title: solution.title };
-        return;
-      }
+    return () => {
       startingOption = solution.option;
       return async ({ update }) => {
         try {
@@ -362,60 +201,9 @@
     };
   };
 
-  const answering: SubmitFunction = ({ formData, cancel }) => {
-    if (needsStepUp(item.member.kind)) {
-      cancel();
-      captureStepUpTrigger();
-      const title = formData.get("answer") === "reopen" ? "Reopen the issue" : "Add the comment";
-      toConfirm = { action: "answerFix", form: formData, title };
-      return;
-    }
+  const answering: SubmitFunction = () => {
     return ({ update }) => update({ reset: false });
   };
-
-  async function confirmStart(stepUp: StepUpPayload) {
-    if (toConfirm === null) {
-      return;
-    }
-    const { action, form: body } = toConfirm;
-    for (const name of ["assertion", "password", "secondFactorKind", "secondFactorCode"]) {
-      body.delete(name);
-    }
-    if (stepUp.kind === "passkey") {
-      body.set("assertion", JSON.stringify(stepUp.assertion));
-    } else {
-      body.set("password", stepUp.password);
-      body.set("secondFactorKind", stepUp.secondFactorKind);
-      if (stepUp.secondFactorKind !== "none") {
-        body.set("secondFactorCode", stepUp.secondFactorCode);
-      }
-    }
-    let responseText: string;
-    try {
-      const response = await fetch(`${itemHref(item.member)}?/${action}`, {
-        method: "POST",
-        headers: { accept: "application/json", "x-sveltekit-action": "true" },
-        body,
-      });
-      responseText = await response.text();
-    } catch {
-      throw new StepUpActionError("Could not reach the server. Please try again.");
-    }
-    let result: unknown;
-    try {
-      result = deserialize(responseText);
-    } catch {
-      throw new StepUpActionError("Unexpected server response. Please try again.");
-    }
-    const outcome = readFilingOutcome(result);
-    if (outcome.kind === "failed") {
-      await invalidate("garimpo:inbox-item");
-      throw new StepUpActionError(outcome.problem);
-    }
-    stepUpTriggerEl = null;
-    toConfirm = null;
-    await goto(outcome.location, { refreshAll: true });
-  }
 
   async function openSolution(index: number) {
     sourceFocusGeneration += 1;
@@ -433,16 +221,6 @@
 
   async function openSource(id: string) {
     sourceFocusGeneration += 1;
-    if (id === RUNBOOK_SOURCE) {
-      pendingSourceFocusId = null;
-      tab = "solutions";
-      const generation = sourceFocusGeneration;
-      await tick();
-      if (tab === "solutions" && sourceFocusGeneration === generation) {
-        document.getElementById(`source-${id}`)?.focus();
-      }
-      return;
-    }
     tab = "evidence";
     pendingSourceFocusId = id;
     itemEvidenceLoader.ensure();
@@ -471,24 +249,6 @@
       await openSolution(solution);
     }
   }
-
-  $effect(() => {
-    isPollingPaused = false;
-    if (!isQueued) {
-      return;
-    }
-    return startVisibilityPoll({
-      intervalMs: STARTED_POLL_MS,
-      maxTicks: STARTED_POLLS_MAX,
-      tick: () => invalidate("garimpo:inbox-item"),
-      onError: (caught) => {
-        console.error("Refreshing inbox item failed:", caught);
-      },
-      onExhausted: () => {
-        isPollingPaused = true;
-      },
-    });
-  });
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -506,30 +266,6 @@
   {/if}
 {/snippet}
 
-{#snippet renderRunbook(text: string)}
-  {#if runbookLoader.state.kind === "loaded"}
-    {@const RunbookView = runbookLoader.state.component}
-    <RunbookView {text} />
-  {:else}
-    {@render lazyPanelFallback("runbook", runbookLoader.state, runbookLoader.retry)}
-  {/if}
-{/snippet}
-
-{#snippet steps()}
-  {#if runbook && !isRunbookASolution}
-    <section
-      id={`source-${runbook.id}`}
-      tabindex="-1"
-      aria-labelledby={`${uid}-runbook`}
-      class="surface-card scroll-mt-20 space-y-4 rounded-card border border-border-subtle p-5
-             sm:p-6"
-    >
-      <h3 id={`${uid}-runbook`} class="text-lg font-semibold tracking-tight">Runbook</h3>
-      {@render renderRunbook(runbook.text)}
-    </section>
-  {/if}
-{/snippet}
-
 <div class="space-y-6">
   <ItemHeader {item} {now} onsource={openSource} onsolution={openSolution} />
 
@@ -538,28 +274,10 @@
   {:else if message}
     <AlertBanner tone="ok">{message}</AlertBanner>
   {/if}
-  {#if isQueued}
-    <AlertBanner tone="status">
-      Started. It waits for GitHub.
-      {#if isPollingPaused}
-        Automatic updates paused. <a href={itemHref(item.member)} class={link} data-sveltekit-reload
-          >Check again</a
-        >
-      {/if}
-    </AlertBanner>
-  {:else if hasFailed}
-    <AlertBanner>GitHub didn't take it. Activity says why. You can start it again.</AlertBanner>
-  {/if}
-  {#if ready?.warning}
-    <AlertBanner tone="warning">{ready.warning}</AlertBanner>
-  {/if}
   {#if issue}
     <AlertBanner tone="ok">
       It is on GitHub: <a class={link} href={issue} rel="noopener noreferrer">open the issue</a>
     </AlertBanner>
-  {/if}
-  {#if suggestion}
-    <SuggestionProgress suggestion={suggestion.item.suggestion} />
   {/if}
 
   {#if item.fix}
@@ -576,7 +294,8 @@
   {:else if canCheckNow(null, hasIssue)}
     <form method="POST" action="?/checkNow" use:enhance={checkingNow} class="space-y-2">
       <p class="max-w-3xl text-sm text-fg-secondary">
-        Is its fix deployed already? garimpo can check it, but it didn't read the values before.
+        Has the fix already taken effect? garimpo can check it, but it didn't read the values
+        before.
       </p>
       <Button
         type="submit"
@@ -618,31 +337,7 @@
         {:else if item.start.kind === "blocked"}
           <p>You can't start it: {item.start.reason}</p>
         {/if}
-        {#each item.sameProblem as other (`${other.kind}:${other.id}`)}
-          <p>
-            Same problem: <a class={link} href={itemHref(other)}>{other.title}</a>
-            ({labelIn(INBOX_KINDS, other.kind)}{other.isUnderWay ? ", already started" : ""})
-          </p>
-        {/each}
       </div>
-      {#if design && suggestion}
-        {#if designCanvasLoader.state.kind === "loaded"}
-          {@const DesignCanvasView = designCanvasLoader.state.component}
-          <DesignCanvasView
-            suggestionId={suggestion.item.suggestion.publicId}
-            {design}
-            isNew={suggestion.item.suggestion.state === "new"}
-            picked={picks[pickedOption] ?? null}
-            onpick={pick}
-          />
-        {:else}
-          {@render lazyPanelFallback(
-            "design canvas",
-            designCanvasLoader.state,
-            designCanvasLoader.retry,
-          )}
-        {/if}
-      {/if}
       {#if item.plan && plan}
         {#if fixPlanLoader.state.kind === "loaded"}
           {@const FixPlanView = fixPlanLoader.state.component}
@@ -651,46 +346,26 @@
           {@render lazyPanelFallback("fix plan", fixPlanLoader.state, fixPlanLoader.retry)}
         {/if}
       {/if}
-      {#if item.noRecommendation !== null}{@render steps()}{/if}
       {#each item.solutions as solution, index (solution.option)}
         <SolutionCard
           {solution}
-          runbook={solution.isRunbook && runbook !== null
-            ? { source: runbook, render: renderRunbook }
-            : null}
           {index}
           count={item.solutions.length}
           isRecommended={item.noRecommendation === null}
           {ready}
           draft={draftOf(solution)}
-          isEdited={edits[keyOf(solution)] !== undefined}
+          isEdited={edits[solution.option] !== undefined}
           isChosen={item.chosen === solution.option}
           isPending={startingOption === solution.option}
-          version={versionOf(solution)?.publicId ?? null}
-          problem={problemOf(solution)}
           {plan}
           onedit={(change) => {
-            const key = keyOf(solution);
+            const key = solution.option;
             edits[key] = { ...edits[key], ...change };
           }}
-          onreset={() => delete edits[keyOf(solution)]}
+          onreset={() => delete edits[solution.option]}
           onstart={submitting(solution)}
-          onselect={() => pickSolution(solution)}
         />
       {/each}
-      {#if item.noRecommendation === null}{@render steps()}{/if}
-      {#if design}
-        {#if designSystemLoader.state.kind === "loaded"}
-          {@const DesignSystemView = designSystemLoader.state.component}
-          <DesignSystemView system={design.system} />
-        {:else}
-          {@render lazyPanelFallback(
-            "design system",
-            designSystemLoader.state,
-            designSystemLoader.retry,
-          )}
-        {/if}
-      {/if}
     </div>
 
     <div
@@ -732,50 +407,7 @@
             itemEvidenceLoader.retry,
           )}
         {/if}
-        {#if suggestion}
-          {#if suggestionEvidenceLoader.state.kind === "loaded"}
-            {@const SuggestionEvidenceView = suggestionEvidenceLoader.state.component}
-            <SuggestionEvidenceView detail={suggestion} />
-          {:else if tab === "evidence"}
-            {@render lazyPanelFallback(
-              "suggestion evidence",
-              suggestionEvidenceLoader.state,
-              suggestionEvidenceLoader.retry,
-            )}
-          {/if}
-        {/if}
       </SurfaceCard>
     </div>
   </div>
 </div>
-
-{#if passkeyEnrollment}
-  {#if stepUpModalLoader.state.kind === "loaded"}
-    {@const StepUpModalView = stepUpModalLoader.state.component}
-    <StepUpModalView
-      open={toConfirm !== null}
-      title={toConfirm?.action === "answerFix" ? "Answer on GitHub" : "Start"}
-      description="Verify your identity to authorize this write to GitHub."
-      summaryItems={[
-        { label: "Finding", value: item.member.title },
-        {
-          label: toConfirm?.action === "answerFix" ? "Action" : "Solution",
-          value: toConfirm?.title ?? "",
-        },
-      ]}
-      confirmLabel={toConfirm?.action === "answerFix" ? "Send" : "Start"}
-      confirmTone="primary"
-      {passkeyEnrollment}
-      {totpEnabled}
-      onConfirm={confirmStart}
-      onClose={closeStepUpConfirm}
-    />
-  {:else if toConfirm !== null}
-    <LazyDialogFallback
-      label="verification dialog"
-      mode={stepUpModalLoader.state.kind === "failed" ? "failed" : "loading"}
-      onClose={closeStepUpConfirm}
-      onRetry={stepUpModalLoader.retry}
-    />
-  {/if}
-{/if}

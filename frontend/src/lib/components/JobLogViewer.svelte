@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { viewerZone } from "$lib/viewer-zone";
+  import { viewerZone } from "$lib/viewer-zone.svelte";
   import { formatTimeZoneSuffix, utcFullTitle } from "$lib/format";
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
@@ -656,7 +656,7 @@
   function download() {
     const text = joinJobLogText(
       log,
-      showTimes ? { startedAt: job.startedAt, zone: $viewerZone } : null,
+      showTimes ? { startedAt: job.startedAt, zone: viewerZone.current } : null,
     );
     if (text.length === 0) {
       return;
@@ -716,7 +716,7 @@
   function lineLabel(line: LogLine): string {
     const label = `Line ${line.number} of ${job.name}`;
     return showTimesColumn && line.receivedAt !== undefined
-      ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}`
+      ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt, viewerZone.current)}`
       : label;
   }
 
@@ -930,7 +930,7 @@
         onclick={() => (showTimes = !showTimes)}
       >
         {showTimes
-          ? `Hide times (${formatTimeZoneSuffix(firstTimedAt, $viewerZone)})`
+          ? `Hide times (${formatTimeZoneSuffix(firstTimedAt, viewerZone.current)})`
           : "Show times"}
       </Button>
     {/if}
@@ -986,7 +986,7 @@
         : "col-start-2 row-start-1 mb-0.5 text-[11px] leading-tight text-fg-muted " +
           "tabular-nums whitespace-nowrap select-none sm:col-start-1 sm:row-start-1 " +
           "sm:mb-0 sm:text-left sm:text-xs sm:leading-relaxed"}
-      >{compactLogTimeLabel(receivedAt, job.startedAt, $viewerZone)}</time
+      >{compactLogTimeLabel(receivedAt, job.startedAt, viewerZone.current)}</time
     >{/if}{/snippet}
 
 {#snippet lineRuns(runs: readonly StyledRun[], matches: readonly LineMatch[] | undefined)}

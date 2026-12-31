@@ -39,9 +39,6 @@ pub enum WriteTool {
     BookSlot,
     CancelSlot,
     SetScheduleEnabled,
-    SetProjectObservability,
-    UpsertProjectProbe,
-    DeleteProjectProbe,
 }
 
 impl WriteTool {
@@ -56,9 +53,6 @@ impl WriteTool {
             Self::BookSlot => "book_slot",
             Self::CancelSlot => "cancel_slot",
             Self::SetScheduleEnabled => "set_schedule_enabled",
-            Self::SetProjectObservability => "set_project_observability",
-            Self::UpsertProjectProbe => "upsert_project_probe",
-            Self::DeleteProjectProbe => "delete_project_probe",
         }
     }
 
@@ -70,35 +64,7 @@ impl WriteTool {
             Self::SetScheduleEnabled => {
                 Some(database::types::mcp::McpScheduleTool::SetScheduleEnabled)
             },
-            Self::TriggerRun
-            | Self::RerunJob
-            | Self::CancelRun
-            | Self::AcknowledgeCrash
-            | Self::SetProjectObservability
-            | Self::UpsertProjectProbe
-            | Self::DeleteProjectProbe => None,
-        }
-    }
-
-    const fn observability_tool(self) -> Option<database::types::mcp::McpObservabilityTool> {
-        match self {
-            Self::SetProjectObservability => {
-                Some(database::types::mcp::McpObservabilityTool::SetProjectObservability)
-            },
-            Self::UpsertProjectProbe => {
-                Some(database::types::mcp::McpObservabilityTool::UpsertProjectProbe)
-            },
-            Self::DeleteProjectProbe => {
-                Some(database::types::mcp::McpObservabilityTool::DeleteProjectProbe)
-            },
-            Self::TriggerRun
-            | Self::RerunJob
-            | Self::CancelRun
-            | Self::AcknowledgeCrash
-            | Self::CreateSchedule
-            | Self::BookSlot
-            | Self::CancelSlot
-            | Self::SetScheduleEnabled => None,
+            Self::TriggerRun | Self::RerunJob | Self::CancelRun | Self::AcknowledgeCrash => None,
         }
     }
 
@@ -111,9 +77,6 @@ impl WriteTool {
                 | Self::BookSlot
                 | Self::CancelSlot
                 | Self::SetScheduleEnabled
-                | Self::SetProjectObservability
-                | Self::UpsertProjectProbe
-                | Self::DeleteProjectProbe
         )
     }
 
@@ -127,9 +90,6 @@ impl WriteTool {
             Self::BookSlot => "McpBookSlot",
             Self::CancelSlot => "McpCancelSlot",
             Self::SetScheduleEnabled => "McpSetScheduleEnabled",
-            Self::SetProjectObservability => "McpSetProjectObservability",
-            Self::UpsertProjectProbe => "McpUpsertProjectProbe",
-            Self::DeleteProjectProbe => "McpDeleteProjectProbe",
         };
         database::queries::admin_logs::Method::new(database::queries::admin_logs::SERVICE, name)
             .unwrap_or_else(|_| unreachable!("static MCP admin log method"))
@@ -167,24 +127,6 @@ pub struct SetScheduleEnabledWrite {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct SetProjectObservabilityWrite {
-    pub project: crate::mcp::ProjectFilter,
-    pub request: crate::observability::SetProjectObservabilityRequest,
-}
-
-#[derive(Debug, Clone)]
-pub struct UpsertProjectProbeWrite {
-    pub project: crate::mcp::ProjectFilter,
-    pub request: crate::observability::UpsertProjectProbeRequest,
-}
-
-#[derive(Debug, Clone)]
-pub struct DeleteProjectProbeWrite {
-    pub project: crate::mcp::ProjectFilter,
-    pub probe: crate::observability::ProbeLookup,
-}
-
 pub enum WriteRequest {
     Trigger(crate::mcp::ProjectFilter, RequestedRef, std::collections::BTreeMap<String, String>),
     Rerun(crate::mcp::JobLookup),
@@ -194,9 +136,6 @@ pub enum WriteRequest {
     BookSlot(Box<BookSlotWrite>),
     CancelSlot(CancelSlotWrite),
     SetScheduleEnabled(SetScheduleEnabledWrite),
-    SetProjectObservability(Box<SetProjectObservabilityWrite>),
-    UpsertProjectProbe(Box<UpsertProjectProbeWrite>),
-    DeleteProjectProbe(Box<DeleteProjectProbeWrite>),
     Invalid(WriteTool, Option<String>),
 }
 
@@ -211,9 +150,6 @@ impl WriteRequest {
             Self::BookSlot(_) => WriteTool::BookSlot,
             Self::CancelSlot(_) => WriteTool::CancelSlot,
             Self::SetScheduleEnabled(_) => WriteTool::SetScheduleEnabled,
-            Self::SetProjectObservability(_) => WriteTool::SetProjectObservability,
-            Self::UpsertProjectProbe(_) => WriteTool::UpsertProjectProbe,
-            Self::DeleteProjectProbe(_) => WriteTool::DeleteProjectProbe,
             Self::Invalid(tool, _) => *tool,
         }
     }
@@ -241,26 +177,6 @@ pub enum WriteOutcome {
         slots: crate::schedules::ScheduleToggleSlots,
         actor: String,
     },
-    ObservabilitySaved {
-        project_public_id: database::types::Uuidv7,
-        project_slug: database::types::ProjectSlug,
-        observability: Box<database::queries::observability::ProjectObservabilityRow>,
-        effective_loki_selector: String,
-        actor: String,
-    },
-    ProbeUpserted {
-        project_public_id: database::types::Uuidv7,
-        project_slug: database::types::ProjectSlug,
-        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
-        created: bool,
-        actor: String,
-    },
-    ProbeDeleted {
-        project_public_id: database::types::Uuidv7,
-        project_slug: database::types::ProjectSlug,
-        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
-        actor: String,
-    },
     Conflict(crate::schedules::SlotConflict),
     NotFound(&'static str),
     Denied,
@@ -276,10 +192,7 @@ impl WriteOutcome {
             | Self::ScheduleCreated { .. }
             | Self::SlotBooked { .. }
             | Self::SlotCancelled { .. }
-            | Self::ScheduleToggled { .. }
-            | Self::ObservabilitySaved { .. }
-            | Self::ProbeUpserted { .. }
-            | Self::ProbeDeleted { .. } => database::queries::admin_logs::Code::Ok,
+            | Self::ScheduleToggled { .. } => database::queries::admin_logs::Code::Ok,
             Self::Conflict(_) => database::queries::admin_logs::Code::AlreadyExists,
             Self::NotFound(_) => database::queries::admin_logs::Code::NotFound,
             Self::Denied => database::queries::admin_logs::Code::PermissionDenied,
@@ -299,9 +212,6 @@ enum Prepared {
     BookSlot(Box<BookSlotWrite>),
     CancelSlot(CancelSlotWrite),
     SetScheduleEnabled(SetScheduleEnabledWrite),
-    SetProjectObservability(Box<SetProjectObservabilityWrite>),
-    UpsertProjectProbe(Box<UpsertProjectProbeWrite>),
-    DeleteProjectProbe(Box<DeleteProjectProbeWrite>),
 }
 
 impl Prepared {
@@ -314,10 +224,7 @@ impl Prepared {
             | Self::Cancel(_)
             | Self::Acknowledge(_)
             | Self::CancelSlot(_)
-            | Self::SetScheduleEnabled(_)
-            | Self::SetProjectObservability(_)
-            | Self::UpsertProjectProbe(_)
-            | Self::DeleteProjectProbe(_) => None,
+            | Self::SetScheduleEnabled(_) => None,
         }
     }
 }
@@ -723,101 +630,6 @@ async fn apply(
                 },
             })
         },
-        Prepared::SetProjectObservability(req) => {
-            let Some(project) =
-                crate::mcp::resolve_project_filter(connection, &req.project).await?
-            else {
-                return Ok(WriteOutcome::NotFound("project not found"));
-            };
-            let observability = crate::observability::set_project_observability_in_tx(
-                connection,
-                project.id,
-                &req.request,
-            )
-            .await?;
-            let effective_loki_selector =
-                crate::observability::effective_loki_selector(&observability);
-            Ok(WriteOutcome::ObservabilitySaved {
-                project_public_id: project.public_id,
-                project_slug: project.slug,
-                observability: Box::new(observability),
-                effective_loki_selector,
-                actor: actor.to_owned(),
-            })
-        },
-        Prepared::UpsertProjectProbe(req) => {
-            let Some(project) =
-                crate::mcp::resolve_project_filter(connection, &req.project).await?
-            else {
-                return Ok(WriteOutcome::NotFound("project not found"));
-            };
-            let outcome = match crate::observability::upsert_project_probe_in_tx(
-                connection,
-                project.id,
-                &req.request,
-            )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) if database::queries::observability::is_probe_name_conflict(&error) => {
-                    crate::observability::UpsertProbeTxOutcome::NameConflict
-                },
-                Err(error) if database::queries::observability::is_probe_limit_exceeded(&error) => {
-                    crate::observability::UpsertProbeTxOutcome::TooManyProbes
-                },
-                Err(error) => return Err(error),
-            };
-            Ok(match outcome {
-                crate::observability::UpsertProbeTxOutcome::Saved { probe, created } => {
-                    WriteOutcome::ProbeUpserted {
-                        project_public_id: project.public_id,
-                        project_slug: project.slug,
-                        probe,
-                        created,
-                        actor: actor.to_owned(),
-                    }
-                },
-                crate::observability::UpsertProbeTxOutcome::ProbeNotFound => {
-                    WriteOutcome::NotFound("probe not found")
-                },
-                crate::observability::UpsertProbeTxOutcome::NameConflict => {
-                    WriteOutcome::Refused("a probe with that name already exists".to_owned())
-                },
-                crate::observability::UpsertProbeTxOutcome::TooManyProbes => {
-                    WriteOutcome::Refused(format!(
-                        "project reached maximum of {} observability probes",
-                        database::types::observability::PROJECT_PROBES_MAX
-                    ))
-                },
-                crate::observability::UpsertProbeTxOutcome::UnusableFeed(unusable) => {
-                    WriteOutcome::Refused(unusable.to_string())
-                },
-            })
-        },
-        Prepared::DeleteProjectProbe(req) => {
-            let Some(project) =
-                crate::mcp::resolve_project_filter(connection, &req.project).await?
-            else {
-                return Ok(WriteOutcome::NotFound("project not found"));
-            };
-            let outcome = crate::observability::delete_project_probe_in_tx(
-                connection, project.id, &req.probe,
-            )
-            .await?;
-            Ok(match outcome {
-                crate::observability::DeleteProbeTxOutcome::Deleted(probe) => {
-                    WriteOutcome::ProbeDeleted {
-                        project_public_id: project.public_id,
-                        project_slug: project.slug,
-                        probe,
-                        actor: actor.to_owned(),
-                    }
-                },
-                crate::observability::DeleteProbeTxOutcome::NotFound => {
-                    WriteOutcome::NotFound("probe not found")
-                },
-            })
-        },
     }
 }
 
@@ -869,11 +681,6 @@ pub async fn execute_write(
             WriteRequest::BookSlot(req) => Ok(Prepared::BookSlot(req)),
             WriteRequest::CancelSlot(req) => Ok(Prepared::CancelSlot(req)),
             WriteRequest::SetScheduleEnabled(req) => Ok(Prepared::SetScheduleEnabled(req)),
-            WriteRequest::SetProjectObservability(req) => {
-                Ok(Prepared::SetProjectObservability(req))
-            },
-            WriteRequest::UpsertProjectProbe(req) => Ok(Prepared::UpsertProjectProbe(req)),
-            WriteRequest::DeleteProjectProbe(req) => Ok(Prepared::DeleteProjectProbe(req)),
         }
     };
 
@@ -936,19 +743,6 @@ pub async fn execute_write(
                         log,
                         token_id,
                         schedule_tool,
-                    )
-                    .await?;
-                },
-                WriteOutcome::ObservabilitySaved { .. }
-                | WriteOutcome::ProbeUpserted { .. }
-                | WriteOutcome::ProbeDeleted { .. } => {
-                    let Some(obs_tool) = tool.observability_tool() else {
-                        unreachable!(
-                            "observability write outcome always has an observability tool"
-                        );
-                    };
-                    database::queries::mcp_actions::record_observability(
-                        connection, log, token_id, obs_tool,
                     )
                     .await?;
                 },

@@ -21,6 +21,7 @@ import {
   type CiScheduleRunsView,
   type CiScheduleView,
   type DaysOfWeekValue,
+  type IdleRunView,
   type RepeatMode,
   type ScheduleQueryPrefill,
   type SlotView,
@@ -36,6 +37,7 @@ import {
   listCiScheduleRunsForWeek,
   listCiSchedules,
   listProjectOptions,
+  listRecentIdleRuns,
   listSchedules,
   listSlotsForWeekAndHorizon,
   listWorkerOptions,
@@ -221,27 +223,41 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
   try {
     let ciSchedulesProblem: string | null = null;
     let ciScheduleRunsProblem: string | null = null;
-    const [projects, workers, schedules, ciSchedules, ciScheduleRuns, slots, selectedSlotState] =
-      await Promise.all([
-        listProjectOptions(),
-        listWorkerOptions().catch((caught) => {
-          console.error("ListWorkers failed on schedule page:", caught);
-          return [];
-        }),
-        listSchedules(),
-        listCiSchedules().catch((caught): CiScheduleView[] => {
-          console.error("ListCiSchedules failed on schedule page:", caught);
-          ciSchedulesProblem = scheduleProblem(caught).message;
-          return [];
-        }),
-        listCiScheduleRunsForWeek(weekStart).catch((caught): CiScheduleRunsView[] => {
-          console.error("ListCiScheduleRuns failed on schedule page:", caught);
-          ciScheduleRunsProblem = scheduleProblem(caught).message;
-          return [];
-        }),
-        listSlotsForWeekAndHorizon(weekStart, now),
-        loadSelectedSlotState(selectedSlotId),
-      ]);
+    let idleRunsProblem: string | null = null;
+    const [
+      projects,
+      workers,
+      schedules,
+      ciSchedules,
+      ciScheduleRuns,
+      slots,
+      idleRuns,
+      selectedSlotState,
+    ] = await Promise.all([
+      listProjectOptions(),
+      listWorkerOptions().catch((caught) => {
+        console.error("ListWorkers failed on schedule page:", caught);
+        return [];
+      }),
+      listSchedules(),
+      listCiSchedules().catch((caught): CiScheduleView[] => {
+        console.error("ListCiSchedules failed on schedule page:", caught);
+        ciSchedulesProblem = scheduleProblem(caught).message;
+        return [];
+      }),
+      listCiScheduleRunsForWeek(weekStart).catch((caught): CiScheduleRunsView[] => {
+        console.error("ListCiScheduleRuns failed on schedule page:", caught);
+        ciScheduleRunsProblem = scheduleProblem(caught).message;
+        return [];
+      }),
+      listSlotsForWeekAndHorizon(weekStart, now),
+      listRecentIdleRuns().catch((caught): IdleRunView[] => {
+        console.error("ListRuns(idle) failed on schedule page:", caught);
+        idleRunsProblem = scheduleProblem(caught).message;
+        return [];
+      }),
+      loadSelectedSlotState(selectedSlotId),
+    ]);
 
     let projectFilter = isValidProjectSlug(rawProject) ? rawProject : null;
     if (isValidUuid(rawProject)) {
@@ -271,6 +287,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       problem: null as string | null,
       ciSchedulesProblem,
       ciScheduleRunsProblem,
+      idleRunsProblem,
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
@@ -285,6 +302,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       ciSchedules,
       ciScheduleRuns,
       slots,
+      idleRuns,
     };
   } catch (caught) {
     console.error("Loading schedule page failed:", caught);
@@ -298,6 +316,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       problem: message,
       ciSchedulesProblem: message,
       ciScheduleRunsProblem: null as string | null,
+      idleRunsProblem: null as string | null,
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
@@ -312,6 +331,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       ciSchedules: [] as CiScheduleView[],
       ciScheduleRuns: [] as CiScheduleRunsView[],
       slots: [],
+      idleRuns: [] as IdleRunView[],
     };
   }
 };

@@ -142,7 +142,7 @@ describe("visual regression at 1280px and 1440px", () => {
     );
     const garimpoProto = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/garimpo.ts");
     const types = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
-    const loops = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts");
+    const inboxProto = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts");
     const control = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
     const schedules = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/schedules.ts");
 
@@ -155,14 +155,12 @@ describe("visual regression at 1280px and 1440px", () => {
 
     /** @param {Record<string, any>} overrides */
     const mkMember = (overrides) => ({
-      item: { kind: loops.InboxKind.FINDING, id: "a".repeat(64) },
+      item: { kind: inboxProto.InboxKind.INSIGHT, id: "4" },
       title: "Disk usage at 94% on media",
-      state: loops.InboxState.SUGGESTED,
-      grade: loops.InboxGrade.HIGH,
-      ruledGrade: loops.InboxGrade.HIGH,
+      state: inboxProto.InboxState.SUGGESTED,
+      grade: inboxProto.InboxGrade.HIGH,
+      ruledGrade: inboxProto.InboxGrade.HIGH,
       reason: "Disk is almost full",
-      subject: "media",
-      comebacks: 0,
       changedAt: ts(18),
       recommendedFix: "Prune old container images",
       ...overrides,
@@ -180,45 +178,40 @@ describe("visual regression at 1280px and 1440px", () => {
     });
 
     const criticalMember = mkMember({
-      item: { kind: loops.InboxKind.FINDING, id: "1".repeat(64) },
+      item: { kind: inboxProto.InboxKind.INSIGHT, id: "1" },
       title: "TLS certificate for homelab expires in 18 hours",
-      grade: loops.InboxGrade.CRITICAL,
-      ruledGrade: loops.InboxGrade.CRITICAL,
+      grade: inboxProto.InboxGrade.CRITICAL,
+      ruledGrade: inboxProto.InboxGrade.CRITICAL,
       reason: "Certificate expires soon",
-      subject: "caddy",
     });
 
     const reliabilityRows = [
       mkRow([
         mkMember({
-          item: { kind: loops.InboxKind.FINDING, id: "2".repeat(64) },
+          item: { kind: inboxProto.InboxKind.INSIGHT, id: "2" },
           title: "Disk usage at 94% on media",
-          state: loops.InboxState.SUGGESTED,
-          grade: loops.InboxGrade.HIGH,
-          ruledGrade: loops.InboxGrade.HIGH,
-          subject: "media",
+          state: inboxProto.InboxState.SUGGESTED,
+          grade: inboxProto.InboxGrade.HIGH,
+          ruledGrade: inboxProto.InboxGrade.HIGH,
         }),
       ]),
       mkRow([
         mkMember({
-          item: { kind: loops.InboxKind.INSIGHT, id: "12" },
+          item: { kind: inboxProto.InboxKind.INSIGHT, id: "12" },
           title: "Flaky schedule test fails on leap-minute boundaries",
-          state: loops.InboxState.IN_PROGRESS,
-          grade: loops.InboxGrade.MEDIUM,
-          ruledGrade: loops.InboxGrade.MEDIUM,
+          state: inboxProto.InboxState.MEASURING,
+          grade: inboxProto.InboxGrade.MEDIUM,
+          ruledGrade: inboxProto.InboxGrade.MEDIUM,
           projectSlug: "garimpo",
-          subject: "",
-          loopName: "ci-health",
         }),
       ]),
       mkRow([
         mkMember({
-          item: { kind: loops.InboxKind.FINDING, id: "3".repeat(64) },
+          item: { kind: inboxProto.InboxKind.INSIGHT, id: "3" },
           title: "Prometheus scrape latency above 2s on node-2",
-          state: loops.InboxState.FILED,
-          grade: loops.InboxGrade.MEDIUM,
-          ruledGrade: loops.InboxGrade.MEDIUM,
-          subject: "node-2",
+          state: inboxProto.InboxState.FILED,
+          grade: inboxProto.InboxGrade.MEDIUM,
+          ruledGrade: inboxProto.InboxGrade.MEDIUM,
         }),
       ]),
     ];
@@ -226,19 +219,17 @@ describe("visual regression at 1280px and 1440px", () => {
     const performanceRows = [
       mkRow([
         mkMember({
-          item: { kind: loops.InboxKind.INSIGHT, id: "18" },
+          item: { kind: inboxProto.InboxKind.INSIGHT, id: "18" },
           title: "Frontend bundle grew by 42 KB after icon import",
-          state: loops.InboxState.READY_FOR_REVIEW,
-          grade: loops.InboxGrade.LOW,
-          ruledGrade: loops.InboxGrade.LOW,
+          state: inboxProto.InboxState.SUGGESTED,
+          grade: inboxProto.InboxGrade.LOW,
+          ruledGrade: inboxProto.InboxGrade.LOW,
           projectSlug: "garimpo",
-          subject: "",
-          loopName: "perf",
         }),
       ]),
     ];
 
-    garimpo.register(loops.LoopsService, (method) => {
+    garimpo.register(inboxProto.LoopsService, (method) => {
       if (method === "CountActNow") {
         return { problems: 1, isPartial: false };
       }
@@ -246,28 +237,23 @@ describe("visual regression at 1280px and 1440px", () => {
         return {
           actNow: 1,
           needsYou: 5,
+          pendingByKind: { insights: 5 },
           inFlight: 2,
           snoozed: 1,
           done: 14,
-          pendingByKind: { findings: 3, insights: 2, suggestions: 0 },
         };
       }
       if (method === "ListInbox") {
         return {
           actNow: [mkRow([criticalMember], { startedAt: ts(240) })],
           actNowTotal: 1,
-          checks: [
-            { source: loops.InboxCheckSource.SENTINEL, checkedAt: ts(12) },
-            { source: loops.InboxCheckSource.INSIGHTS, checkedAt: ts(15) },
-          ],
+          checks: [{ source: inboxProto.InboxCheckSource.INSIGHTS, checkedAt: ts(15) }],
           groups: [
             {
               key: "reliability",
               name: "Reliability",
               suggested: 1,
-              held: 0,
               inProgress: 2,
-              readyForReview: 0,
               newByDay: [0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1],
               rowsTotal: 3,
               rows: reliabilityRows,
@@ -276,9 +262,7 @@ describe("visual regression at 1280px and 1440px", () => {
               key: "performance",
               name: "Performance",
               suggested: 0,
-              held: 0,
               inProgress: 0,
-              readyForReview: 1,
               newByDay: [0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0],
               rowsTotal: 1,
               rows: performanceRows,
