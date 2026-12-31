@@ -9,6 +9,7 @@ pub const MCP_TOKEN_TTL_MIN: std::time::Duration = std::time::Duration::from_sec
 pub const MCP_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(30 * 24);
 pub const ANALYST_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
+const _: () = assert!(MCP_TOKEN_NAME_SIZE_MAX == 64);
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == MCP_TOKEN_DIGEST_BYTES);
 const _: () = assert!(MCP_TOKEN_TTL_MIN.as_secs() < MCP_TOKEN_TTL_MAX.as_secs());
 const _: () = assert!(ANALYST_TOKEN_TTL_MAX.as_secs() < MCP_TOKEN_TTL_MAX.as_secs());
@@ -74,24 +75,6 @@ crate::types::diesel_macros::sql_enum! {
     }
 }
 
-const fn is_mcp_token_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > MCP_TOKEN_NAME_SIZE_MAX {
-        return false;
-    }
-    let mut word_starts = true;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
-            b'.' | b'_' | b'-' if !word_starts => word_starts = true,
-            _ => return false,
-        }
-        index += 1;
-    }
-    !word_starts
-}
-
 crate::types::diesel_macros::text_newtype!(McpTokenName as crate::schema::sql_types::McpTokenName);
 
 const INVALID_MCP_TOKEN_NAME: McpTokenValueError = McpTokenValueError(
@@ -103,7 +86,9 @@ impl McpTokenName {
         text: impl Into<std::borrow::Cow<'text, str>>,
     ) -> Result<Self, McpTokenValueError> {
         let text = text.into();
-        if !is_mcp_token_name(&text) {
+        if !crate::types::diesel_macros::is_lowercase_word_identifier::<MCP_TOKEN_NAME_SIZE_MAX>(
+            &text,
+        ) {
             return Err(INVALID_MCP_TOKEN_NAME);
         }
         Ok(Self(text.into_owned()))
@@ -291,17 +276,10 @@ impl McpTokenDigest {
     }
 }
 
-impl diesel::serialize::ToSql<crate::schema::sql_types::Sha256, diesel::pg::Pg> for McpTokenDigest {
-    fn to_sql<'bytes>(
-        &'bytes self,
-        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-    ) -> diesel::serialize::Result {
-        diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
-            self.0.as_slice(),
-            &mut out.reborrow(),
-        )
-    }
-}
+crate::types::diesel_macros::binary_to_sql!(
+    McpTokenDigest as crate::schema::sql_types::Sha256,
+    bytes: MCP_TOKEN_DIGEST_BYTES
+);
 
 #[cfg(test)]
 mod tests {

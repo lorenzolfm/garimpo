@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 
 export type WebhookDeliveryStatusName =
   | "accepted"

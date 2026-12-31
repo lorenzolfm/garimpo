@@ -2,6 +2,7 @@ pub mod acts;
 pub mod plan;
 pub(crate) mod read;
 pub mod rollout;
+pub mod tracking;
 pub mod view;
 pub mod watch;
 
@@ -29,9 +30,9 @@ pub trait Releases: Send + Sync + 'static {
     ) -> Comparing<'a>;
 }
 
-pub trait GitHub: crate::loops::IssueTracker + Releases {}
+pub trait GitHub: crate::fixes::tracking::IssueTracker + Releases {}
 
-impl<T: crate::loops::IssueTracker + Releases> GitHub for T {}
+impl<T: crate::fixes::tracking::IssueTracker + Releases> GitHub for T {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -142,17 +143,6 @@ pub(crate) async fn target(
                     installation_id: found.installation_id,
                 },
             )
-        },
-        database::queries::inbox::Item::Suggestion(id) => {
-            database::queries::suggestions::listed_by_id(connection, *id).await?.map(|listed| {
-                Target {
-                    issue_number: listed.suggestion.issue_number,
-                    project_id: Some(listed.suggestion.project_id),
-                    owner: listed.github_owner,
-                    repo: listed.github_repo,
-                    installation_id: listed.installation_id,
-                }
-            })
         },
     })
 }

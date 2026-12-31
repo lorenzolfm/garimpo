@@ -1816,15 +1816,19 @@ describe("machines page", () => {
   it("resolves workerServerUrl from http:// env or falls back to request hostname:50051", () => {
     const requestUrl = new URL("https://garimpo.tail174781.ts.net/machines");
     assert.equal(
-      machinesLib.resolveWorkerServerUrl("http://garimpo.tail174781.ts.net:50051", requestUrl),
+      machinesLib.resolveWorkerServerUrlWithStatus(
+        "http://garimpo.tail174781.ts.net:50051",
+        requestUrl,
+      ).url,
       "http://garimpo.tail174781.ts.net:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl("  http://garimpo.internal:50051/  ", requestUrl),
+      machinesLib.resolveWorkerServerUrlWithStatus("  http://garimpo.internal:50051/  ", requestUrl)
+        .url,
       "http://garimpo.internal:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, requestUrl),
+      machinesLib.resolveWorkerServerUrlWithStatus(undefined, requestUrl).url,
       "http://garimpo.tail174781.ts.net:50051",
     );
     for (const invalid of [
@@ -1849,21 +1853,28 @@ describe("machines page", () => {
       "garimpo:50051",
     ]) {
       assert.equal(
-        machinesLib.resolveWorkerServerUrl(invalid, requestUrl),
+        machinesLib.resolveWorkerServerUrlWithStatus(invalid, requestUrl).url,
         "http://garimpo.tail174781.ts.net:50051",
         `expected fallback for ${JSON.stringify(invalid)}`,
       );
     }
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://[::1]:5173/machines")),
+      machinesLib.resolveWorkerServerUrlWithStatus(undefined, new URL("http://[::1]:5173/machines"))
+        .url,
       "http://[::1]:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://a$(id):5173/machines")),
+      machinesLib.resolveWorkerServerUrlWithStatus(
+        undefined,
+        new URL("http://a$(id):5173/machines"),
+      ).url,
       "http://localhost:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://a;whoami:5173/machines")),
+      machinesLib.resolveWorkerServerUrlWithStatus(
+        undefined,
+        new URL("http://a;whoami:5173/machines"),
+      ).url,
       "http://localhost:50051",
     );
     assert.deepEqual(
@@ -3514,5 +3525,105 @@ describe("machines page", () => {
     assert.match(body, />nix</);
     assert.match(body, />podman</);
     assert.match(body, />fuzz</);
+  });
+
+  it("scopes presets to Nix tabs, echoes pairing policy on SSR, and links hints", async (t) => {
+    const expiresSeconds = BigInt(Math.floor(Date.now() / 1000) + 3600);
+    t.mock.method(
+      control(),
+      "createPairingToken",
+      (
+        /** @type {Control.CreatePairingTokenRequest} */ _request,
+        /** @type {unknown} */ _metadata,
+        /** @type {unknown} */ _options,
+        /**
+         * @type {import("@grpc/grpc-js").requestCallback<
+         *   Control.CreatePairingTokenResponse
+         * >}
+         */
+        reply,
+      ) => {
+        reply(null, {
+          tokenId: 77n,
+          token: "grp_pair_scoped_preset",
+          expiresAt: { seconds: expiresSeconds, nanos: 0 },
+        });
+      },
+    );
+
+    const paired = await machinesActions.pair({
+      request: new Request("http://localhost/machines", {
+        method: "POST",
+        body: new URLSearchParams({
+          machineName: "desk-77",
+          labels: "nix",
+          ttl: "1h",
+          codeRule: "named-projects",
+          codeProjects: " garimpo , homelab ",
+        }),
+      }),
+    });
+    assert.equal(paired.ok, true);
+    assert.deepEqual(paired.pairing.codeRule, {
+      kind: "named-projects",
+      projects: ["garimpo", "homelab"],
+    });
+    assert.equal(paired.pairing.ttlSeconds, 3600);
+
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: null,
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workers: [
+            {
+              id: "77",
+              name: "desk-77",
+              status: "online",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 8,
+              memoryMib: 16384,
+              diskFreeMib: "100000",
+              capabilities: ["nix"],
+              labels: [],
+              maxConcurrency: 2,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: null,
+              revokedAt: null,
+            },
+          ],
+        },
+        form: paired,
+      },
+    });
+
+    assert.match(body, /Accepts: only garimpo, homelab/);
+
+    const tablistIdx = body.indexOf('role="tablist"');
+    const serverUrlIdx = body.indexOf('id="onboarding-server-url"');
+    assert.ok(tablistIdx >= 0 && serverUrlIdx > tablistIdx);
+
+    const cliStart = body.indexOf('id="setup-panel-cli"');
+    const nixosStart = body.indexOf('id="setup-panel-nixos"');
+    const darwinStart = body.indexOf('id="setup-panel-darwin"');
+    assert.ok(cliStart >= 0 && nixosStart > cliStart && darwinStart > nixosStart);
+
+    const cliPanel = body.slice(cliStart, nixosStart);
+    const nixosPanel = body.slice(nixosStart, darwinStart);
+    const darwinPanel = body.slice(darwinStart);
+    assert.doesNotMatch(cliPanel, /Role preset|onboarding-preset/);
+    assert.match(nixosPanel, /id="onboarding-preset-nixos"/);
+    assert.match(darwinPanel, /id="onboarding-preset-darwin"/);
+
+    assert.match(body, /id="pause-btn-77"/);
+    assert.match(
+      body,
+      /id="publisher-server-url"[^>]*aria-describedby="publisher-server-url-hint"/,
+    );
+    assert.match(body, /id="publisher-server-url-hint"/);
   });
 });

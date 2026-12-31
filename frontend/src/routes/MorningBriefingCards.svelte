@@ -2,7 +2,11 @@
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import GradeLabel from "$lib/components/inbox/GradeLabel.svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
-  import { Button, SectionHeading, Skeleton, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import Skeleton from "$lib/components/ui/Skeleton.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { kindHref } from "$lib/inbox";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
@@ -33,6 +37,8 @@
     "inline-flex min-h-9 shrink-0 items-center gap-1 rounded-control px-2 -mx-2 py-1.5 text-xs " +
     "font-medium whitespace-nowrap text-fg-primary underline underline-offset-4 " +
     "transition-colors hover:bg-surface-subtle hover:decoration-2";
+  const inlineLinkClass =
+    "font-medium text-fg-primary underline underline-offset-2 transition-colors hover:decoration-2";
   const rowLinkClass =
     "group flex items-center justify-between gap-2.5 rounded-control border " +
     "border-border-control bg-surface-subtle px-3 py-2 transition-colors " +
@@ -100,9 +106,7 @@
   aria-label="Morning Briefing"
   class="mt-5 grid grid-cols-1 items-stretch gap-4 md:grid-cols-2 lg:grid-cols-6"
 >
-  {#if loadingStatusLabel !== null}
-    <span role="status" class="sr-only">{loadingStatusLabel}</span>
-  {/if}
+  <span role="status" class="sr-only">{loadingStatusLabel ?? ""}</span>
   <SurfaceCard padding="sm" class={[cardClass, "lg:col-span-2"].join(" ")}>
     <div>
       <div class="flex items-center justify-between gap-3">
@@ -314,7 +318,8 @@
             />
             <a
               href="/runs?state=held"
-              class="inline-flex rounded-full transition-opacity hover:opacity-85"
+              class="inline-flex min-h-6 items-center rounded-full underline underline-offset-2
+                     transition-colors hover:decoration-2"
             >
               <StatusBadge
                 size="sm"
@@ -591,7 +596,7 @@
               {:else if findings.items.length === 0}
                 <p class="text-sm leading-relaxed text-fg-secondary">
                   {findings.openCount} waiting in the
-                  <a href={kindHref("finding")} class={linkClass}>inbox</a>.
+                  <a href={kindHref("finding")} class={inlineLinkClass}>inbox</a>.
                 </p>
               {:else}
                 <ul class="space-y-2">

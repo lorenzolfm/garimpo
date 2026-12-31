@@ -124,13 +124,10 @@ fn is_put_aside(item: &crate::inbox::item::Item) -> bool {
         | crate::inbox::item::State::NotFixed
         | crate::inbox::item::State::CheckNow
         | crate::inbox::item::State::CantTell
-        | crate::inbox::item::State::ReadyForReview
         | crate::inbox::item::State::Suggested
         | crate::inbox::item::State::Held
-        | crate::inbox::item::State::Reflect
         | crate::inbox::item::State::Filing
         | crate::inbox::item::State::Filed
-        | crate::inbox::item::State::InProgress
         | crate::inbox::item::State::Measuring
         | crate::inbox::item::State::Verifying
         | crate::inbox::item::State::Fixed
@@ -157,9 +154,7 @@ fn overlay(
                 let note = format!("#{} is merged and waits for its deploy", *merge.pull_request);
                 (crate::inbox::item::State::Verifying, note, merge.at)
             },
-            None if item.state.tray() == crate::inbox::item::Tray::Done
-                || item.state == crate::inbox::item::State::Reflect =>
-            {
+            None if item.state.tray() == crate::inbox::item::Tray::Done => {
                 let note = "someone started it again".to_owned();
                 (crate::inbox::item::State::Filed, note, watch.started_at)
             },
@@ -306,12 +301,6 @@ pub(crate) fn tried(watches: &[database::queries::fixes::Watch]) -> Vec<Tried> {
         })
         .take(TRIED_MAX)
         .collect()
-}
-
-pub(crate) fn measured(watch: &database::queries::fixes::Watch) -> Option<String> {
-    let decided = decided(watch)?;
-    let who = if decided.is_overruled { " (a person's verdict)" } else { "" };
-    Some(format!("{}{who}. {}", decided.verdict.label(), decided.reason))
 }
 
 impl Tried {

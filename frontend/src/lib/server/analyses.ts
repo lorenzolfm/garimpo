@@ -18,7 +18,7 @@ import {
   type ProposedProbeView,
   type TriedProbeView,
 } from "$lib/analyses";
-import type { ChartPointView, SuggestionLevelName, SuggestionOptionView } from "$lib/loops";
+import type { ChartPointView, SolutionLevelName, SolutionOptionView } from "$lib/solutions";
 import {
   isValidUuid,
   type ProbeThresholdView,
@@ -36,7 +36,7 @@ import {
   BetterDirection,
   InsightDismissal,
   ProposedProbeState,
-  SuggestionLevel,
+  SolutionLevel,
   type Analysis,
   type AnalysisBudgets,
   type AnalystEvidence,
@@ -44,7 +44,7 @@ import {
   type ChartPoint,
   type InsightMeasurement,
   type ProposedProbe,
-  type SuggestionOption,
+  type SolutionOption,
 } from "$lib/proto/garimpo/v1/analyses";
 import {
   InvalidResponseError,
@@ -73,7 +73,6 @@ export const TRIGGERS: Partial<Record<AnalysisTrigger, AnalysisTriggerName>> = {
   [AnalysisTrigger.MANUAL]: "manual",
   [AnalysisTrigger.FINDING]: "finding",
   [AnalysisTrigger.DAILY]: "daily",
-  [AnalysisTrigger.CADENCE]: "cadence",
 };
 
 export const STATES: Partial<Record<AnalysisState, AnalysisStateName>> = {
@@ -91,7 +90,6 @@ export const FAILURES: Partial<Record<AnalysisFailure, AnalysisFailureName>> = {
   [AnalysisFailure.TIMEOUT]: "timeout",
   [AnalysisFailure.LEASE_EXPIRED]: "lease_expired",
   [AnalysisFailure.VERIFICATION_UNAVAILABLE]: "verification_unavailable",
-  [AnalysisFailure.PAGE_UNREADABLE]: "page_unreadable",
 };
 
 export const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejectionName>> = {
@@ -104,7 +102,6 @@ export const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejecti
   [AnalysisRejectionReason.NO_DATA]: "no_data",
   [AnalysisRejectionReason.ALWAYS_FIRING]: "always_firing",
   [AnalysisRejectionReason.TOO_MANY]: "too_many",
-  [AnalysisRejectionReason.LACKS_TEMPLATE_EVIDENCE]: "lacks_template_evidence",
 };
 
 const ITEMS: Partial<Record<AnalysisItem, "probe" | "insight">> = {
@@ -112,10 +109,10 @@ const ITEMS: Partial<Record<AnalysisItem, "probe" | "insight">> = {
   [AnalysisItem.INSIGHT]: "insight",
 };
 
-export const LEVELS: Partial<Record<SuggestionLevel, SuggestionLevelName>> = {
-  [SuggestionLevel.LOW]: "low",
-  [SuggestionLevel.MEDIUM]: "medium",
-  [SuggestionLevel.HIGH]: "high",
+export const LEVELS: Partial<Record<SolutionLevel, SolutionLevelName>> = {
+  [SolutionLevel.LOW]: "low",
+  [SolutionLevel.MEDIUM]: "medium",
+  [SolutionLevel.HIGH]: "high",
 };
 
 const PROPOSAL_STATES: Partial<Record<ProposedProbeState, ProposedProbeStateName>> = {
@@ -184,14 +181,14 @@ export function pointViews(points: readonly ChartPoint[]): ChartPointView[] {
   }));
 }
 
-export function optionViews(options: readonly SuggestionOption[]): SuggestionOptionView[] {
+export function optionViews(options: readonly SolutionOption[]): SolutionOptionView[] {
   return options.map((option) => ({
     title: option.title,
     summary: option.summary,
     impact: option.impact,
     scope: option.scope,
     risk: option.risk,
-    riskLevel: named(LEVELS, option.riskLevel, "SuggestionLevel"),
+    riskLevel: named(LEVELS, option.riskLevel, "SolutionLevel"),
     issueTitle: option.issueTitle,
     issueBody: option.issueBody,
   }));
@@ -251,9 +248,9 @@ function insightView(raw: AnalystInsight): AnalystInsightView {
     })),
     importance: raw.importance ?? null,
     confidence:
-      raw.confidence === SuggestionLevel.UNSPECIFIED
+      raw.confidence === SolutionLevel.UNSPECIFIED
         ? null
-        : named(LEVELS, raw.confidence, "SuggestionLevel"),
+        : named(LEVELS, raw.confidence, "SolutionLevel"),
     state: named(INSIGHT_STATES, raw.state, "AnalystInsightState"),
     dismissal:
       raw.dismissal === InsightDismissal.UNSPECIFIED

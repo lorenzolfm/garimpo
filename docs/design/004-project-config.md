@@ -153,8 +153,9 @@ checks them against the `garimpo.toml` of the commit that it runs.
 | `name` | `string` | Required. Same rules as `fuzz_targets.name`; unique. |
 | `image` | `string` | Required. Valid OCI image ref with tag or digest (`<= 512` bytes). |
 | `nix_flake_attr` | `string` | Optional. Dot-separated `[A-Za-z0-9_][A-Za-z0-9_-]*` (`<= 256` B). |
-| `tool` | `string` | Required. Currently `cargo_mutants`. |
-| `package` | `string` | Optional. Valid Cargo package name (`1..=64` chars). |
+| `tool` | `string` | Required. `cargo_mutants` or `stryker`. |
+| `package` | `string` | Optional (`cargo_mutants` only). Cargo package name (`1..=64` chars). |
+| `directory` | `string` | Optional (`stryker` only). Relative repo dir (`<= 256` B, no `..`). |
 | `scope` | `list<string>` | Optional, defaults to `[]`. Max 64 non-blank args, `<= 256` bytes. |
 | `default_duration_seconds` | `u32` | Required. `10..=86_400` seconds. |
 | `default_overrun_policy` | `string` | Required. `kill_at_end`, `allow_overrun`, or `push_next`. |

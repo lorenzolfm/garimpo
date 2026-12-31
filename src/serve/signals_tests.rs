@@ -13,13 +13,10 @@ pub(super) struct FakeGrafana {
     url: String,
     seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
     answers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, Answer>>>,
-    relay: std::sync::Arc<std::sync::Mutex<Option<Relay>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 pub(super) type Answer = (u16, String);
-type Relayed = std::pin::Pin<Box<dyn Future<Output = Answer> + Send>>;
-type Relay = std::sync::Arc<dyn Fn(String) -> Relayed + Send + Sync>;
 
 impl Drop for FakeGrafana {
     fn drop(&mut self) {
@@ -50,8 +47,6 @@ impl FakeGrafana {
             std::sync::Mutex<std::collections::BTreeMap<&'static str, Answer>>,
         > = std::sync::Arc::default();
         let (log, given) = (std::sync::Arc::clone(&seen), std::sync::Arc::clone(&answers));
-        let relay: std::sync::Arc<std::sync::Mutex<Option<Relay>>> = std::sync::Arc::default();
-        let relays = std::sync::Arc::clone(&relay);
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
             let path = request.uri().path().to_owned();
             let query = request
@@ -63,10 +58,6 @@ impl FakeGrafana {
                 .map(|(key, value)| (decoded(key), decoded(value)))
                 .collect();
             let with_token = request.headers().contains_key(axum::http::header::AUTHORIZATION);
-            let relayed = relays.lock().unwrap().clone().and_then(|relay| {
-                let target = request.uri().to_string();
-                target.split_once("/datasources/proxy/uid/").map(|(_, rest)| relay(rest.to_owned()))
-            });
             let answer = given
                 .lock()
                 .unwrap()
@@ -76,10 +67,6 @@ impl FakeGrafana {
             let (status, body) = answer.unwrap_or_else(|| standing(&path));
             log.lock().unwrap().push(Seen { path, query, with_token });
             async move {
-                let (status, body) = match relayed {
-                    Some(relayed) => relayed.await,
-                    None => (status, body),
-                };
                 axum::http::Response::builder()
                     .status(status)
                     .body(axum::body::Body::from(body))
@@ -89,15 +76,11 @@ impl FakeGrafana {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Self { url, seen, answers, relay, task }
+        Self { url, seen, answers, task }
     }
 
     pub(super) fn answer(&self, end: &'static str, status: u16, body: &serde_json::Value) {
         self.answers.lock().unwrap().insert(end, (status, body.to_string()));
-    }
-
-    pub(super) fn relay_to(&self, relay: Relay) {
-        *self.relay.lock().unwrap() = Some(relay);
     }
 
     fn take_seen(&self) -> Vec<Seen> {

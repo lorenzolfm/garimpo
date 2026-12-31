@@ -639,7 +639,7 @@ describe("startVisibilityPoll", () => {
 });
 
 describe("dashboard polling views regression guard", () => {
-  const TARGET_VIEWS = [
+  const LIVE_POLL_ROUTES = [
     {
       relativePath: "routes/+page.svelte",
       invalidationKey: "garimpo:briefing",
@@ -657,28 +657,40 @@ describe("dashboard polling views regression guard", () => {
       invalidationKey: "garimpo:runs",
     },
     {
-      relativePath: "lib/components/inbox/ItemDetail.svelte",
-      invalidationKey: "garimpo:inbox-item",
+      relativePath: "routes/schedule/+page.svelte",
+      invalidationKey: "app:schedule",
     },
   ];
 
-  it("five target Svelte views import startVisibilityPoll without unguarded polling", async () => {
+  it("live-poll and polling views use visibility polling without unguarded loops", async () => {
     const unguardedIntervalPoll =
       /setInterval\s*\([\s\S]{0,400}?(?:invalidate|refresh|refreshBriefing)\s*\(/;
 
-    for (const view of TARGET_VIEWS) {
+    const livePollSource = await readFile(path.join(SRC_DIR, "lib/live-poll.svelte.ts"), "utf8");
+    assert.match(
+      livePollSource,
+      /import\s*\{[^}]*\bstartVisibilityPoll\b[^}]*\}\s*from\s*["']\$lib\/visibility-poll["']/,
+      "lib/live-poll.svelte.ts must import startVisibilityPoll from $lib/visibility-poll",
+    );
+    assert.match(
+      livePollSource,
+      /\bstartVisibilityPoll\s*(?:<[^>]+>)?\s*\(/,
+      "lib/live-poll.svelte.ts must invoke startVisibilityPoll",
+    );
+
+    for (const view of LIVE_POLL_ROUTES) {
       const fullPath = path.join(SRC_DIR, view.relativePath);
       const source = await readFile(fullPath, "utf8");
 
       assert.match(
         source,
-        /import\s*\{[^}]*\bstartVisibilityPoll\b[^}]*\}\s*from\s*["']\$lib\/visibility-poll["']/,
-        `${view.relativePath} must import startVisibilityPoll from $lib/visibility-poll`,
+        /import\s*\{[^}]*\bcreateLivePoll\b[^}]*\}\s*from\s*["']\$lib\/live-poll\.svelte["']/,
+        `${view.relativePath} must import createLivePoll from $lib/live-poll.svelte`,
       );
       assert.match(
         source,
-        /\bstartVisibilityPoll\s*\(/,
-        `${view.relativePath} must invoke startVisibilityPoll`,
+        /\bcreateLivePoll\s*\(/,
+        `${view.relativePath} must invoke createLivePoll`,
       );
       assert.ok(
         source.includes(view.invalidationKey),
@@ -694,6 +706,25 @@ describe("dashboard polling views regression guard", () => {
     const itemDetailSource = await readFile(
       path.join(SRC_DIR, "lib/components/inbox/ItemDetail.svelte"),
       "utf8",
+    );
+    assert.match(
+      itemDetailSource,
+      /import\s*\{[^}]*\bstartVisibilityPoll\b[^}]*\}\s*from\s*["']\$lib\/visibility-poll["']/,
+      "ItemDetail.svelte must import startVisibilityPoll from $lib/visibility-poll",
+    );
+    assert.match(
+      itemDetailSource,
+      /\bstartVisibilityPoll\s*\(/,
+      "ItemDetail.svelte must invoke startVisibilityPoll",
+    );
+    assert.ok(
+      itemDetailSource.includes("garimpo:inbox-item"),
+      "ItemDetail.svelte must preserve invalidation key garimpo:inbox-item",
+    );
+    assert.doesNotMatch(
+      itemDetailSource,
+      unguardedIntervalPoll,
+      "ItemDetail.svelte must not run unguarded setInterval loops for invalidate/refresh",
     );
     assert.doesNotMatch(
       itemDetailSource,

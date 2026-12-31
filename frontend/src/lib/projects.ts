@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 
 export const GITHUB_APP_SETTINGS_URL = "https://github.com/settings/installations";
 export const DEFAULT_BRANCH_PROJECTS_MAX = 200;

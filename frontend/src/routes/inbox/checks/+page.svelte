@@ -2,7 +2,10 @@
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import Learning from "$lib/components/inbox/Learning.svelte";
   import SweepPlan from "$lib/components/inbox/SweepPlan.svelte";
-  import { AlertBanner, PageHeader, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { CHECKED_SOURCES } from "$lib/inbox";
   import type { PageProps } from "./$types";
 

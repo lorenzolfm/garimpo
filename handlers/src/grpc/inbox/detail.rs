@@ -39,7 +39,6 @@ const fn proto_origin(origin: features::inbox::detail::Origin) -> crate::proto::
         features::inbox::detail::Origin::Model => crate::proto::InboxOrigin::Model,
         features::inbox::detail::Origin::Runbook => crate::proto::InboxOrigin::Runbook,
         features::inbox::detail::Origin::Rules => crate::proto::InboxOrigin::Rules,
-        features::inbox::detail::Origin::Loop => crate::proto::InboxOrigin::Loop,
         features::inbox::detail::Origin::Evidence => crate::proto::InboxOrigin::Evidence,
     }
 }
@@ -58,10 +57,10 @@ const fn proto_verb(verb: features::sentinel::filing::Verb) -> crate::proto::Inb
 
 fn proto_rating(rating: features::inbox::detail::Rating) -> crate::proto::InboxRating {
     let level = match rating.level {
-        None => crate::proto::SuggestionLevel::Unspecified,
-        Some(sentinel::solution::Level::Low) => crate::proto::SuggestionLevel::Low,
-        Some(sentinel::solution::Level::Medium) => crate::proto::SuggestionLevel::Medium,
-        Some(sentinel::solution::Level::High) => crate::proto::SuggestionLevel::High,
+        None => crate::proto::SolutionLevel::Unspecified,
+        Some(sentinel::solution::Level::Low) => crate::proto::SolutionLevel::Low,
+        Some(sentinel::solution::Level::Medium) => crate::proto::SolutionLevel::Medium,
+        Some(sentinel::solution::Level::High) => crate::proto::SolutionLevel::High,
     };
     crate::proto::InboxRating { level: level.into(), note: rating.note.unwrap_or_default() }
 }

@@ -13,7 +13,7 @@ pub const PAST_TOLD_MAX: u16 = 40;
 pub const CITATIONS_COMPARED_MAX: u16 = 500;
 pub const FILED_AT_ONCE_MAX: u16 = 50;
 pub const MEASURED_AT_ONCE_MAX: u16 = 20;
-pub const HANDOFF_LASTS: time::Duration = crate::queries::suggestions::HANDOFF_LASTS;
+pub const HANDOFF_LASTS: time::Duration = time::Duration::minutes(5);
 
 const FEEDS_LINKED_MAX: u16 = 512;
 
@@ -262,24 +262,14 @@ struct InsightOption {
     impact: crate::types::analyses::AnalystProse,
     scope: crate::types::analyses::AnalystProse,
     risk: crate::types::analyses::AnalystProse,
-    risk_level: crate::types::loops::SuggestionLevel,
-    brief: crate::types::loops::LoopText,
+    risk_level: crate::types::analyses::SolutionLevel,
+    brief: crate::types::analyses::SolutionBrief,
 }
 
-impl From<InsightOption> for crate::queries::suggestions::SuggestedOption {
+impl From<InsightOption> for crate::queries::reviews::SolutionOption {
     fn from(row: InsightOption) -> Self {
         let InsightOption { title, summary, impact, scope, risk, risk_level, brief } = row;
-        Self {
-            title,
-            summary,
-            impact,
-            scope,
-            risk,
-            risk_level,
-            impact_level: None,
-            scope_level: None,
-            brief,
-        }
+        Self { title, summary, impact, scope, risk, risk_level, brief }
     }
 }
 
@@ -287,7 +277,7 @@ impl From<InsightOption> for crate::queries::suggestions::SuggestedOption {
 pub struct Detail {
     pub cited: crate::queries::analyses::CitedInsight,
     pub evidence_points: Vec<Option<serde_json::Value>>,
-    pub options: Vec<crate::queries::suggestions::SuggestedOption>,
+    pub options: Vec<crate::queries::reviews::SolutionOption>,
     pub outcome_points_json: Option<serde_json::Value>,
     pub author: Author,
     pub repository: Repository,
@@ -310,7 +300,7 @@ async fn detail(
         .filter(crate::schema::analyst_insight_options::insight_id.eq(id))
         .order(crate::schema::analyst_insight_options::position.asc())
         .select(InsightOption::as_select())
-        .load_up_to(connection, const { nonzero(crate::queries::suggestions::OPTIONS_MAX) })
+        .load_up_to(connection, const { nonzero(crate::queries::reviews::OPTIONS_MAX) })
         .await?;
     let points: Vec<EvidencePoints> = crate::schema::analyst_insight_evidence::table
         .filter(crate::schema::analyst_insight_evidence::insight_id.eq(id))
@@ -428,11 +418,11 @@ pub async fn release(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::AnalystInsightId,
     until: time::OffsetDateTime,
-    why: crate::queries::suggestions::Unfiled,
+    why: crate::queries::reviews::Unfiled,
 ) -> Result<bool, crate::Error> {
     let left = match why {
-        crate::queries::suggestions::Unfiled::Refused => None,
-        crate::queries::suggestions::Unfiled::Unconfirmed => Some(connection.now().get()),
+        crate::queries::reviews::Unfiled::Refused => None,
+        crate::queries::reviews::Unfiled::Unconfirmed => Some(connection.now().get()),
     };
     diesel::update(
         crate::schema::analyst_insights::table
@@ -448,7 +438,7 @@ pub async fn release(
 pub struct Filed {
     pub option: Option<usize>,
     pub issue_number: crate::types::PositiveInteger,
-    pub issue_url: crate::types::loops::GithubIssueUrl,
+    pub issue_url: crate::types::analyses::GithubIssueUrl,
 }
 
 pub async fn file(
@@ -467,7 +457,7 @@ pub async fn file(
     .set((
         crate::schema::analyst_insights::handoff_until.eq(None::<time::OffsetDateTime>),
         crate::schema::analyst_insights::chosen_position
-            .eq(filed.option.map(crate::queries::suggestions::position)),
+            .eq(filed.option.map(crate::queries::analyses::position)),
         crate::schema::analyst_insights::issue_number.eq(Some(filed.issue_number)),
         crate::schema::analyst_insights::issue_url.eq(Some(&filed.issue_url)),
         crate::schema::analyst_insights::filed_at.eq(Some(now)),
@@ -688,4 +678,24 @@ pub async fn feed_links(
         .select(FeedLink::as_select())
         .load_up_to(connection, const { nonzero(FEEDS_LINKED_MAX) })
         .await
+}
+
+pub const OPTIONS_MIN: usize = 2;
+pub const OPTIONS_MAX: u16 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SolutionOption {
+    pub title: crate::types::insights::InsightTitle,
+    pub summary: crate::types::analyses::AnalystProse,
+    pub impact: crate::types::analyses::AnalystProse,
+    pub scope: crate::types::analyses::AnalystProse,
+    pub risk: crate::types::analyses::AnalystProse,
+    pub risk_level: crate::types::analyses::SolutionLevel,
+    pub brief: crate::types::analyses::SolutionBrief,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfiled {
+    Refused,
+    Unconfirmed,
 }

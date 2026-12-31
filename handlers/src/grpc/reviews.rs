@@ -1,10 +1,10 @@
 pub(super) const fn proto_level(
-    level: database::types::loops::SuggestionLevel,
-) -> crate::proto::SuggestionLevel {
+    level: database::types::analyses::SolutionLevel,
+) -> crate::proto::SolutionLevel {
     match level {
-        database::types::loops::SuggestionLevel::Low => crate::proto::SuggestionLevel::Low,
-        database::types::loops::SuggestionLevel::Medium => crate::proto::SuggestionLevel::Medium,
-        database::types::loops::SuggestionLevel::High => crate::proto::SuggestionLevel::High,
+        database::types::analyses::SolutionLevel::Low => crate::proto::SolutionLevel::Low,
+        database::types::analyses::SolutionLevel::Medium => crate::proto::SolutionLevel::Medium,
+        database::types::analyses::SolutionLevel::High => crate::proto::SolutionLevel::High,
     }
 }
 
@@ -217,7 +217,7 @@ pub(super) fn proto_insight(
         importance: insight.importance.as_ref().map(|text| text.as_str().to_owned()),
         confidence: insight
             .confidence
-            .map_or(crate::proto::SuggestionLevel::Unspecified, proto_level)
+            .map_or(crate::proto::SolutionLevel::Unspecified, proto_level)
             .into(),
         state: proto_insight_state(insight.state()).into(),
         dismissal: insight
@@ -244,10 +244,10 @@ fn index(position: database::types::NonNegativeSmallint) -> u32 {
 fn proto_option(
     detail: &database::queries::reviews::Detail,
     position: usize,
-) -> crate::proto::SuggestionOption {
+) -> crate::proto::SolutionOption {
     let option = &detail.options[position];
     let draft = features::analyses::issue::draft(detail, Some(position));
-    crate::proto::SuggestionOption {
+    crate::proto::SolutionOption {
         title: option.title.as_str().to_owned(),
         summary: option.summary.as_str().to_owned(),
         impact: option.impact.as_str().to_owned(),

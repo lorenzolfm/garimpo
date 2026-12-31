@@ -1,18 +1,15 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-    type StatusTone,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { createGuardedEnhance } from "$lib/form-submit";
   import { formatDuration, shortId } from "$lib/format";
-  import { assertNever } from "$lib/invariant";
+  import { assertInvariant, assertNever } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import type { ActionData, PageData } from "./$types";
 
@@ -21,6 +18,20 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let togglingKey = $state<string | null>(null);
+
+  function toggleCronEnhance(cronKey: string) {
+    assertInvariant(cronKey.trim().length > 0, "cronKey must be non-empty");
+    return createGuardedEnhance({
+      isPending: () => togglingKey !== null,
+      onStart: () => {
+        togglingKey = cronKey;
+      },
+      onFinish: () => {
+        assertInvariant(togglingKey === cronKey, "toggleCronEnhance must own togglingKey");
+        togglingKey = null;
+      },
+    });
+  }
 
   const cronColumns: DataTableColumns = [
     { label: "Cron Key" },
@@ -270,24 +281,14 @@
               {/if}
             </td>
             <td class="px-4 py-3.5 text-right">
-              <form
-                method="POST"
-                action="?/toggleCron"
-                use:enhance={() => {
-                  togglingKey = cron.key;
-                  return async ({ update }) => {
-                    togglingKey = null;
-                    await update();
-                  };
-                }}
-              >
+              <form method="POST" action="?/toggleCron" use:enhance={toggleCronEnhance(cron.key)}>
                 <input type="hidden" name="key" value={cron.key} />
                 <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
                 <Button
                   type="submit"
                   variant="secondary"
                   size="sm"
-                  disabled={isToggling}
+                  disabled={togglingKey !== null}
                   aria-label={isToggling
                     ? `Saving... cron ${cron.key}`
                     : isEnabled

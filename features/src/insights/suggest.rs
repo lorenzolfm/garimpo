@@ -79,6 +79,7 @@ pub struct FuzzTargetRunStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationClusterSignal {
+    pub tool: project_config::MutationTool,
     pub package: String,
     pub file: String,
     pub function_name: Option<String>,
@@ -89,7 +90,7 @@ pub struct MutationClusterSignal {
     pub mutant_kinds: Vec<crate::mutants::MutantKindCount>,
     pub sample_survivors: Vec<String>,
     pub sample_diffs: Vec<String>,
-    pub exclude_re: String,
+    pub exclude_re: Option<String>,
     pub run_id: Option<database::types::RunId>,
 }
 
@@ -703,8 +704,8 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
         if !kinds.is_empty() {
             details.push(format!("kinds: {}", kinds.join(", ")));
         }
-        if !cluster.exclude_re.is_empty() {
-            details.push(format!("exclude_re: {}", cluster.exclude_re));
+        if let Some(exclude_re) = cluster.exclude_re.as_deref().filter(|value| !value.is_empty()) {
+            details.push(format!("exclude_re: {exclude_re}"));
         }
         for sample in cluster.sample_survivors.iter().take(4) {
             details.push(sanitize_single_line(sample, 220));
@@ -754,8 +755,18 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
             ),
             make_option(
                 &format!("Exclude the changes of {place} that don't matter"),
-                "Some changes don't alter what the code does, so no test can notice them. List \
-                 those in .cargo/mutants.toml. An entry that is too wide hides real gaps.",
+                match cluster.tool {
+                    project_config::MutationTool::CargoMutants => {
+                        "Some changes don't alter what the code does, so no test can notice them. \
+                         List those in .cargo/mutants.toml. An entry that is too wide hides real \
+                         gaps."
+                    },
+                    project_config::MutationTool::Stryker => {
+                        "Some changes don't alter what the code does, so no test can notice them. \
+                         Disable those in your Stryker config or with a Stryker disable comment. \
+                         An entry that is too wide hides real gaps."
+                    },
+                },
                 [LOW, LOW, MEDIUM],
                 false,
             ),
@@ -1959,31 +1970,45 @@ fn build_project_inputs(
     let mutation_clusters: Vec<MutationClusterSignal> = clustered_mutants
         .actionable
         .into_iter()
-        .map(|cluster| MutationClusterSignal {
-            package: cluster.package,
-            file: cluster.file,
-            function_name: cluster.function_name,
-            surviving_count: cluster.survivor_count,
-            total_mutants: aggregated_mutants.total_mutants,
-            priority_tier: cluster.priority_tier,
-            priority_score: cluster.priority_score,
-            mutant_kinds: cluster.mutant_kinds,
-            sample_survivors: cluster
+        .map(|cluster| {
+            let tool = cluster
                 .mutants
-                .iter()
-                .take(5)
-                .map(|item| {
-                    format!(
-                        "{}:{} {}",
-                        item.mutant.line(),
-                        item.mutant.column(),
-                        item.mutant.replacement
-                    )
-                })
-                .collect(),
-            sample_diffs: cluster.sample_diffs,
-            exclude_re: cluster.exclusion.exclude_re,
-            run_id: aggregated_mutants.latest_run_id,
+                .first()
+                .and_then(|item| aggregated_mutants.mutant_tools.get(&item.mutant.key()).copied())
+                .unwrap_or(project_config::MutationTool::CargoMutants);
+            let exclude_re = match tool {
+                project_config::MutationTool::CargoMutants => {
+                    cluster.exclusion.map(|exclusion| exclusion.exclude_re)
+                },
+                project_config::MutationTool::Stryker => None,
+            };
+            MutationClusterSignal {
+                tool,
+                package: cluster.package,
+                file: cluster.file,
+                function_name: cluster.function_name,
+                surviving_count: cluster.survivor_count,
+                total_mutants: aggregated_mutants.total_mutants,
+                priority_tier: cluster.priority_tier,
+                priority_score: cluster.priority_score,
+                mutant_kinds: cluster.mutant_kinds,
+                sample_survivors: cluster
+                    .mutants
+                    .iter()
+                    .take(5)
+                    .map(|item| {
+                        format!(
+                            "{}:{} {}",
+                            item.mutant.line(),
+                            item.mutant.column(),
+                            item.mutant.replacement
+                        )
+                    })
+                    .collect(),
+                sample_diffs: cluster.sample_diffs,
+                exclude_re,
+                run_id: aggregated_mutants.latest_run_id,
+            }
         })
         .collect();
 
@@ -2435,6 +2460,7 @@ mod tests {
             }],
             fuzz_histories: Vec::new(),
             mutation_clusters: vec![super::MutationClusterSignal {
+                tool: project_config::MutationTool::CargoMutants,
                 package: "database".to_owned(),
                 file: "database/src/queries/insights.rs".to_owned(),
                 function_name: Some("check_bounds".to_owned()),
@@ -2448,7 +2474,7 @@ mod tests {
                 }],
                 sample_survivors: vec!["120:5 replace > with >=".to_owned()],
                 sample_diffs: Vec::new(),
-                exclude_re: r"database/src/queries/insights\.rs:.*check_bounds".to_owned(),
+                exclude_re: Some(r"database/src/queries/insights\.rs:.*check_bounds".to_owned()),
                 run_id: None,
             }],
             completed_runs: (1..=12)
@@ -2799,6 +2825,7 @@ mod tests {
             fuzz_histories: Vec::new(),
             mutation_clusters: vec![
                 super::MutationClusterSignal {
+                    tool: project_config::MutationTool::CargoMutants,
                     package: "misc".to_owned(),
                     file: "misc/src/helper.rs".to_owned(),
                     function_name: Some("parse_csv".to_owned()),
@@ -2812,10 +2839,11 @@ mod tests {
                     }],
                     sample_survivors: vec!["12:4 replace == with !=".to_owned()],
                     sample_diffs: Vec::new(),
-                    exclude_re: r"misc/src/helper\.rs:.*parse_csv".to_owned(),
+                    exclude_re: Some(r"misc/src/helper\.rs:.*parse_csv".to_owned()),
                     run_id: None,
                 },
                 super::MutationClusterSignal {
+                    tool: project_config::MutationTool::CargoMutants,
                     package: "seal".to_owned(),
                     file: "seal/src/lib.rs".to_owned(),
                     function_name: Some("open".to_owned()),
@@ -2829,7 +2857,7 @@ mod tests {
                     }],
                     sample_survivors: vec!["42:8 replace == with !=".to_owned()],
                     sample_diffs: Vec::new(),
-                    exclude_re: r"seal/src/lib\.rs:.*open".to_owned(),
+                    exclude_re: Some(r"seal/src/lib\.rs:.*open".to_owned()),
                     run_id: None,
                 },
             ],
@@ -2973,5 +3001,61 @@ mod tests {
             super::recheck::judge_check(&inputs, &findings, &confirmed, &card),
             database::queries::insights::RecheckVerdict::Expire(_)
         ));
+    }
+
+    #[test]
+    fn stryker_mutation_cluster_insight_omits_cargo_mutants_guidance() {
+        let inputs = super::SuggestionInputs {
+            project_slug: "acme".to_owned(),
+            window_days: crate::insights::BaselineDays::DEFAULT,
+            recent_days: crate::insights::BaselineDays::try_new(7).unwrap(),
+            window_end: time::OffsetDateTime::UNIX_EPOCH,
+            current_checks: None,
+            daily_durations: std::collections::BTreeMap::new(),
+            scanned_checks: std::collections::BTreeSet::new(),
+            slow_steps: std::collections::BTreeMap::new(),
+            successful_runs: std::collections::BTreeMap::new(),
+            check_duration_series: Vec::new(),
+            flaky_checks: Vec::new(),
+            fuzz_crashes: Vec::new(),
+            fuzz_targets: Vec::new(),
+            fuzz_histories: Vec::new(),
+            mutation_clusters: vec![super::MutationClusterSignal {
+                tool: project_config::MutationTool::Stryker,
+                package: "frontend".to_owned(),
+                file: "frontend/src/lib/mutants.ts".to_owned(),
+                function_name: None,
+                surviving_count: 5,
+                total_mutants: 20,
+                priority_tier: crate::mutants::PriorityTier::Core,
+                priority_score: 25,
+                mutant_kinds: vec![crate::mutants::MutantKindCount {
+                    kind: "ArithmeticOperator".to_owned(),
+                    count: 5,
+                }],
+                sample_survivors: vec!["12:4 ArithmeticOperator: replace with -".to_owned()],
+                sample_diffs: Vec::new(),
+                exclude_re: None,
+                run_id: None,
+            }],
+            completed_runs: Vec::new(),
+            build_scans: Vec::new(),
+            cargo_scans: Vec::new(),
+            trace_anomalies: Vec::new(),
+            outcome_history: std::collections::BTreeMap::new(),
+        };
+        let suggestions = super::synthesize_suggestions(&inputs);
+        let mutation = suggestions
+            .iter()
+            .find(|item| item.signal_kind == database::types::insights::InsightSignalKind::Mutation)
+            .expect("mutation insight suggested");
+        let options_text = format!("{:?}", mutation.options);
+        assert!(!options_text.contains(".cargo/mutants.toml"), "{options_text}");
+        assert!(options_text.contains("Stryker"), "{options_text}");
+        assert!(
+            !mutation.evidence.details().iter().any(|line| line.starts_with("exclude_re:")),
+            "{:?}",
+            mutation.evidence.details()
+        );
     }
 }

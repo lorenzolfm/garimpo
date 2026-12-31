@@ -516,11 +516,7 @@ async fn handle_post(
                 outcome = "ok",
                 "mcp call"
             );
-            jsonrpc_ok(
-                id,
-                &crate::mcp::tools::tools_list_json(crate::mcp::tools::Caller::of(&token)),
-                None,
-            )
+            jsonrpc_ok(id, &crate::mcp::tools::tools_list_json(token.scope), None)
         },
         "tools/call" => handle_tool_call(&state, &token, id, params).await,
         other => {
@@ -596,9 +592,7 @@ async fn handle_tool_call(
                 JSONRPC_FORBIDDEN,
                 format!(
                     "token cannot call '{tool_name}': {}",
-                    spec.kind
-                        .refusal(crate::mcp::tools::Caller::of(token))
-                        .unwrap_or("active write scope required")
+                    spec.kind.refusal(token.scope).unwrap_or("active write scope required")
                 ),
             )
         },
@@ -731,8 +725,7 @@ mod tests {
 
     #[test]
     fn every_tool_description_marks_logs_and_commit_messages_as_untrusted_text() {
-        let listed =
-            crate::mcp::tools::tools_list_json(caller(database::types::mcp::McpTokenScope::Write));
+        let listed = crate::mcp::tools::tools_list_json(database::types::mcp::McpTokenScope::Write);
         let tools = listed["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!(
@@ -776,10 +769,6 @@ mod tests {
         }
     }
 
-    const fn caller(scope: database::types::mcp::McpTokenScope) -> crate::mcp::tools::Caller {
-        crate::mcp::tools::Caller { scope, loop_reads: None }
-    }
-
     #[test]
     fn only_a_token_that_may_read_the_inbox_is_told_about_it() {
         for (scope, is_told) in [
@@ -787,7 +776,7 @@ mod tests {
             (database::types::mcp::McpTokenScope::Write, true),
             (database::types::mcp::McpTokenScope::Analyst, false),
         ] {
-            let listed = crate::mcp::tools::tools_list_json(caller(scope));
+            let listed = crate::mcp::tools::tools_list_json(scope);
             let insights = listed["tools"]
                 .as_array()
                 .unwrap()
@@ -801,72 +790,9 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_lists_only_the_tools_for_what_it_may_read() {
-        let analyst = database::types::mcp::McpTokenScope::Analyst;
-        let listed = |loop_reads| -> Vec<String> {
-            let caller = crate::mcp::tools::Caller { scope: analyst, loop_reads };
-            let mut tools: Vec<String> = crate::mcp::tools::tools_list_json(caller)["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|tool| tool["name"].as_str().unwrap().to_owned())
-                .filter(|tool| tool != "list_projects")
-                .collect();
-            tools.sort_unstable();
-            tools
-        };
-        let none = database::queries::loops::LoopReads::default();
-        assert_eq!(listed(Some(none)), [""; 0]);
-        for (read, tools) in [
-            (database::types::loops::LoopRead::Runs, &["get_run", "list_runs"][..]),
-            (database::types::loops::LoopRead::JobLogs, &["job_log"]),
-            (
-                database::types::loops::LoopRead::Tests,
-                &[
-                    "list_crashes",
-                    "list_fuzz_targets_and_runs",
-                    "list_mutation_runs",
-                    "list_schedules",
-                ],
-            ),
-            (
-                database::types::loops::LoopRead::Signals,
-                &[
-                    "get_project_observability",
-                    "list_signals",
-                    "query_logs",
-                    "query_metrics",
-                    "query_traces",
-                ],
-            ),
-            (database::types::loops::LoopRead::Insights, &["list_insights"]),
-        ] {
-            assert_eq!(listed(Some(none.with(read))), tools, "{read:?}");
-        }
-        let all = database::types::loops::LoopRead::ALL
-            .into_iter()
-            .fold(none, database::queries::loops::LoopReads::with);
-        let of_every_loop = listed(Some(all));
-        let (shared, withheld): (Vec<String>, Vec<String>) =
-            listed(None).into_iter().partition(|tool| of_every_loop.contains(tool));
-        assert_eq!(of_every_loop, shared);
-        assert_eq!(
-            withheld,
-            [
-                "audit_page",
-                "list_integrations",
-                "query_database",
-                "read_github",
-                "read_page",
-                "run_saved_query"
-            ]
-        );
-    }
-
-    #[test]
     fn each_scope_lists_exactly_the_tools_it_can_call() {
         let listed = |scope| -> std::collections::BTreeSet<String> {
-            crate::mcp::tools::tools_list_json(caller(scope))["tools"]
+            crate::mcp::tools::tools_list_json(scope)["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1034,7 +960,6 @@ mod tests {
                 name: "Reliability".to_owned(),
                 suggested: 0,
                 in_progress: 0,
-                ready_for_review: 0,
                 rows_total: 1,
             }],
             rows: vec![crate::mcp::inbox::InboxGroupedRowOutput {
@@ -1950,6 +1875,7 @@ mod tests {
                         project_public_id: "01900000-0000-7000-8000-000000000002".to_owned(),
                         project_slug: "garimpo".to_owned(),
                         target_name: "mutants".to_owned(),
+                        tool: "cargo_mutants".to_owned(),
                         job_name: "mutation:mutants".to_owned(),
                         head_sha: "0".repeat(40),
                         state: "succeeded".to_owned(),
@@ -2001,6 +1927,7 @@ mod tests {
                     ("runs[].target_name", "String"),
                     ("runs[].tested", "Option<u64>"),
                     ("runs[].timeout", "Option<u64>"),
+                    ("runs[].tool", "String"),
                     ("runs[].top_surviving_mutants", "Vec<McpSurvivingMutantOutput>"),
                     ("runs[].top_surviving_mutants[].column", "u32"),
                     ("runs[].top_surviving_mutants[].file", "String"),
@@ -2128,7 +2055,6 @@ mod tests {
                     ("groups[].in_progress", "u32"),
                     ("groups[].key", "String"),
                     ("groups[].name", "String"),
-                    ("groups[].ready_for_review", "u32"),
                     ("groups[].rows_total", "u32"),
                     ("groups[].suggested", "u32"),
                     ("next_offset", "Option<usize>"),

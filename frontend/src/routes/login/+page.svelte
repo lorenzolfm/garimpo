@@ -3,15 +3,13 @@
   import { goto } from "$app/navigation";
   import { resolveLoginError, resolveLoginPasskeyCard, type PendingLoginAuth } from "$lib/auth-ui";
   import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
-  import {
-    AlertBanner,
-    Button,
-    FormField,
-    PageHeader,
-    SectionHeading,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import type { WebAuthnSupport } from "$lib/step-up";
   import {
     getPasskeyAssertion,

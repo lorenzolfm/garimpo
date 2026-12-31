@@ -110,14 +110,13 @@ impl Bench {
 
     async fn file_with(
         &self,
-        opener: &crate::serve::loops_tests::FakeOpener,
+        opener: &crate::serve::inbox_tests::FakeOpener,
         id: &str,
         option: usize,
     ) -> Outcome {
         let detail = self.insight(id).await;
         let shown = &detail.options[option.min(1)];
-        let draft =
-            features::loops::brief::Draft::parse(&shown.issue_title, &shown.issue_body).unwrap();
+        let draft = features::brief::Draft::parse(&shown.issue_title, &shown.issue_body).unwrap();
         let (pool, id) = (&self.signals.pool, id.parse().unwrap());
         let filing = features::analyses::review::file(pool, Some(opener), id, Some(option), &draft);
         database::within(database::Budget::of(2), filing).await.unwrap()
@@ -193,11 +192,8 @@ fn investigated(insights: &serde_json::Value) -> crate::serve::analyses_tests::O
     }))
 }
 
-fn opener() -> crate::serve::loops_tests::FakeOpener {
-    crate::serve::loops_tests::FakeOpener {
-        label: Some("garimpo-insight"),
-        ..crate::serve::loops_tests::FakeOpener::default()
-    }
+fn opener() -> crate::serve::inbox_tests::FakeOpener {
+    crate::serve::inbox_tests::FakeOpener { ..crate::serve::inbox_tests::FakeOpener::default() }
 }
 
 struct FakeTracker(Result<features::insights::IssueState, ()>);
@@ -365,7 +361,7 @@ async fn an_insight_shows_its_evidence_and_no_log_line_reaches_its_issue() {
     let insight = detail.insight.clone().unwrap();
     assert_eq!(
         (insight.harness.as_deref(), insight.model.as_deref(), insight.confidence()),
-        (Some("claude"), Some("fake-1"), crate::proto::SuggestionLevel::High)
+        (Some("claude"), Some("fake-1"), crate::proto::SolutionLevel::High)
     );
     assert!(insight.created_at.is_some() && insight.importance.is_some());
     let [metric, logs] = insight.evidence.as_slice() else { panic!("{insight:?}") };
@@ -413,12 +409,12 @@ async fn an_insight_shows_its_evidence_and_no_log_line_reaches_its_issue() {
         ),
         (features::insights::IssueOpenError::Refused(why()), Outcome::GithubRefused(why()), false),
     ] {
-        let failing = crate::serve::loops_tests::FakeOpener { fails: Some(error), ..opener() };
+        let failing = crate::serve::inbox_tests::FakeOpener { fails: Some(error), ..opener() };
         assert_eq!(bench.file_with(&failing, id, 0).await, outcome);
         let detail = bench.insight(id).await;
         assert_eq!((detail.being_filed, detail.filing_was_interrupted), (false, may_exist));
     }
-    let slow = crate::serve::loops_tests::FakeOpener { is_slow: true, ..opener() };
+    let slow = crate::serve::inbox_tests::FakeOpener { is_slow: true, ..opener() };
     assert_eq!(bench.file_with(&slow, id, 2).await, Outcome::NoSuchOption);
     let (first, second) =
         tokio::join!(bench.file_with(&slow, id, 1), bench.file_with(&slow, id, 1));

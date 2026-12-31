@@ -9,8 +9,6 @@ crate::types::diesel_macros::sql_enum! {
     pub AnalysisKind as crate::schema::sql_types::AnalysisKind, "an", "analysis_kind" {
         Observe => "observe",
         Investigate => "investigate",
-        Suggest => "suggest",
-        Revise => "revise",
     }
 }
 
@@ -19,7 +17,6 @@ crate::types::diesel_macros::sql_enum! {
         Manual => "manual",
         Finding => "finding",
         Daily => "daily",
-        Cadence => "cadence",
     }
 }
 
@@ -45,7 +42,6 @@ crate::types::diesel_macros::sql_enum! {
         Timeout => "timeout",
         LeaseExpired => "lease_expired",
         VerificationUnavailable => "verification_unavailable",
-        PageUnreadable => "page_unreadable",
     }
 }
 
@@ -53,7 +49,6 @@ crate::types::diesel_macros::sql_enum! {
     pub AnalysisItem as crate::schema::sql_types::AnalysisItem, "an", "analysis_item" {
         Probe => "probe",
         Insight => "insight",
-        Suggestion => "suggestion",
     }
 }
 
@@ -69,7 +64,6 @@ crate::types::diesel_macros::sql_enum! {
         NoData => "no_data",
         AlwaysFiring => "always_firing",
         TooMany => "too_many",
-        LacksTemplateEvidence => "lacks_template_evidence",
     }
 }
 
@@ -248,3 +242,52 @@ mod tests {
         assert!(super::AnalystSeries::try_from("a\nb").is_err());
     }
 }
+
+pub const BRIEF_BYTES_MAX: usize = 8_192;
+pub const URL_BYTES_MAX: usize = 2_048;
+crate::types::diesel_macros::sql_enum! {
+    pub SolutionLevel as crate::schema::sql_types::SuggestionLevel, "suggestion_level" {
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+    }
+}
+
+fn check_brief(value: &str) -> Result<(), &'static str> {
+    if value.is_empty() || value.len() > BRIEF_BYTES_MAX {
+        return Err("must be 1..=8192 bytes");
+    }
+    if value.bytes().any(|byte| matches!(byte, 0x00..=0x08 | 0x0b..=0x1f | 0x7f)) {
+        return Err("must not contain control characters");
+    }
+    Ok(())
+}
+
+fn has_host(value: &str, scheme: &str) -> bool {
+    value
+        .strip_prefix(scheme)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|host| !host.is_empty())
+}
+
+fn check_issue_url(value: &str) -> Result<(), &'static str> {
+    if value.len() > URL_BYTES_MAX {
+        return Err("must be at most 2048 bytes");
+    }
+    if !has_host(value, "https://") && !has_host(value, "http://") {
+        return Err("must be an http(s) address");
+    }
+    if value.chars().any(|found| found.is_whitespace() || found.is_control()) {
+        return Err("must not contain spaces");
+    }
+    Ok(())
+}
+
+crate::types::diesel_macros::validated_text_domain!(
+    SolutionBrief as "loop_text" over LoopText,
+    check: check_brief
+);
+crate::types::diesel_macros::validated_text_domain!(
+    GithubIssueUrl as "github_issue_url" over GithubIssueUrl,
+    check: check_issue_url
+);

@@ -39,10 +39,10 @@ semantic tokens. Components must never hardcode Tailwind palette classes or raw 
 Every lifecycle state maps to one semantic color family and one icon from `StateIcon.svelte`:
 
 - **Suggested** (`warning`, `--color-status-warning-*`, lightbulb/pause/question): `suggested`,
-  `held`, `reflect`, `cant-tell`, `queued`, `pending`, `waiting`.
+  `held`, `cant-tell`, `queued`, `pending`, `waiting`.
 - **In progress** (`info`, `--color-status-info-*`, clock/stop/trend): `in-progress`, `filing`,
   `filed`, `measuring`, `verifying`, `running`, `leased`, `stopping`, `active`.
-- **Ready for review** (`ok`, `--color-status-ok-*`, eye/shield-check): `ready-for-review`,
+- **Ready for review** (`ok`, `--color-status-ok-*`, shield-check):
   `fixed`, `succeeded`, `ok`, `online`.
 - **Done / neutral** (`neutral`, `--color-status-neutral-*`, check/moon/mute/stop): `done`,
   `closed`, `resolved`, `dismissed`, `snoozed`, `muted`, `stopped`, `cancelled`, `preempted`,
@@ -54,8 +54,8 @@ Every lifecycle state maps to one semantic color family and one icon from `State
 ## 2. Shared Visual Primitives
 
 Typed constants and helpers live in `frontend/src/lib/visual-system.ts`. Shared Svelte components
-live in `frontend/src/lib/components/ui/` and are re-exported from
-`frontend/src/lib/components/ui/index.ts`.
+live in `frontend/src/lib/components/ui/` and are imported directly from their component modules
+(for example, `$lib/components/ui/Button.svelte`) rather than through a barrel file.
 
 ### `StateIcon.svelte`
 

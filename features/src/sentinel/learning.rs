@@ -419,8 +419,7 @@ async fn load_pasts(
                 let at = watch.merge.as_ref().map_or(watch.started_at, |merge| merge.at);
                 match watch.item {
                     database::queries::inbox::Item::Finding(id) => Some((id, (at, verdict))),
-                    database::queries::inbox::Item::Insight(_)
-                    | database::queries::inbox::Item::Suggestion(_) => None,
+                    database::queries::inbox::Item::Insight(_) => None,
                 }
             })
             .collect();

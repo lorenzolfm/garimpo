@@ -50,7 +50,7 @@ fn shown(
                 title: offer.title,
                 summary: offer.summary,
                 is_runbook: offer.is_runbook,
-                draft: crate::loops::brief::Draft { title: title.to_owned(), body: offer.prompt },
+                draft: crate::brief::Draft { title: title.to_owned(), body: offer.prompt },
                 checks: crate::fixes::plan::valid_proposals(&offer.checks),
             }
         })

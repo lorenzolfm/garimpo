@@ -12,10 +12,6 @@ fn plain(
     let goal = match id {
         crate::inbox::item::ItemId::Finding(_) => crate::inbox::item::Goal::Reliability,
         crate::inbox::item::ItemId::Insight(_) => crate::inbox::item::Goal::Delivery,
-        crate::inbox::item::ItemId::Suggestion(_) => crate::inbox::item::Goal::Loop {
-            name: "Tests".to_owned(),
-            public_id: "0198b2f0-0000-7000-8000-000000000001".parse().unwrap(),
-        },
     };
     crate::inbox::item::Item {
         id,
@@ -64,15 +60,6 @@ fn insight(
     plain(crate::inbox::item::ItemId::Insight(number.try_into().unwrap()), grade, state)
 }
 
-fn suggestion(
-    number: u8,
-    grade: sentinel::grade::Grade,
-    state: crate::inbox::item::State,
-) -> crate::inbox::item::Item {
-    let id = format!("0198b2f0-0000-7000-8000-{number:012}").parse().unwrap();
-    plain(crate::inbox::item::ItemId::Suggestion(id), grade, state)
-}
-
 fn restarting(number: u8, subject: &str, minutes: i64) -> crate::inbox::item::Item {
     let evidence = serde_json::json!({
         "kind": "metric", "datasource_uid": "mimir", "query": "restarts", "value": 3.0,
@@ -118,14 +105,13 @@ fn ids(rows: &[crate::inbox::view::Row]) -> Vec<crate::inbox::item::ItemId> {
 }
 
 #[test]
-fn the_three_kinds_are_ranked_together() {
+fn findings_and_insights_are_ranked_together() {
     let critical = sentinel::grade::Grade::Critical;
     let high = sentinel::grade::Grade::High;
     let medium = sentinel::grade::Grade::Medium;
     let suggested = crate::inbox::item::State::Suggested;
     let wanted = vec![
         insight(1, critical, crate::inbox::item::State::Held),
-        suggestion(1, high, crate::inbox::item::State::ReadyForReview),
         crate::inbox::item::Item { started_at: ago(90), ..finding(1, high, suggested) },
         finding(2, high, suggested),
         finding(3, high, suggested),
@@ -135,9 +121,7 @@ fn the_three_kinds_are_ranked_together() {
             started_at: ago(900),
             ..insight(3, high, suggested)
         },
-        crate::inbox::item::Item { weight: 9.0, ..suggestion(2, high, suggested) },
         finding(4, high, crate::inbox::item::State::Held),
-        suggestion(3, high, crate::inbox::item::State::Reflect),
         finding(5, medium, suggested),
     ];
     let ordered: Vec<_> = wanted.iter().map(|item| item.id.clone()).collect();
@@ -161,20 +145,9 @@ fn what_is_done_shows_the_latest_first() {
             changed_at: ago(1),
             ..insight(1, low, crate::inbox::item::State::Dismissed)
         },
-        crate::inbox::item::Item {
-            changed_at: ago(5),
-            ..suggestion(1, low, crate::inbox::item::State::Resolved)
-        },
     ]);
     let kinds: Vec<_> = rows.iter().map(|row| row.head().id.kind()).collect();
-    assert_eq!(
-        kinds,
-        [
-            crate::inbox::item::Kind::Insight,
-            crate::inbox::item::Kind::Suggestion,
-            crate::inbox::item::Kind::Finding
-        ]
-    );
+    assert_eq!(kinds, [crate::inbox::item::Kind::Insight, crate::inbox::item::Kind::Finding]);
     assert_eq!(crate::inbox::view::act_now(&rows), Vec::<&crate::inbox::view::Row>::new());
 }
 
@@ -512,7 +485,7 @@ fn filters_look_at_every_member_and_every_word() {
         vec![restarting(1, "api", 20), restarting(2, "web", 15), restarting(3, "db", 10)];
     items[0].project = Some("elo".to_owned());
     items[1].project = Some("lune".to_owned());
-    items.push(suggestion(1, sentinel::grade::Grade::Low, crate::inbox::item::State::Suggested));
+    items.push(insight(1, sentinel::grade::Grade::Low, crate::inbox::item::State::Suggested));
     let rows = crate::inbox::view::rows(items);
     let count = |change: &dyn Fn(&mut crate::inbox::view::Filter)| {
         let mut asked = query(crate::inbox::item::Tray::NeedsYou);
@@ -522,10 +495,8 @@ fn filters_look_at_every_member_and_every_word() {
     assert_eq!(count(&|_| {}), 4);
     assert_eq!(count(&|filter| filter.search = "WEB programs".to_owned()), 3);
     assert_eq!(count(&|filter| filter.search = "web missing".to_owned()), 0);
-    assert_eq!(count(&|filter| filter.search = "tests".to_owned()), 1, "the loop's name");
     assert_eq!(count(&|filter| filter.project = Some("lune".to_owned())), 3);
-    assert_eq!(count(&|filter| filter.kind = Some(crate::inbox::item::Kind::Suggestion)), 1);
-    assert_eq!(count(&|filter| filter.kind = Some(crate::inbox::item::Kind::Insight)), 0);
+    assert_eq!(count(&|filter| filter.kind = Some(crate::inbox::item::Kind::Insight)), 1);
     assert_eq!(count(&|filter| filter.grade = Some(sentinel::grade::Grade::High)), 3);
     assert_eq!(count(&|filter| filter.state = Some(crate::inbox::item::State::Held)), 0);
 }
@@ -541,7 +512,13 @@ fn rows_are_in_one_card_by_goal_or_by_project() {
         of("elo", restarting(1, "api", 20)),
         of("lune", restarting(2, "web", 15)),
         of("lune", restarting(3, "db", 10)),
-        of("elo", suggestion(1, low, crate::inbox::item::State::Suggested)),
+        of(
+            "elo",
+            crate::inbox::item::Item {
+                goal: crate::inbox::item::Goal::Tests,
+                ..insight(3, low, crate::inbox::item::State::Suggested)
+            },
+        ),
         of("elo", insight(1, low, crate::inbox::item::State::Measuring)),
         of("elo", insight(2, low, crate::inbox::item::State::Suggested)),
         finding(9, low, crate::inbox::item::State::Held),
@@ -554,11 +531,11 @@ fn rows_are_in_one_card_by_goal_or_by_project() {
         let cards = crate::inbox::view::view(&rows, asked, NOW).cards;
         cards.iter().map(|card| (card.group.key(), card.rows_total)).collect::<Vec<_>>()
     };
-    let tests = "loop:0198b2f0-0000-7000-8000-000000000001".to_owned();
-    let goals = [("reliability".to_owned(), 2), ("delivery".to_owned(), 1), (tests, 1)];
+    let goals =
+        [("reliability".to_owned(), 2), ("delivery".to_owned(), 1), ("tests".to_owned(), 1)];
     assert_eq!(keys(&asked), goals);
     let delivery = &crate::inbox::view::view(&rows, &asked, NOW).cards[1];
-    assert_eq!((delivery.suggested, delivery.in_progress, delivery.ready_for_review), (1, 1, 0));
+    assert_eq!((delivery.suggested, delivery.in_progress), (1, 1));
     assert_eq!(delivery.new_by_day, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     asked.grouping = crate::inbox::view::Grouping::Project;
     let several = (crate::inbox::view::SEVERAL_PROJECTS.to_owned(), 1);
@@ -594,14 +571,12 @@ fn a_card_shows_three_rows_and_an_open_group_shows_every_page() {
 fn one_failed_source_is_named_and_three_are_an_error() {
     let found = database::Found::Exactly(0);
     let failed = || Err(database::Error::RowCount { expected: 1..=1, found });
-    let earlier = NOW - time::Duration::seconds(1);
     let loaded =
         |items, is_cut, read_at| Ok(crate::inbox::sources::Loaded { items, is_cut, read_at });
     let items = vec![insight(1, sentinel::grade::Grade::Low, crate::inbox::item::State::Suggested)];
     let everything = crate::inbox::put_together([
         (crate::inbox::item::Kind::Finding, failed()),
         (crate::inbox::item::Kind::Insight, loaded(items, true, NOW)),
-        (crate::inbox::item::Kind::Suggestion, loaded(vec![], false, earlier)),
     ])
     .unwrap();
     assert_eq!(everything.items.len(), 1);
@@ -611,7 +586,6 @@ fn one_failed_source_is_named_and_three_are_an_error() {
     let nothing = crate::inbox::put_together([
         (crate::inbox::item::Kind::Finding, failed()),
         (crate::inbox::item::Kind::Insight, failed()),
-        (crate::inbox::item::Kind::Suggestion, failed()),
     ]);
     assert!(nothing.is_err());
 }
@@ -633,11 +607,9 @@ fn mixed() -> Vec<crate::inbox::view::Row> {
         let grade = sentinel::grade::Grade::ALL[number % 3];
         let number = u8::try_from(number).unwrap();
         let project = ["elo", "lune"][usize::from(number % 2)].to_owned();
-        for item in [
-            finding(100 + number, grade, state),
-            insight(i64::from(100 + number), grade, state),
-            suggestion(100 + number, grade, state),
-        ] {
+        for item in
+            [finding(100 + number, grade, state), insight(i64::from(100 + number), grade, state)]
+        {
             items.push(crate::inbox::item::Item { project: Some(project.clone()), ..item });
         }
     }
@@ -714,7 +686,6 @@ fn a_listing_has_the_rows_the_order_the_groups_and_the_counts_of_the_page() {
                     group: card.group.clone(),
                     suggested: card.suggested,
                     in_progress: card.in_progress,
-                    ready_for_review: card.ready_for_review,
                     held: card.held,
                     rows_total: card.rows_total,
                 })
@@ -737,16 +708,8 @@ fn a_listing_has_the_rows_the_order_the_groups_and_the_counts_of_the_page() {
 fn an_id_is_read_from_its_own_text_and_only_as_its_own_kind() {
     let suggested = crate::inbox::item::State::Suggested;
     let low = sentinel::grade::Grade::Low;
-    let ids = [
-        finding(1, low, suggested).id,
-        insight(2, low, suggested).id,
-        suggestion(3, low, suggested).id,
-    ];
-    let paths = [
-        "/inbox/finding/0000000000000001",
-        "/inbox/insight/2",
-        "/inbox/suggestion/0198b2f0-0000-7000-8000-000000000003",
-    ];
+    let ids = [finding(1, low, suggested).id, insight(2, low, suggested).id];
+    let paths = ["/inbox/finding/0000000000000001", "/inbox/insight/2"];
     for (id, path) in ids.iter().zip(paths) {
         assert_eq!(id.path(), path);
         assert_eq!(crate::inbox::item::ItemId::parse(id.kind(), &id.text()).as_ref(), Some(id));
@@ -756,8 +719,6 @@ fn an_id_is_read_from_its_own_text_and_only_as_its_own_kind() {
         (crate::inbox::item::Kind::Insight, "0"),
         (crate::inbox::item::Kind::Insight, "-2"),
         (crate::inbox::item::Kind::Insight, "0000000000000001x"),
-        (crate::inbox::item::Kind::Suggestion, "0000000000000001"),
-        (crate::inbox::item::Kind::Suggestion, ""),
     ] {
         assert_eq!(crate::inbox::item::ItemId::parse(kind, raw), None, "{raw}");
     }
@@ -770,20 +731,18 @@ fn summary_counts_trays_act_now_and_pending_by_kind_including_held() {
         finding(2, sentinel::grade::Grade::Medium, crate::inbox::item::State::Held),
         finding(3, sentinel::grade::Grade::Low, crate::inbox::item::State::Filed),
         insight(4, sentinel::grade::Grade::High, crate::inbox::item::State::Suggested),
-        suggestion(5, sentinel::grade::Grade::Medium, crate::inbox::item::State::ReadyForReview),
         finding(6, sentinel::grade::Grade::Low, crate::inbox::item::State::Snoozed),
         finding(7, sentinel::grade::Grade::Low, crate::inbox::item::State::Resolved),
     ];
     let rows = crate::inbox::view::rows(items);
     let summary = crate::inbox::view::summary(&rows);
     assert_eq!(summary.act_now, 1);
-    assert_eq!(summary.needs_you, 4);
+    assert_eq!(summary.needs_you, 3);
     assert_eq!(summary.in_flight, 1);
     assert_eq!(summary.snoozed, 1);
     assert_eq!(summary.done, 1);
     assert_eq!(summary.findings, 2);
     assert_eq!(summary.insights, 1);
-    assert_eq!(summary.suggestions, 1);
 
     let view = crate::inbox::view::view(
         &rows,
@@ -855,15 +814,13 @@ fn count_act_now_matches_full_view_across_trays_and_clusters() {
         copy(23, 23, crate::inbox::item::State::Filed),
         insight(24, critical, crate::inbox::item::State::Suggested),
         insight(25, critical, crate::inbox::item::State::Dismissed),
-        suggestion(26, critical, crate::inbox::item::State::InProgress),
-        suggestion(27, critical, crate::inbox::item::State::Resolved),
     ]);
 
     let full_rows = crate::inbox::view::rows(items.clone());
     let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(&full_rows));
     let actual = crate::inbox::view::count_act_now(items);
     assert_eq!(actual, expected);
-    assert_eq!(actual, 10);
+    assert_eq!(actual, 9);
 
     let mut mixed_items = Vec::new();
     for (number, state) in crate::inbox::item::State::ALL.into_iter().enumerate() {
@@ -871,7 +828,6 @@ fn count_act_now_matches_full_view_across_trays_and_clusters() {
         let number = u8::try_from(number).unwrap();
         mixed_items.push(finding(100 + number, grade, state));
         mixed_items.push(insight(i64::from(100 + number), grade, state));
-        mixed_items.push(suggestion(100 + number, grade, state));
     }
     let mixed_rows = crate::inbox::view::rows(mixed_items.clone());
     assert_eq!(
@@ -953,37 +909,6 @@ fn insight_row(
         resolution: None,
         created_at: ago(60),
         updated_at: ago(30),
-    }
-}
-
-fn suggestion_row(
-    id: i64,
-    impact: database::types::loops::SuggestionLevel,
-) -> database::queries::suggestions::Suggestion {
-    let public_id = format!("0198b2f0-0000-7000-8000-{id:012}").parse().unwrap();
-    database::queries::suggestions::Suggestion {
-        id: id.try_into().unwrap(),
-        public_id,
-        loop_id: 1_i64.try_into().unwrap(),
-        project_id: 1_i64.try_into().unwrap(),
-        analysis_id: 1_i64.try_into().unwrap(),
-        title: database::types::insights::InsightTitle::parse(format!("Suggestion {id}")).unwrap(),
-        problem: "Slow.".parse().unwrap(),
-        impact,
-        recommended_position: 0_i16.try_into().unwrap(),
-        state: database::types::loops::SuggestionState::New,
-        handoff_until: None,
-        chosen_position: None,
-        comparison_json: serde_json::json!([]),
-        issue_number: None,
-        issue_url: None,
-        pull_request_number: None,
-        dismiss_reason: None,
-        outcome: None,
-        outcome_note: None,
-        created_at: ago(60),
-        state_changed_at: ago(30),
-        chosen_version_id: None,
     }
 }
 
@@ -1097,61 +1022,9 @@ fn item_of_insight_uses_indexed_improved_regrades_and_projects() {
     assert_eq!(cleared.grade, sentinel::grade::Grade::Low);
 }
 
-#[test]
-fn item_of_suggestion_uses_indexed_measured_and_regrades() {
-    let checked = crate::fixes::view::Checked::empty(database::queries::inbox::Kind::Suggestion);
-    let measured: std::collections::BTreeSet<_> = [1_i64.try_into().unwrap()].into_iter().collect();
-    let regrades = crate::inbox::item::choices_by_item(vec![
-        database::queries::inbox::Regrade {
-            item: database::queries::inbox::Item::Suggestion(2.try_into().unwrap()),
-            ruled: database::types::inbox::InboxGrade::Low,
-            chosen: Some(database::types::inbox::InboxGrade::High),
-            chosen_at: NOW,
-            admin: None,
-        },
-        database::queries::inbox::Regrade {
-            item: database::queries::inbox::Item::Suggestion(2.try_into().unwrap()),
-            ruled: database::types::inbox::InboxGrade::Low,
-            chosen: Some(database::types::inbox::InboxGrade::Critical),
-            chosen_at: ago(10),
-            admin: None,
-        },
-    ]);
-
-    let measured_item = crate::inbox::sources::item_of_suggestion(
-        &suggestion_row(1, database::types::loops::SuggestionLevel::High),
-        &measured,
-        &regrades,
-        &checked,
-        crate::inbox::sources::SuggestionMode::ActNow,
-    );
-    assert_eq!(measured_item.grade, sentinel::grade::Grade::Medium);
-    assert_eq!(
-        measured_item.reason,
-        "It claims a high impact and cites data that garimpo checked.",
-    );
-
-    let unmeasured_regraded = crate::inbox::sources::item_of_suggestion(
-        &suggestion_row(2, database::types::loops::SuggestionLevel::High),
-        &measured,
-        &regrades,
-        &checked,
-        crate::inbox::sources::SuggestionMode::ActNow,
-    );
-    assert_eq!(unmeasured_regraded.ruled.grade, sentinel::grade::Grade::Low);
-    assert_eq!(unmeasured_regraded.grade, sentinel::grade::Grade::High);
-    assert_eq!(
-        unmeasured_regraded.choice,
-        Some(sentinel::grade::Choice {
-            grade: sentinel::grade::Grade::High,
-            ruled_then: sentinel::grade::Grade::Low,
-        })
-    );
-}
-
 #[cfg(test)]
 mod database_tests {
-    async fn seed_shop_and_loop(pool: &database::Pool, client: &tokio_postgres::Client) {
+    async fn seed_shop(pool: &database::Pool) {
         let project = database::queries::ci_projects::UpsertProjectInput {
             slug: "shop".try_into().unwrap(),
             github_owner: "acme".try_into().unwrap(),
@@ -1173,23 +1046,6 @@ mod database_tests {
             outcome,
             database::queries::ci_projects::UpsertProjectOutcome::Upserted(_)
         ));
-        client
-            .batch_execute(
-                "INSERT INTO loops (public_id, project_id, name, objective, cadence, reads_runs,
-                 reads_job_logs, reads_tests, reads_signals, reads_insights, runs_per_week_max,
-                 tokens_per_week_max, tour_json, created_at, updated_at)
-             SELECT '0198b2f0-0000-7000-8000-000000000001'::uuid, id, 'Reliability',
-                 'Keep it green.', 'weekly', true, true, false, false, true, 5, 1000000, '[]',
-                 now(), now()
-               FROM projects WHERE slug = 'shop';
-             INSERT INTO analyses (public_id, project_id, kind, trigger, loop_id, state, attempts,
-                 input_tokens, output_tokens, requested_at, tour_json)
-             SELECT '0198b2f0-0000-7000-8000-000000000002'::uuid, project_id, 'suggest', 'cadence',
-                 id, 'queued', 0, 0, 0, now(), '[]'
-               FROM loops WHERE name = 'Reliability';",
-            )
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -1201,7 +1057,7 @@ mod database_tests {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        seed_shop_and_loop(&pool, &client).await;
+        seed_shop(&pool).await;
 
         let restarts_json = concat!(
             r#"{"kind":"metric","datasource_uid":"mimir","query":"restarts","#,
@@ -1326,51 +1182,7 @@ mod database_tests {
              SELECT '0198b2f0-0010-7000-8000-000000000002'::uuid, id, '{watch_plan}'::jsonb,
                  now() - interval '2 hours', 'judged', now(), 1, 'worse', 'Regressed.',
                  now() - interval '10 minutes'
-               FROM insights WHERE public_id = '0198b2f0-0020-7000-8000-000000000002'::uuid;
-
-             BEGIN;
-             INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title, problem,
-                 impact, recommended_position, state, created_at, state_changed_at,
-                 comparison_json)
-             SELECT '0198b2f0-0030-7000-8000-000000000001'::uuid, a.loop_id, a.project_id, a.id,
-                 'Regraded suggestion', 'Slow.', 'low', 0, 'new', now() - interval '2 hours',
-                 now() - interval '1 minute', '[]'::jsonb
-               FROM analyses AS a;
-             INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title, problem,
-                 impact, recommended_position, state, created_at, state_changed_at,
-                 comparison_json)
-             SELECT '0198b2f0-0030-7000-8000-000000000002'::uuid, a.loop_id, a.project_id, a.id,
-                 'Watched finished suggestion', 'Flaky.', 'low', 0, 'new',
-                 now() - interval '3 days', now() - interval '2 days', '[]'::jsonb
-               FROM analyses AS a;
-             INSERT INTO suggestion_options (suggestion_id, position, title, summary, impact,
-                 scope, risk, risk_level, brief)
-             SELECT id, 0, 'Do it', 'So.', 'Much.', 'Small.', 'None.', 'low', 'Do it.'
-               FROM suggestions;
-             COMMIT;
-
-             UPDATE suggestions
-                SET state = 'started', chosen_position = 0, issue_number = 302,
-                    issue_url = 'https://github.com/acme/shop/issues/302',
-                    state_changed_at = now() - interval '2 days'
-              WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;
-             UPDATE suggestions
-                SET state = 'closed', state_changed_at = now() - interval '1 day'
-              WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;
-             UPDATE suggestions
-                SET state = 'reflected', outcome = 'worked',
-                    state_changed_at = now() - interval '1 day'
-              WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;
-
-             INSERT INTO inbox_regrades (suggestion_id, ruled, chosen, chosen_at)
-             SELECT id, 'low', 'critical', now()
-               FROM suggestions WHERE public_id = '0198b2f0-0030-7000-8000-000000000001'::uuid;
-             INSERT INTO fix_watches (public_id, suggestion_id, plan_json, started_at, state,
-                 next_look_at, round, verdict, verdict_reason, judged_at)
-             SELECT '0198b2f0-0010-7000-8000-000000000003'::uuid, id, '{watch_plan}'::jsonb,
-                 now() - interval '2 hours', 'judged', now(), 1, 'worse', 'Worse.',
-                 now() - interval '10 minutes'
-               FROM suggestions WHERE public_id = '0198b2f0-0030-7000-8000-000000000002'::uuid;"
+               FROM insights WHERE public_id = '0198b2f0-0020-7000-8000-000000000002'::uuid;"
             ))
             .await
             .unwrap();
@@ -1381,7 +1193,7 @@ mod database_tests {
         ));
         let actual = crate::inbox::count_act_now(&pool).await.unwrap();
         assert_eq!(actual, crate::inbox::ActNow { problems: expected, is_partial: false });
-        assert_eq!(actual.problems, 10);
+        assert_eq!(actual.problems, 8);
     }
 
     #[tokio::test]
@@ -1399,7 +1211,7 @@ mod database_tests {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        seed_shop_and_loop(&pool, &client).await;
+        seed_shop(&pool).await;
 
         let err_json = concat!(
             r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,
@@ -1435,24 +1247,6 @@ mod database_tests {
                  CASE WHEN n <= 2 THEN 'open'::insight_state ELSE 'dismissed'::insight_state END,
                  now() - interval '2 hours', now() - interval '1 minute'
                FROM projects AS p, generate_series(1, 1052) AS n WHERE p.slug = 'shop';
-
-             BEGIN;
-             INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title, problem,
-                 impact, recommended_position, state, dismiss_reason, created_at, state_changed_at,
-                 comparison_json)
-             SELECT ('0198b2f0-0050-7000-8000-' || lpad(to_hex(n), 12, '0'))::uuid, a.loop_id,
-                 a.project_id, a.id, 'Suggestion ' || n, 'Problem ' || n, 'low', 0,
-                 CASE WHEN n <= 2 THEN 'new'::suggestion_state
-                      ELSE 'dismissed'::suggestion_state END,
-                 CASE WHEN n <= 2 THEN NULL ELSE 'Not needed.' END, now() - interval '2 hours',
-                 now() - interval '1 minute', '[]'::jsonb
-               FROM analyses AS a, generate_series(1, 1052) AS n;
-             INSERT INTO suggestion_options (suggestion_id, position, title, summary, impact,
-                 scope, risk, risk_level, brief)
-             SELECT id, 0, 'Do it', 'So.', 'Much.', 'Small.', 'None.', 'low', 'Do it.'
-               FROM suggestions;
-             COMMIT;
-
              INSERT INTO issue_pull_requests (project_id, issue_number, number, state,
                  first_seen_at, changed_at)
              SELECT id, 1, 9001, 'open', now(), now() FROM projects WHERE slug = 'shop';"
@@ -1491,12 +1285,12 @@ mod database_tests {
         let expected = crate::inbox::view::count_problems(crate::inbox::view::act_now(
             &crate::inbox::view::rows(full.items.clone()),
         ));
-        assert!(full.items.len() > 3_000, "full load reads finished bulk pages");
+        assert!(full.items.len() > 2_000, "full load reads finished bulk pages");
 
         let candidates = crate::inbox::load_act_now(&pool).await.unwrap();
-        assert_eq!(candidates.items.len(), 6, "active-candidate load skips finished bulk pages");
+        assert_eq!(candidates.items.len(), 4, "active-candidate load skips finished bulk pages");
 
-        for skipped_table in ["projects", "issue_pull_requests", "loops"] {
+        for skipped_table in ["projects", "issue_pull_requests"] {
             let sql = format!("ALTER TABLE {skipped_table} RENAME TO {skipped_table}_gone");
             client.batch_execute(&sql).await.unwrap();
         }
@@ -1520,7 +1314,7 @@ mod database_tests {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
-        seed_shop_and_loop(&pool, &client).await;
+        seed_shop(&pool).await;
 
         let err_json = concat!(
             r#"{"kind":"metric","datasource_uid":"mimir","query":"errors","#,

@@ -97,23 +97,17 @@ pub(crate) fn stored_solutions(
     sentinel::solution::telling(stored)
 }
 
-pub(crate) async fn load(
-    connection: &mut database::ReadConnection<'_>,
-    fingerprint: &database::types::sentinel::SentinelFingerprint,
-) -> Result<Option<Investigation>, database::Error> {
-    let found = database::queries::analyses::latest_explanation_of(connection, fingerprint).await?;
-    let Some(analysis) = found else {
-        return Ok(None);
-    };
-    let results = database::queries::analyses::results_of(connection, &[analysis.id]).await?;
+fn from_analysis(
+    analysis: database::queries::analyses::Analysis,
+    insights: Vec<database::queries::analyses::CitedInsight>,
+) -> Investigation {
     let (Some(summary), Some(finished_at)) = (analysis.summary, analysis.finished_at) else {
         unreachable!("a completed analysis has a summary and an end")
     };
     let solutions = stored_solutions(analysis.solutions_json);
-    let claims = claims(summary.as_str(), &results.insights);
-    let sources = sources(&results.insights);
-    let causes = results
-        .insights
+    let claims = claims(summary.as_str(), &insights);
+    let sources = sources(&insights);
+    let causes = insights
         .into_iter()
         .map(|cited| sentinel::render::Cause {
             title: cited.insight.title.as_str().to_owned(),
@@ -135,14 +129,63 @@ pub(crate) async fn load(
     });
     let text =
         sentinel::render::Investigation { summary: summary.as_str().to_owned(), causes, fix };
-    Ok(Some(Investigation {
-        analysis: analysis.public_id,
-        finished_at,
-        text,
-        solutions,
-        claims,
-        sources,
-    }))
+    Investigation { analysis: analysis.public_id, finished_at, text, solutions, claims, sources }
+}
+
+pub(crate) async fn load(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprint: &database::types::sentinel::SentinelFingerprint,
+) -> Result<Option<Investigation>, database::Error> {
+    let found = database::queries::analyses::latest_explanation_of(connection, fingerprint).await?;
+    let Some(analysis) = found else {
+        return Ok(None);
+    };
+    let results = database::queries::analyses::results_of(connection, &[analysis.id]).await?;
+    Ok(Some(from_analysis(analysis, results.insights)))
+}
+
+pub(super) async fn load_many(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprints: &[database::types::sentinel::SentinelFingerprint],
+) -> Result<
+    std::collections::BTreeMap<database::types::sentinel::SentinelFingerprint, Investigation>,
+    database::Error,
+> {
+    if fingerprints.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let analyses =
+        database::queries::analyses::latest_explanations_of(connection, fingerprints).await?;
+    if analyses.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut insights_by_analysis: std::collections::BTreeMap<
+        database::types::AnalysisId,
+        Vec<database::queries::analyses::CitedInsight>,
+    > = std::collections::BTreeMap::new();
+    let chunk_size = usize::from(database::queries::analyses::LISTED_MAX);
+    let ids: Vec<_> = analyses.iter().map(|analysis| analysis.id).collect();
+    for chunk in ids.chunks(chunk_size) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= chunk_size);
+        let results = database::queries::analyses::results_of(connection, chunk).await?;
+        for cited in results.insights {
+            insights_by_analysis.entry(cited.insight.analysis_id).or_default().push(cited);
+        }
+    }
+    let mut loaded = std::collections::BTreeMap::new();
+    for analysis in analyses {
+        let fingerprint = analysis
+            .finding_fingerprint
+            .clone()
+            .unwrap_or_else(|| unreachable!("explanation analyses carry their fingerprint"));
+        let insights = insights_by_analysis.remove(&analysis.id).unwrap_or_default();
+        let previous = loaded.insert(fingerprint, from_analysis(analysis, insights));
+        assert!(previous.is_none(), "one latest explanation per finding fingerprint");
+    }
+    assert_eq!(insights_by_analysis.len(), 0);
+    assert!(loaded.len() <= fingerprints.len());
+    Ok(loaded)
 }
 
 fn measured(evidence: &database::queries::analyses::Evidence) -> String {
@@ -197,22 +240,44 @@ fn counted(evidence: &database::queries::analyses::DatabaseEvidence) -> String {
     )
 }
 
-pub(super) async fn enrich(
-    connection: &mut database::ReadConnection<'_>,
-    fingerprint: &database::types::sentinel::SentinelFingerprint,
+pub(super) const fn needs_enrichment(write: &crate::sentinel::suggestions::SentinelWrite) -> bool {
+    matches!(
+        write.write,
+        crate::sentinel::SentinelWritePayload::Open { .. }
+            | crate::sentinel::SentinelWritePayload::Reopen { .. }
+    )
+}
+
+pub(super) fn enrich_with(
     write: &crate::sentinel::suggestions::SentinelWrite,
-) -> Result<crate::sentinel::suggestions::SentinelWrite, database::Error> {
+    investigation: Option<&Investigation>,
+) -> crate::sentinel::suggestions::SentinelWrite {
+    if investigation.is_some() {
+        assert!(needs_enrichment(write));
+    }
     let mut enriched = write.clone();
     let body = match &mut enriched.write {
         crate::sentinel::SentinelWritePayload::Open { body, .. }
         | crate::sentinel::SentinelWritePayload::Reopen { body, .. } => body,
         crate::sentinel::SentinelWritePayload::Comment { .. }
-        | crate::sentinel::SentinelWritePayload::Quiet { .. } => return Ok(enriched),
+        | crate::sentinel::SentinelWritePayload::Quiet { .. } => return enriched,
     };
-    if let Some(investigation) = load(connection, fingerprint).await? {
+    if let Some(investigation) = investigation {
         *body = sentinel::render::with_investigation(body, &investigation.text, write.audience);
     }
-    Ok(enriched)
+    enriched
+}
+
+pub(super) async fn enrich(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprint: &database::types::sentinel::SentinelFingerprint,
+    write: &crate::sentinel::suggestions::SentinelWrite,
+) -> Result<crate::sentinel::suggestions::SentinelWrite, database::Error> {
+    if !needs_enrichment(write) {
+        return Ok(write.clone());
+    }
+    let investigation = load(connection, fingerprint).await?;
+    Ok(enrich_with(write, investigation.as_ref()))
 }
 
 pub(crate) async fn attach(

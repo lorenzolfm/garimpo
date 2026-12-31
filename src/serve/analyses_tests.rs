@@ -14,7 +14,6 @@ pub(super) struct Watched {
     runs: std::sync::Arc<std::sync::atomic::AtomicU32>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    told: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Watched {
@@ -24,10 +23,6 @@ impl Watched {
 
     pub(super) fn was_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub(super) fn last_told(&self) -> String {
-        self.told.lock().unwrap().last().unwrap().clone()
     }
 
     pub(super) fn last_token(&self) -> String {
@@ -53,9 +48,6 @@ impl garimpo_analyst::harness::Harness for FakeHarness {
     ) -> garimpo_analyst::harness::Running<'a> {
         let run = self.watched.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.watched.tokens.lock().unwrap().push(ask.mcp_token.to_owned());
-        let labels = ask.images.iter().map(|image| image.label.as_str());
-        let told: Vec<&str> = std::iter::once(ask.prompt).chain(labels).collect();
-        self.watched.told.lock().unwrap().push(told.join("\n"));
         let acting = (self.act)(run, ask.mcp_token.to_owned());
         Box::pin(async move {
             tokio::select! {
@@ -248,15 +240,6 @@ impl Bench {
         harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
         done: impl AsyncFn() -> bool,
     ) {
-        self.work_with_until(harnesses, None, done).await;
-    }
-
-    pub(super) async fn work_with_until(
-        &self,
-        harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
-        browser: Option<&dyn garimpo_analyst::browser::Browser>,
-        done: impl AsyncFn() -> bool,
-    ) {
         let settings = garimpo_analyst::agent::Settings {
             mcp_url: "http://garimpo.test/mcp".to_owned(),
             poll_every: std::time::Duration::from_millis(20),
@@ -269,8 +252,7 @@ impl Bench {
             }
             stop.cancel();
         };
-        let work =
-            garimpo_analyst::agent::work(&self.analyst, harnesses, browser, &settings, &stop);
+        let work = garimpo_analyst::agent::work(&self.analyst, harnesses, &settings, &stop);
         let both = async { tokio::join!(work, watch) };
         let (worked, ()) = tokio::time::timeout(WAIT_MAX, Box::pin(both)).await.unwrap();
         worked.unwrap();
@@ -928,7 +910,6 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
                 cost_microusd: None,
             }),
             result_json: r#"{"summary":"late","insights":[]}"#.to_owned(),
-            rendering: None,
         };
         let late = bench.analyst.clone().complete(complete).await.unwrap().into_inner();
         assert!(!late.held);
@@ -960,7 +941,6 @@ async fn the_token_of_an_analysis_ends_only_with_its_attempt() {
             ..Default::default()
         }),
         result_json: r#"{"summary":"All is well.","insights":[]}"#.to_owned(),
-        rendering: None,
     };
     let completed = bench.analyst.clone().complete(complete).await.unwrap().into_inner();
     assert_eq!(completed.state(), garimpo_analyst::proto::AnalysisState::Completed);
@@ -1348,7 +1328,7 @@ async fn work_with(
         retry_after: std::time::Duration::from_millis(20),
     };
     let stop = tokio_util::sync::CancellationToken::new();
-    let work = garimpo_analyst::agent::work(&client, &harnesses, None, &settings, &stop);
+    let work = garimpo_analyst::agent::work(&client, &harnesses, &settings, &stop);
     let watch = async {
         while !until(&watched) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1394,7 +1374,7 @@ async fn a_revoked_runner_stops() {
     let settings = garimpo_analyst::agent::Settings::new("http://garimpo.test/mcp".to_owned());
     let stop = tokio_util::sync::CancellationToken::new();
     let harnesses = [harness];
-    let work = garimpo_analyst::agent::work(&client, &harnesses, None, &settings, &stop);
+    let work = garimpo_analyst::agent::work(&client, &harnesses, &settings, &stop);
     let ended = tokio::time::timeout(WAIT_MAX, work).await.unwrap();
     assert!(matches!(ended, Err(garimpo_analyst::Error::Refused(_))), "{ended:?}");
 }
@@ -1435,4 +1415,158 @@ async fn an_unpaired_runner_waits_for_a_token_that_garimpo_takes() {
     assert!(paired.unwrap().is_some());
     assert_eq!(std::fs::read_to_string(state_dir.join("credential")).unwrap(), "gana_stub\n");
     std::fs::remove_dir_all(&state_dir).unwrap();
+}
+
+#[tokio::test]
+async fn enqueue_due_runs_constant_statement_counts() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("analyses-test"));
+    let subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+
+    let bench = Box::pin(Bench::start()).await;
+    let count_statements = || -> usize {
+        spans
+            .get_finished_spans()
+            .unwrap()
+            .iter()
+            .filter(|span| matches!(span.name.as_ref(), "read transaction" | "write transaction"))
+            .map(|span| span.events.len())
+            .sum()
+    };
+
+    spans.reset();
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    assert_eq!(count_statements(), 1, "enqueue_due with no opted-in projects should run 1 query");
+
+    bench.set_enabled(true).await.unwrap();
+    bench.add_finding("1000000000000001", "elo").await;
+    bench.add_finding("1000000000000002", "elo").await;
+
+    spans.reset();
+    let one_project = bench.enqueue_due().await;
+    assert_eq!(
+        one_project,
+        features::analyses::Enqueued { findings: 2, reviews: 1, over_budget: 0 }
+    );
+    assert_eq!(
+        count_statements(),
+        6 + 1,
+        "1 opted-in project with 2 findings and 1 review should run 6 reads + 1 batch insert"
+    );
+
+    spans.reset();
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    assert_eq!(
+        count_statements(),
+        3,
+        "1 opted-in project with nothing due should run 3 read statements"
+    );
+
+    let extra_slugs = ["proj-2", "proj-3", "proj-4", "proj-5"];
+    for (offset, slug) in extra_slugs.iter().enumerate() {
+        let repo_id = 10 + i64::try_from(offset).unwrap();
+        drop(
+            crate::serve::mcp_tests::upsert_test_project(&bench.signals.pool, slug, repo_id, true)
+                .await,
+        );
+        bench
+            .signals
+            .client
+            .execute(
+                "INSERT INTO project_observability
+                     (project_id, namespace, service_names, enabled, created_at, updated_at)
+                 SELECT id, 'default', ARRAY[$1::text], true, now(), now()
+                   FROM projects
+                  WHERE slug = $1::text",
+                &[slug],
+            )
+            .await
+            .unwrap();
+    }
+    let newly_opted_in = ["hello", "proj-2", "proj-3", "proj-4", "proj-5"];
+    for slug in newly_opted_in {
+        let lookup = features::observability::ProjectLookup::Slug(slug.parse().unwrap());
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::analyses::set_enabled(&bench.signals.pool, lookup, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, features::analyses::SetEnabledOutcome::Enabled);
+    }
+    for (project_index, slug) in newly_opted_in.iter().enumerate() {
+        for finding_index in 0..2 {
+            let fingerprint = format!("200000000000{project_index:02x}{finding_index:02x}");
+            bench.add_finding(&fingerprint, slug).await;
+        }
+    }
+
+    spans.reset();
+    let six_projects = bench.enqueue_due().await;
+    assert_eq!(
+        six_projects,
+        features::analyses::Enqueued { findings: 10, reviews: 5, over_budget: 0 }
+    );
+    assert_eq!(
+        count_statements(),
+        6 + 1,
+        "6 opted-in projects with 10 findings and 5 reviews should run 6 reads + 1 batch insert"
+    );
+
+    spans.reset();
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    assert_eq!(
+        count_statements(),
+        3,
+        "6 opted-in projects with nothing due should still run 3 read statements"
+    );
+
+    for (index, slug) in extra_slugs.iter().enumerate() {
+        let fingerprint = format!("30000000000000{index:02x}");
+        bench.add_finding(&fingerprint, slug).await;
+    }
+
+    spans.reset();
+    let hitting_cap = bench.enqueue_due().await;
+    assert_eq!(
+        hitting_cap,
+        features::analyses::Enqueued { findings: 2, reviews: 0, over_budget: 2 }
+    );
+    assert_eq!(
+        count_statements(),
+        5 + 1,
+        "hitting daily budget cap with no reviews due should run 5 reads + 1 batch insert"
+    );
+
+    spans.reset();
+    let all_over_budget = bench.enqueue_due().await;
+    assert_eq!(
+        all_over_budget,
+        features::analyses::Enqueued { findings: 0, reviews: 0, over_budget: 2 }
+    );
+    assert_eq!(
+        count_statements(),
+        5,
+        "exhausted daily budget with no reviews due should run 5 reads + 0 inserts"
+    );
+
+    bench.signals.closer.close();
+    drop(subscriber);
+}
+
+#[tokio::test]
+async fn an_open_manual_review_skips_the_daily_review_in_enqueue_due() {
+    let bench = Bench::enabled().await;
+    bench.review().await;
+    assert_eq!(bench.enqueue_due().await, features::analyses::Enqueued::default());
+    let listed = bench.list().await;
+    assert_eq!(listed.analyses.len(), 1);
+    assert_eq!(listed.analyses[0].trigger(), crate::proto::AnalysisTrigger::Manual);
+    bench.signals.closer.close();
 }

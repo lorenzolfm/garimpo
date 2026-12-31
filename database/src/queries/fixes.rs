@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::PgExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
@@ -20,7 +21,6 @@ struct WatchRow {
     public_id: crate::types::Uuidv7,
     finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
     insight_id: Option<crate::types::InsightId>,
-    suggestion_id: Option<crate::types::SuggestionId>,
     solution: Option<crate::types::NonEmptyText>,
     plan_json: serde_json::Value,
     started_at: time::OffsetDateTime,
@@ -125,7 +125,6 @@ impl Watch {
             item: crate::queries::inbox::Item::from_columns(
                 row.finding_fingerprint,
                 row.insight_id,
-                row.suggestion_id,
             ),
             solution: row.solution,
             plan: row.plan_json,
@@ -188,7 +187,7 @@ pub async fn open(
     new: &NewWatch,
 ) -> Result<Option<crate::types::FixWatchId>, crate::Error> {
     let now = connection.now();
-    let (fingerprint, insight, suggestion) = new.item.columns();
+    let (fingerprint, insight) = new.item.columns();
     let first = crate::types::NonNegativeSmallint::try_from(0)
         .unwrap_or_else(|_| unreachable!("zero is not negative"));
     diesel::insert_into(crate::schema::fix_watches::table)
@@ -196,7 +195,6 @@ pub async fn open(
             crate::schema::fix_watches::public_id.eq(crate::types::Uuidv7::new(now)),
             crate::schema::fix_watches::finding_fingerprint.eq(fingerprint),
             crate::schema::fix_watches::insight_id.eq(insight),
-            crate::schema::fix_watches::suggestion_id.eq(suggestion),
             crate::schema::fix_watches::solution.eq(new.solution.as_ref()),
             crate::schema::fix_watches::plan_json.eq(&new.plan),
             crate::schema::fix_watches::started_at.eq(now),
@@ -217,6 +215,11 @@ pub async fn due(
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<crate::types::FixWatchId>, crate::Error> {
     crate::schema::fix_watches::table
+        .filter(
+            crate::schema::fix_watches::finding_fingerprint
+                .is_not_null()
+                .or(crate::schema::fix_watches::insight_id.is_not_null()),
+        )
         .filter(crate::schema::fix_watches::state.ne(crate::types::fixes::FixWatchState::Judged))
         .filter(crate::schema::fix_watches::next_look_at.le(now))
         .order((
@@ -233,6 +236,11 @@ pub async fn watch(
     id: crate::types::FixWatchId,
 ) -> Result<Option<Watch>, crate::Error> {
     let row = crate::schema::fix_watches::table
+        .filter(
+            crate::schema::fix_watches::finding_fingerprint
+                .is_not_null()
+                .or(crate::schema::fix_watches::insight_id.is_not_null()),
+        )
         .filter(crate::schema::fix_watches::id.eq(id))
         .select(WatchRow::as_select())
         .load_at_most_one(connection)
@@ -260,12 +268,6 @@ pub async fn watches_of(
                 .load_up_to(connection, WATCHES_PER_ITEM_MAX)
                 .await?
         },
-        crate::queries::inbox::Item::Suggestion(id) => {
-            watches
-                .filter(crate::schema::fix_watches::suggestion_id.eq(id))
-                .load_up_to(connection, WATCHES_PER_ITEM_MAX)
-                .await?
-        },
     };
     Ok(rows.into_iter().map(Watch::from_row).collect())
 }
@@ -290,14 +292,6 @@ pub async fn latest(
                 .filter(crate::schema::fix_watches::insight_id.is_not_null())
                 .distinct_on(crate::schema::fix_watches::insight_id)
                 .order((crate::schema::fix_watches::insight_id.asc(), newest))
-                .load_up_to(connection, LATEST_MAX)
-                .await?
-        },
-        crate::queries::inbox::Kind::Suggestion => {
-            watches
-                .filter(crate::schema::fix_watches::suggestion_id.is_not_null())
-                .distinct_on(crate::schema::fix_watches::suggestion_id)
-                .order((crate::schema::fix_watches::suggestion_id.asc(), newest))
                 .load_up_to(connection, LATEST_MAX)
                 .await?
         },
