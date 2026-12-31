@@ -37,7 +37,6 @@ import type {
   StartView,
   VerbName,
 } from "$lib/inbox-item";
-import { SolutionLevel } from "$lib/proto/garimpo/v1/analyses";
 import {
   FixAnswer,
   FixComparison,
@@ -51,6 +50,7 @@ import {
   InboxGrouping,
   InboxKind,
   InboxOrigin,
+  SolutionLevel,
   InboxState,
   InboxTray,
   InboxVerb,
@@ -127,7 +127,6 @@ const GROUPINGS: Record<InboxGroupingName, InboxGrouping> = {
 };
 
 const ORIGINS: Record<OriginName, InboxOrigin> = {
-  investigation: InboxOrigin.INVESTIGATION,
   model: InboxOrigin.MODEL,
   runbook: InboxOrigin.RUNBOOK,
   rules: InboxOrigin.RULES,
@@ -185,7 +184,6 @@ const COMPARISONS: Record<ComparisonName, FixComparison> = {
 const CHECK_SOURCES: Record<CheckSourceName, FixSource> = {
   metrics: FixSource.METRICS,
   logs: FixSource.LOGS,
-  database: FixSource.DATABASE,
 };
 
 const CHECKED: Record<CheckedSourceName, InboxCheckSource> = {

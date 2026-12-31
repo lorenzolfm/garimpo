@@ -596,7 +596,7 @@ async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_requ
         ]
     );
     assert!(matches!(shown.start, features::inbox::detail::Start::Blocked(_)));
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -624,7 +624,7 @@ async fn the_option_that_was_started_stays_on_the_page_of_an_insight() {
     let titles: Vec<_> = shown.offers.iter().map(|offer| offer.title.as_str()).collect();
     assert_eq!(titles, ["Way 1", "Way 4", "Way 0"]);
     assert_eq!(shown.chosen, Some(4));
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -661,7 +661,7 @@ async fn an_option_that_nobody_saw_is_not_recorded_as_the_one_that_was_started()
     let shown = read(&bench, id).await;
     assert_eq!(shown.chosen, None);
     assert!(shown.offers.iter().all(|offer| offer.title != empty), "{:?}", shown.offers);
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]

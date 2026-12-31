@@ -45,33 +45,25 @@ impl Served {
     pub(crate) async fn start_behind(
         trusted_proxies: features::forwarded::TrustedProxies,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(DEFAULTS, trusted_proxies, "1".parse()?, None).await
+        Self::start_with(DEFAULTS, trusted_proxies, "1".parse()?).await
     }
 
     pub(crate) async fn start_held(
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let trusted_proxies = features::forwarded::TrustedProxies::none();
-        Self::start_with(DEFAULTS, trusted_proxies, error_floor, None).await
-    }
-
-    pub(crate) async fn start_reading(
-        integrations: features::integrations::Source,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let trusted_proxies = features::forwarded::TrustedProxies::none();
-        Self::start_with(DEFAULTS, trusted_proxies, "1".parse()?, Some(integrations)).await
+        Self::start_with(DEFAULTS, trusted_proxies, error_floor).await
     }
 
     pub(crate) async fn start_on(base: Base<'_>) -> Result<Self, Box<dyn std::error::Error>> {
         let trusted_proxies = features::forwarded::TrustedProxies::none();
-        Self::start_with(base, trusted_proxies, "1".parse()?, None).await
+        Self::start_with(base, trusted_proxies, "1".parse()?).await
     }
 
     async fn start_with(
         base: Base<'_>,
         trusted_proxies: features::forwarded::TrustedProxies,
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
-        integrations: Option<features::integrations::Source>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         look(&test_database).await?.batch_execute(base.sql).await?;
@@ -121,8 +113,6 @@ impl Served {
             data_source_connector: std::sync::Arc::<garimpo::data_sources::GrafanaConnector>::clone(
                 &connector,
             ),
-            signal_reader: Some(connector),
-            integrations,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,

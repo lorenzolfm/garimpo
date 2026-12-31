@@ -2,17 +2,27 @@ type InboxClient =
     crate::proto::loops_service_client::LoopsServiceClient<tonic::transport::Channel>;
 
 pub(super) struct Bench {
-    pub(super) analyses: crate::serve::analyses_tests::Bench,
+    _served: crate::testing::Served,
+    session: String,
+    pool: database::Pool,
+    pub(super) closer: database_runtime::Closer,
+    client: tokio_postgres::Client,
+    pub(super) elo: database::queries::projects::ProjectRow,
     pub(super) inbox: InboxClient,
 }
 
 impl Bench {
+    fn with_session<T>(&self, message: T) -> tonic::Request<T> {
+        crate::serve::schedules_tests::with_bearer(message, &self.session)
+    }
+
     pub(super) async fn start() -> Self {
-        let analyses = Box::pin(crate::serve::analyses_tests::Bench::start()).await;
-        let inbox = InboxClient::connect(analyses.served.grpc_url.clone()).await.unwrap();
-        analyses
-            .signals
-            .client
+        let served = crate::testing::Served::start().await.unwrap();
+        let (pool, closer, client) = crate::serve::mcp_tests::pool_of(&served.test_database).await;
+        let elo = crate::serve::mcp_tests::upsert_test_project(&pool, "elo", 1, true).await;
+        let (_, session) = crate::serve::schedules_tests::create_admin_session(&served).await;
+        let inbox = InboxClient::connect(served.grpc_url.clone()).await.unwrap();
+        client
             .batch_execute(
                 "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
                      installation_id, default_branch, visibility, trusted_authors_only,
@@ -22,15 +32,15 @@ impl Bench {
             )
             .await
             .unwrap();
-        Self { analyses, inbox }
+        Self { _served: served, session, pool, closer, client, elo, inbox }
     }
 
     pub(super) fn pool(&self) -> &database::Pool {
-        &self.analyses.signals.pool
+        &self.pool
     }
 
     pub(super) fn client(&self) -> &tokio_postgres::Client {
-        &self.analyses.signals.client
+        &self.client
     }
 
     pub(super) async fn track(&self, tracker: &FakeTracker) -> features::fixes::tracking::Tracked {
@@ -184,12 +194,12 @@ pub(super) async fn list(
     bench: &Bench,
     request: crate::proto::ListInboxRequest,
 ) -> Result<crate::proto::ListInboxResponse, tonic::Status> {
-    let request = bench.analyses.with_session(request);
+    let request = bench.with_session(request);
     Ok(bench.inbox.clone().list_inbox(request).await?.into_inner())
 }
 
 async fn count(bench: &Bench) -> (u32, bool) {
-    let request = bench.analyses.with_session(crate::proto::CountActNowRequest {});
+    let request = bench.with_session(crate::proto::CountActNowRequest {});
     let found = bench.inbox.clone().count_act_now(request).await.unwrap().into_inner();
     (found.problems, found.is_partial)
 }
@@ -202,7 +212,7 @@ async fn set_grade(
 ) -> Result<crate::proto::SetInboxGradeResponse, tonic::Status> {
     let item = crate::proto::InboxRef { kind: kind.into(), id: id.to_owned() };
     let request = crate::proto::SetInboxGradeRequest { item: Some(item), grade: grade.into() };
-    let request = bench.analyses.with_session(request);
+    let request = bench.with_session(request);
     Ok(bench.inbox.clone().set_inbox_grade(request).await?.into_inner())
 }
 
@@ -261,7 +271,7 @@ async fn the_inbox_lists_findings_and_insights_and_pins_what_is_critical() {
         let refused = list(&bench, refused).await.unwrap_err();
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
     }
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -294,7 +304,7 @@ async fn a_source_that_fails_is_named_and_the_others_still_show() {
         .unwrap();
     hide("insights").await;
     assert!(list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.is_err());
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -342,7 +352,7 @@ async fn a_person_changes_a_grade_and_the_scorecard_counts_it() {
     ] {
         assert_eq!(set_grade(&bench, kind, id, low).await.unwrap_err().code(), code, "{id}");
     }
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -365,7 +375,7 @@ async fn grading_an_insight_that_follows_a_finding_grades_the_finding() {
     let sql = "SELECT count(*) FROM inbox_regrades WHERE finding_fingerprint = $1::text";
     let kept: i64 = bench.client().query_one(sql, &[&DOWN]).await.unwrap().get(0);
     assert_eq!(kept, 1);
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -384,7 +394,7 @@ async fn a_closed_finding_that_nobody_sees_any_more_leaves_act_now() {
     let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
     assert_eq!((inbox.needs_you, inbox.done), (0, 1));
     assert_eq!(titles(&inbox.stopped), [DOWN_TITLE], "it came back, and stopped again");
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -426,7 +436,7 @@ async fn a_closed_finding_that_came_back_is_listed_until_it_stops_unless_it_is_m
     let digest = format!("kind = 'digest', hold_reason = NULL, evidence_json = '{digest}'");
     let closed = crate::proto::InboxState::Closed;
     assert_eq!(shown(&digest).await, (None, 0, Some(closed)), "a person closed the summary");
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 async fn stop(bench: &Bench, ago: &str) {
@@ -466,7 +476,7 @@ async fn a_finding_that_stopped_leaves_the_list_and_stays_in_its_own_group_for_a
     stop(&bench, "25 hours").await;
     let (needs_you, _, done, stopped) = shown().await;
     assert_eq!((needs_you, done, stopped.len()), (0, 1, 0));
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -504,7 +514,7 @@ async fn a_finding_that_keeps_coming_back_stays_in_the_list_and_says_how_often()
     let sql = "SELECT cardinality(came_back_at) FROM sentinel_findings";
     let kept: i32 = bench.client().query_one(sql, &[]).await.unwrap().get(0);
     assert_eq!(kept, 2, "what is older than 7 days goes when it comes back");
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -519,7 +529,7 @@ async fn act_now_counts_what_the_inbox_pins_when_a_followed_finding_is_muted() {
     let inbox = list(&bench, asks(crate::proto::InboxTray::InFlight)).await.unwrap();
     assert_eq!((inbox.in_flight, inbox.done, inbox.act_now_total), (1, 1, 1));
     assert_eq!(count(&bench).await, (inbox.act_now_total, false));
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -548,7 +558,7 @@ async fn a_finding_starts_again_after_three_sweeps_or_a_day_without_it() {
                    AND cardinality(came_back_at) = 1";
     let again: bool = bench.client().query_one(sql, &[]).await.unwrap().get(0);
     assert!(again, "a finding that stopped after two missed sweeps starts again too");
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -579,7 +589,7 @@ async fn an_open_copy_leaves_the_inbox_and_started_or_answered_ones_stay_in_thei
     let started = add_copy("github_issue_number = 7").await;
     assert_eq!(started, ((0, 1, 0), vec![]), "the finding follows its started copy");
     assert_eq!(count(&bench).await, (1, false));
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -615,7 +625,7 @@ async fn the_inbox_names_the_source_whose_sweep_fails_until_it_works_again() {
     let again = checks().await.unwrap();
     assert_eq!(again.failure, None);
     assert_ne!(again.checked_at, worked.checked_at);
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -626,7 +636,7 @@ async fn list_source_checks_requires_auth_and_reads_only_source_checks() {
     assert_eq!(anonymous.unwrap_err().code(), tonic::Code::Unauthenticated);
 
     let list_checks = async || {
-        let request = bench.analyses.with_session(crate::proto::ListSourceChecksRequest {});
+        let request = bench.with_session(crate::proto::ListSourceChecksRequest {});
         bench.inbox.clone().list_source_checks(request).await.unwrap().into_inner().checks
     };
     assert_eq!(list_checks().await, []);
@@ -658,5 +668,5 @@ async fn list_source_checks_requires_auth_and_reads_only_source_checks() {
     let failure = sentinel_check.failure.as_ref().expect("sentinel failure is returned");
     assert_eq!(failure.error, "Grafana timed out");
     assert!(failure.since.is_some());
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }

@@ -873,11 +873,7 @@ fn routes(
         let name = service.name();
         let snake = name.to_snake_case();
         let server = format!("{proto}::{snake}_server::{name}Server");
-        let mut made = format!("{server}::new({HELPERS}::Adapted({snake}))");
-        if name == "AnalystService" {
-            let limit = "crate::grpc::analyses::MESSAGE_BYTES_MAX";
-            write!(made, ".max_decoding_message_size({limit})")?;
-        }
+        let made = format!("{server}::new({HELPERS}::Adapted({snake}))");
         if index == 0 {
             writeln!(out, "    tonic::service::Routes::new({made})")?;
         } else {

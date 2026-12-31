@@ -1,28 +1,3 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Best {
-    Investigation,
-    Explanation,
-    Rules,
-}
-
-impl Best {
-    pub(crate) fn of(
-        audience: sentinel::render::Audience,
-        active_since: time::OffsetDateTime,
-        investigated_at: Option<time::OffsetDateTime>,
-        is_explained: bool,
-    ) -> Self {
-        if !audience.explained() {
-            return Self::Rules;
-        }
-        match investigated_at {
-            Some(at) if at >= active_since || !is_explained => Self::Investigation,
-            Some(_) | None if is_explained => Self::Explanation,
-            Some(_) | None => Self::Rules,
-        }
-    }
-}
-
 struct Asked {
     id: crate::inbox::item::ItemId,
     fingerprint: database::types::sentinel::SentinelFingerprint,
@@ -35,27 +10,18 @@ struct Stored {
         database::types::sentinel::SentinelFingerprint,
         database::queries::inbox::Explained,
     >,
-    investigations: std::collections::BTreeMap<
-        database::types::sentinel::SentinelFingerprint,
-        database::queries::inbox::Solved,
-    >,
 }
 
 impl Stored {
     fn from_rows(
         visibilities: crate::sentinel::suggestions::Visibilities,
         explanations: Vec<database::queries::inbox::Explained>,
-        investigations: Vec<database::queries::inbox::Solved>,
     ) -> Self {
         let mut by_explanation = std::collections::BTreeMap::new();
         for row in explanations {
             by_explanation.entry(row.fingerprint.clone()).or_insert(row);
         }
-        let mut by_investigation = std::collections::BTreeMap::new();
-        for row in investigations {
-            by_investigation.entry(row.fingerprint.clone()).or_insert(row);
-        }
-        Self { visibilities, explanations: by_explanation, investigations: by_investigation }
+        Self { visibilities, explanations: by_explanation }
     }
 }
 
@@ -86,25 +52,13 @@ fn stored_fix(
     let title = |solutions: &[sentinel::solution::Solution]| {
         solutions.first().map(|solution| solution.title.clone())
     };
-    let explained = stored
+    stored
         .explanations
         .get(&asked.fingerprint)
         .and_then(|row| {
             crate::sentinel::suggestions::Explained::for_audience(&row.explanation_json, audience)
         })
-        .and_then(|explanation| title(explanation.solutions()));
-    let investigated = stored.investigations.get(&asked.fingerprint).and_then(|row| {
-        let solutions =
-            crate::sentinel::investigation::stored_solutions(row.solutions_json.clone());
-        Some((title(&solutions)?, row.finished_at))
-    });
-    let investigated_at = investigated.as_ref().map(|(_, at)| *at);
-    let active_since = asked.signal.active_since;
-    match Best::of(audience, active_since, investigated_at, explained.is_some()) {
-        Best::Investigation => investigated.map(|(title, _)| title),
-        Best::Explanation => explained,
-        Best::Rules => None,
-    }
+        .and_then(|explanation| title(explanation.solutions()))
 }
 
 pub(super) async fn recommend(
@@ -134,9 +88,7 @@ pub(super) async fn recommend(
             let visibilities = crate::sentinel::suggestions::Visibilities::load(connection).await?;
             let explanations =
                 database::queries::inbox::last_explanations(connection, &fingerprints).await?;
-            let investigations =
-                database::queries::inbox::last_investigations(connection, &fingerprints).await?;
-            Ok(Stored::from_rows(visibilities, explanations, investigations))
+            Ok(Stored::from_rows(visibilities, explanations))
         })
         .await?;
     let config = config.map(std::sync::Arc::as_ref);
@@ -149,27 +101,8 @@ pub(super) async fn recommend(
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_newest_answer_about_this_time_wins_and_the_rules_fill_in() {
-        let since = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
-        let (before, after) = (since - time::Duration::HOUR, since + time::Duration::HOUR);
-        let private = sentinel::render::Audience::Private;
-        let best = |investigated, is_explained| {
-            crate::inbox::fixes::Best::of(private, since, investigated, is_explained)
-        };
-        assert_eq!(best(Some(after), true), crate::inbox::fixes::Best::Investigation);
-        assert_eq!(best(Some(before), true), crate::inbox::fixes::Best::Explanation);
-        assert_eq!(best(Some(before), false), crate::inbox::fixes::Best::Investigation);
-        assert_eq!(best(None, true), crate::inbox::fixes::Best::Explanation);
-        assert_eq!(best(None, false), crate::inbox::fixes::Best::Rules);
-        let unclaimed = sentinel::render::Audience::PublicUnclaimed;
-        let hidden = crate::inbox::fixes::Best::of(unclaimed, since, Some(after), true);
-        assert_eq!(hidden, crate::inbox::fixes::Best::Rules);
-    }
-
     fn asked_finding(fingerprint: &str, active_since: time::OffsetDateTime) -> super::Asked {
         let fp: database::types::sentinel::SentinelFingerprint = fingerprint.parse().unwrap();
         let evidence = serde_json::json!({
@@ -230,22 +163,19 @@ mod tests {
     #[test]
     fn stored_fix_uses_indexed_lookups_and_keeps_first_match() {
         let active_since = time::macros::datetime!(2026-12-24 12:00 UTC);
-        let newer = active_since + time::Duration::minutes(10);
-        let older = active_since - time::Duration::minutes(10);
 
-        let fp_both = "0000000000000001";
+        let fp_duplicate = "0000000000000001";
         let fp_explained = "0000000000000002";
-        let fp_old_inv = "0000000000000003";
         let fp_audience = "0000000000000004";
         let fp_missing = "0000000000000005";
 
         let explanations = vec![
             database::queries::inbox::Explained {
-                fingerprint: fp_both.parse().unwrap(),
+                fingerprint: fp_duplicate.parse().unwrap(),
                 explanation_json: explanation_json("public", "Raise api timeout"),
             },
             database::queries::inbox::Explained {
-                fingerprint: fp_both.parse().unwrap(),
+                fingerprint: fp_duplicate.parse().unwrap(),
                 explanation_json: explanation_json("public", "Lower api timeout"),
             },
             database::queries::inbox::Explained {
@@ -253,52 +183,22 @@ mod tests {
                 explanation_json: explanation_json("public", "Add retry backoff"),
             },
             database::queries::inbox::Explained {
-                fingerprint: fp_explained.parse().unwrap(),
-                explanation_json: explanation_json("public", "Remove retry backoff"),
-            },
-            database::queries::inbox::Explained {
-                fingerprint: fp_old_inv.parse().unwrap(),
-                explanation_json: explanation_json("public", "Restart api pool"),
-            },
-            database::queries::inbox::Explained {
                 fingerprint: fp_audience.parse().unwrap(),
                 explanation_json: explanation_json("private", "Hide private fix"),
-            },
-        ];
-        let investigations = vec![
-            database::queries::inbox::Solved {
-                fingerprint: fp_both.parse().unwrap(),
-                solutions_json: Some(solutions_json("Increase api memory")),
-                finished_at: newer,
-            },
-            database::queries::inbox::Solved {
-                fingerprint: fp_both.parse().unwrap(),
-                solutions_json: Some(solutions_json("Decrease api memory")),
-                finished_at: newer + time::Duration::minutes(5),
-            },
-            database::queries::inbox::Solved {
-                fingerprint: fp_old_inv.parse().unwrap(),
-                solutions_json: Some(solutions_json("Stale memory fix")),
-                finished_at: older,
             },
         ];
         let stored = super::Stored::from_rows(
             crate::sentinel::suggestions::Visibilities::empty(),
             explanations,
-            investigations,
         );
 
         assert_eq!(
-            super::stored_fix(&asked_finding(fp_both, active_since), None, &stored).as_deref(),
-            Some("Increase api memory"),
+            super::stored_fix(&asked_finding(fp_duplicate, active_since), None, &stored).as_deref(),
+            Some("Raise api timeout"),
         );
         assert_eq!(
             super::stored_fix(&asked_finding(fp_explained, active_since), None, &stored).as_deref(),
             Some("Add retry backoff"),
-        );
-        assert_eq!(
-            super::stored_fix(&asked_finding(fp_old_inv, active_since), None, &stored).as_deref(),
-            Some("Restart api pool"),
         );
         assert_eq!(
             super::stored_fix(&asked_finding(fp_audience, active_since), None, &stored),

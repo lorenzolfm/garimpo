@@ -3,7 +3,7 @@ pub(crate) struct Inbox {
 }
 
 fn positive(number: database::types::PositiveInteger) -> u32 {
-    crate::grpc::analyses::unsigned(*number)
+    crate::grpc::inbox::unsigned(*number)
 }
 
 impl Inbox {
@@ -57,18 +57,18 @@ impl Inbox {
                 changed @ features::fixes::plan::BadPlan::Changed,
             ) => return Err(tonic::Status::failed_precondition(changed.to_string())),
             features::fixes::acts::PrepareOutcome::BadPlan(bad) => {
-                return Err(crate::grpc::analyses::invalid("plan", bad));
+                return Err(crate::grpc::inbox::invalid("plan", bad));
             },
         };
         let solution = crate::grpc::inbox::detail::parse_note(&request.solution_title)?;
         let option = usize::try_from(request.option)
-            .map_err(|error| crate::grpc::analyses::invalid("option", error))?;
+            .map_err(|error| crate::grpc::inbox::invalid("option", error))?;
         let draft = request
             .text
             .map(|text| features::brief::Draft::parse(&text.title, &text.body))
             .transpose()
-            .map_err(|error| crate::grpc::analyses::invalid("text", error))?;
-        let needs_text = || crate::grpc::analyses::invalid("text", "must be given");
+            .map_err(|error| crate::grpc::inbox::invalid("text", error))?;
+        let needs_text = || crate::grpc::inbox::invalid("text", "must be given");
         let status = |error: database::Error| crate::grpc::database_status(&error);
         let opener = self.state.issue_opener.as_deref();
         if is_again {
@@ -97,7 +97,7 @@ impl Inbox {
                 let filing = match draft {
                     Some(draft) => {
                         let digest = digest.ok_or_else(|| {
-                            crate::grpc::analyses::invalid("digest", "must be given")
+                            crate::grpc::inbox::invalid("digest", "must be given")
                         })?;
                         let solution = solution.clone();
                         let written =
@@ -384,7 +384,7 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
                 let features::inbox::item::ItemId::Finding(fingerprint) =
                     crate::grpc::inbox::parse_ref(&body.item)?
                 else {
-                    return Err(crate::grpc::analyses::invalid("item", "only a finding can wait"));
+                    return Err(crate::grpc::inbox::invalid("item", "only a finding can wait"));
                 };
                 let length = crate::grpc::sentinel::parse_snooze(body.hours)?;
                 let pool = &self.state.database;
@@ -413,10 +413,7 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
                 let features::inbox::item::ItemId::Finding(fingerprint) =
                     crate::grpc::inbox::parse_ref(&body.item)?
                 else {
-                    return Err(crate::grpc::analyses::invalid(
-                        "item",
-                        "only a finding can be muted",
-                    ));
+                    return Err(crate::grpc::inbox::invalid("item", "only a finding can be muted"));
                 };
                 let pool = &self.state.database;
                 let outcome = features::inbox::deeds::unmute(pool, fingerprint, Some(by))

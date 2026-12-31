@@ -117,7 +117,6 @@ let
   };
 
   programs = {
-    analyst = package "garimpo-analyst";
     server = package "garimpo";
     web = {
       inherit proto;

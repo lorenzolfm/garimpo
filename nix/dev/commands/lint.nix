@@ -222,21 +222,15 @@ in
       trap 'rm -rf -- "$base"' EXIT
       git archive "$against" buf.yaml proto | tar --extract --directory "$base"
       local api="$base/proto/garimpo/v1"
-      if [[ -f "$api/loops.proto" ]] &&
-        [[ $(git hash-object "$api/loops.proto") == 4eff5a5d45694839fb84fecd4cf0009cac98de83 ]] &&
-        [[ $(git hash-object "$api/analyses.proto") == f840af9844b6b9cace475d6f90b4d44890ac8f27 ]]
+      if [[ -f "$api/analyses.proto" ]] &&
+        [[ $(git hash-object "$api/analyses.proto") == 2b698d8d6ed152050d36650451bc2761ccbb4562 ]]
       then
         awk '
-          /rpc GetProjectLoops/ { retired = 1 }
-          /^}/ { retired = 0 }
+          /^service / { retired = 1 }
           !retired { print }
-        ' "$api/loops.proto" > "$api/loops.proto.new"
-        mv "$api/loops.proto.new" "$api/loops.proto"
-        for file in "$api/loops.proto" "$api/analyses.proto"; do
-          awk '{ gsub(/SuggestionLevel/, "SolutionLevel")
-                 gsub(/SuggestionOption/, "SolutionOption"); print }' "$file" > "$file.new"
-          mv "$file.new" "$file"
-        done
+          /^}/ { retired = 0 }
+        ' "$api/analyses.proto" > "$api/analyses.proto.new"
+        mv "$api/analyses.proto.new" "$api/analyses.proto"
       fi
       buf breaking --config "$base/buf.yaml" --against "$base"
     }

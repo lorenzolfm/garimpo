@@ -503,7 +503,9 @@ fn accepted(proposal: &sentinel::check::Proposal) -> Result<sentinel::check::Che
         sentinel::check::Source::Logs => sentinel::scope::LogScope::new("any", &["any"])
             .and_then(|scope| scope.scope(&proposal.query))
             .map(drop),
-        sentinel::check::Source::Database => Ok(()),
+        sentinel::check::Source::Database => {
+            return Err("database checks are no longer supported".to_owned());
+        },
     };
     scoped.map_err(|refused| format!("{}: {refused}", proposal.title))?;
     let window = window_of(&proposal);

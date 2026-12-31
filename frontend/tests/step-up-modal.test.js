@@ -185,10 +185,12 @@ describe("StepUpModal layout and reflow", () => {
     );
     assertLacksClasses(dialogClasses, ["p-6"], "dialog");
 
-    const headerMatch = body.match(
-      /(<div[^>]*class="[^"]*border-b border-border-subtle[^"]*"[^>]*>)([\s\S]*?)<form\b/,
+    const headerRegex = new RegExp(
+      '(<div[^>]*class="[^"]*border-b border-border-subtle[^"]*"[^>]*>)' +
+        '([\\s\\S]*?)<div[^>]*class="[^"]*overflow-y-auto[^"]*"[^>]*>',
     );
-    assert.ok(headerMatch !== null, "renders header before form");
+    const headerMatch = body.match(headerRegex);
+    assert.ok(headerMatch !== null, "renders header before scrollable body");
     const [, headerOpenTag, headerInner] = headerMatch;
     assertHasClasses(
       extractTagClasses(headerOpenTag, "header"),
@@ -207,39 +209,35 @@ describe("StepUpModal layout and reflow", () => {
     );
     assert.match(headerInner, /<div class="min-w-0">\s*<h2\b/);
 
-    const closeButtonOpenTag = findSingleButtonOpenTag(headerInner, "Close", "header");
+    const closeButtonOpenTag = findSingleButtonOpenTag(headerInner, "×", "header");
     assert.match(closeButtonOpenTag, /\btype="button"/);
+    assert.match(closeButtonOpenTag, /\baria-label="Close modal"/);
     assertHasClasses(
       extractTagClasses(closeButtonOpenTag, "close button"),
-      ["shrink-0"],
+      ["min-h-11", "min-w-11", "shrink-0"],
       "close button",
     );
-
-    const formMatch = body.match(/(<form[^>]*>)([\s\S]*?)<\/form>/);
-    assert.ok(formMatch !== null, "renders form inside dialog");
-    const [, formOpenTag, formInner] = formMatch;
-    assertHasClasses(
-      extractTagClasses(formOpenTag, "form"),
-      ["flex", "min-h-0", "flex-1", "flex-col"],
-      "form",
-    );
+    assert.match(headerInner, /<span[^>]*aria-hidden="true"[^>]*>×<\/span>/);
 
     const scrollAndFooterPattern = new RegExp(
       '(<div[^>]*class="[^"]*overflow-y-auto[^"]*"[^>]*>)([\\s\\S]*?)' +
         '(<div[^>]*class="[^"]*border-t border-border-subtle[^"]*"[^>]*>)([\\s\\S]*)$',
     );
-    const scrollBodyMatch = formInner.match(scrollAndFooterPattern);
-    assert.ok(
-      scrollBodyMatch !== null,
-      "renders scrollable body followed by pinned footer inside form",
-    );
+    const scrollBodyMatch = body.match(scrollAndFooterPattern);
+    assert.ok(scrollBodyMatch !== null, "renders scrollable body followed by pinned split footer");
 
     const [, scrollOpenTag, scrollContent, footerOpenTag, footerContent] = scrollBodyMatch;
     assertHasClasses(
       extractTagClasses(scrollOpenTag, "scroll body"),
-      ["min-h-0", "flex-1", "space-y-4", "overflow-y-auto", "px-6", "py-4"],
+      ["min-h-0", "flex-1", "overflow-y-auto", "px-6", "py-4"],
       "scroll body",
     );
+
+    const formMatch = scrollContent.match(/(<form[^>]*>)([\s\S]*?)<\/form>/);
+    assert.ok(formMatch !== null, "renders form inside scrollable body");
+    const [, formOpenTag] = formMatch;
+    const formIdMatch = formOpenTag.match(/\bid="([^"]+)"/);
+    assert.ok(formIdMatch !== null, "form has an id for footer submit association");
 
     assert.match(scrollContent, /<dl\b/);
     assert.match(scrollContent, /\bbreak-all\b/);
@@ -256,7 +254,7 @@ describe("StepUpModal layout and reflow", () => {
         "flex",
         "shrink-0",
         "items-center",
-        "justify-end",
+        "justify-between",
         "border-t",
         "border-border-subtle",
         "bg-surface-subtle/60",
@@ -268,6 +266,11 @@ describe("StepUpModal layout and reflow", () => {
 
     const cancelButtonOpenTag = findSingleButtonOpenTag(footerContent, "Cancel", "footer");
     assert.match(cancelButtonOpenTag, /\btype="button"/);
+    assertHasClasses(
+      extractTagClasses(cancelButtonOpenTag, "cancel button"),
+      ["min-h-11"],
+      "cancel button",
+    );
 
     const confirmButtonOpenTag = findSingleButtonOpenTag(
       footerContent,
@@ -275,6 +278,12 @@ describe("StepUpModal layout and reflow", () => {
       "footer",
     );
     assert.match(confirmButtonOpenTag, /\btype="submit"/);
+    assert.match(confirmButtonOpenTag, new RegExp(`\\bform="${formIdMatch[1]}"`));
+    assertHasClasses(
+      extractTagClasses(confirmButtonOpenTag, "confirm button"),
+      ["min-h-11"],
+      "confirm button",
+    );
   });
 
   it("renders nothing when closed", () => {

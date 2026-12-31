@@ -3,7 +3,7 @@ pub(in crate::grpc) fn parse_reason(
 ) -> Result<database::types::inbox::ArchiveReason, tonic::Status> {
     match raw {
         crate::proto::InboxArchiveReason::Unspecified => {
-            Err(crate::grpc::analyses::invalid("reason", "must be given"))
+            Err(crate::grpc::inbox::invalid("reason", "must be given"))
         },
         crate::proto::InboxArchiveReason::NotWorthIt => {
             Ok(database::types::inbox::ArchiveReason::NotWorthIt)
@@ -23,19 +23,18 @@ pub(in crate::grpc) fn parse_note(
         return Ok(None);
     }
     if note.chars().count() > features::inbox::deeds::NOTE_CHARS_MAX {
-        return Err(crate::grpc::analyses::invalid("note", "must be at most 1000 characters"));
+        return Err(crate::grpc::inbox::invalid("note", "must be at most 1000 characters"));
     }
     if note.chars().any(char::is_control) {
-        return Err(crate::grpc::analyses::invalid("note", "must be one line"));
+        return Err(crate::grpc::inbox::invalid("note", "must be one line"));
     }
     database::types::NonEmptyText::try_from(note.to_owned())
         .map(Some)
-        .map_err(|error| crate::grpc::analyses::invalid("note", error))
+        .map_err(|error| crate::grpc::inbox::invalid("note", error))
 }
 
 const fn proto_origin(origin: features::inbox::detail::Origin) -> crate::proto::InboxOrigin {
     match origin {
-        features::inbox::detail::Origin::Investigation => crate::proto::InboxOrigin::Investigation,
         features::inbox::detail::Origin::Model => crate::proto::InboxOrigin::Model,
         features::inbox::detail::Origin::Runbook => crate::proto::InboxOrigin::Runbook,
         features::inbox::detail::Origin::Rules => crate::proto::InboxOrigin::Rules,

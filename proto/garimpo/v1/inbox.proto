@@ -1,7 +1,6 @@
 syntax = "proto3";
 package garimpo.v1;
 
-import "garimpo/v1/analyses.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
@@ -71,7 +70,8 @@ enum InboxState {
 
 enum InboxOrigin {
   INBOX_ORIGIN_UNSPECIFIED = 0;
-  INBOX_ORIGIN_INVESTIGATION = 1;
+  reserved 1;
+  reserved "INBOX_ORIGIN_INVESTIGATION";
   INBOX_ORIGIN_MODEL = 2;
   INBOX_ORIGIN_RUNBOOK = 3;
   INBOX_ORIGIN_RULES = 4;
@@ -261,6 +261,18 @@ message InboxSource {
 message InboxRating {
   SolutionLevel level = 1;
   string note = 2;
+}
+
+enum SolutionLevel {
+  SOLUTION_LEVEL_UNSPECIFIED = 0;
+  SOLUTION_LEVEL_LOW = 1;
+  SOLUTION_LEVEL_MEDIUM = 2;
+  SOLUTION_LEVEL_HIGH = 3;
+}
+
+message ChartPoint {
+  int64 unix_seconds = 1;
+  double value = 2;
 }
 
 message InboxSolution {

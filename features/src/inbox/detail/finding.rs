@@ -12,17 +12,11 @@ struct Explained {
     origin: crate::inbox::detail::Origin,
 }
 
-struct Known {
-    investigation: Option<crate::sentinel::investigation::Investigation>,
-    explanation: Option<(sentinel::explain::Explanation, time::OffsetDateTime)>,
-}
-
 fn shown(
     plain: sentinel::solution::Plain,
     title: &str,
     seen_at: time::OffsetDateTime,
     found_at: Option<time::OffsetDateTime>,
-    by_model: crate::inbox::detail::Origin,
 ) -> Explained {
     let sentinel::solution::Plain { claims, sources, measured, offers, author } = plain;
     let sources = sources
@@ -56,47 +50,12 @@ fn shown(
         })
         .collect();
     let origin = match author {
-        sentinel::solution::Author::Model => by_model,
+        sentinel::solution::Author::Model => crate::inbox::detail::Origin::Model,
         sentinel::solution::Author::Rules => crate::inbox::detail::Origin::Rules,
         sentinel::solution::Author::Runbook => crate::inbox::detail::Origin::Runbook,
         sentinel::solution::Author::Nobody => crate::inbox::detail::Origin::Evidence,
     };
     Explained { claims, sources, offers, origin }
-}
-
-fn investigated(
-    investigation: &crate::sentinel::investigation::Investigation,
-    solutions: &[sentinel::solution::Solution],
-    row: &database::queries::sentinel::SentinelFinding,
-    finding: &sentinel::finding::Finding,
-    context: sentinel::render::Context<'_>,
-) -> Explained {
-    let is_private = context.audience == sentinel::render::Audience::Private;
-    let sources: Vec<_> = investigation.sources.iter().map(|cited| cited.source.clone()).collect();
-    let hidden: Vec<_> = investigation
-        .sources
-        .iter()
-        .filter(|cited| cited.is_from_database && !is_private)
-        .map(|cited| cited.source.id.clone())
-        .collect();
-    let idea = investigation.text.fix.as_ref().filter(|_| solutions.is_empty()).and_then(|fix| {
-        let idea = format!("The analyst's idea for a small fix: {}. {}", fix.title, fix.brief);
-        crate::sentinel::investigation::claim(&idea, Vec::new())
-    });
-    let found = sentinel::solution::Investigated {
-        claims: &investigation.claims,
-        sources: &sources,
-        hidden: &hidden,
-        solutions,
-        idea: idea.as_ref().map(|idea| idea.text.as_str()),
-    };
-    shown(
-        sentinel::solution::plain(finding, context, found),
-        &sentinel::render::public_title(finding, context.audience),
-        row.last_seen,
-        Some(investigation.finished_at),
-        crate::inbox::detail::Origin::Investigation,
-    )
 }
 
 fn explained(
@@ -111,7 +70,6 @@ fn explained(
                 claims: explanation.claims(),
                 sources: explanation.sources(),
                 solutions: explanation.solutions(),
-                ..sentinel::solution::Investigated::default()
             }
         });
     shown(
@@ -119,38 +77,7 @@ fn explained(
         &sentinel::render::public_title(finding, context.audience),
         row.last_seen,
         explanation.map(|(_, at)| *at),
-        crate::inbox::detail::Origin::Model,
     )
-}
-
-fn explain(
-    known: &Known,
-    row: &database::queries::sentinel::SentinelFinding,
-    finding: &sentinel::finding::Finding,
-    context: sentinel::render::Context<'_>,
-) -> Explained {
-    let investigation = known.investigation.as_ref();
-    let solved = investigation.filter(|found| !found.solutions.is_empty());
-    let explanation =
-        known.explanation.as_ref().filter(|(explanation, _)| !explanation.solutions().is_empty());
-    let best = crate::inbox::fixes::Best::of(
-        context.audience,
-        row.active_since,
-        solved.map(|found| found.finished_at),
-        explanation.is_some(),
-    );
-    match (best, investigation) {
-        (crate::inbox::fixes::Best::Investigation, Some(found)) => {
-            investigated(found, &found.solutions, row, finding, context)
-        },
-        (crate::inbox::fixes::Best::Rules, Some(found)) => {
-            investigated(found, &[], row, finding, context)
-        },
-        (crate::inbox::fixes::Best::Explanation, _) => {
-            explained(explanation, row, finding, context)
-        },
-        (_, None) => explained(known.explanation.as_ref(), row, finding, context),
-    }
 }
 
 fn chart(
@@ -291,40 +218,24 @@ fn acted(action: &database::queries::sentinel::SentinelAction) -> Vec<crate::inb
     events
 }
 
-fn looked_into(
-    known: &Known,
+fn explanation_event(
+    explanation: &sentinel::explain::Explanation,
+    at: time::OffsetDateTime,
     finding: &sentinel::finding::Finding,
-) -> Vec<crate::inbox::detail::Event> {
-    let mut events = Vec::new();
-    if let Some(found) = &known.investigation {
-        let title = "The analyst looked into it";
-        let mut event = crate::inbox::detail::Event::new(found.finished_at, title)
-            .text(found.text.summary.clone());
-        event.points = found
-            .text
-            .causes
-            .iter()
-            .map(|cause| format!("Found: {}", cause.title))
-            .chain(found.sources.iter().map(|cited| format!("Checked: {}", cited.source.text)))
-            .collect();
-        events.push(event);
-    }
-    if let Some((explanation, at)) = &known.explanation {
-        let mut event = crate::inbox::detail::Event::new(*at, "A model explained it");
-        event.text = explanation.facts_about(finding);
-        event.points = vec![
-            format!("Suspected: {}", explanation.suspected_component()),
-            format!("Look next: {}", explanation.next_diagnostic_step()),
-        ];
-        events.push(event);
-    }
-    events
+) -> crate::inbox::detail::Event {
+    let mut event = crate::inbox::detail::Event::new(at, "A model explained it");
+    event.text = explanation.facts_about(finding);
+    event.points = vec![
+        format!("Suspected: {}", explanation.suspected_component()),
+        format!("Look next: {}", explanation.next_diagnostic_step()),
+    ];
+    event
 }
 
 fn activity(
     row: &database::queries::sentinel::SentinelFinding,
     sightings: usize,
-    known: &Known,
+    has_explanation: bool,
 ) -> String {
     let max = usize::from(database::queries::sentinel::SIGHTINGS_PER_FINDING_MAX);
     let mut text = match sightings {
@@ -338,11 +249,9 @@ fn activity(
     } else if *row.absent_sweeps > 0 {
         text.push_str(" The newest check didn't see it.");
     }
-    text.push_str(match (&known.investigation, &known.explanation) {
-        (Some(_), _) => " The analyst looked into it.",
-        (None, Some(_)) => " A model explained it.",
-        (None, None) => "",
-    });
+    if has_explanation {
+        text.push_str(" A model explained it.");
+    }
     let place = row.issue_ref().map_or_else(
         || " It has no issue yet.".to_owned(),
         |issue| format!(" It is in {}#{}.", issue.repo.as_str(), *issue.number),
@@ -464,22 +373,19 @@ pub(super) async fn read(
         },
     };
     let stored = database::queries::sentinel::explanation_of(connection, fingerprint).await?;
-    let known = Known {
-        investigation: crate::sentinel::investigation::load(connection, fingerprint).await?,
-        explanation: stored.and_then(|stored| {
-            crate::sentinel::suggestions::Explained::for_audience(
-                &stored.explanation_json,
-                context.audience,
-            )
-            .map(|explanation| (explanation, stored.explained_at))
-        }),
-    };
+    let explanation = stored.and_then(|stored| {
+        crate::sentinel::suggestions::Explained::for_audience(
+            &stored.explanation_json,
+            context.audience,
+        )
+        .map(|explanation| (explanation, stored.explained_at))
+    });
     let sightings =
         database::queries::sentinel::list_sightings_for_finding(connection, fingerprint).await?;
     let actions =
         database::queries::sentinel::list_actions_for_finding(connection, fingerprint).await?;
     let Explained { claims, mut sources, offers, origin } =
-        explain(&known, &row, &finding, context);
+        explained(explanation.as_ref(), &row, &finding, context);
     let problem = sentinel::problem::of(&finding);
     let clean = |text: &str| context.audience.clean(text);
     let no_recommendation = (origin == crate::inbox::detail::Origin::Evidence)
@@ -497,12 +403,14 @@ pub(super) async fn read(
     }
     let mut events = seen(&row, &sightings);
     events.extend(actions.iter().flat_map(acted));
-    events.extend(looked_into(&known, &finding));
+    if let Some((model, at)) = &explanation {
+        events.push(explanation_event(model, *at, &finding));
+    }
     Ok(Some(crate::inbox::detail::Found {
         wrong: clean(&problem.what_is_wrong()),
         matters: problem.matters.as_deref().map(clean),
         no_recommendation,
-        activity: activity(&row, sightings.len(), &known),
+        activity: activity(&row, sightings.len(), explanation.is_some()),
         issue: issue(connection, &row).await?,
         chart: chart(&finding, &sightings),
         claims,

@@ -156,10 +156,7 @@ fn both_results_start_with_the_notice() {
     };
     let listed = crate::mcp::inbox::map_inbox(listed, features::inbox::item::Tray::NeedsYou, BASE);
     let found = crate::mcp::inbox::map_detail(detail(), BASE);
-    for text in [
-        crate::mcp::integrations::Output::of(&listed).text,
-        crate::mcp::integrations::Output::of(&found).text,
-    ] {
+    for text in [crate::mcp::inbox::encode(&listed), crate::mcp::inbox::encode(&found)] {
         let start = format!("{{\"notice\":\"{}\",", crate::mcp::inbox::NOTICE);
         assert!(text.starts_with(&start), "{text}");
     }

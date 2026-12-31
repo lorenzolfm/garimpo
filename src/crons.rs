@@ -44,6 +44,7 @@ pub const BATCH_SCHEDULER_TICK: crate::cron::Cron = crate::cron::Cron::new(
             tracing::info!(
                 materialized = summary.materialized,
                 slots_started = summary.slots_started,
+                idle_started = summary.idle_started,
                 slots_completed = summary.slots_completed,
                 slots_missed = summary.slots_missed,
                 moved_to_stopping = summary.moved_to_stopping,
@@ -83,17 +84,14 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     database::Budget::of(
         features::insights::REFLECT_TRANSACTIONS_MAX
             + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX
-            + features::analyses::reflect::TRANSACTIONS_MAX
             + features::failures::SWEEP_TRANSACTIONS_MAX,
     ),
     |context, _stop| {
         Box::pin(async move {
             let failures = read_failures(&context).await;
             let on_ci = reflect_on_ci(&context).await;
-            let on_analyst = reflect_on_analyst(&context).await;
             failures?;
             on_ci?;
-            on_analyst?;
             Ok(crate::cron::JobEnd::Finished)
         })
     },
@@ -141,26 +139,6 @@ async fn reflect_on_ci(context: &crate::cron::Context) -> Result<(), crate::cron
             suggestions_created = swept.created,
             suggestions_updated = swept.updated,
             "reflected and swept insights"
-        );
-    }
-    Ok(())
-}
-
-async fn reflect_on_analyst(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {
-    let Some(crate::cron::Signals { cipher, reader }) = &context.signals else {
-        return Ok(());
-    };
-    let pool = context.database.pool();
-    let garimpo = features::signals::Garimpo { pool: &pool, cipher, reader: reader.as_ref() };
-    let reflected =
-        features::analyses::reflect::reflect_once(garimpo, issue_fetcher(context)).await?;
-    if reflected != features::analyses::reflect::Reflected::default() {
-        tracing::info!(
-            closed = reflected.closed,
-            measured = reflected.measured,
-            postponed = reflected.postponed,
-            errors = reflected.errors,
-            "reflected on the insights of the analyst"
         );
     }
     Ok(())
@@ -271,25 +249,6 @@ pub const CI_SCHEDULE_TICK: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
-    "enqueue-analyses",
-    std::time::Duration::from_mins(5),
-    std::time::Duration::from_secs(30),
-    database::Budget::of(1),
-    |context, _stop| {
-        Box::pin(async move {
-            let enqueued = features::analyses::enqueue_due(&context.database.pool()).await?;
-            tracing::info!(
-                findings = enqueued.findings,
-                reviews = enqueued.reviews,
-                over_budget = enqueued.over_budget,
-                "queued the analyses that were due"
-            );
-            Ok(crate::cron::JobEnd::Finished)
-        })
-    },
-);
-
 pub const FOLLOW_ISSUES: crate::cron::Cron = crate::cron::Cron::new(
     "follow-issues",
     std::time::Duration::from_mins(5),
@@ -333,7 +292,6 @@ pub const CHECK_FIXES: crate::cron::Cron = crate::cron::Cron::new(
                     .as_deref()
                     .map(|client| -> &dyn features::fixes::GitHub { client }),
                 signals: runtime.map(|runtime| runtime.signals(&pool)),
-                integrations: context.integrations.as_deref().map(|source| source.on(&pool)),
             };
             let looked = features::fixes::watch::look_at_due(sources, || stop.is_closed()).await?;
             if looked.looked_at > 0 {
@@ -349,7 +307,7 @@ pub const CHECK_FIXES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 11] {
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -359,7 +317,6 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 11] {
         REFLECT_INSIGHTS,
         SENTINEL_SWEEP,
         PRUNE_WEBHOOK_PAYLOADS,
-        ENQUEUE_ANALYSES,
         FOLLOW_ISSUES,
         CHECK_FIXES,
     ]

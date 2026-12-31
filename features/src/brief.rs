@@ -1,6 +1,5 @@
 pub const TITLE_CHARS_MAX: usize = 256;
 pub const BODY_BYTES_MAX: usize = 60_000;
-const ZERO_WIDTH_SPACE: char = '\u{200b}';
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
@@ -37,70 +36,6 @@ impl Draft {
     }
 }
 
-pub(crate) fn quiet(text: &str) -> String {
-    let mut quiet = String::with_capacity(text.len());
-    for found in text.chars() {
-        quiet.push(found);
-        if found == '@' {
-            quiet.push(ZERO_WIDTH_SPACE);
-        }
-    }
-    quiet.replace("<!--", "&lt;!--")
-}
-
-pub(crate) fn line(text: &str) -> String {
-    quiet(text).replace('\n', " ")
-}
-
-pub(crate) fn section(out: &mut String, heading: &str, text: &str) {
-    if !out.is_empty() {
-        out.push_str("\n\n");
-    }
-    out.push_str("## ");
-    out.push_str(heading);
-    out.push_str("\n\n");
-    out.push_str(text.trim_end());
-}
-
-pub(crate) fn titled(text: &str) -> String {
-    let mut title = line(text);
-    if let Some((end, _)) = title.char_indices().nth(TITLE_CHARS_MAX) {
-        title.truncate(end);
-    }
-    title
-}
-
-pub(crate) fn plan(
-    option: &database::queries::reviews::SolutionOption,
-    clean: fn(&str) -> String,
-) -> String {
-    let line = |text: &str| line(&clean(text));
-    format!(
-        "**{}**\n\n{}\n\n- Impact: {}\n- Scope: {}\n- Risk ({}): {}",
-        line(option.title.as_str()),
-        quiet(&clean(&option.summary)),
-        line(&option.impact),
-        line(&option.scope),
-        option.risk_level.label(),
-        line(&option.risk)
-    )
-}
-
-pub(crate) fn not_taken(
-    options: &[database::queries::reviews::SolutionOption],
-    chosen: usize,
-    clean: fn(&str) -> String,
-) -> String {
-    let line = |text: &str| line(&clean(text));
-    let others: Vec<String> = options
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != chosen)
-        .map(|(_, other)| format!("- **{}**: {}", line(other.title.as_str()), line(&other.summary)))
-        .collect();
-    others.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -118,12 +53,5 @@ mod tests {
         ] {
             assert!(super::Draft::parse(title, &body).is_err(), "{title:?}");
         }
-    }
-
-    #[test]
-    fn what_an_agent_writes_notifies_nobody_and_hides_nothing() {
-        assert_eq!(super::quiet("ask @alice"), "ask @\u{200b}alice");
-        assert_eq!(super::quiet("<!-- hidden -->"), "&lt;!-- hidden -->");
-        assert_eq!(super::line("a\nb"), "a b");
     }
 }
