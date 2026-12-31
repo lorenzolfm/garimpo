@@ -1540,20 +1540,6 @@ impl ConsoleUrl {
     }
 
     #[must_use]
-    pub fn suggestion(&self, id: impl std::fmt::Display) -> String {
-        format!("{}/inbox/suggestion/{id}", self.0)
-    }
-
-    #[must_use]
-    pub fn suggestion_screen(
-        &self,
-        suggestion_id: impl std::fmt::Display,
-        screen_id: impl std::fmt::Display,
-    ) -> String {
-        format!("{}/suggestions/{suggestion_id}/screens/{screen_id}", self.0)
-    }
-
-    #[must_use]
     pub fn run(&self, run_id: impl std::fmt::Display) -> String {
         format!("{}/runs/{run_id}", self.0)
     }

@@ -77,19 +77,11 @@ impl Row {
         let text = || {
             let mut text = self.title.to_lowercase();
             for item in &self.members {
-                let loop_name = match &item.goal {
-                    crate::inbox::item::Goal::Loop { name, .. } => Some(name.as_str()),
-                    crate::inbox::item::Goal::Reliability
-                    | crate::inbox::item::Goal::Delivery
-                    | crate::inbox::item::Goal::Tests
-                    | crate::inbox::item::Goal::Performance => None,
-                };
                 let parts = [
                     Some(item.title.as_str()),
                     item.subject.as_deref(),
                     item.probe.as_deref(),
                     item.project.as_deref(),
-                    loop_name,
                 ];
                 for part in parts.into_iter().flatten() {
                     text.push('\n');
@@ -453,9 +445,6 @@ impl Group {
             Self::Goal(crate::inbox::item::Goal::Delivery) => "delivery".to_owned(),
             Self::Goal(crate::inbox::item::Goal::Tests) => "tests".to_owned(),
             Self::Goal(crate::inbox::item::Goal::Performance) => "performance".to_owned(),
-            Self::Goal(crate::inbox::item::Goal::Loop { public_id, .. }) => {
-                format!("loop:{}", **public_id)
-            },
             Self::Project(slug) => format!("project:{slug}"),
             Self::SeveralProjects => SEVERAL_PROJECTS.to_owned(),
             Self::NoProject => NO_PROJECT.to_owned(),
@@ -469,7 +458,6 @@ impl Group {
             Self::Goal(crate::inbox::item::Goal::Delivery) => "CI and delivery",
             Self::Goal(crate::inbox::item::Goal::Tests) => "Tests",
             Self::Goal(crate::inbox::item::Goal::Performance) => "Performance",
-            Self::Goal(crate::inbox::item::Goal::Loop { name, .. }) => name,
             Self::Project(slug) => slug,
             Self::SeveralProjects => "Several projects",
             Self::NoProject => "Not tied to a project",
@@ -483,7 +471,6 @@ pub struct Card {
     pub suggested: u32,
     pub held: u32,
     pub in_progress: u32,
-    pub ready_for_review: u32,
     pub new_by_day: [u32; DAYS],
     pub rows_total: u32,
     pub rows: Vec<Row>,
@@ -498,7 +485,6 @@ pub struct Summary {
     pub done: u32,
     pub findings: u32,
     pub insights: u32,
-    pub suggestions: u32,
 }
 
 #[must_use]
@@ -526,7 +512,6 @@ pub fn summary(rows: &[Row]) -> Summary {
         done: tray_count(crate::inbox::item::Tray::Done),
         findings: pending_kind(crate::inbox::item::Kind::Finding),
         insights: pending_kind(crate::inbox::item::Kind::Insight),
-        suggestions: pending_kind(crate::inbox::item::Kind::Suggestion),
     }
 }
 
@@ -598,10 +583,6 @@ impl Part<'_> {
     fn in_progress(&self) -> u32 {
         self.count(|state| state.tray() == crate::inbox::item::Tray::InFlight)
     }
-
-    fn ready_for_review(&self) -> u32 {
-        self.count(|state| state == crate::inbox::item::State::ReadyForReview)
-    }
 }
 
 struct Sorted<'a> {
@@ -645,7 +626,6 @@ fn card(part: Part<'_>, query: &Query, now: time::OffsetDateTime) -> Option<Card
         suggested: part.suggested(),
         held: part.held(),
         in_progress: part.in_progress(),
-        ready_for_review: part.ready_for_review(),
         new_by_day: new_by_day(&part.all, now),
         rows_total: count(part.shown.len()),
         rows: part.shown.into_iter().skip(skip).take(take).cloned().collect(),
@@ -697,7 +677,6 @@ pub struct ListedGroup {
     pub suggested: u32,
     pub held: u32,
     pub in_progress: u32,
-    pub ready_for_review: u32,
     pub rows_total: u32,
 }
 
@@ -737,7 +716,6 @@ pub fn list(rows: &[Row], listing: &Listing) -> Listed {
                 suggested: part.suggested(),
                 held: part.held(),
                 in_progress: part.in_progress(),
-                ready_for_review: part.ready_for_review(),
                 rows_total: count(part.shown.len()),
             })
             .collect(),

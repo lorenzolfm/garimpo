@@ -777,7 +777,14 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     None => SyncProjectConfigAction::NoOp,
                 }));
             },
-            Err(crate::github::client::GithubError::InvalidResponse(reason)) => {
+            Err(
+                error @ (crate::github::client::GithubError::InvalidResponse(_)
+                | crate::github::client::GithubError::ResponseTooLarge { .. }),
+            ) => {
+                let reason = match error {
+                    crate::github::client::GithubError::InvalidResponse(reason) => reason,
+                    other => other.to_string(),
+                };
                 tracing::warn!(
                     project_id = *project_id,
                     slug = &*project.slug,

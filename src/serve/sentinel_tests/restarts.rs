@@ -85,7 +85,7 @@ impl Cluster {
     async fn rows(&self, tray: crate::proto::InboxTray) -> Vec<crate::proto::InboxRow> {
         let request = crate::proto::ListInboxRequest { tray: tray.into(), ..Default::default() };
         let request = crate::serve::sentinel_tests::with_admin_bearer(request, &self.token);
-        let listed = self.harness.loops_client.clone().list_inbox(request).await.unwrap();
+        let listed = self.harness.inbox_client.clone().list_inbox(request).await.unwrap();
         let listed = listed.into_inner();
         assert_eq!(listed.missing, Vec::<i32>::new());
         listed.act_now.into_iter().chain(listed.groups.into_iter().flat_map(|of| of.rows)).collect()
@@ -100,7 +100,7 @@ impl Cluster {
         let item = Some(crate::proto::InboxRef { kind, id: id.to_owned() });
         let request = crate::proto::GetInboxItemRequest { item };
         let request = crate::serve::sentinel_tests::with_admin_bearer(request, &self.token);
-        self.harness.loops_client.clone().get_inbox_item(request).await.unwrap().into_inner()
+        self.harness.inbox_client.clone().get_inbox_item(request).await.unwrap().into_inner()
     }
 }
 

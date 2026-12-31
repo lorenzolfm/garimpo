@@ -124,6 +124,7 @@ pub struct MutationRunSummary {
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
     pub target_name: String,
+    pub tool: project_config::MutationTool,
     pub killed: Option<u64>,
     pub surviving: Option<u64>,
     pub timeout: Option<u64>,
@@ -581,6 +582,7 @@ pub async fn list_mutation_runs(
                     .unwrap_or_else(|_| unreachable!("bounded by SURVIVORS_PER_RUN_MAX"));
                 assert!(returned >= count);
             }
+            let tool = crate::mutants::job_tool(&row.job);
             runs.push(MutationRunSummary {
                 job: row.job,
                 run_public_id: row.run_public_id,
@@ -588,6 +590,7 @@ pub async fn list_mutation_runs(
                 project_public_id: row.project_public_id,
                 project_slug: row.project_slug,
                 target_name,
+                tool,
                 killed,
                 surviving,
                 timeout,

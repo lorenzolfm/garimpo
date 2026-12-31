@@ -174,6 +174,14 @@ pub mod sql_types {
     pub struct CommitPusher;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "context_file_path"))]
+    pub struct ContextFilePath;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "context_file_status"))]
+    pub struct ContextFileStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "context_kind"))]
     pub struct ContextKind;
 
@@ -1023,6 +1031,26 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::LoopName;
+    use super::sql_types::ContextFilePath;
+    use super::sql_types::GitCommit;
+    use super::sql_types::NonNegativeInteger;
+    use super::sql_types::ContextFileStatus;
+
+    analysis_context_files (analysis_id, position) {
+        analysis_id -> Int8,
+        position -> NonNegativeSmallint,
+        title -> LoopName,
+        file_path -> ContextFilePath,
+        commit_sha -> Nullable<GitCommit>,
+        byte_len -> Nullable<NonNegativeInteger>,
+        status -> ContextFileStatus,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
     use super::sql_types::AnalysisItem;
     use super::sql_types::InsightTitle;
     use super::sql_types::AnalysisRejection;
@@ -1795,6 +1823,27 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::JobName;
+    use super::sql_types::WorkerArch;
+    use super::sql_types::CiWorkerName;
+    use super::sql_types::PositiveInteger;
+
+    job_daemon_leases (job_id, lease_id) {
+        job_id -> Int8,
+        lease_id -> NonNegativeBigint,
+        project_id -> Int8,
+        job_name -> JobName,
+        required_arch -> WorkerArch,
+        worker_name -> CiWorkerName,
+        limit_mib -> PositiveInteger,
+        shared -> Bool,
+        killed_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
 
     job_failed_tests (job_id, attempt) {
@@ -2070,6 +2119,14 @@ diesel::table! {
 }
 
 diesel::table! {
+    mutation_survivors (target_id) {
+        target_id -> Int8,
+        job_id -> Int8,
+        survivors -> Jsonb,
+    }
+}
+
+diesel::table! {
     nix_cache_access (nar_id) {
         nar_id -> Int8,
         accessed_at -> Timestamptz,
@@ -2324,6 +2381,8 @@ diesel::table! {
     use super::sql_types::LoopName;
     use super::sql_types::ContextUrl;
     use super::sql_types::LoopText;
+    use super::sql_types::ContextFilePath;
+    use super::sql_types::Tautology;
 
     project_context_items (id) {
         id -> Int8,
@@ -2334,6 +2393,8 @@ diesel::table! {
         url -> Nullable<ContextUrl>,
         body -> Nullable<LoopText>,
         created_at -> Timestamptz,
+        file_path -> Nullable<ContextFilePath>,
+        as_instruction -> Nullable<Tautology>,
     }
 }
 
@@ -3118,6 +3179,7 @@ diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(analyses -> analysts (analyst_id));
 diesel::joinable!(analyses -> projects (project_id));
 diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
+diesel::joinable!(analysis_context_files -> analyses (analysis_id));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_database_evidence -> analyst_insights (insight_id));
 diesel::joinable!(analyst_insight_evidence -> data_source_feeds (feed_id));
@@ -3164,6 +3226,8 @@ diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_attempt_resources -> jobs (job_id));
 diesel::joinable!(job_attempt_resources -> projects (project_id));
 diesel::joinable!(job_attempt_resources -> workers (worker_id));
+diesel::joinable!(job_daemon_leases -> jobs (job_id));
+diesel::joinable!(job_daemon_leases -> projects (project_id));
 diesel::joinable!(job_failed_tests -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_log_reads -> jobs (job_id));
@@ -3183,6 +3247,8 @@ diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_tokens -> projects (project_id));
+diesel::joinable!(mutation_survivors -> jobs (job_id));
+diesel::joinable!(mutation_survivors -> targets (target_id));
 diesel::joinable!(nix_cache_access -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
 diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));

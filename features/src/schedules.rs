@@ -1550,18 +1550,19 @@ fn scope_has_shard_flag(scope: &[String]) -> bool {
         .any(|arg| arg == "--shard" || arg.starts_with("--shard="))
 }
 
-fn target_scope_has_shard_flag(
+fn target_supports_sharding(
     target: &database::queries::projects::TargetRow,
     project: Option<&project_config::ProjectConfig>,
 ) -> bool {
     let Some(project) = project else {
-        return false;
+        return true;
     };
-    project
-        .mutation_targets()
-        .iter()
-        .find(|item| item.name() == &*target.name)
-        .is_some_and(|config| scope_has_shard_flag(config.scope()))
+    project.mutation_targets().iter().find(|item| item.name() == &*target.name).is_none_or(
+        |config| {
+            config.tool() == project_config::MutationTool::CargoMutants
+                && !scope_has_shard_flag(config.scope())
+        },
+    )
 }
 
 fn target_overrun_policy(
@@ -1764,7 +1765,7 @@ async fn start_slot_run_in_tx(
             None => (serde_json::json!({}), crate::runs::BatchSpecBudget::DeferredToLease),
         };
         if let Some(shard) = assigned_shard
-            && !target_scope_has_shard_flag(target, parsed_config.as_ref())
+            && target_supports_sharding(target, parsed_config.as_ref())
         {
             base["shard_index"] = serde_json::json!(shard.index().get());
             base["shard_count"] = serde_json::json!(shard.count().get());
@@ -3761,6 +3762,33 @@ memory_mib = 4096
         let job_0 = rotated_jobs[0].clone();
         let job_1 = rotated_jobs[1].clone();
         let job_2 = rotated_jobs[2].clone();
+        let latest = harness
+            .pool
+            .read(async move |connection| {
+                database::queries::runs::latest_completed_mutation_jobs(connection, project_row.id)
+                    .await
+            })
+            .await
+            .unwrap()
+            .into_rows();
+        assert_eq!(latest.len(), 3);
+        assert!(!latest.iter().any(|job| job.id == job_0.id));
+        assert!(latest.iter().any(|job| job.id == job_1.id));
+        assert!(latest.iter().any(|job| job.id == job_2.id));
+        let pinned = latest.iter().find(|job| &*job.name == "mutation:mut-pinned").unwrap();
+        let wrong_target = harness
+            .client
+            .execute(
+                "INSERT INTO mutation_survivors (target_id, job_id, survivors)
+                 VALUES ($1, $2, '[]')",
+                &[&*pinned.target_id.unwrap(), &*job_2.id],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            wrong_target.as_db_error().unwrap().constraint(),
+            Some("mutation_survivors_job")
+        );
         let (prev_for_1, prev_for_2, prev_for_ad_hoc) = harness
             .pool
             .read(async move |connection| {

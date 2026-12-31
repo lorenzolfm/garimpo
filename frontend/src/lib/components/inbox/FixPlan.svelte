@@ -1,6 +1,10 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { Button, SelectInput, SurfaceCard, TextInput, TextareaInput } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     CHECK_QUERY_MAX_LENGTH,
     CHECK_SOURCES,
@@ -20,7 +24,7 @@
     type ProposalView,
   } from "$lib/fix-check";
   import { assertNever } from "$lib/invariant";
-  import { formatPoint } from "$lib/loops";
+  import { formatPoint } from "$lib/solutions";
   import NumberField from "./NumberField.svelte";
 
   interface Props {
@@ -145,7 +149,6 @@
       bind:element={editToggleButton}
       variant="secondary"
       size="sm"
-      class="min-h-11 sm:min-h-9"
       aria-expanded={isEditing}
       onclick={() => (isEditing = !isEditing)}
     >
@@ -171,7 +174,6 @@
               <Button
                 variant="secondary"
                 size="sm"
-                class="min-h-11 sm:min-h-9"
                 aria-label={`${current ? "Leave out" : "Take back"}: ${check.title}`}
                 onclick={() => toggle(position)}
               >
@@ -223,7 +225,6 @@
             bind:element={removeButtons[at]}
             variant="secondary"
             size="sm"
-            class="min-h-11 sm:min-h-9"
             aria-label={`Remove: ${check.title}`}
             onclick={() => drop(at)}
           >
@@ -286,8 +287,7 @@
             value={draft.threshold}
             oncommit={(threshold) => (draft.threshold = threshold)}
           />
-          <Button size="sm" class="min-h-11 sm:min-h-9" disabled={!canAdd} onclick={add}>Add</Button
-          >
+          <Button size="sm" disabled={!canAdd} onclick={add}>Add</Button>
         </div>
       </fieldset>
     {/if}

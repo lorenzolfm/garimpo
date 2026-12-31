@@ -9,18 +9,15 @@
   import InboxIcon from "$lib/components/inbox/InboxIcon.svelte";
   import InboxRow from "$lib/components/inbox/InboxRow.svelte";
   import StoppedGroup from "$lib/components/inbox/StoppedGroup.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    PageHeader,
-    SelectInput,
-    Skeleton,
-    StateIcon,
-    SurfaceCard,
-    TextInput,
-    type AlertTone,
-  } from "$lib/components/ui";
+  import AlertBanner, { type AlertTone } from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import Skeleton from "$lib/components/ui/Skeleton.svelte";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
     CHECKED_SOURCES,
     CHECKS_HREF,
@@ -184,7 +181,7 @@
           name="q"
           size="sm"
           aria-label="Search the inbox"
-          placeholder="Search titles, projects, loops…"
+          placeholder="Search titles and projects…"
           maxlength={SEARCH_MAX_LENGTH}
           value={query.search}
           wrapperClass="min-w-[12rem] flex-1 sm:max-w-[16rem]"
@@ -362,14 +359,18 @@
       {/if}
       {#if data.groups.length > 0}
         {#each data.groups as group (group.key)}
-          <InboxCard
-            {group}
-            {now}
-            {gradeAction}
-            showAllHref={query.group === null ? inboxHref(query, { group: group.key }) : null}
-            isOpen={query.group !== null || !collapsed.includes(group.key)}
-            ontoggle={(isOpen) => query.group === null && remember(group.key, isOpen)}
-          />
+          {#if query.group === null}
+            <InboxCard
+              {group}
+              {now}
+              {gradeAction}
+              showAllHref={inboxHref(query, { group: group.key })}
+              isOpen={!collapsed.includes(group.key)}
+              ontoggle={(isOpen) => remember(group.key, isOpen)}
+            />
+          {:else}
+            <InboxCard {group} {now} {gradeAction} showAllHref={null} />
+          {/if}
         {/each}
         {#if openGroup && openGroup.rowsTotal > 0}
           {@const first = query.skip + 1}
@@ -418,8 +419,7 @@
             {:else if missing.length > 0}
               {missing.join(" and ")} may have more. Reload the page to try again.
             {:else if query.tray === "needs-you"}
-              Sentinel, CI insights and loops put what they find here. Open a
-              <a class={link} href="/projects">project</a> and its Loops tab to add a loop.
+              Sentinel findings and CI insights appear here.
             {:else if query.tray === "in-flight"}
               An item comes here when its issue is filed, and leaves when its pull request is ready.
             {:else if query.tray === "snoozed"}

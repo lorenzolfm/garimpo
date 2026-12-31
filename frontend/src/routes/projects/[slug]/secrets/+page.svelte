@@ -5,19 +5,16 @@
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import { tick } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    FormField,
-    HiddenInput,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    TextareaInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
     canSubmitSecretSave,

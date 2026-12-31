@@ -1,4 +1,4 @@
-import type { ChartPointView, SuggestionLevelName, SuggestionOptionView } from "$lib/loops";
+import type { ChartPointView, SolutionLevelName, SolutionOptionView } from "$lib/solutions";
 import type {
   ProbeThresholdView,
   ProjectProbeKindName,
@@ -10,18 +10,13 @@ export const ANALYSES_SHOWN = 10;
 export const ANALYSIS_KINDS = ["observe", "investigate"] as const;
 export type AnalysisKindName = (typeof ANALYSIS_KINDS)[number];
 
-export type AnalysisTriggerName = "manual" | "finding" | "daily" | "cadence";
+export type AnalysisTriggerName = "manual" | "finding" | "daily";
 
 export type AnalysisStateName =
   "queued" | "leased" | "verifying" | "completed" | "failed" | "cancelled";
 
 export type AnalysisFailureName =
-  | "invalid_result"
-  | "harness_error"
-  | "timeout"
-  | "lease_expired"
-  | "verification_unavailable"
-  | "page_unreadable";
+  "invalid_result" | "harness_error" | "timeout" | "lease_expired" | "verification_unavailable";
 
 export type AnalysisRejectionName =
   | "invalid"
@@ -32,8 +27,7 @@ export type AnalysisRejectionName =
   | "out_of_scope"
   | "no_data"
   | "always_firing"
-  | "too_many"
-  | "lacks_template_evidence";
+  | "too_many";
 
 export interface AnalysisBudgetsView {
   usedToday: number;
@@ -129,7 +123,7 @@ export interface AnalystInsightView {
   evidence: AnalystEvidenceView[];
   databaseEvidence: AnalystDatabaseEvidenceView[];
   importance: string | null;
-  confidence: SuggestionLevelName | null;
+  confidence: SolutionLevelName | null;
   state: AnalystInsightStateName;
   dismissal: InsightDismissalName | null;
   dismissNote: string | null;
@@ -158,7 +152,7 @@ export interface InsightMeasurementView {
 export interface InsightDetailView {
   insight: AnalystInsightView;
   projectSlug: string;
-  options: SuggestionOptionView[];
+  options: SolutionOptionView[];
   recommended: number | null;
   chosen: number | null;
   issue: { title: string; body: string } | null;
@@ -208,7 +202,6 @@ const FAILURES: Record<AnalysisFailureName, string> = {
   timeout: "it ran out of time",
   lease_expired: "the runner went silent",
   verification_unavailable: "the data source didn't answer during verification",
-  page_unreadable: "the browser couldn't open or draw the page",
 };
 
 const REJECTIONS: Record<AnalysisRejectionName, string> = {
@@ -221,7 +214,6 @@ const REJECTIONS: Record<AnalysisRejectionName, string> = {
   no_data: "its query returns no data",
   always_firing: "it would fire most of the time",
   too_many: "too many are waiting already",
-  lacks_template_evidence: "it lacks the evidence that its loop template needs",
 };
 
 export function failureText(failure: AnalysisFailureName): string {

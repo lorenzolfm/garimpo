@@ -57,7 +57,7 @@
     </div>
 
     {#if hasControls}
-      <div class="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
+      <div class="flex min-w-0 flex-1 flex-wrap items-center justify-start sm:justify-end gap-2">
         {#if search}
           <div class="min-w-[12rem] flex-1 sm:max-w-xs">
             {@render search()}

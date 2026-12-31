@@ -219,12 +219,9 @@ fn note_of_finding(
         | crate::inbox::item::State::CantTell
         | crate::inbox::item::State::Verifying
         | crate::inbox::item::State::Fixed
-        | crate::inbox::item::State::ReadyForReview
         | crate::inbox::item::State::Suggested
-        | crate::inbox::item::State::Reflect
         | crate::inbox::item::State::Filing
         | crate::inbox::item::State::Filed
-        | crate::inbox::item::State::InProgress
         | crate::inbox::item::State::Measuring
         | crate::inbox::item::State::Snoozed
         | crate::inbox::item::State::Stopped
@@ -386,8 +383,7 @@ pub(super) async fn findings_for_act_now(
         .active_items()
         .map(|item| match item {
             database::queries::inbox::Item::Finding(fingerprint) => fingerprint.clone(),
-            database::queries::inbox::Item::Insight(_)
-            | database::queries::inbox::Item::Suggestion(_) => {
+            database::queries::inbox::Item::Insight(_) => {
                 unreachable!("Checked::load(Kind::Finding) only returns findings")
             },
         })
@@ -740,8 +736,7 @@ pub(super) async fn insights_for_act_now(
         .active_items()
         .map(|item| match item {
             database::queries::inbox::Item::Insight(id) => *id,
-            database::queries::inbox::Item::Finding(_)
-            | database::queries::inbox::Item::Suggestion(_) => {
+            database::queries::inbox::Item::Finding(_) => {
                 unreachable!("Checked::load(Kind::Insight) only returns insights")
             },
         })
@@ -752,270 +747,6 @@ pub(super) async fn insights_for_act_now(
         Vec::new()
     } else {
         build_lean_insight_items(connection, &insights, &checked).await?
-    };
-    Ok(ActNowLoaded { items })
-}
-
-const fn state_of_suggestion(
-    state: database::types::loops::SuggestionState,
-) -> crate::inbox::item::State {
-    match state {
-        database::types::loops::SuggestionState::New => crate::inbox::item::State::Suggested,
-        database::types::loops::SuggestionState::Started => crate::inbox::item::State::Filed,
-        database::types::loops::SuggestionState::InProgress => {
-            crate::inbox::item::State::InProgress
-        },
-        database::types::loops::SuggestionState::ReadyForReview => {
-            crate::inbox::item::State::ReadyForReview
-        },
-        database::types::loops::SuggestionState::Merged
-        | database::types::loops::SuggestionState::Closed => crate::inbox::item::State::Reflect,
-        database::types::loops::SuggestionState::Reflected => crate::inbox::item::State::Resolved,
-        database::types::loops::SuggestionState::Dismissed => crate::inbox::item::State::Dismissed,
-    }
-}
-
-const fn note_of_suggestion(
-    suggestion: &database::queries::suggestions::Suggestion,
-) -> Option<&'static str> {
-    match suggestion.state {
-        database::types::loops::SuggestionState::Merged => Some("its pull request was merged"),
-        database::types::loops::SuggestionState::Closed => Some("its issue was closed"),
-        database::types::loops::SuggestionState::Reflected => match suggestion.outcome {
-            Some(database::types::loops::SuggestionOutcome::Worked) => Some("it worked"),
-            Some(database::types::loops::SuggestionOutcome::DidNotWork) => Some("it didn't work"),
-            Some(database::types::loops::SuggestionOutcome::Unclear) => {
-                Some("the outcome is unclear")
-            },
-            None => None,
-        },
-        database::types::loops::SuggestionState::New
-        | database::types::loops::SuggestionState::Started
-        | database::types::loops::SuggestionState::InProgress
-        | database::types::loops::SuggestionState::ReadyForReview
-        | database::types::loops::SuggestionState::Dismissed => None,
-    }
-}
-
-fn grade_suggestion(
-    impact: database::types::loops::SuggestionLevel,
-    is_measured: bool,
-) -> sentinel::grade::Graded {
-    if impact == database::types::loops::SuggestionLevel::High && is_measured {
-        sentinel::grade::Graded::new(
-            sentinel::grade::Grade::Medium,
-            "It claims a high impact and cites data that garimpo checked.",
-        )
-    } else {
-        sentinel::grade::Graded::new(
-            sentinel::grade::Grade::Low,
-            "It's an improvement that a loop suggests.",
-        )
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SuggestionMode<'a> {
-    Full(&'a database::queries::suggestions::Listed),
-    Lean,
-}
-
-fn item_of_suggestion(
-    suggestion: &database::queries::suggestions::Suggestion,
-    measured: &[database::types::SuggestionId],
-    regrades: &[database::queries::inbox::Regrade],
-    checked: &crate::fixes::view::Checked,
-    mode: SuggestionMode<'_>,
-) -> crate::inbox::item::Item {
-    let ruled = grade_suggestion(suggestion.impact, measured.contains(&suggestion.id));
-    let id = database::queries::inbox::Item::Suggestion(suggestion.id);
-    let choice = crate::inbox::item::choice_in(regrades, &id);
-    let weight = match suggestion.impact {
-        database::types::loops::SuggestionLevel::Low => 0.0,
-        database::types::loops::SuggestionLevel::Medium => 1.0,
-        database::types::loops::SuggestionLevel::High => 2.0,
-    };
-    let (title, project, goal, note, issue_url, pull_request_url) = match mode {
-        SuggestionMode::Full(listed) => (
-            suggestion.title.as_str().to_owned(),
-            Some(listed.project_slug.as_str().to_owned()),
-            crate::inbox::item::Goal::Loop {
-                name: listed.loop_name.as_str().to_owned(),
-                public_id: listed.loop_public_id,
-            },
-            note_of_suggestion(suggestion).map(str::to_owned),
-            suggestion.issue_url.clone().map(database::types::loops::GithubIssueUrl::into_string),
-            pull_request_url(
-                Some(format!("{}/{}", listed.github_owner.as_str(), listed.github_repo.as_str())),
-                checked.pull_request(&id).or(suggestion.pull_request_number),
-            ),
-        ),
-        SuggestionMode::Lean => {
-            (String::new(), None, crate::inbox::item::Goal::Reliability, None, None, None)
-        },
-    };
-    let mut item = crate::inbox::item::Item {
-        id: crate::inbox::item::ItemId::Suggestion(suggestion.public_id),
-        title,
-        subject: None,
-        probe: None,
-        project,
-        goal,
-        state: state_of_suggestion(suggestion.state),
-        note,
-        grade: ruled.grade,
-        reason: String::new(),
-        ruled: ruled.clone(),
-        choice,
-        weight,
-        started_at: suggestion.created_at,
-        raised_at: suggestion.created_at,
-        changed_at: suggestion.state_changed_at,
-        stopped_at: None,
-        comebacks: 0,
-        issue_url,
-        pull_request_url,
-        signal: None,
-        repeats: None,
-        fix: None,
-    };
-    item.grade_by(ruled);
-    let answered_at =
-        suggestion.outcome.map_or(suggestion.created_at, |_| suggestion.state_changed_at);
-    checked.apply(&mut item, &id, answered_at);
-    item
-}
-
-pub(super) async fn suggestion_items(
-    connection: &mut database::ReadConnection<'_>,
-    rows: Vec<database::queries::suggestions::Listed>,
-) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
-    let ids: Vec<_> = rows.iter().map(|row| row.suggestion.id).collect();
-    let measured = database::queries::inbox::measured_suggestions(connection, &ids).await?;
-    let kind = database::queries::inbox::Kind::Suggestion;
-    let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
-    let checked = crate::fixes::view::Checked::load(connection, kind).await?;
-    Ok(rows
-        .iter()
-        .map(|listed| {
-            item_of_suggestion(
-                &listed.suggestion,
-                &measured,
-                &regrades,
-                &checked,
-                SuggestionMode::Full(listed),
-            )
-        })
-        .collect())
-}
-
-fn suggestion_states(
-    part: database::queries::inbox::Part,
-) -> Vec<database::types::loops::SuggestionState> {
-    database::types::loops::SuggestionState::ALL
-        .iter()
-        .copied()
-        .filter(|state| {
-            let is_done = state_of_suggestion(*state).tray() == crate::inbox::item::Tray::Done;
-            is_done == (part == database::queries::inbox::Part::Finished)
-        })
-        .collect()
-}
-
-async fn build_lean_suggestion_items(
-    connection: &mut database::ReadConnection<'_>,
-    rows: &[database::queries::suggestions::Suggestion],
-    checked: &crate::fixes::view::Checked,
-) -> Result<Vec<crate::inbox::item::Item>, database::Error> {
-    let high_ids: Vec<_> = rows
-        .iter()
-        .filter(|suggestion| suggestion.impact == database::types::loops::SuggestionLevel::High)
-        .map(|suggestion| suggestion.id)
-        .collect();
-    let measured = if high_ids.is_empty() {
-        Vec::new()
-    } else {
-        database::queries::inbox::measured_suggestions(connection, &high_ids).await?
-    };
-    let regrades = database::queries::inbox::last_regrades(
-        connection,
-        database::queries::inbox::Kind::Suggestion,
-    )
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|suggestion| {
-            item_of_suggestion(suggestion, &measured, &regrades, checked, SuggestionMode::Lean)
-        })
-        .collect())
-}
-
-pub(super) async fn suggestions(
-    connection: &mut database::ReadConnection<'_>,
-) -> Result<Loaded, database::Error> {
-    let mut rows = Vec::new();
-    let mut is_cut = false;
-    for part in database::queries::inbox::Part::ALL {
-        let states = suggestion_states(part);
-        let page =
-            database::queries::suggestions::list_in(connection, &states, part.rows_max()).await?;
-        is_cut |= page.more_after().is_some();
-        rows.extend(page.into_rows());
-    }
-    let read_at = connection.now().get();
-    Ok(Loaded { items: suggestion_items(connection, rows).await?, is_cut, read_at })
-}
-
-pub(super) async fn suggestions_for_summary(
-    connection: &mut database::ReadConnection<'_>,
-) -> Result<Loaded, database::Error> {
-    let mut rows = Vec::new();
-    let mut is_cut = false;
-    for part in database::queries::inbox::Part::ALL {
-        let states = suggestion_states(part);
-        let page =
-            database::queries::suggestions::list_for_summary(connection, &states, part.rows_max())
-                .await?;
-        is_cut |= page.more_after().is_some();
-        rows.extend(page.into_rows());
-    }
-    let read_at = connection.now().get();
-    let items = if rows.is_empty() {
-        Vec::new()
-    } else {
-        let checked = crate::fixes::view::Checked::load(
-            connection,
-            database::queries::inbox::Kind::Suggestion,
-        )
-        .await?;
-        build_lean_suggestion_items(connection, &rows, &checked).await?
-    };
-    Ok(Loaded { items, is_cut, read_at })
-}
-
-pub(super) async fn suggestions_for_act_now(
-    connection: &mut database::ReadConnection<'_>,
-) -> Result<ActNowLoaded, database::Error> {
-    let kind = database::queries::inbox::Kind::Suggestion;
-    let checked = crate::fixes::view::Checked::load(connection, kind).await?;
-    let watched: Vec<_> = checked
-        .active_items()
-        .map(|item| match item {
-            database::queries::inbox::Item::Suggestion(id) => *id,
-            database::queries::inbox::Item::Finding(_)
-            | database::queries::inbox::Item::Insight(_) => {
-                unreachable!("Checked::load(Kind::Suggestion) only returns suggestions")
-            },
-        })
-        .collect();
-    let states = suggestion_states(database::queries::inbox::Part::Active);
-    let page =
-        database::queries::suggestions::list_for_act_now(connection, &states, &watched).await?;
-    let rows = page.into_rows();
-    let items = if rows.is_empty() {
-        Vec::new()
-    } else {
-        build_lean_suggestion_items(connection, &rows, &checked).await?
     };
     Ok(ActNowLoaded { items })
 }

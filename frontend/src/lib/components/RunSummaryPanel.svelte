@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { AlertBanner, Button, SectionHeading, SurfaceCard } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
   import { ssrOptionalViewers, type MarkdownSummaryComponent } from "$lib/runs-ssr-viewers";

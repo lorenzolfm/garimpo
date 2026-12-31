@@ -10,15 +10,15 @@ const at = { seconds: 1_700_000_000n, nanos: 0 };
 
 /** @type {Awaited<ReturnType<typeof startFakeGarimpo>>} */
 let garimpo;
-/** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
-let loops;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/inbox")} */
+let inboxProto;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/sentinel")} */
 let sentinel;
 /** @type {string[]} */
 let calls;
 /** @type {Record<string, { code: number; message: string }>} */
 let refusals;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").InboxCheck[]} */
+/** @type {import("../src/lib/proto/garimpo/v1/inbox").InboxCheck[]} */
 let checks;
 /** @type {import("../src/lib/proto/garimpo/v1/sentinel").GetSentinelStatusResponse} */
 let sentinelStatus;
@@ -64,8 +64,8 @@ before(async () => {
   const { vite, register } = garimpo;
   const admin = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const control = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
-  loops = /** @type {typeof loops} */ (
-    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
+  inboxProto = /** @type {typeof inboxProto} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts")
   );
   sentinel = /** @type {typeof sentinel} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts")
@@ -81,7 +81,7 @@ before(async () => {
   };
   register(admin.AdminService, () => ({ publicId: "admin", totpEnabled: true }));
   register(
-    loops.LoopsService,
+    inboxProto.LoopsService,
     noted((method) => (method === "ListInbox" || method === "ListSourceChecks" ? { checks } : {})),
   );
   register(sentinel.SentinelService, noted(answerSentinel), false);
@@ -98,7 +98,7 @@ beforeEach(() => {
   calls = [];
   refusals = {};
   scorecard = decided = undefined;
-  const { InboxCheckSource: Source } = loops;
+  const { InboxCheckSource: Source } = inboxProto;
   checks = [
     { source: Source.SENTINEL, checkedAt: at },
     { source: Source.INSIGHTS, checkedAt: { ...at, seconds: at.seconds + 3_600n } },
@@ -306,7 +306,7 @@ describe("checks page", () => {
   });
 
   it("refuses malformed source checks without breaking the rest of the page", async () => {
-    const { InboxCheckSource: Source } = loops;
+    const { InboxCheckSource: Source } = inboxProto;
     for (const malformed of [
       [
         { source: Source.SENTINEL, checkedAt: at },

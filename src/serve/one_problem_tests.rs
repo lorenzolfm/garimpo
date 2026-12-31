@@ -54,18 +54,18 @@ impl Watched {
 
     async fn get(&self, item: crate::proto::InboxRef) -> crate::proto::GetInboxItemResponse {
         let request = self.signed(crate::proto::GetInboxItemRequest { item: Some(item) });
-        self.harness.loops_client.clone().get_inbox_item(request).await.unwrap().into_inner()
+        self.harness.inbox_client.clone().get_inbox_item(request).await.unwrap().into_inner()
     }
 
     async fn list(&self, tray: crate::proto::InboxTray) -> crate::proto::ListInboxResponse {
         let request = crate::proto::ListInboxRequest { tray: tray.into(), ..Default::default() };
         let request = self.signed(request);
-        self.harness.loops_client.clone().list_inbox(request).await.unwrap().into_inner()
+        self.harness.inbox_client.clone().list_inbox(request).await.unwrap().into_inner()
     }
 
     async fn unmute(&self, item: crate::proto::InboxRef) -> Result<(), tonic::Status> {
         let request = self.signed(crate::proto::UnmuteInboxItemRequest { item: Some(item) });
-        self.harness.loops_client.clone().unmute_inbox_item(request).await.map(drop)
+        self.harness.inbox_client.clone().unmute_inbox_item(request).await.map(drop)
     }
 
     async fn mute(&self, item: crate::proto::InboxRef) {
@@ -74,7 +74,7 @@ impl Watched {
             reason: crate::proto::InboxArchiveReason::Expected.into(),
             note: String::new(),
         });
-        self.harness.loops_client.clone().archive_inbox_item(archive).await.unwrap();
+        self.harness.inbox_client.clone().archive_inbox_item(archive).await.unwrap();
     }
 
     async fn add_copy(&self, fingerprint: &str) -> crate::proto::InboxRef {
@@ -102,7 +102,7 @@ async fn nobody_starts_a_problem_again_that_an_old_copy_already_started() {
     let Some(Shown::BlockedReason(reason)) = shown.start else { panic!("{:?}", shown.start) };
     assert_eq!(reason, "The inbox shows its Sentinel finding instead. Start that one.");
     let id: database::types::InsightId = copy.id.parse::<i64>().unwrap().try_into().unwrap();
-    let opener = crate::serve::loops_tests::FakeOpener::default();
+    let opener = crate::serve::inbox_tests::FakeOpener::default();
     let handoff = features::insights::handoff_insight_to_github(
         &watched.harness.pool,
         Some(&opener),
@@ -132,7 +132,7 @@ async fn nobody_starts_a_problem_again_that_an_old_copy_already_started() {
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     let refused = watched
         .harness
-        .loops_client
+        .inbox_client
         .clone()
         .start_inbox_item(watched.signed(crate::proto::StartInboxItemRequest {
             item: Some(finding(&fingerprint)),
@@ -194,7 +194,7 @@ async fn a_failed_fix_takes_a_comment_but_no_reopening_while_its_finding_is_unde
         issue_updated_at = now()";
     sql.execute(file, &[]).await.unwrap();
     assert!(!watched.get(copy).await.fix.unwrap().can_reopen);
-    let opener = crate::serve::loops_tests::FakeOpener::default();
+    let opener = crate::serve::inbox_tests::FakeOpener::default();
     let answer = async |answer| {
         let around =
             features::inbox::detail::Around { config: None, base_url: None, can_file: true };

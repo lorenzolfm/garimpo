@@ -42,12 +42,16 @@ let passkeysPage;
 let loginPage;
 /** @type {typeof import("../src/lib/qr").encodeQrSvg} */
 let encodeQrSvg;
+/** @type {typeof import("../src/lib/auth-ui").canDismissPasskeyRemove} */
+let canDismissPasskeyRemove;
 /** @type {typeof import("../src/lib/auth-ui").resolveLoginError} */
 let resolveLoginError;
 /** @type {typeof import("../src/lib/auth-ui").resolveLoginPasskeyCard} */
 let resolveLoginPasskeyCard;
 /** @type {typeof import("../src/lib/auth-ui").resolvePasskeyRemoveState} */
 let resolvePasskeyRemoveState;
+/** @type {typeof import("../src/lib/form-submit").createGuardedEnhance} */
+let createGuardedEnhance;
 
 /** @param {string} path */
 function rawMethod(path) {
@@ -125,8 +129,13 @@ before(async () => {
   passkeysPage = (await vite.ssrLoadModule("/src/routes/admin/passkeys/+page.svelte")).default;
   loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   ({ encodeQrSvg } = await vite.ssrLoadModule("/src/lib/qr.ts"));
-  ({ resolveLoginError, resolveLoginPasskeyCard, resolvePasskeyRemoveState } =
-    await vite.ssrLoadModule("/src/lib/auth-ui.ts"));
+  ({
+    canDismissPasskeyRemove,
+    resolveLoginError,
+    resolveLoginPasskeyCard,
+    resolvePasskeyRemoveState,
+  } = await vite.ssrLoadModule("/src/lib/auth-ui.ts"));
+  ({ createGuardedEnhance } = await vite.ssrLoadModule("/src/lib/form-submit.ts"));
 
   http = createHttpServer(vite.middlewares);
   http.listen(0, "127.0.0.1");
@@ -267,6 +276,224 @@ describe("TOTP status and QR rendering", () => {
     assert.match(body, /aria-label="Authenticator app QR code"/);
     assert.match(body, /<svg[^>]*viewBox="0 0 \d+ \d+"/);
     assert.match(body, /JBSWY3DPEHPK3PXP/);
+  });
+
+  it("switches enrollment CTA from primary to secondary when enrollment is active", () => {
+    const initial = render(totpPage, {
+      props: { data: { totpEnabled: false }, form: null },
+    });
+    const startBtn = initial.body.match(
+      /<button\b[^>]*>[\s\S]*?Start TOTP enrollment[\s\S]*?<\/button>/,
+    );
+    assert.ok(startBtn, "expected Start TOTP enrollment button");
+    assert.match(startBtn[0], /\bbg-accent\b/);
+    assert.doesNotMatch(startBtn[0], /\bbg-surface-subtle\b/);
+
+    const active = render(totpPage, {
+      props: {
+        data: { totpEnabled: false },
+        form: {
+          enrollment: {
+            otpauthUri:
+              "otpauth://totp/garimpo:admin%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=garimpo",
+            secret: "JBSWY3DPEHPK3PXP",
+            issuer: "garimpo",
+            account: "admin@example.com",
+          },
+        },
+      },
+    });
+    const regenBtn = active.body.match(
+      /<button\b[^>]*>[\s\S]*?Generate a new secret[\s\S]*?<\/button>/,
+    );
+    assert.ok(regenBtn, "expected Generate a new secret button");
+    assert.match(regenBtn[0], /\bbg-surface-subtle\b/);
+    assert.doesNotMatch(regenBtn[0], /\bbg-accent\b/);
+
+    const confirmBtn = active.body.match(
+      /<button\b[^>]*>[\s\S]*?Confirm &amp; Enable TOTP[\s\S]*?<\/button>/,
+    );
+    assert.ok(confirmBtn, "expected Confirm & Enable TOTP button");
+    assert.match(confirmBtn[0], /\bbg-accent\b/);
+  });
+});
+
+describe("guarded enhance and passkey dismissal helpers", () => {
+  it("guards concurrent submits and clears pending state only after update settles", async () => {
+    let pending = false;
+    let starts = 0;
+    let finishes = 0;
+    /** @type {unknown[][]} */
+    const updateCalls = [];
+    /** @type {(() => void) | undefined} */
+    let resolveUpdate;
+
+    const enhanceFn = createGuardedEnhance({
+      isPending: () => pending,
+      onStart: () => {
+        starts += 1;
+        pending = true;
+      },
+      onFinish: () => {
+        finishes += 1;
+        pending = false;
+      },
+      updateOptions: { refreshAll: true },
+    });
+
+    let cancelCount = 0;
+    const cancel = () => {
+      cancelCount += 1;
+    };
+
+    const callback = await enhanceFn(/** @type {any} */ ({ cancel }));
+    assert.equal(typeof callback, "function");
+    assert.equal(pending, true);
+    assert.equal(starts, 1);
+    assert.equal(cancelCount, 0);
+
+    const duplicate = await enhanceFn(/** @type {any} */ ({ cancel }));
+    assert.equal(duplicate, undefined);
+    assert.equal(cancelCount, 1);
+    assert.equal(starts, 1);
+
+    const updatePromise = /** @type {Function} */ (callback)({
+      update: (/** @type {unknown[]} */ ...args) => {
+        updateCalls.push(args);
+        return new Promise((resolve) => {
+          resolveUpdate = () => resolve(undefined);
+        });
+      },
+    });
+
+    await Promise.resolve();
+    assert.equal(pending, true, "pending must remain true while update() is in flight");
+    assert.equal(finishes, 0);
+
+    /** @type {() => void} */ (resolveUpdate)();
+    await updatePromise;
+    assert.equal(pending, false);
+    assert.equal(finishes, 1);
+    assert.deepEqual(updateCalls, [[{ refreshAll: true }]]);
+  });
+
+  it("resets pending state when update rejects and omits undefined options", async () => {
+    let pending = false;
+    /** @type {unknown[][]} */
+    const updateCalls = [];
+
+    const enhanceFn = createGuardedEnhance({
+      isPending: () => pending,
+      onStart: () => {
+        pending = true;
+      },
+      onFinish: () => {
+        pending = false;
+      },
+    });
+
+    const callback = await enhanceFn(/** @type {any} */ ({ cancel: () => {} }));
+    assert.equal(pending, true);
+    await assert.rejects(
+      /** @type {Function} */ (callback)({
+        update: async (/** @type {unknown[]} */ ...args) => {
+          updateCalls.push(args);
+          throw new Error("refresh failed");
+        },
+      }),
+      /refresh failed/,
+    );
+    assert.equal(pending, false);
+    assert.deepEqual(updateCalls, [[]]);
+
+    assert.throws(
+      () => createGuardedEnhance(/** @type {any} */ ({ isPending: null })),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        createGuardedEnhance({
+          isPending: () => false,
+          onStart: () => {},
+          onFinish: () => {},
+          updateOptions: /** @type {any} */ (null),
+        }),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        createGuardedEnhance({
+          isPending: () => false,
+          onStart: () => {},
+          onFinish: () => {},
+          updateOptions: /** @type {any} */ ({ refreshAll: "yes" }),
+        }),
+      /Invariant violation/,
+    );
+  });
+
+  it("snapshots updateOptions and enforces onStart pending postcondition", async () => {
+    let pending = false;
+    /** @type {unknown[][]} */
+    const updateCalls = [];
+    const mutableOptions = { refreshAll: true };
+
+    const enhanceFn = createGuardedEnhance({
+      isPending: () => pending,
+      onStart: () => {
+        pending = true;
+      },
+      onFinish: () => {
+        pending = false;
+      },
+      updateOptions: mutableOptions,
+    });
+
+    mutableOptions.refreshAll = false;
+    const callback = await enhanceFn(/** @type {any} */ ({ cancel: () => {} }));
+    await /** @type {Function} */ (callback)({
+      update: async (/** @type {unknown[]} */ ...args) => {
+        updateCalls.push(args);
+      },
+    });
+    assert.deepEqual(updateCalls, [[{ refreshAll: true }]]);
+
+    const brokenGuard = createGuardedEnhance({
+      isPending: () => false,
+      onStart: () => {},
+      onFinish: () => {},
+    });
+    assert.throws(
+      () => brokenGuard(/** @type {any} */ ({ cancel: () => {} })),
+      /onStart must mark submission as pending/,
+    );
+
+    const nonBooleanGuard = createGuardedEnhance({
+      isPending: /** @type {any} */ (() => "yes"),
+      onStart: () => {},
+      onFinish: () => {},
+    });
+    assert.throws(
+      () => nonBooleanGuard(/** @type {any} */ ({ cancel: () => {} })),
+      /isPending must return a boolean/,
+    );
+  });
+
+  it("locks passkey removal dismissal while removing is true", () => {
+    assert.equal(canDismissPasskeyRemove("cred-1", false), true);
+    assert.equal(canDismissPasskeyRemove("cred-1", true), false);
+    assert.equal(canDismissPasskeyRemove(null, false), false);
+    assert.equal(canDismissPasskeyRemove(null, true), false);
+
+    assert.throws(() => canDismissPasskeyRemove("", false), /activeRemoveId must be non-empty/);
+    assert.throws(
+      () => canDismissPasskeyRemove(/** @type {any} */ (123), false),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => canDismissPasskeyRemove("cred-1", /** @type {any} */ ("yes")),
+      /Invariant violation/,
+    );
   });
 });
 

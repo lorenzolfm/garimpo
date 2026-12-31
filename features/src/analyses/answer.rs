@@ -1,5 +1,4 @@
 pub const RESULT_BYTES_MAX: usize = 65_536;
-pub const DESIGN_BYTES_MAX: usize = 262_144;
 
 #[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
 const fn widened(count: u16) -> usize {
@@ -9,10 +8,8 @@ const fn widened(count: u16) -> usize {
 const PROBES_MAX: usize = widened(database::queries::analyses::PROPOSALS_PER_ANALYSIS_MAX);
 const INSIGHTS_MAX: usize = widened(database::queries::analyses::INSIGHTS_PER_ANALYSIS_MAX);
 const EVIDENCE_MAX: usize = widened(database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX);
-const SUGGESTIONS_MAX: usize = widened(database::queries::analyses::SUGGESTIONS_PER_ANALYSIS_MAX);
-const OPTIONS_MIN: usize = database::queries::suggestions::OPTIONS_MIN;
-const OPTIONS_MAX: usize = widened(database::queries::suggestions::OPTIONS_MAX);
-const CITED_MAX: usize = widened(database::queries::suggestions::EVIDENCE_PER_SUGGESTION_MAX);
+const OPTIONS_MIN: usize = database::queries::reviews::OPTIONS_MIN;
+const OPTIONS_MAX: usize = widened(database::queries::reviews::OPTIONS_MAX);
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,46 +115,6 @@ pub struct Label {
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Suggested {
-    pub summary: String,
-    pub suggestions: Vec<Suggestion>,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Suggestion {
-    pub title: String,
-    pub problem: String,
-    pub impact: String,
-    pub options: Vec<Choice>,
-    pub recommended: usize,
-    pub signals: Vec<CitedSignal>,
-    pub runs: Vec<CitedRun>,
-    #[serde(default)]
-    pub pages: Vec<CitedPage>,
-    #[serde(default)]
-    pub comparison: Vec<crate::tours::Compared>,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CitedPage {
-    pub page: usize,
-    pub viewport: crate::designs::Viewport,
-    pub note: String,
-    pub item: Option<String>,
-    pub measure: Option<PageValue>,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PageValue {
-    pub name: String,
-    pub value: f64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
@@ -167,86 +124,13 @@ pub struct Choice {
     pub scope: String,
     pub risk: String,
     pub risk_level: String,
-    #[serde(default)]
-    pub impact_level: Option<String>,
-    #[serde(default)]
-    pub scope_level: Option<String>,
     pub brief: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Goal {
-    Lower,
-    Higher,
-}
-
-impl From<Goal> for database::types::fixes::MetricGoal {
-    fn from(goal: Goal) -> Self {
-        match goal {
-            Goal::Lower => Self::Lower,
-            Goal::Higher => Self::Higher,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CitedSignal {
-    pub note: String,
-    #[serde(default)]
-    pub goal: Option<Goal>,
-    pub evidence: Evidence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CitedRun {
-    pub run_public_id: String,
-    pub note: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Designed {
-    pub summary: String,
-    pub title: String,
-    pub problem: String,
-    pub impact: String,
-    pub recommended: usize,
-    pub variants: Vec<Variant>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Variant {
-    pub option: Choice,
-    pub design: Markup,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Markup {
-    pub rationale: String,
-    pub improves: Vec<String>,
-    pub html: String,
-    pub css: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Revised {
-    pub summary: String,
-    pub design: Markup,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     Observed(Observed),
     Investigated(Investigated),
-    Suggested(Suggested, Vec<crate::tours::Visited>),
-    Designed(Designed, crate::designs::Page, Vec<database::queries::designs::NewVersion>),
-    Revised(Revised, database::queries::designs::NewVersion),
 }
 
 impl Answer {
@@ -255,9 +139,6 @@ impl Answer {
         match self {
             Self::Observed(observed) => &observed.summary,
             Self::Investigated(investigated) => &investigated.summary,
-            Self::Suggested(suggested, _) => &suggested.summary,
-            Self::Designed(designed, ..) => &designed.summary,
-            Self::Revised(revised, _) => &revised.summary,
         }
     }
 }
@@ -311,57 +192,8 @@ impl std::fmt::Display for InvalidAnswer {
 
 impl std::error::Error for InvalidAnswer {}
 
-fn versions<'a>(
-    markups: impl ExactSizeIterator<Item = &'a Markup>,
-    rendered: Vec<crate::designs::Rendered>,
-) -> Result<Vec<database::queries::designs::NewVersion>, InvalidAnswer> {
-    if markups.len() != rendered.len() {
-        return Err(InvalidAnswer("not each variant was rendered"));
-    }
-    markups
-        .zip(rendered)
-        .map(|(markup, rendered)| version(markup, rendered))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(InvalidAnswer("a variant isn't static HTML and CSS of a bounded size"))
-}
-
-fn version(
-    markup: &Markup,
-    rendered: crate::designs::Rendered,
-) -> Option<database::queries::designs::NewVersion> {
-    let code = |text: &str| -> Option<database::types::design::DesignCode> {
-        let text = text.replace("\r\n", "\n");
-        if sentinel::redact::redact(&text).count > 0 {
-            return None;
-        }
-        text.trim().to_owned().try_into().ok()
-    };
-    if markup.html.trim().is_empty() || !crate::designs::is_static(&markup.html, &markup.css) {
-        return None;
-    }
-    let findings = serde_json::to_value(&rendered.findings)
-        .unwrap_or_else(|error| unreachable!("findings are text: {error}"));
-    Some(database::queries::designs::NewVersion {
-        rationale: crate::analyses::verify::prose(&markup.rationale)?,
-        improves: crate::designs::improves(&markup.improves)?,
-        html: code(&markup.html)?,
-        css: code(&markup.css)?,
-        findings_json: findings,
-        screens: rendered.screens,
-    })
-}
-
-pub fn parse(
-    ask: &database::queries::analyses::Ask,
-    json: &str,
-    rendering: crate::designs::Rendering,
-) -> Result<Answer, InvalidAnswer> {
-    let is_design = matches!(
-        ask,
-        database::queries::analyses::Ask::Design { .. }
-            | database::queries::analyses::Ask::Revise { .. }
-    );
-    if json.len() > if is_design { DESIGN_BYTES_MAX } else { RESULT_BYTES_MAX } {
+pub fn parse(ask: &database::queries::analyses::Ask, json: &str) -> Result<Answer, InvalidAnswer> {
+    if json.len() > RESULT_BYTES_MAX {
         return Err(InvalidAnswer("the result is too long"));
     }
     let mismatch = |_| InvalidAnswer("the result doesn't match the schema");
@@ -387,41 +219,6 @@ pub fn parse(
                 return Err(InvalidAnswer("an insight has 2 or 3 options"));
             }
             Ok(Answer::Investigated(investigated))
-        },
-        database::queries::analyses::Ask::Suggest { .. } => {
-            let suggested: Suggested = serde_json::from_str(json).map_err(mismatch)?;
-            if suggested.suggestions.len() > SUGGESTIONS_MAX {
-                return Err(InvalidAnswer("the result has more than 5 suggestions"));
-            }
-            let cites_too_much = |suggestion: &Suggestion| {
-                suggestion.signals.len() > CITED_MAX
-                    || suggestion.runs.len() > CITED_MAX
-                    || suggestion.pages.len() > CITED_MAX
-            };
-            if suggested.suggestions.iter().any(cites_too_much) {
-                return Err(InvalidAnswer("a suggestion cites more than 8 signals, runs or pages"));
-            }
-            Ok(Answer::Suggested(suggested, rendering.visited))
-        },
-        database::queries::analyses::Ask::Design { .. } => {
-            let designed: Designed = serde_json::from_str(json).map_err(mismatch)?;
-            let count = designed.variants.len();
-            if count != 0 && !(OPTIONS_MIN..=OPTIONS_MAX).contains(&count) {
-                return Err(InvalidAnswer("a design has 2 or 3 variants, or none"));
-            }
-            let Some(page) = rendering.page else {
-                return Err(InvalidAnswer("the page wasn't captured"));
-            };
-            let markups = designed.variants.iter().map(|variant| &variant.design);
-            let versions = versions(markups, rendering.variants)?;
-            Ok(Answer::Designed(designed, page, versions))
-        },
-        database::queries::analyses::Ask::Revise { .. } => {
-            let revised: Revised = serde_json::from_str(json).map_err(mismatch)?;
-            let versions = versions(std::iter::once(&revised.design), rendering.variants)?;
-            let version =
-                versions.into_iter().next().ok_or(InvalidAnswer("the variant wasn't rendered"))?;
-            Ok(Answer::Revised(revised, version))
         },
     }
 }
@@ -458,8 +255,8 @@ fn evidence_schema() -> serde_json::Value {
 
 fn levels() -> Vec<&'static str> {
     labels(
-        database::types::loops::SuggestionLevel::ALL,
-        database::types::loops::SuggestionLevel::label,
+        database::types::analyses::SolutionLevel::ALL,
+        database::types::analyses::SolutionLevel::label,
     )
 }
 
@@ -468,16 +265,14 @@ fn option_schema() -> serde_json::Value {
         "type": "object",
         "additionalProperties": false,
         "required": [
-            "title", "summary", "impact", "impact_level", "scope", "scope_level", "risk",
+            "title", "summary", "impact", "scope", "risk",
             "risk_level", "brief"
         ],
         "properties": {
             "title": { "type": "string" },
             "summary": { "type": "string" },
             "impact": { "type": "string" },
-            "impact_level": { "type": "string", "enum": levels() },
             "scope": { "type": "string" },
-            "scope_level": { "type": "string", "enum": levels() },
             "risk": { "type": "string" },
             "risk_level": { "type": "string", "enum": levels() },
             "brief": { "type": "string" }
@@ -537,172 +332,6 @@ fn check_schema() -> serde_json::Value {
     })
 }
 
-fn markup_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["rationale", "improves", "html", "css"],
-        "properties": {
-            "rationale": { "type": "string" },
-            "improves": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": crate::designs::GOALS.len(),
-                "items": { "type": "string", "enum": crate::designs::GOALS }
-            },
-            "html": { "type": "string" },
-            "css": { "type": "string" }
-        }
-    })
-}
-
-fn designed_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["summary", "title", "problem", "impact", "recommended", "variants"],
-        "properties": {
-            "summary": { "type": "string" },
-            "title": { "type": "string" },
-            "problem": { "type": "string" },
-            "impact": { "type": "string", "enum": levels() },
-            "recommended": { "type": "integer", "minimum": 0, "maximum": OPTIONS_MAX - 1 },
-            "variants": { "type": "array", "maxItems": OPTIONS_MAX, "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["option", "design"],
-                "properties": { "option": option_schema(), "design": markup_schema() }
-            } }
-        }
-    })
-}
-
-fn revised_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["summary", "design"],
-        "properties": { "summary": { "type": "string" }, "design": markup_schema() }
-    })
-}
-
-fn cited_page_schema(pages: usize) -> serde_json::Value {
-    let sizes = labels(
-        database::types::design::DesignViewport::ALL,
-        database::types::design::DesignViewport::label,
-    );
-    let measures = labels(
-        database::types::loops::PageMeasure::ALL,
-        database::types::loops::PageMeasure::label,
-    );
-    serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["page", "viewport", "note", "item", "measure"],
-        "properties": {
-            "page": { "type": "integer", "minimum": 0, "maximum": pages - 1 },
-            "viewport": { "type": "string", "enum": sizes },
-            "note": { "type": "string" },
-            "item": { "anyOf": [{ "type": "null" }, { "type": "string" }] },
-            "measure": { "anyOf": [
-                { "type": "null" },
-                {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["name", "value"],
-                    "properties": {
-                        "name": { "type": "string", "enum": measures },
-                        "value": { "type": "number" }
-                    }
-                }
-            ] }
-        }
-    })
-}
-
-fn comparison_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "array",
-        "maxItems": crate::tours::COMPARED_MAX,
-        "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["aspect", "ours", "theirs"],
-            "properties": {
-                "aspect": { "type": "string" },
-                "ours": { "type": "string" },
-                "theirs": { "type": "string" }
-            }
-        }
-    })
-}
-
-fn suggested_schema(tour: &database::types::loops::Tour) -> serde_json::Value {
-    let mut schema = data_schema();
-    if tour.is_empty() {
-        return schema;
-    }
-    let suggestion = &mut schema["properties"]["suggestions"]["items"];
-    suggestion["properties"]["pages"] = serde_json::json!({
-        "type": "array",
-        "maxItems": CITED_MAX,
-        "items": cited_page_schema(tour.pages().len())
-    });
-    suggestion["properties"]["comparison"] = comparison_schema();
-    if let Some(required) = suggestion["required"].as_array_mut() {
-        required.extend(["pages".into(), "comparison".into()]);
-    }
-    schema
-}
-
-fn data_schema() -> serde_json::Value {
-    let signal = serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["note", "goal", "evidence"],
-        "properties": {
-            "note": { "type": "string" },
-            "goal": { "type": "string", "enum": ["lower", "higher"] },
-            "evidence": evidence_schema()
-        }
-    });
-    let run = serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["run_public_id", "note"],
-        "properties": {
-            "run_public_id": { "type": "string" },
-            "note": { "type": "string" }
-        }
-    });
-    serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["summary", "suggestions"],
-        "properties": {
-            "summary": { "type": "string" },
-            "suggestions": { "type": "array", "maxItems": SUGGESTIONS_MAX, "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                    "title", "problem", "impact", "options", "recommended", "signals", "runs"
-                ],
-                "properties": {
-                    "title": { "type": "string" },
-                    "problem": { "type": "string" },
-                    "impact": { "type": "string", "enum": levels() },
-                    "options": options_schema(&option_schema()),
-                    "recommended": {
-                        "type": "integer", "minimum": 0, "maximum": OPTIONS_MAX - 1
-                    },
-                    "signals": { "type": "array", "maxItems": CITED_MAX, "items": signal },
-                    "runs": { "type": "array", "maxItems": CITED_MAX, "items": run }
-                }
-            } }
-        }
-    })
-}
-
 fn options_schema(option: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "type": "array",
@@ -710,17 +339,6 @@ fn options_schema(option: &serde_json::Value) -> serde_json::Value {
         "maxItems": OPTIONS_MAX,
         "items": option
     })
-}
-
-fn insight_option_schema() -> serde_json::Value {
-    let mut schema = option_schema();
-    schema["required"] =
-        serde_json::json!(["title", "summary", "impact", "scope", "risk", "risk_level", "brief"]);
-    if let Some(properties) = schema["properties"].as_object_mut() {
-        properties.remove("impact_level");
-        properties.remove("scope_level");
-    }
-    schema
 }
 
 fn tracked_schema() -> serde_json::Value {
@@ -762,7 +380,7 @@ fn investigated_schema(severities: &[&str]) -> serde_json::Value {
                     "summary": { "type": "string" },
                     "importance": { "type": "string" },
                     "confidence": { "type": "string", "enum": levels() },
-                    "options": options_schema(&insight_option_schema()),
+                    "options": options_schema(&option_schema()),
                     "recommended": {
                         "type": "integer", "minimum": 0, "maximum": OPTIONS_MAX - 1
                     },
@@ -863,9 +481,6 @@ pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
             });
             schema
         },
-        database::queries::analyses::Ask::Suggest { tour, .. } => suggested_schema(tour),
-        database::queries::analyses::Ask::Design { .. } => designed_schema(),
-        database::queries::analyses::Ask::Revise { .. } => revised_schema(),
     }
 }
 

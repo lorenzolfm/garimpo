@@ -14,7 +14,7 @@ pub(super) enum Service {
     Observability,
     DataSources,
     ProjectAnalysis,
-    Loops,
+    Inbox,
 }
 
 impl Service {
@@ -24,7 +24,7 @@ impl Service {
             Self::Observability => database::queries::admin_logs::OBSERVABILITY_SERVICE,
             Self::DataSources => database::queries::admin_logs::DATA_SOURCES_SERVICE,
             Self::ProjectAnalysis => database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            Self::Loops => database::queries::admin_logs::LOOPS_SERVICE,
+            Self::Inbox => database::queries::admin_logs::INBOX_SERVICE,
         }
     }
 }
@@ -60,8 +60,8 @@ macro_rules! method {
             $rpc_name
         )
     };
-    (Loops, $rpc_name:literal) => {
-        $crate::grpc::audited::method!(@const $crate::grpc::audited::Service::Loops, $rpc_name)
+    (Inbox, $rpc_name:literal) => {
+        $crate::grpc::audited::method!(@const $crate::grpc::audited::Service::Inbox, $rpc_name)
     };
 }
 pub(crate) use method;
@@ -175,7 +175,7 @@ mod tests {
             "/garimpo.v1.ProjectAnalysisService/RequestAnalysis"
         );
         assert_eq!(
-            crate::grpc::audited::method!(Loops, "SetInboxGrade").to_string(),
+            crate::grpc::audited::method!(Inbox, "SetInboxGrade").to_string(),
             "/garimpo.v1.LoopsService/SetInboxGrade"
         );
     }

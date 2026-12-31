@@ -1,5 +1,39 @@
-import type { SegmentedToggleOption } from "$lib/components/ui";
+import type { SegmentedToggleOption } from "$lib/components/ui/SegmentedToggle.svelte";
 import { assertInvariant as invariant, assertNever } from "$lib/invariant";
+import type { PasskeyAssertionPayload } from "$lib/webauthn";
+
+export type StepUpPayload =
+  | {
+      kind: "password";
+      password: string;
+      secondFactorKind: "none";
+    }
+  | {
+      kind: "password";
+      password: string;
+      secondFactorKind: "totp" | "recovery";
+      secondFactorCode: string;
+    }
+  | {
+      kind: "passkey";
+      assertion: PasskeyAssertionPayload;
+    };
+
+export type StepUpSummaryItem = { label: string; mono?: boolean } & (
+  { value: string; timestamp?: never } | { value?: string; timestamp: string }
+);
+
+export type StepUpModalComponent = typeof import("$lib/components/StepUpModal.svelte").default;
+
+export class StepUpActionError extends Error {
+  readonly requiredPermission?: string;
+
+  constructor(message: string, requiredPermission?: string) {
+    super(message);
+    this.name = "StepUpActionError";
+    this.requiredPermission = requiredPermission;
+  }
+}
 
 export type StepUpMethod = "passkey" | "password";
 
@@ -148,6 +182,26 @@ export function resolveStepUp(
     totpEnabled,
     notice: resolveReadyNotice(support, enrollment, totpEnabled),
   };
+}
+
+export function canTriggerStepUp(resolution: StepUpResolution): boolean {
+  invariant(resolution !== null, "StepUpResolution must not be null");
+  invariant(typeof resolution === "object", "StepUpResolution must be an object");
+  switch (resolution.kind) {
+    case "ready":
+      invariant(
+        resolution.passkeyEnabled || resolution.passwordEnabled,
+        "ready StepUpResolution must enable at least one method",
+      );
+      return true;
+    case "checking":
+    case "blocked":
+      invariant(!resolution.passkeyEnabled, "non-ready StepUpResolution must disable passkey");
+      invariant(!resolution.passwordEnabled, "non-ready StepUpResolution must disable password");
+      return false;
+    default:
+      return assertNever(resolution, "StepUpResolution");
+  }
 }
 
 export function isMethodEnabled(resolution: StepUpResolution, method: StepUpMethod): boolean {

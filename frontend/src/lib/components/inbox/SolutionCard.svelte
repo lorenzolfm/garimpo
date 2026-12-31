@@ -2,15 +2,13 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import InlineCode from "$lib/components/InlineCode.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
-  import {
-    Button,
-    CheckboxInput,
-    CopyButton,
-    HiddenInput,
-    StatusBadge,
-    TextInput,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     hasTitle,
     promptText,
@@ -24,18 +22,23 @@
   } from "$lib/inbox-item";
   import { CHECK_SOURCES, limitText, type PlanEdit } from "$lib/fix-check";
   import { labelIn } from "$lib/inbox";
-  import { ISSUE_TITLE_MAX_LENGTH } from "$lib/loops";
+  import { ISSUE_TITLE_MAX_LENGTH } from "$lib/solutions";
+  import type { Snippet } from "svelte";
   import InboxIcon from "./InboxIcon.svelte";
-  import Runbook from "./Runbook.svelte";
 
   export interface PromptDraft {
     title: string;
     body: string;
   }
 
+  export interface SolutionRunbook {
+    readonly source: SourceView;
+    readonly render: Snippet<[string]>;
+  }
+
   interface Props {
     solution: SolutionView;
-    runbook: SourceView | null;
+    runbook: SolutionRunbook | null;
     index: number;
     count: number;
     isRecommended: boolean;
@@ -44,13 +47,10 @@
     isEdited: boolean;
     isChosen: boolean;
     isPending: boolean;
-    version: string | null;
-    problem: string | null;
     plan: PlanEdit | null;
     onedit: (change: Partial<PromptDraft>) => void;
     onreset: () => void;
     onstart: SubmitFunction;
-    onselect: () => void;
   }
 
   let {
@@ -64,13 +64,10 @@
     isEdited,
     isChosen,
     isPending,
-    version,
-    problem,
     plan,
     onedit,
     onreset,
     onstart,
-    onselect,
   }: Props = $props();
 
   const TAG_NAMES = ["impact", "scope", "risk"] satisfies TagName[];
@@ -101,22 +98,12 @@
     })),
   );
   const notes = $derived(tags.filter(({ note }) => note !== ""));
-
-  function selectUnlessPressed(event: FocusEvent & { currentTarget: HTMLElement }) {
-    if (!event.currentTarget.matches(":active")) {
-      onselect();
-    }
-  }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <article
   id={`solution-${index + 1}`}
   tabindex="-1"
   aria-labelledby={`${uid}-title`}
-  onfocusin={selectUnlessPressed}
-  onclick={onselect}
   class={[
     "surface-card min-w-0 scroll-mt-20 space-y-4 rounded-card border p-5 sm:p-6",
     index === 0 && isRecommended ? "border-fg-primary" : "border-border-subtle",
@@ -144,8 +131,13 @@
   </div>
 
   {#if runbook}
-    <section id={`source-${runbook.id}`} tabindex="-1" aria-label="Steps" class="scroll-mt-20">
-      <Runbook text={runbook.text} />
+    <section
+      id={`source-${runbook.source.id}`}
+      tabindex="-1"
+      aria-label="Steps"
+      class="scroll-mt-20"
+    >
+      {@render runbook.render(runbook.source.text)}
     </section>
   {/if}
   {#if tags.length > 0}
@@ -169,7 +161,6 @@
     <HiddenInput name="solution" value={solution.title} />
     {#if ready?.digest}<HiddenInput name="digest" value={ready.digest} />{/if}
     {#if sentPlan !== null}<HiddenInput name="plan" value={sentPlan} />{/if}
-    {#if version}<HiddenInput name="version" value={version} />{/if}
     {#if isEditing && fixed === null}
       {#if withTitle}
         <TextInput
@@ -248,7 +239,6 @@
         {/each}
       </fieldset>
     {/if}
-    {#if problem}<p class="text-sm text-status-warning-text">{problem}</p>{/if}
     <div class="flex flex-wrap items-center gap-2">
       {#if fixed === null}
         <Button
@@ -256,7 +246,6 @@
           size="sm"
           class="min-h-11 sm:min-h-9"
           aria-label={`${isEditing ? "Close the editor" : "Edit the prompt"} of solution ${letter}`}
-          aria-pressed={isEditing}
           onclick={() => (isEditing = !isEditing)}
         >
           {isEditing ? "Done" : "Edit"}
@@ -282,7 +271,7 @@
           type="submit"
           size="sm"
           class="ml-auto min-h-11 sm:min-h-9"
-          disabled={isPending || problem !== null}
+          disabled={isPending}
           aria-label={`Start solution ${letter}: ${solution.title}`}
         >
           {isPending ? "Starting…" : "Start"}

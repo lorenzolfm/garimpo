@@ -24,7 +24,7 @@ struct Everything {
 }
 
 fn put_together(
-    loaded: [(item::Kind, Result<sources::Loaded, database::Error>); 3],
+    loaded: [(item::Kind, Result<sources::Loaded, database::Error>); 2],
 ) -> Result<Everything, database::Error> {
     let mut items = Vec::new();
     let mut missing = Vec::new();
@@ -55,13 +55,8 @@ fn put_together(
 async fn load(pool: &database::Pool) -> Result<Everything, database::Error> {
     let findings = pool.read(async move |connection| sources::findings(connection).await);
     let insights = pool.read(async move |connection| sources::insights(connection).await);
-    let suggestions = pool.read(async move |connection| sources::suggestions(connection).await);
-    let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
-    put_together([
-        (item::Kind::Finding, findings),
-        (item::Kind::Insight, insights),
-        (item::Kind::Suggestion, suggestions),
-    ])
+    let (findings, insights) = tokio::join!(findings, insights);
+    put_together([(item::Kind::Finding, findings), (item::Kind::Insight, insights)])
 }
 
 async fn load_summary(pool: &database::Pool) -> Result<Everything, database::Error> {
@@ -69,14 +64,8 @@ async fn load_summary(pool: &database::Pool) -> Result<Everything, database::Err
         pool.read(async move |connection| sources::findings_for_summary(connection).await);
     let insights =
         pool.read(async move |connection| sources::insights_for_summary(connection).await);
-    let suggestions =
-        pool.read(async move |connection| sources::suggestions_for_summary(connection).await);
-    let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
-    put_together([
-        (item::Kind::Finding, findings),
-        (item::Kind::Insight, insights),
-        (item::Kind::Suggestion, suggestions),
-    ])
+    let (findings, insights) = tokio::join!(findings, insights);
+    put_together([(item::Kind::Finding, findings), (item::Kind::Insight, insights)])
 }
 
 struct ActNowCandidates {
@@ -85,7 +74,7 @@ struct ActNowCandidates {
 }
 
 fn put_together_act_now(
-    loaded: [(item::Kind, Result<sources::ActNowLoaded, database::Error>); 3],
+    loaded: [(item::Kind, Result<sources::ActNowLoaded, database::Error>); 2],
 ) -> Result<ActNowCandidates, database::Error> {
     let mut items = Vec::new();
     let mut missing = Vec::new();
@@ -118,21 +107,16 @@ async fn load_act_now(pool: &database::Pool) -> Result<ActNowCandidates, databas
         pool.read(async move |connection| sources::findings_for_act_now(connection).await);
     let insights =
         pool.read(async move |connection| sources::insights_for_act_now(connection).await);
-    let suggestions =
-        pool.read(async move |connection| sources::suggestions_for_act_now(connection).await);
-    let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
-    let mut candidates = put_together_act_now([
-        (item::Kind::Finding, findings),
-        (item::Kind::Insight, insights),
-        (item::Kind::Suggestion, suggestions),
-    ])?;
+    let (findings, insights) = tokio::join!(findings, insights);
+    let mut candidates =
+        put_together_act_now([(item::Kind::Finding, findings), (item::Kind::Insight, insights)])?;
     if !candidates.missing.contains(&item::Kind::Finding) {
         let present: std::collections::BTreeSet<_> = candidates
             .items
             .iter()
             .filter_map(|item| match &item.id {
                 item::ItemId::Finding(fingerprint) => Some(fingerprint.clone()),
-                item::ItemId::Insight(_) | item::ItemId::Suggestion(_) => None,
+                item::ItemId::Insight(_) => None,
             })
             .collect();
         let missing_copies: Vec<_> = candidates
@@ -339,15 +323,6 @@ async fn find(
             }
             Some((database::queries::inbox::Item::Insight(*id), items))
         },
-        item::ItemId::Suggestion(public_id) => {
-            match database::queries::suggestions::get(connection, *public_id).await? {
-                Some(detail) => Some((
-                    database::queries::inbox::Item::Suggestion(detail.listed.suggestion.id),
-                    sources::suggestion_items(connection, vec![detail.listed]).await?,
-                )),
-                None => None,
-            }
-        },
     })
 }
 
@@ -368,7 +343,7 @@ pub(crate) async fn grades(
     Ok(members
         .filter_map(|item| match item.id {
             item::ItemId::Finding(fingerprint) => Some((fingerprint, item.grade)),
-            item::ItemId::Insight(_) | item::ItemId::Suggestion(_) => None,
+            item::ItemId::Insight(_) => None,
         })
         .collect())
 }
@@ -384,7 +359,7 @@ fn pick(items: Vec<item::Item>, id: &item::ItemId) -> Option<Picked> {
         item::ItemId::Finding(fingerprint) if member.id != *id => {
             Some(database::queries::inbox::Item::Finding(fingerprint.clone()))
         },
-        item::ItemId::Finding(_) | item::ItemId::Insight(_) | item::ItemId::Suggestion(_) => None,
+        item::ItemId::Finding(_) | item::ItemId::Insight(_) => None,
     });
     let item = row.members.into_iter().find(|member| member.id == *id)?;
     Some(Picked { item, follows })

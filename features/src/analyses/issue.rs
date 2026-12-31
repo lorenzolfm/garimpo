@@ -12,7 +12,7 @@ impl Writer {
     }
 
     fn quiet(&self, text: &str) -> String {
-        crate::loops::brief::quiet(&(self.clean)(text))
+        crate::brief::quiet(&(self.clean)(text))
     }
 
     fn signal(&self, cited: &database::queries::analyses::Evidence) -> String {
@@ -77,31 +77,31 @@ pub fn is_public(detail: &database::queries::reviews::Detail) -> bool {
 pub fn draft(
     detail: &database::queries::reviews::Detail,
     chosen: Option<usize>,
-) -> crate::loops::brief::Draft {
+) -> crate::brief::Draft {
     let insight = detail.insight();
     let writer = Writer::new(is_public(detail));
     let mut body = String::new();
-    crate::loops::brief::section(&mut body, "What is happening", &writer.quiet(&insight.summary));
+    crate::brief::section(&mut body, "What is happening", &writer.quiet(&insight.summary));
     if let Some(importance) = &insight.importance {
-        crate::loops::brief::section(&mut body, "Why it matters", &writer.quiet(importance));
+        crate::brief::section(&mut body, "Why it matters", &writer.quiet(importance));
     }
-    crate::loops::brief::section(&mut body, "Evidence", &writer.evidence(&detail.cited));
+    crate::brief::section(&mut body, "Evidence", &writer.evidence(&detail.cited));
     match chosen {
         None => {
-            crate::loops::brief::section(&mut body, "What to do", &writer.quiet(&insight.action));
+            crate::brief::section(&mut body, "What to do", &writer.quiet(&insight.action));
         },
         Some(chosen) => {
             let option = &detail.options[chosen];
-            let plan = crate::loops::brief::plan(option, writer.clean);
-            crate::loops::brief::section(&mut body, "What to do", &plan);
-            crate::loops::brief::section(&mut body, "Brief", &writer.quiet(&option.brief));
-            let others = crate::loops::brief::not_taken(&detail.options, chosen, writer.clean);
-            crate::loops::brief::section(&mut body, "Options not taken", &others);
+            let plan = crate::brief::plan(option, writer.clean);
+            crate::brief::section(&mut body, "What to do", &plan);
+            crate::brief::section(&mut body, "Brief", &writer.quiet(&option.brief));
+            let others = crate::brief::not_taken(&detail.options, chosen, writer.clean);
+            crate::brief::section(&mut body, "Options not taken", &others);
         },
     }
-    crate::loops::brief::section(&mut body, "Who says so", &author(detail));
-    let title = crate::loops::brief::titled(&(writer.clean)(insight.title.as_str()));
-    crate::loops::brief::Draft { title, body }
+    crate::brief::section(&mut body, "Who says so", &author(detail));
+    let title = crate::brief::titled(&(writer.clean)(insight.title.as_str()));
+    crate::brief::Draft { title, body }
 }
 
 fn author(detail: &database::queries::reviews::Detail) -> String {

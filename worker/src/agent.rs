@@ -318,6 +318,9 @@ pub struct BatchRuntime {
     pub runner: crate::batch::BatchRunner,
     pub data_dir: std::path::PathBuf,
     pub schedule: crate::batch::PollSchedule,
+    pub budget: runner::ResourceBudget,
+    pub corpus_locks: crate::corpus_merge::CorpusLocks,
+    pub minimization_policy: artifacts::corpus::MinimizationPolicy,
 }
 
 pub struct Context {
@@ -537,10 +540,16 @@ async fn hardware(
     probe: Probe,
     state_dir: &std::path::Path,
 ) -> Result<crate::proto::WorkerHardware, Error> {
+    assert!(state_dir.is_absolute(), "state_dir must be absolute");
+    let dir = state_dir.to_owned();
+    let disk_free_mib = tokio::task::spawn_blocking(move || disk_free_mib(&dir))
+        .await
+        .map_err(Error::Task)?
+        .map_err(Error::Hardware)?;
     Ok(crate::proto::WorkerHardware {
         cpu_cores: probe.host.cpu_cores().get(),
         memory_mib: memory_mib().await.map_err(Error::Hardware)?,
-        disk_free_mib: disk_free_mib(state_dir).map_err(Error::Hardware)?,
+        disk_free_mib,
     })
 }
 
@@ -733,6 +742,29 @@ pub(crate) fn bearer(token: &Token) -> Bearer {
     Bearer(value)
 }
 
+fn read_saved_credential(path: &std::path::Path) -> Result<Option<Token>, Error> {
+    assert!(path.is_absolute(), "credential path must be absolute");
+    assert_eq!(
+        path.file_name(),
+        Some(std::ffi::OsStr::new(CREDENTIAL_FILE)),
+        "credential path must name the credential file",
+    );
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            if metadata.permissions().mode() & 0o077 != 0 {
+                tracing::warn!(path = %path.display(), "others could read the credential");
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|error| Error::WriteCredential(path.to_owned(), error))?;
+            }
+            let token = read_token(path)?;
+            tracing::info!(path = %path.display(), "using the saved worker credential");
+            Ok(Some(token))
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::ReadToken(path.to_owned(), error)),
+    }
+}
+
 async fn credential(
     options: &crate::options::RunOptions,
     channel: &tonic::transport::Channel,
@@ -740,24 +772,19 @@ async fn credential(
     supports_budget_leasing: bool,
 ) -> Result<Bearer, Error> {
     let path = options.state_dir.join(CREDENTIAL_FILE);
-    match std::fs::metadata(&path) {
-        Ok(metadata) => {
-            if metadata.permissions().mode() & 0o077 != 0 {
-                tracing::warn!(path = %path.display(), "others could read the credential");
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|error| Error::WriteCredential(path.clone(), error))?;
-            }
-            let token = read_token(&path)?;
-            tracing::info!(path = %path.display(), "using the saved worker credential");
-            return Ok(bearer(&token));
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Err(error) => return Err(Error::ReadToken(path, error)),
+    let check_path = path.clone();
+    if let Some(token) = tokio::task::spawn_blocking(move || read_saved_credential(&check_path))
+        .await
+        .map_err(Error::Task)??
+    {
+        return Ok(bearer(&token));
     }
-    let Some(token_file) = options.token_file.as_ref() else {
+    let Some(token_file) = options.token_file.clone() else {
         return Err(Error::NoCredential(path));
     };
-    let pairing_token = read_token(token_file)?;
+    let pairing_token = tokio::task::spawn_blocking(move || read_token(&token_file))
+        .await
+        .map_err(Error::Task)??;
     let mut client = crate::proto::worker_service_client::WorkerServiceClient::new(channel.clone());
     let mut request = tonic::Request::new(crate::proto::PairRequest {
         pairing_token: pairing_token.as_str().to_owned(),
@@ -783,9 +810,13 @@ async fn credential(
         .filter(|token| token.as_str() == answered.as_str())
         .ok_or(Error::PairedToken)?;
     let worker_id = paired.worker.map(|worker| worker.id);
-    write_credential(&path, &bearer_token)?;
+    let auth = bearer(&bearer_token);
+    let save_path = path.clone();
+    tokio::task::spawn_blocking(move || write_credential(&save_path, &bearer_token))
+        .await
+        .map_err(Error::Task)??;
     tracing::info!(?worker_id, path = %path.display(), "paired, and saved the credential");
-    Ok(bearer(&bearer_token))
+    Ok(auth)
 }
 
 async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::Status> {
@@ -1391,7 +1422,10 @@ pub async fn serve_with_runtime(
     assert_eq!(options.is_deploy_worker(), has_deploy_label, "the deploy label sets the role");
     let local_work = crate::local_work::LocalWork::contain();
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
-    let jobs_dir = prepare_state_dir(&options.state_dir)?;
+    let state_dir = options.state_dir.clone();
+    let jobs_dir = tokio::task::spawn_blocking(move || prepare_state_dir(&state_dir))
+        .await
+        .map_err(Error::Task)??;
     let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir, NIX_PROBE_LIMITS)
         .await
         && has_tool("nix-store", NIX_PROBE_FLAG, "nix", &jobs_dir, NIX_PROBE_LIMITS).await;
@@ -1405,7 +1439,10 @@ pub async fn serve_with_runtime(
         )
         .await;
     let batch = if let Some(batch_cfg) = &options.batch {
-        private_dir(&batch_cfg.data_dir)?;
+        let data_dir = batch_cfg.data_dir.clone();
+        tokio::task::spawn_blocking(move || private_dir(&data_dir))
+            .await
+            .map_err(Error::Task)??;
         let podman_available = match &batch_cfg.backend {
             crate::batch::BatchBackend::Podman { binary } => {
                 let binary_str = binary.to_string_lossy();
@@ -1429,11 +1466,50 @@ pub async fn serve_with_runtime(
             let runner = crate::batch::BatchRunner::from_backend(batch_cfg, &local_jobs_dir)
                 .map_err(Error::Batch)?;
             let schedule = crate::batch::PollSchedule::for_backend(&batch_cfg.backend);
+            let budget = runner::ResourceBudget {
+                max_cpu_millicores: batch_cfg.max_cpu_millicores,
+                max_memory_mib: batch_cfg.max_memory_mib,
+                ..runner::ResourceBudget::default()
+            };
+            let recover_dir = batch_cfg.data_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::corpus_merge::recover_all_corpora(&recover_dir)
+            })
+            .await
+            {
+                Ok(Ok(recovered)) if recovered.any_action() => {
+                    tracing::info!(
+                        restored_from_backup = recovered.restored_from_backup,
+                        removed_staging_dirs = recovered.removed_staging_dirs,
+                        removed_control_files = recovered.removed_control_files,
+                        removed_backup_dirs = recovered.removed_backup_dirs,
+                        removed_temp_files = recovered.removed_temp_files,
+                        "recovered corpus directories on worker startup",
+                    );
+                },
+                Ok(Ok(_)) => {},
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "startup corpus recovery encountered an error");
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "startup corpus recovery task failed");
+                },
+            }
             let lane = BatchLane {
                 max_cpu_millicores: batch_cfg.max_cpu_millicores,
                 max_memory_mib: batch_cfg.max_memory_mib,
             };
-            Some((BatchRuntime { runner, data_dir: batch_cfg.data_dir.clone(), schedule }, lane))
+            Some((
+                BatchRuntime {
+                    runner,
+                    data_dir: batch_cfg.data_dir.clone(),
+                    schedule,
+                    budget,
+                    corpus_locks: crate::corpus_merge::CorpusLocks::default(),
+                    minimization_policy: artifacts::corpus::MinimizationPolicy::default(),
+                },
+                lane,
+            ))
         } else {
             None
         }
@@ -1466,7 +1542,12 @@ pub async fn serve_with_runtime(
     let machine_watch = MachineWatch::start(&options.role, &headroom).await;
     let supports_budget_leasing = machine_watch.supports_budget_leasing();
     let bearer = credential(&options, &channel, probe, supports_budget_leasing).await?;
-    let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
+    let github_token = match options.github_token_file.clone() {
+        Some(path) => Some(
+            tokio::task::spawn_blocking(move || read_token(&path)).await.map_err(Error::Task)??,
+        ),
+        None => None,
+    };
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
     let max_poller_slots = if options.is_deploy_worker() {
         options.max_concurrency
@@ -1593,6 +1674,12 @@ pub async fn serve_with_runtime(
         context.machine_watch.supports_budget_leasing() || context.options.pause_file.is_some();
     let machine_task =
         watches_machine.then(|| tokio::spawn(machine_monitor(std::sync::Arc::clone(&context))));
+    let reaper_task = context.local_work.is_contained().then(|| {
+        let context = std::sync::Arc::clone(&context);
+        tokio::spawn(async move {
+            context.local_work.reap_orphans_periodically(context.shutdown.clone()).await;
+        })
+    });
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
         if let Err(error) = joined.map_err(Error::Task).flatten() {
@@ -1602,7 +1689,7 @@ pub async fn serve_with_runtime(
     }
     context.shutdown.cancel();
     context.prepares.ended().await;
-    for task in [gate_task, machine_task].into_iter().flatten() {
+    for task in [gate_task, machine_task, reaper_task].into_iter().flatten() {
         task.await.map_err(Error::Task)?;
     }
     context.flake_probes.drain().await;
@@ -1726,6 +1813,36 @@ mod tests {
         let again = crate::agent::Token::parse("again").unwrap();
         crate::agent::write_credential(&path, &again).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "again\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_saved_credential_tightening_loose_mode_and_failing_closed_on_bad_token() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "garimpo-worker-read-cred-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::agent::CREDENTIAL_FILE);
+
+        assert!(crate::agent::read_saved_credential(&path).unwrap().is_none());
+
+        std::fs::write(&path, "saved-secret\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let token = crate::agent::read_saved_credential(&path).unwrap().unwrap();
+        assert_eq!(token.as_str(), "saved-secret");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        std::fs::write(&path, "   \n").unwrap();
+        assert!(matches!(
+            crate::agent::read_saved_credential(&path),
+            Err(crate::agent::Error::BadToken(bad_path)) if bad_path == path
+        ));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

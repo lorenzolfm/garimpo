@@ -390,15 +390,13 @@ impl Step<'_> {
         let is_asked = self.watch.asked_at.is_some();
         let merged = issue
             .closed_by
-            .iter()
-            .filter_map(|pull| pull.merge.as_ref().map(|merge| (pull.number, merge)))
-            .filter(|(_, merge)| is_asked || merge.at >= self.watch.started_at)
-            .max_by_key(|(_, merge)| merge.at);
-        let Some((pull_request, merge)) = merged else {
+            .into_iter()
+            .filter_map(crate::fixes::tracking::ClosingPullRequest::into_merge)
+            .filter(|merge| is_asked || merge.at >= self.watch.started_at)
+            .max_by_key(|merge| merge.at);
+        let Some(merge) = merged else {
             return Ok(if issue.is_open { Ok(None) } else { Err(CLOSED_WITHOUT_MERGE.to_owned()) });
         };
-        let merge =
-            database::queries::fixes::Merge { pull_request, commit: merge.commit, at: merge.at };
         let (id, stored) = (self.watch.id, merge.clone());
         self.pool()
             .write(async move |connection| {

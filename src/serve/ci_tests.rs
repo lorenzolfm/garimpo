@@ -3410,7 +3410,7 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
         })
         .await
         .unwrap();
-    for out_of_memory in [true, false] {
+    for out_of_memory in [false, true] {
         let leased = worker_client
             .lease_job(bearer_request(
                 crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
@@ -3451,6 +3451,16 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
             "an infrastructure failure runs again"
         );
     }
+
+    let retry = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(retry.assignment.is_none(), "the only worker hit its daemon limit");
 
     meters.force_flush().unwrap();
     let snapshot = exporter.get_finished_metrics().unwrap().pop().unwrap();
@@ -5258,7 +5268,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     drop(std::fs::remove_dir_all(&temp_root));
 }
 
-async fn wait_for_worker(
+pub(super) async fn wait_for_worker(
     control: &mut ControlClient,
     description: &str,
     is_ready: impl Fn(&crate::proto::Worker) -> bool,
