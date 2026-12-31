@@ -1,6 +1,7 @@
 pub const CHECK_RUN_OUTPUT_BYTES_MAX: usize = 65_535;
 pub const CHECK_RUN_LOG_TAIL_READ_BYTES: usize = 131_072;
 const AGGREGATE_CELL_SUMMARY_BYTES_MAX: usize = 256;
+const EARLIER_ATTEMPTS_SUMMARY_BYTES_MIN: usize = CHECK_RUN_OUTPUT_BYTES_MAX / 2;
 const AGGREGATE_TABLE_TRUNCATION_NOTE: &str = "\n… (table truncated)\n";
 
 const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX > 0);
@@ -1278,9 +1279,8 @@ pub fn run_check_run_output(
             let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
             let cell_with_retry = match earlier.last() {
                 Some(latest) => {
-                    let note =
-                        format!("Retried ({}, {})", latest.cause.as_str(), latest.kind.as_str());
-                    if stripped.is_empty() { note } else { format!("{note}: {stripped}") }
+                    let note = format!("Earlier attempt: {}", retry_note(latest));
+                    if stripped.is_empty() { note } else { format!("{note}. {stripped}") }
                 },
                 None => stripped,
             };
@@ -1350,44 +1350,39 @@ fn attempt_label(
     }
 }
 
-fn format_earlier_attempts_summary(
-    earlier_attempts: &[database::queries::retries::EarlierAttempt],
-) -> Option<String> {
-    use std::fmt::Write as _;
+fn retry_note(earlier: &database::queries::retries::EarlierAttempt) -> String {
+    let how = match earlier.kind {
+        database::types::RetryKind::Automatic => "automatic retry",
+        database::types::RetryKind::Setting => "setting retry",
+        database::types::RetryKind::Manual => "manual retry",
+        database::types::RetryKind::GivenBack => "given back by the worker",
+    };
+    format!("{}, {how}", earlier.cause.as_str())
+}
 
-    if earlier_attempts.is_empty() {
-        return None;
+fn earlier_attempt_entry(earlier: &database::queries::retries::EarlierAttempt) -> String {
+    let worker = crate::text::code(earlier.worker_name.as_str());
+    let entry = format!("- Attempt {} on {worker} ({})", *earlier.attempt, retry_note(earlier));
+    let line = earlier.line.as_deref().map_or_default(strip_ansi);
+    if line.trim().is_empty() {
+        return entry;
     }
-    let mut lines = Vec::with_capacity(earlier_attempts.len() + 1);
-    lines.push("Earlier attempts:".to_owned());
-    for earlier in earlier_attempts {
-        let worker = crate::text::code(&strip_ansi(earlier.worker_name.as_str()));
-        let cause = earlier.cause.as_str();
-        let kind = earlier.kind.as_str();
-        let mut entry =
-            format!("- Attempt {} on {worker} ({cause}, {kind} retry)", *earlier.attempt);
-        if let Some(line) = earlier.line.as_ref() {
-            let clean = strip_ansi(line).replace(['\r', '\n'], " ");
-            let trimmed = clean.trim();
-            if !trimmed.is_empty() {
-                let escaped = crate::text::code(trimmed);
-                write!(entry, ": {escaped}")
-                    .unwrap_or_else(|_| unreachable!("writing to a String cannot fail"));
-            }
-        }
-        lines.push(entry);
-    }
-    Some(lines.join("\n"))
+    format!("{entry}: {}", crate::text::code(&line))
 }
 
 fn append_earlier_attempts_summary(
     summary: String,
     earlier_attempts: &[database::queries::retries::EarlierAttempt],
 ) -> String {
-    match format_earlier_attempts_summary(earlier_attempts) {
-        Some(retries) => format!("{summary}\n\n{retries}"),
-        None => summary,
+    if earlier_attempts.is_empty() {
+        return summary;
     }
+    let entries: Vec<String> = earlier_attempts.iter().map(earlier_attempt_entry).collect();
+    let list = format!("\n\nEarlier attempts:\n{}", entries.join("\n"));
+    let room = CHECK_RUN_OUTPUT_BYTES_MAX
+        .saturating_sub(list.len())
+        .max(EARLIER_ATTEMPTS_SUMMARY_BYTES_MIN);
+    format!("{}{list}", truncate_prefix_utf8(&summary, room))
 }
 
 fn sanitize_check_run_summary(raw: &str) -> String {
@@ -5202,7 +5197,7 @@ mod tests {
         let auto_earlier = vec![make_earlier(
             auto_job.id,
             1,
-            database::types::RetryKind::Automatic,
+            database::types::RetryKind::GivenBack,
             database::types::FailureCause::Infrastructure,
             "worker-a",
             Some("\x1b[31mThe worker stopped this step before it ended.\x1b[0m"),
@@ -5224,8 +5219,8 @@ mod tests {
         assert!(summary.contains("Earlier attempts:"), "{summary}");
         assert!(
             summary.contains(
-                "- Attempt 1 on `worker-a` (infrastructure, automatic retry): `The worker stopped \
-                 this step before it ended.`"
+                "- Attempt 1 on `worker-a` (infrastructure, given back by the worker): `The worker \
+                 stopped this step before it ended.`"
             ),
             "{summary}",
         );
@@ -5308,7 +5303,7 @@ mod tests {
 
         let mut huge_ctx = auto_ctx;
         let long_line = "e".repeat(400);
-        huge_ctx.earlier_attempts = (1_i16..=250)
+        huge_ctx.earlier_attempts = (1_i16..=database::types::ci::JOB_MAX_ATTEMPTS_MAX)
             .map(|attempt| {
                 make_earlier(
                     huge_ctx.job.id,
@@ -5323,7 +5318,27 @@ mod tests {
         let (_, bounded_summary) =
             crate::github::check_run_output_header("https://ci.example", &huge_ctx);
         assert!(bounded_summary.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
-        assert!(bounded_summary.contains("Earlier attempts:"));
+        assert!(bounded_summary.contains("all green"));
+        assert!(bounded_summary.contains("- Attempt 100 on"));
+
+        huge_ctx.earlier_attempts = auto_earlier.clone();
+        huge_ctx.job.lifecycle = database::queries::ci_runs::JobLifecycle::Succeeded {
+            worker_id,
+            lease_id,
+            started_at: now,
+            finished_at: now,
+            summary_markdown: Some(
+                database::types::SummaryMarkdown::try_from(
+                    "é".repeat(database::types::SUMMARY_MARKDOWN_BYTES_MAX / 2),
+                )
+                .unwrap(),
+            ),
+        };
+        let (_, long_summary) =
+            crate::github::check_run_output_header("https://ci.example", &huge_ctx);
+        assert!(long_summary.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(long_summary.starts_with("éé"));
+        assert!(long_summary.ends_with("`The worker stopped this step before it ended.`"));
 
         let mut earlier_map = database::queries::retries::EarlierAttempts::new();
         earlier_map.insert(auto_job.id, auto_earlier);
@@ -5341,14 +5356,15 @@ mod tests {
         assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
         assert!(
             table.contains(
-                "| `build-step` | `step` | `succeeded` (attempt 2/2) | Retried (infrastructure, \
-                 automatic): all green |"
+                "| `build-step` | `step` | `succeeded` (attempt 2/2) | Earlier attempt: \
+                 infrastructure, given back by the worker. all green |"
             ),
             "{table}",
         );
         assert!(
             table.contains(
-                "| `lint-step` | `step` | `running` (attempt 2/2) | Retried (code, manual) |"
+                "| `lint-step` | `step` | `running` (attempt 2/2) | Earlier attempt: code, manual \
+                 retry |"
             ),
             "{table}",
         );

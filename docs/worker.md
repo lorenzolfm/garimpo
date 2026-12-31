@@ -340,7 +340,8 @@ deploy, isn't safe unless it says `safe_to_retry = true` or sets `retries`. A st
 lost before it started always runs again. The [README](../README.md) has the setting.
 
 A worker that shuts down, or stops a job to free its machine, gives the job back. The job then runs
-again without using a retry. A step that had started and isn't safe ends as `worker_lost` instead.
+again without using a retry or the budget below, and its page lists the attempt as given back. A
+step that had started and isn't safe ends as `worker_lost` instead.
 
 **Budget.** A run gets at most 20 automatic retries, and a project at most 60 in one hour, so a
 broken worker or service doesn't fill the queue. After that, a job fails as usual.

@@ -16179,6 +16179,45 @@ async fn a_run_and_a_project_stop_retrying_when_their_budget_is_used()
 }
 
 #[tokio::test]
+async fn jobs_that_a_worker_gives_back_leave_the_budget_alone()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 2).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let step = ci_step("a", vec![], 1, serde_json::json!({}))?;
+    let run = create_run_with_jobs(pool, project.id, 1, vec![step]).await?;
+    let project_max = usize::from(database::queries::retries::PER_PROJECT_HOUR_MAX);
+    for _ in 0..project_max {
+        let lease = lease_and_start_job(pool, worker.id, ttl).await?;
+        let released = pool
+            .write(async |connection| {
+                database::queries::ci_runs::release_lease(
+                    connection,
+                    worker.id,
+                    lease.job.id,
+                    lease.lease_id,
+                )
+                .await
+            })
+            .await?;
+        let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, .. } = released else {
+            panic!("expected Requeued, got {released:?}");
+        };
+        assert_eq!(job.automatic_retries, None);
+    }
+    let retry = retried(attempt_job(pool, worker.id, infra_failed()?).await?)?;
+    assert_eq!(retry.kind, database::types::RetryKind::Automatic);
+
+    let run = read_run(pool, run.run.id).await?;
+    let kinds: Vec<_> = earlier(&run).iter().map(|attempt| attempt.1).collect();
+    assert_eq!(kinds[..project_max], vec!["given_back"; project_max]);
+    assert_eq!(kinds[project_max..], ["automatic"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_rerun_by_hand_is_listed_and_gives_the_job_its_automatic_retries_back()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
@@ -16646,7 +16685,7 @@ async fn release_lease_records_consume_attempt_retries_and_check_contexts_load_t
     assert_eq!(retried.run_id, run_id);
     assert_eq!(retried.state, database::types::TerminalJobState::WorkerLost);
     assert_eq!(retried.cause, database::types::FailureCause::Infrastructure);
-    assert_eq!(retried.kind, database::types::RetryKind::Automatic);
+    assert_eq!(retried.kind, database::types::RetryKind::GivenBack);
     assert_eq!(retried.worker_id, worker.id);
 
     let job_ctx = pool
@@ -16659,7 +16698,7 @@ async fn release_lease_records_consume_attempt_retries_and_check_contexts_load_t
     let earlier = &job_ctx.earlier_attempts[0];
     assert_eq!(earlier.job_id, consume_id);
     assert_eq!(*earlier.attempt, 1);
-    assert_eq!(earlier.kind, database::types::RetryKind::Automatic);
+    assert_eq!(earlier.kind, database::types::RetryKind::GivenBack);
     assert_eq!(earlier.cause, database::types::FailureCause::Infrastructure);
     assert_eq!(earlier.worker_name.as_str(), "retry-worker");
     assert_eq!(earlier.line.as_deref(), Some("The worker stopped this step before it ended."));

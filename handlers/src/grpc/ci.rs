@@ -1557,6 +1557,7 @@ const fn proto_retry_kind(kind: database::types::RetryKind) -> crate::proto::Job
         database::types::RetryKind::Automatic => crate::proto::JobRetryKind::Automatic,
         database::types::RetryKind::Setting => crate::proto::JobRetryKind::Setting,
         database::types::RetryKind::Manual => crate::proto::JobRetryKind::Manual,
+        database::types::RetryKind::GivenBack => crate::proto::JobRetryKind::GivenBack,
     }
 }
 

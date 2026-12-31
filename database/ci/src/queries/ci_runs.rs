@@ -8178,7 +8178,7 @@ pub async fn release_lease_with_gate(
             let retry = crate::queries::retries::NewRetry {
                 job_id,
                 attempt: active.attempt,
-                kind: crate::types::RetryKind::Automatic,
+                kind: crate::types::RetryKind::GivenBack,
                 cause: crate::types::FailureCause::Infrastructure,
                 line: Some(line),
                 worker_id,
@@ -8190,7 +8190,7 @@ pub async fn release_lease_with_gate(
                 job_name: job.name.clone(),
                 state: crate::types::TerminalJobState::WorkerLost,
                 cause: crate::types::FailureCause::Infrastructure,
-                kind: crate::types::RetryKind::Automatic,
+                kind: crate::types::RetryKind::GivenBack,
                 worker_id,
                 retried_at: now.get(),
             })

@@ -500,7 +500,7 @@ describe("run detail master-detail SSR layout", () => {
     const retried = page([
       {
         ...build,
-        attempt: 3,
+        attempt: 4,
         earlierAttempts: [
           {
             attempt: 1,
@@ -518,6 +518,14 @@ describe("run detail master-detail SSR layout", () => {
             retry: "manual",
             retriedAt: "2026-12-16T10:03:00.000Z",
           },
+          {
+            attempt: 3,
+            cause: "infrastructure",
+            line: "The worker stopped this step before it ended.",
+            workerName: "nixos",
+            retry: "given_back",
+            retriedAt: "2026-12-16T10:04:00.000Z",
+          },
         ],
       },
     ]);
@@ -525,7 +533,8 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(retried, /Attempt 1 on[^]*desktop[^]*network\.[^]*Retried automatically/);
     assert.match(retried, /Could not resolve host: github\.com/);
     assert.match(retried, /Attempt 2 on[^]*homelab-2[^]*infrastructure\.[^]*Rerun by hand/);
-    assert.match(retried, /· attempt 3/);
+    assert.match(retried, /Attempt 3 on[^]*nixos[^]*infrastructure\.[^]*Given back by the worker/);
+    assert.match(retried, /· attempt 4/);
   });
 
   it("omits failure banner on all-passing runs and picks running or first job", () => {

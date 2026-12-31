@@ -223,7 +223,8 @@ LIMIT 20;
 ### Runs that a retry saved
 
 `job_retries` has one row for each failed attempt that was retried, with its cause, its worker and
-why it ran again. This counts the runs of the last 3 days that turned green only because of
+why it ran again. An attempt that a worker gave back has the kind `given_back`. This counts the runs
+of the last 3 days that turned green only because of
 [automatic retries](worker.md#automatic-retries), and the runs that still failed on a cause that
 garimpo retries:
 

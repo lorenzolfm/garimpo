@@ -135,7 +135,8 @@ running: its log, worker and measured size are in that run.
 
 `earlier_attempts` has the failed attempts that the job was retried after, oldest first. `retry` is
 `automatic` for a retry [because of the cause](worker.md#automatic-retries), `setting` for one that
-`retries` or `max_attempts` allowed, and `manual` for a rerun.
+`retries` or `max_attempts` allowed, `manual` for a rerun, and `given_back` for an attempt that the
+worker gave back, for example because it shut down.
 
 ### `job_log`
 
