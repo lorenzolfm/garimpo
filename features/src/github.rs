@@ -1361,7 +1361,7 @@ fn format_earlier_attempts_summary(
     let mut lines = Vec::with_capacity(earlier_attempts.len() + 1);
     lines.push("Earlier attempts:".to_owned());
     for earlier in earlier_attempts {
-        let worker = sentinel::render::code(&strip_ansi(earlier.worker_name.as_str()));
+        let worker = crate::text::code(&strip_ansi(earlier.worker_name.as_str()));
         let cause = earlier.cause.as_str();
         let kind = earlier.kind.as_str();
         let mut entry =
@@ -1370,7 +1370,7 @@ fn format_earlier_attempts_summary(
             let clean = strip_ansi(line).replace(['\r', '\n'], " ");
             let trimmed = clean.trim();
             if !trimmed.is_empty() {
-                let escaped = sentinel::render::code(trimmed);
+                let escaped = crate::text::code(trimmed);
                 write!(entry, ": {escaped}")
                     .unwrap_or_else(|_| unreachable!("writing to a String cannot fail"));
             }
