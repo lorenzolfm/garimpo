@@ -11,20 +11,14 @@ fn bearer_token(
 #[derive(Clone, Copy)]
 pub(super) enum Service {
     Schedules,
-    Observability,
-    DataSources,
-    ProjectAnalysis,
-    Loops,
+    Inbox,
 }
 
 impl Service {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Schedules => database::queries::admin_logs::SCHEDULES_SERVICE,
-            Self::Observability => database::queries::admin_logs::OBSERVABILITY_SERVICE,
-            Self::DataSources => database::queries::admin_logs::DATA_SOURCES_SERVICE,
-            Self::ProjectAnalysis => database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
-            Self::Loops => database::queries::admin_logs::LOOPS_SERVICE,
+            Self::Inbox => database::queries::admin_logs::INBOX_SERVICE,
         }
     }
 }
@@ -42,26 +36,8 @@ macro_rules! method {
     (Schedules, $rpc_name:literal) => {
         $crate::grpc::audited::method!(@const $crate::grpc::audited::Service::Schedules, $rpc_name)
     };
-    (Observability, $rpc_name:literal) => {
-        $crate::grpc::audited::method!(
-            @const $crate::grpc::audited::Service::Observability,
-            $rpc_name
-        )
-    };
-    (DataSources, $rpc_name:literal) => {
-        $crate::grpc::audited::method!(
-            @const $crate::grpc::audited::Service::DataSources,
-            $rpc_name
-        )
-    };
-    (ProjectAnalysis, $rpc_name:literal) => {
-        $crate::grpc::audited::method!(
-            @const $crate::grpc::audited::Service::ProjectAnalysis,
-            $rpc_name
-        )
-    };
-    (Loops, $rpc_name:literal) => {
-        $crate::grpc::audited::method!(@const $crate::grpc::audited::Service::Loops, $rpc_name)
+    (Inbox, $rpc_name:literal) => {
+        $crate::grpc::audited::method!(@const $crate::grpc::audited::Service::Inbox, $rpc_name)
     };
 }
 pub(crate) use method;
@@ -163,19 +139,7 @@ mod tests {
             "/garimpo.v1.SchedulesService/CreateSchedule"
         );
         assert_eq!(
-            crate::grpc::audited::method!(Observability, "SetObservability").to_string(),
-            "/garimpo.v1.ObservabilityService/SetObservability"
-        );
-        assert_eq!(
-            crate::grpc::audited::method!(DataSources, "Connect").to_string(),
-            "/garimpo.v1.DataSourcesService/Connect"
-        );
-        assert_eq!(
-            crate::grpc::audited::method!(ProjectAnalysis, "RequestAnalysis").to_string(),
-            "/garimpo.v1.ProjectAnalysisService/RequestAnalysis"
-        );
-        assert_eq!(
-            crate::grpc::audited::method!(Loops, "SetInboxGrade").to_string(),
+            crate::grpc::audited::method!(Inbox, "SetInboxGrade").to_string(),
             "/garimpo.v1.LoopsService/SetInboxGrade"
         );
     }

@@ -319,7 +319,7 @@
       }`}
     >
       <p class="text-xs">
-        CI schedules, fuzzing, mutation, and observability settings may be stale until fixed.
+        CI schedules, fuzzing, and mutation settings may be stale until fixed.
         {#each syncFailedProjects.slice(0, SYNC_ERROR_LINKS_MAX) as project (project.id)}
           <a
             href={`/projects/${project.slug}`}

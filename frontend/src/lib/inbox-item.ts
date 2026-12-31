@@ -1,8 +1,8 @@
 import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
-import type { FixView, PlanView, ProposalView } from "$lib/fix-check";
+import type { FixView, PlanView } from "$lib/fix-check";
 import type { InboxKindName, InboxMemberView, InboxStateName } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";
-import type { ChartPointView } from "$lib/loops";
+import type { ChartPointView } from "$lib/solutions";
 
 export const ARCHIVE_REASONS = [
   {
@@ -27,8 +27,8 @@ export const ITEM_TABS = [
 export type ItemTabName = (typeof ITEM_TABS)[number]["id"];
 
 export type LevelName = "low" | "medium" | "high";
-export type OriginName = "investigation" | "model" | "runbook" | "rules" | "loop" | "evidence";
-export type VerbName = "open" | "comment" | "reopen" | "note" | "note-and-close";
+export type OriginName = "rules" | "evidence";
+export type VerbName = "open" | "reopen";
 
 export interface ClaimView {
   text: string;
@@ -53,13 +53,11 @@ export interface SolutionView {
   option: number;
   title: string;
   summary: string;
-  isRunbook: boolean;
   impact: RatingView;
   scope: RatingView;
   risk: RatingView;
   issueTitle: string;
   issueBody: string;
-  checks: ProposalView[];
 }
 
 export interface ReadyView {
@@ -67,14 +65,9 @@ export interface ReadyView {
   repository: string;
   issueNumber: string | null;
   labels: string[];
-  ending: string;
-  digest: string | null;
-  fixedText: string | null;
-  warning: string | null;
 }
 
-export type StartView =
-  { kind: "ready"; ready: ReadyView } | { kind: "queued" } | { kind: "blocked"; reason: string };
+export type StartView = { kind: "ready"; ready: ReadyView } | { kind: "blocked"; reason: string };
 
 export interface ItemChartView {
   label: string;
@@ -98,10 +91,6 @@ export interface NeighbourView {
   title: string;
 }
 
-export interface SameProblemView extends NeighbourView {
-  isUnderWay: boolean;
-}
-
 export interface ItemView {
   member: InboxMemberView;
   goal: string;
@@ -121,9 +110,6 @@ export interface ItemView {
   activity: string;
   events: EventView[];
   isHearted: boolean;
-  canUnmute: boolean;
-  sameProblem: SameProblemView[];
-  coveringFinding: string | null;
   previous: NeighbourView | null;
   next: NeighbourView | null;
 }
@@ -163,13 +149,8 @@ export function solutionLetter(index: number): string {
 }
 
 const ORIGINS: Record<OriginName, string> = {
-  investigation:
-    "The analyst wrote this after it looked into the finding. garimpo measured the evidence again.",
-  model: "A model wrote this from the evidence that garimpo gave it. Read it before you start it.",
-  runbook: "No model wrote this. These are the steps of the runbook that belongs to it.",
   rules: "garimpo's rules wrote this from what they measured.",
-  loop: "An agent wrote this from data that others can influence, so read it before you start it.",
-  evidence: "No model wrote this. It is the evidence, for you or an agent to work from.",
+  evidence: "The evidence shows what garimpo measured.",
 };
 
 export function originText(origin: OriginName): string {
@@ -185,23 +166,13 @@ export function startText(ready: ReadyView): string {
   switch (ready.verb) {
     case "open":
       return `Start opens an issue in ${issue} with the brief below.`;
-    case "comment":
-      return `Start adds the brief below to ${issue} as a comment.`;
     case "reopen":
       return `Start reopens ${issue} and adds the brief below.`;
-    case "note":
-      return `Start tells ${issue} that it stopped, with the brief below.`;
-    case "note-and-close":
-      return `Start closes ${issue} with the brief below.`;
   }
 }
 
 export function hasTitle(ready: ReadyView | null): boolean {
   return ready === null || ready.verb === "open";
-}
-
-export function needsStepUp(kind: InboxKindName): boolean {
-  return kind === "finding";
 }
 
 const CHECKED: readonly InboxStateName[] = ["got-worse", "not-fixed", "cant-tell"];
@@ -211,17 +182,13 @@ export function canArchive({ kind, state }: Pick<InboxMemberView, "kind" | "stat
     return true;
   }
   switch (kind) {
-    case "finding":
-      return state !== "muted";
     case "insight":
       return state === "suggested" || state === "filed";
-    case "suggestion":
-      return state === "suggested";
   }
 }
 
-export function canSnooze({ kind, state }: Pick<InboxMemberView, "kind" | "state">): boolean {
-  return kind === "finding" && state !== "muted";
+export function canSnooze({ state }: Pick<InboxMemberView, "kind" | "state">): boolean {
+  return state === "suggested" || state === "snoozed";
 }
 
 export function promptText(title: string, body: string, withTitle: boolean): string {
@@ -326,113 +293,6 @@ export function evidenceView({
     : { line, detail: `${trimmed}\n\n${technicalDetail}`, detailLabel: "Technical detail" };
 }
 
-export const RUNBOOK_SOURCE = "runbook";
-
-export type RunbookStep =
-  { kind: "command"; command: string; note: string | null } | { kind: "text"; text: string };
-
-const SHELL_COMMAND = new RegExp(
-  "^(?:\\$ )?(?:(?:argocd|crictl|curl|df|dig|docker|du|helm|journalctl|kubectl|nix|podman|psql|" +
-    "ssh|sudo|systemctl)|garimpo (?:admin|worker))\\s",
-);
-const SQL_COMMAND = /^(?:SELECT|WITH|EXPLAIN|SHOW)\s/;
-const STEP_MARKER = /^(?:\d+[.)]|[-*])\s+/;
-
-export function isCommand(text: string): boolean {
-  return SHELL_COMMAND.test(text) || SQL_COMMAND.test(text);
-}
-
-function commandStep(source: string): RunbookStep {
-  const [, code, comment] = /^([\s\S]*?)(?:\s+#\s+(.*))?$/.exec(source) ?? [];
-  const [, command, then] = /^([\s\S]*?)(?:, (then .*))?$/.exec(code ?? source) ?? [];
-  const notes = [then, comment].filter((note) => note !== undefined);
-  return {
-    kind: "command",
-    command: (command ?? source).replace(/^\$ /, ""),
-    note: notes.length > 0 ? notes.join(" ") : null,
-  };
-}
-
-function commandLines(lines: readonly string[], start: number): number {
-  const first = lines[start].trim();
-  if (SQL_COMMAND.test(first)) {
-    for (let at = start; at < lines.length && lines[at].trim() !== ""; at += 1) {
-      if (/;\s*(?:#.*)?$/.test(lines[at])) {
-        return at - start + 1;
-      }
-    }
-    return 1;
-  }
-  let count = 1;
-  while (lines[start + count - 1].trimEnd().endsWith("\\") && start + count < lines.length) {
-    count += 1;
-  }
-  return count;
-}
-
-export function runbookSteps(text: string): RunbookStep[] {
-  const lines = text.split(/\r?\n/);
-  const steps: RunbookStep[] = [];
-  let prose: string[] = [];
-  let isFenced = false;
-  const flush = () => {
-    if (prose.length > 0) {
-      steps.push({ kind: "text", text: prose.join(" ") });
-      prose = [];
-    }
-  };
-  let at = 0;
-  while (at < lines.length) {
-    const raw = lines[at].trim();
-    if (raw.startsWith("```")) {
-      flush();
-      isFenced = !isFenced;
-      at += 1;
-      continue;
-    }
-    if (raw === "") {
-      flush();
-      at += 1;
-      continue;
-    }
-    const line = isFenced ? raw : raw.replace(STEP_MARKER, "");
-    if (isFenced || isCommand(line)) {
-      flush();
-      const count = commandLines(lines, at);
-      const rest = lines.slice(at + 1, at + count).map((next) => next.trimEnd());
-      steps.push(commandStep([line, ...rest].join("\n")));
-      at += count;
-      continue;
-    }
-    if (line !== raw) {
-      flush();
-    }
-    prose.push(line);
-    if (/[.!?]$/.test(line)) {
-      flush();
-    }
-    at += 1;
-  }
-  flush();
-  return steps;
-}
-
-export function stepLink(text: string): string | null {
-  const url = text.trim().replace(/^<(.*)>$/, "$1");
-  return /^https?:\/\/\S+$/.test(url) && URL.canParse(url) ? url : null;
-}
-
-export function runbookOpening(item: ItemView): string | null {
-  const steps = runbookSteps(
-    item.sources.find((source) => source.id === RUNBOOK_SOURCE)?.text ?? "",
-  );
-  const [first] = steps;
-  if (!first) return null;
-  const text = first.kind === "text" ? first.text : (first.note ?? `\`${first.command}\``);
-  const opening = stepLink(text) ? `Open ${stepLink(text)}` : text;
-  return steps.length === 1 ? opening : `Step 1 of ${steps.length}: ${opening}`;
-}
-
 export function isInternal(url: string): boolean {
   return url.startsWith("/") && !url.startsWith("//");
 }
@@ -520,3 +380,8 @@ export function restoreArchiveTriggerFocus(
   button.focus();
   return true;
 }
+export const SNOOZE_LENGTHS = [
+  [24, "1 day"],
+  [24 * 7, "1 week"],
+  [24 * 30, "30 days"],
+] as const;

@@ -158,23 +158,51 @@ impl HeadroomSampler {
         if cfg!(target_os = "macos") {
             macos_pressure(self.host_cores).await
         } else {
-            linux_pressure(std::path::Path::new("/proc"))
+            tokio::task::spawn_blocking(|| linux_pressure(std::path::Path::new("/proc")))
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "linux node pressure sampler task failed");
+                    crate::pressure::Readings::new()
+                })
         }
     }
 
     pub async fn pressure(&self, state_dir: &std::path::Path) -> crate::pressure::Readings {
-        let mut readings = self.node_pressure().await;
-        if !cfg!(target_os = "macos") {
-            apply_linux_cgroup_stalls(
-                &mut readings,
-                std::path::Path::new("/proc"),
-                std::path::Path::new("/sys/fs/cgroup"),
-                self.nix_daemon_cgroup.as_deref(),
-            );
+        assert!(state_dir.is_absolute(), "state_dir must be absolute");
+        if cfg!(target_os = "macos") {
+            let mut readings = macos_pressure(self.host_cores).await;
+            let state_dir = state_dir.to_owned();
+            let disk_used = tokio::task::spawn_blocking(move || {
+                fuller_disk(&state_dir, crate::nix_gc::DiskUsage::for_path)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "macos disk pressure sampler task failed");
+                None
+            });
+            readings.extend(disk_used.map(|disk| (crate::pressure::Signal::DiskUsed, disk)));
+            readings
+        } else {
+            let state_dir = state_dir.to_owned();
+            let nix_daemon_cgroup = self.nix_daemon_cgroup.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut readings = linux_pressure(std::path::Path::new("/proc"));
+                apply_linux_cgroup_stalls(
+                    &mut readings,
+                    std::path::Path::new("/proc"),
+                    std::path::Path::new("/sys/fs/cgroup"),
+                    nix_daemon_cgroup.as_deref(),
+                );
+                let disk_used = fuller_disk(&state_dir, crate::nix_gc::DiskUsage::for_path);
+                readings.extend(disk_used.map(|disk| (crate::pressure::Signal::DiskUsed, disk)));
+                readings
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "linux pressure sampler task failed");
+                crate::pressure::Readings::new()
+            })
         }
-        let disk_used = fuller_disk(state_dir, crate::nix_gc::DiskUsage::for_path);
-        readings.extend(disk_used.map(|disk| (crate::pressure::Signal::DiskUsed, disk)));
-        readings
     }
 
     pub async fn sample(
@@ -931,11 +959,20 @@ async fn sample_macos(
     owner_override: OwnerPresenceOverride,
     gate_idle: bool,
 ) -> crate::proto::WorkerHeadroomReport {
+    assert!(host_cores > 0, "host_cores must be positive");
     let memory_available_mib = macos_memory_available_mib().await;
     let cores_free_millicores = macos_cores_free_millicores(host_cores).await;
-    let root_disk_free_mib = crate::agent::disk_free_mib(std::path::Path::new("/")).ok();
-    let nix_store_disk_free_mib =
-        crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok();
+    let (root_disk_free_mib, nix_store_disk_free_mib) = tokio::task::spawn_blocking(|| {
+        (
+            crate::agent::disk_free_mib(std::path::Path::new("/")).ok(),
+            crate::agent::disk_free_mib(std::path::Path::new(crate::nix_gc::NIX_STORE)).ok(),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "macos disk headroom sampler task failed");
+        (None, None)
+    });
     let owner_active = match owner_override {
         OwnerPresenceOverride::Fixed(value) => value,
         OwnerPresenceOverride::Auto if gate_idle => Some(true),

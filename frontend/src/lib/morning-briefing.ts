@@ -16,16 +16,13 @@ export const BRIEFING_WORKERS_MAX = 200;
 export const BRIEFING_PROJECTS_MAX = 200;
 export const BRIEFING_RUNS_LIMIT = 50;
 export const BRIEFING_INSIGHTS_LIMIT = 200;
-export const BRIEFING_FINDINGS_MAX_INPUT = 256;
 export const BRIEFING_SLOTS_MAX_INPUT = 500;
 export const BRIEFING_ACTIVE_RUNS_MAX = 5;
 export const BRIEFING_FAILURES_MAX = 5;
 export const BRIEFING_INSIGHTS_MAX = 3;
-export const BRIEFING_FINDINGS_MAX = 3;
 export const BRIEFING_SLOTS_MAX = 5;
 
 const HEADS_PREFIX = "refs/heads/";
-const SENTINEL_FINGERPRINT_PATTERN = /^[0-9a-f]{16}$/;
 
 assertInvariant(BRIEFING_WORKERS_MAX > 0, "BRIEFING_WORKERS_MAX must be positive");
 assertInvariant(BRIEFING_PROJECTS_MAX > 0, "BRIEFING_PROJECTS_MAX must be positive");
@@ -42,10 +39,6 @@ assertInvariant(
   "BRIEFING_INSIGHTS_MAX must be within BRIEFING_INSIGHTS_LIMIT",
 );
 assertInvariant(
-  BRIEFING_FINDINGS_MAX > 0 && BRIEFING_FINDINGS_MAX <= BRIEFING_FINDINGS_MAX_INPUT,
-  "BRIEFING_FINDINGS_MAX must be within BRIEFING_FINDINGS_MAX_INPUT",
-);
-assertInvariant(
   BRIEFING_SLOTS_MAX > 0 && BRIEFING_SLOTS_MAX <= BRIEFING_SLOTS_MAX_INPUT,
   "BRIEFING_SLOTS_MAX must be within BRIEFING_SLOTS_MAX_INPUT",
 );
@@ -53,33 +46,6 @@ assertInvariant(
 export type BriefingSource<T> =
   | { readonly status: "ok"; readonly data: T }
   | { readonly status: "error"; readonly problem: string };
-
-export type BriefingFindingState =
-  "held" | "open" | "quiet" | "closed completed" | "closed not planned" | "muted" | "unknown";
-
-export interface BriefingProject {
-  readonly id: string;
-  readonly slug: string;
-  readonly defaultBranch: string;
-  readonly enabled: boolean;
-  readonly configSyncError?: string | null;
-  readonly configSyncErrorAt?: string | null;
-}
-
-export interface BriefingFinding {
-  readonly fingerprint: string;
-  readonly title: string;
-  readonly subject: string;
-  readonly grade: InboxGradeName | null;
-  readonly state: BriefingFindingState;
-  readonly lastSeen: string | null;
-}
-
-export interface BriefingFindingsPayload {
-  readonly findings: readonly BriefingFinding[];
-  readonly hasMore: boolean;
-  readonly pendingCount?: number;
-}
 
 export interface CapacityBriefing {
   readonly online: number;
@@ -160,21 +126,6 @@ export interface InsightsBriefing {
   readonly items: readonly BriefingInsightItem[];
 }
 
-export interface BriefingFindingItem {
-  readonly fingerprint: string;
-  readonly title: string;
-  readonly subject: string;
-  readonly grade: InboxGradeName | null;
-  readonly lastSeen: string | null;
-  readonly href: string;
-}
-
-export interface FindingsBriefing {
-  readonly openCount: number;
-  readonly hasMore: boolean;
-  readonly items: readonly BriefingFindingItem[];
-}
-
 export interface UpcomingSlotItem {
   readonly publicId: string;
   readonly projectSlug: string;
@@ -199,7 +150,6 @@ export interface MorningBriefing {
   readonly defaultBranchFailures: BriefingSource<DefaultBranchFailuresBriefing>;
   readonly alerts: {
     readonly insights: BriefingSource<InsightsBriefing>;
-    readonly findings: BriefingSource<FindingsBriefing>;
   };
   readonly schedule: BriefingSource<ScheduleBriefing>;
 }
@@ -221,7 +171,6 @@ export interface MorningBriefingSources {
   readonly runs: BriefingSource<readonly RunView[]>;
   readonly heldRuns: BriefingSource<BriefingHeldRuns>;
   readonly insights: BriefingSource<readonly ListedInsightView[]>;
-  readonly findings: BriefingSource<BriefingFindingsPayload>;
   readonly slots: BriefingSource<readonly SlotView[]>;
 }
 
@@ -239,35 +188,6 @@ export function deriveBriefingViewState(
     default:
       return assertNever(overviewKind);
   }
-}
-
-export function parseFindingState(raw: string): BriefingFindingState {
-  assertInvariant(typeof raw === "string", "finding state must be a string");
-  switch (raw.trim().toLowerCase()) {
-    case "held":
-      return "held";
-    case "open":
-      return "open";
-    case "quiet":
-      return "quiet";
-    case "closed completed":
-      return "closed completed";
-    case "closed not planned":
-      return "closed not planned";
-    case "muted":
-      return "muted";
-    default:
-      return "unknown";
-  }
-}
-
-export function findingHref(fingerprint: string): string {
-  assertInvariant(typeof fingerprint === "string", "finding fingerprint must be a string");
-  const normalized = fingerprint.trim();
-  if (SENTINEL_FINGERPRINT_PATTERN.test(normalized)) {
-    return itemHref({ kind: "finding", id: normalized });
-  }
-  return kindHref("finding");
 }
 
 export function normalizeBranchRef(refName: string): string {
@@ -725,62 +645,6 @@ function deriveInsights(
   };
 }
 
-function deriveFindings(
-  findingsSource: BriefingSource<BriefingFindingsPayload>,
-): BriefingSource<FindingsBriefing> {
-  if (findingsSource.status === "error") {
-    return findingsSource;
-  }
-  assertInvariant(
-    findingsSource.data.findings.length <= BRIEFING_FINDINGS_MAX_INPUT,
-    `findings count ${findingsSource.data.findings.length} exceeded ` +
-      `BRIEFING_FINDINGS_MAX_INPUT (${BRIEFING_FINDINGS_MAX_INPUT})`,
-  );
-
-  const waitingFindings = findingsSource.data.findings
-    .filter((finding) => {
-      const state = parseFindingState(finding.state);
-      return state === "open" || state === "held";
-    })
-    .sort((left, right) => {
-      const mostUrgentFirst = urgency(left.grade) - urgency(right.grade);
-      if (mostUrgentFirst !== 0) {
-        return mostUrgentFirst;
-      }
-      return parseIsoMs(right.lastSeen) - parseIsoMs(left.lastSeen);
-    });
-
-  const openCount = findingsSource.data.pendingCount ?? waitingFindings.length;
-  assertInvariant(
-    Number.isSafeInteger(openCount) && openCount >= 0,
-    "finding pendingCount must be a non-negative safe integer",
-  );
-  const displayLimit = Math.min(BRIEFING_FINDINGS_MAX, openCount);
-  const items = waitingFindings.slice(0, displayLimit).map((finding) => ({
-    fingerprint: finding.fingerprint,
-    title: finding.title,
-    subject: finding.subject,
-    grade: finding.grade,
-    lastSeen: finding.lastSeen,
-    href: findingHref(finding.fingerprint),
-  }));
-
-  assertInvariant(
-    items.length <= BRIEFING_FINDINGS_MAX,
-    "finding items exceeded BRIEFING_FINDINGS_MAX",
-  );
-  assertInvariant(items.length <= openCount, "finding items cannot exceed openCount");
-
-  return {
-    status: "ok",
-    data: {
-      openCount,
-      hasMore: findingsSource.data.hasMore,
-      items,
-    },
-  };
-}
-
 function deriveSchedule(
   slotsSource: BriefingSource<readonly SlotView[]>,
   nowMs: number,
@@ -880,7 +744,6 @@ export function deriveMorningBriefing(
     ),
     alerts: {
       insights: deriveInsights(sources.insights, projectsById),
-      findings: deriveFindings(sources.findings),
     },
     schedule: deriveSchedule(sources.slots, nowMs),
   };
@@ -900,8 +763,15 @@ export function makeBriefingErrorState(problem: string, nowIso: string): Morning
     defaultBranchFailures: err,
     alerts: {
       insights: err,
-      findings: err,
     },
     schedule: err,
   };
+}
+export interface BriefingProject {
+  readonly id: string;
+  readonly slug: string;
+  readonly defaultBranch: string;
+  readonly enabled: boolean;
+  readonly configSyncError?: string | null;
+  readonly configSyncErrorAt?: string | null;
 }

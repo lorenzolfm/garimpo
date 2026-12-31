@@ -462,7 +462,7 @@ fn kind(key: &str) -> &'static str {
 
 #[test]
 fn a_key_is_valid_exactly_when_the_table_takes_it() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let isolation = "SET default_transaction_isolation = 'read committed'";
     runtime.block_on(setup.client.batch_execute(isolation)).unwrap();
@@ -544,7 +544,7 @@ fn error() -> impl proptest::strategy::Strategy<Value = String> {
 
 #[test]
 fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let select = "SELECT $1::text::cron_error";
     let domain_takes = async |text: &str| match setup.client.query_one(select, &[&text]).await {
@@ -588,7 +588,7 @@ fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that(
 
 #[test]
 fn the_slot_of_a_time_is_the_one_that_the_table_takes() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let isolation = "SET default_transaction_isolation = 'read committed'";
     runtime.block_on(setup.client.batch_execute(isolation)).unwrap();
@@ -1033,7 +1033,7 @@ fn claims_finishes_abandons_and_switches_in_any_order_leave_the_table_the_model_
         ..proptest::test_runner::Config::default()
     };
     let mut runner = proptest::test_runner::TestRunner::new(config);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let switched_on = std::cell::RefCell::new([true; ModelKey::ALL.len()]);
     let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());

@@ -3,12 +3,13 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import test, { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 import {
   editorSubmitLabel,
   formatSubscribedEvents,
   parseChannelKind,
   parseTriggerEvents,
+  resolveNotificationPanelState,
   shouldDismissNotificationPanelOnKeydown,
   validateChannelName,
   validateOptionalBranchPattern,
@@ -106,7 +107,7 @@ test("parseChannelKind, parseTriggerEvents, and formatSubscribedEvents", () => {
   );
 });
 
-test("shouldDismissNotificationPanelOnKeydown respects modal, pending, and modifier guards", () => {
+test("shouldDismissNotificationPanelOnKeydown scopes Escape by panelMode and guards", () => {
   const plainEscape = {
     key: "Escape",
     altKey: false,
@@ -116,52 +117,86 @@ test("shouldDismissNotificationPanelOnKeydown respects modal, pending, and modif
     isComposing: false,
     defaultPrevented: false,
   };
-  const openIdleContext = {
-    panelOpen: true,
+  const createContext = {
+    panelMode: /** @type {const} */ ("create"),
+    hasPendingAction: false,
+    hasExternalOpenDialog: false,
+  };
+  const deleteBaseContext = {
+    panelMode: /** @type {const} */ ("delete"),
     hasPendingAction: false,
     hasExternalOpenDialog: false,
   };
 
-  assert.equal(shouldDismissNotificationPanelOnKeydown(plainEscape, openIdleContext), true);
+  assert.equal(shouldDismissNotificationPanelOnKeydown(plainEscape, createContext), true);
   assert.equal(
-    shouldDismissNotificationPanelOnKeydown(plainEscape, { ...openIdleContext, panelOpen: false }),
+    shouldDismissNotificationPanelOnKeydown(plainEscape, {
+      ...createContext,
+      panelMode: "edit",
+    }),
+    true,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(plainEscape, {
+      ...createContext,
+      panelMode: "closed",
+    }),
     false,
   );
   assert.equal(
     shouldDismissNotificationPanelOnKeydown(plainEscape, {
-      ...openIdleContext,
+      ...deleteBaseContext,
+      focusInsideDeleteControls: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(plainEscape, {
+      ...deleteBaseContext,
+      focusInsideDeleteControls: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(plainEscape, {
+      ...createContext,
       hasPendingAction: true,
     }),
     false,
   );
   assert.equal(
     shouldDismissNotificationPanelOnKeydown(plainEscape, {
-      ...openIdleContext,
+      ...deleteBaseContext,
+      focusInsideDeleteControls: true,
+      hasPendingAction: true,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldDismissNotificationPanelOnKeydown(plainEscape, {
+      ...createContext,
       hasExternalOpenDialog: true,
     }),
     false,
   );
   assert.equal(
-    shouldDismissNotificationPanelOnKeydown({ ...plainEscape, key: "Enter" }, openIdleContext),
+    shouldDismissNotificationPanelOnKeydown({ ...plainEscape, key: "Enter" }, createContext),
     false,
   );
   assert.equal(
-    shouldDismissNotificationPanelOnKeydown({ ...plainEscape, isComposing: true }, openIdleContext),
+    shouldDismissNotificationPanelOnKeydown({ ...plainEscape, isComposing: true }, createContext),
     false,
   );
   assert.equal(
     shouldDismissNotificationPanelOnKeydown(
       { ...plainEscape, defaultPrevented: true },
-      openIdleContext,
+      createContext,
     ),
     false,
   );
   for (const modifier of /** @type {const} */ (["altKey", "ctrlKey", "metaKey", "shiftKey"])) {
     assert.equal(
-      shouldDismissNotificationPanelOnKeydown(
-        { ...plainEscape, [modifier]: true },
-        openIdleContext,
-      ),
+      shouldDismissNotificationPanelOnKeydown({ ...plainEscape, [modifier]: true }, createContext),
       false,
     );
   }
@@ -169,8 +204,81 @@ test("shouldDismissNotificationPanelOnKeydown respects modal, pending, and modif
     () =>
       shouldDismissNotificationPanelOnKeydown(
         /** @type {any} */ ({ ...plainEscape, key: null }),
-        openIdleContext,
+        createContext,
       ),
+    /Invariant violation/,
+  );
+  assert.throws(
+    () =>
+      shouldDismissNotificationPanelOnKeydown(
+        plainEscape,
+        /** @type {any} */ ({ ...createContext, panelMode: "unknown" }),
+      ),
+    /Invariant violation/,
+  );
+  assert.throws(
+    () =>
+      shouldDismissNotificationPanelOnKeydown(
+        plainEscape,
+        /** @type {any} */ ({ ...deleteBaseContext, focusInsideDeleteControls: "yes" }),
+      ),
+    /Invariant violation/,
+  );
+});
+
+test("resolveNotificationPanelState scopes local panels by project and drops ghost deletes", () => {
+  const closed = /** @type {const} */ ({ mode: "closed" });
+  const createDraft = /** @type {const} */ ({ mode: "create" });
+  const editDraft = /** @type {const} */ ({ mode: "edit", channelId: "21" });
+  const deleteDraft = /** @type {const} */ ({ mode: "delete", channelId: "21" });
+
+  assert.deepEqual(
+    resolveNotificationPanelState({ projectId: "7", panel: editDraft }, closed, "7", ["21", "22"]),
+    editDraft,
+  );
+  assert.deepEqual(
+    resolveNotificationPanelState({ projectId: "7", panel: createDraft }, closed, "8", [
+      "21",
+      "22",
+    ]),
+    closed,
+  );
+  assert.deepEqual(resolveNotificationPanelState(null, editDraft, "7", ["21", "22"]), editDraft);
+  assert.deepEqual(
+    resolveNotificationPanelState({ projectId: "7", panel: deleteDraft }, closed, "7", [
+      "21",
+      "22",
+    ]),
+    deleteDraft,
+  );
+  assert.deepEqual(
+    resolveNotificationPanelState({ projectId: "7", panel: deleteDraft }, closed, "7", ["22"]),
+    closed,
+  );
+  assert.deepEqual(
+    resolveNotificationPanelState({ projectId: "7", panel: deleteDraft }, closed, "7", []),
+    closed,
+  );
+  assert.throws(
+    () => resolveNotificationPanelState(null, closed, "", ["21"]),
+    /Invariant violation/,
+  );
+  assert.throws(
+    () =>
+      resolveNotificationPanelState({ projectId: " ", panel: createDraft }, closed, "7", ["21"]),
+    /Invariant violation/,
+  );
+  assert.throws(
+    () =>
+      resolveNotificationPanelState({ projectId: "7", panel: deleteDraft }, closed, "7", [
+        "21",
+        " ",
+      ]),
+    /Invariant violation/,
+  );
+  assert.throws(
+    () =>
+      resolveNotificationPanelState(null, /** @type {any} */ ({ mode: "unknown" }), "7", ["21"]),
     /Invariant violation/,
   );
 });
@@ -283,10 +391,7 @@ describe("/projects/[slug]/notifications route", () => {
       });
     });
     process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-    vite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-    });
+    vite = await createTestViteServer();
     const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
     const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
     const { ProjectsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/projects.ts");
@@ -426,7 +531,10 @@ describe("/projects/[slug]/notifications route", () => {
     assert.match(html, /Delivery security and retry behavior/);
     assert.equal(html.toLowerCase().includes("transactional outbox"), false);
 
-    assert.match(html, /aria-label="Send test notification to release-alerts"/);
+    assert.match(
+      html,
+      /id="test-channel-21"[^>]*aria-label="Send test notification to release-alerts"/,
+    );
     assert.match(html, /id="edit-channel-21"[^>]*aria-label="Edit channel release-alerts"/);
     assert.match(
       html,
@@ -436,7 +544,7 @@ describe("/projects/[slug]/notifications route", () => {
           '[^>]*aria-label="Delete channel release-alerts"',
       ),
     );
-    assert.match(html, /aria-label="Send test notification to ops-pager"/);
+    assert.match(html, /id="test-channel-22"[^>]*aria-label="Send test notification to ops-pager"/);
     assert.match(html, /id="edit-channel-22"[^>]*aria-label="Edit channel ops-pager"/);
     assert.match(
       html,
@@ -876,5 +984,30 @@ describe("/projects/[slug]/notifications route", () => {
       /** @type {any} */ ({ locals, params: { slug }, request: validUpdate() }),
     );
     assert.equal(/** @type {any} */ (updateUnavailable).status, 502);
+  });
+
+  it("orders delete focus recovery candidates for notification channels", async () => {
+    const { captureDeleteFocusNeighbors, deleteFocusCandidateIds } =
+      await vite.ssrLoadModule("/src/lib/list-focus.ts");
+
+    const middle = captureDeleteFocusNeighbors(["21", "22", "23"], "22");
+    assert.deepEqual(middle, { deletingId: "22", nextId: "23", prevId: "21" });
+    assert.deepEqual(deleteFocusCandidateIds(middle, "deleted", "21"), ["23", "21"]);
+    assert.deepEqual(deleteFocusCandidateIds(middle, "retained", "21"), ["22", "23", "21"]);
+
+    const first = captureDeleteFocusNeighbors(["21", "22"], "21");
+    assert.deepEqual(first, { deletingId: "21", nextId: "22", prevId: null });
+    assert.deepEqual(deleteFocusCandidateIds(first, "deleted", "22"), ["22"]);
+    assert.deepEqual(deleteFocusCandidateIds(first, "retained", "21"), ["21", "22"]);
+
+    const last = captureDeleteFocusNeighbors(["21", "22"], "22");
+    assert.deepEqual(last, { deletingId: "22", nextId: null, prevId: "21" });
+    assert.deepEqual(deleteFocusCandidateIds(last, "deleted", "21"), ["21"]);
+    assert.deepEqual(deleteFocusCandidateIds(last, "retained", "21"), ["22", "21"]);
+
+    const sole = captureDeleteFocusNeighbors(["21"], "21");
+    assert.deepEqual(sole, { deletingId: "21", nextId: null, prevId: null });
+    assert.deepEqual(deleteFocusCandidateIds(sole, "deleted", null), []);
+    assert.deepEqual(deleteFocusCandidateIds(sole, "retained", "21"), ["21"]);
   });
 });

@@ -147,6 +147,39 @@ const PROJECT_STATUSES = {
 
 export type ProjectStatus = (typeof PROJECT_STATUSES)[ProjectStatusKind];
 
+export type ProjectHeaderStatusKind = "disabled" | "app_access_needed" | "enabled";
+
+export type ProjectHeaderStatusInput = {
+  readonly enabled: boolean;
+  readonly appVisible: boolean;
+};
+
+const PROJECT_HEADER_STATUSES = {
+  disabled: {
+    ...PROJECT_STATUSES.disabled,
+    canDispatch: false,
+  },
+  app_access_needed: {
+    ...PROJECT_STATUSES.app_access_needed,
+    canDispatch: false,
+  },
+  enabled: {
+    kind: "enabled",
+    label: "Enabled",
+    tone: "ok",
+    canDispatch: true,
+  },
+} as const satisfies {
+  [Kind in ProjectHeaderStatusKind]: {
+    kind: Kind;
+    label: string;
+    tone: StatusTone;
+    canDispatch: boolean;
+  };
+};
+
+export type ProjectHeaderStatus = (typeof PROJECT_HEADER_STATUSES)[ProjectHeaderStatusKind];
+
 function assertBoolean(value: boolean, fieldName: string): void {
   if (typeof value !== "boolean") {
     throw new Error(`Invariant violation: ${fieldName} must be a boolean`);
@@ -194,6 +227,19 @@ export function formatConfigSyncErrorPreview(
     .join("")
     .trimEnd();
   return `${prefix}…`;
+}
+
+export function projectHeaderStatus(project: ProjectHeaderStatusInput): ProjectHeaderStatus {
+  assertBoolean(project.enabled, "project.enabled");
+  assertBoolean(project.appVisible, "project.appVisible");
+
+  if (project.enabled && project.appVisible) {
+    return PROJECT_HEADER_STATUSES.enabled;
+  }
+  if (project.enabled) {
+    return PROJECT_HEADER_STATUSES.app_access_needed;
+  }
+  return PROJECT_HEADER_STATUSES.disabled;
 }
 
 export function projectStatus(project: ProjectStatusInput): ProjectStatus {

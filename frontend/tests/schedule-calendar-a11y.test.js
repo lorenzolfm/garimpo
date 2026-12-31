@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const PROJECT_ID = "01950000-0000-7000-8000-000000000001";
 const SCHEDULE_ID = "01950000-0000-7000-8000-000000000101";
@@ -28,11 +28,7 @@ let shouldCloseOverflowOnFocusOut;
 let CiScheduleEntry;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   scheduleLib = /** @type {typeof import("../src/lib/schedule")} */ (
     await vite.ssrLoadModule("/src/lib/schedule.ts")

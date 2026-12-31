@@ -973,8 +973,18 @@ connection to the daemon breaks and the count went up, the job's summary says "o
 during the same job can be the wrong reason when the daemon restarts for another one.
 
 The attempt runs again like after any [infrastructure failure](../worker.md#automatic-retries).
-`garimpo.jobs.out_of_memory` counts it for the worker and the check, and the Sentinel probe
-`garimpo-out-of-memory` opens one inbox item per worker.
+`garimpo.jobs.out_of_memory` counts it for the worker and the check.
+
+For a build on a limited daemon, the server saves the limit and worker name at lease time.
+If the worker reports a memory kill, the limit becomes a floor on the job's expected memory
+for 30 days. Even after the retry avoidance expires, a daemon with the same or a smaller limit
+has too little room. A step measures its command and descendants. A separate Nix daemon builds
+outside that process tree, so a small peak on a successful retry cannot rule out a large build.
+
+If the lease overlapped another build lease, either build might have caused the kill. The floor
+then applies only to retries and reruns of that job. The server marks both leases when they
+overlap, since the other build may finish before the kill report arrives. For a solo build the
+floor also applies to later runs of the same project, job name and architecture on any branch.
 
 ### 5. What You Can See
 

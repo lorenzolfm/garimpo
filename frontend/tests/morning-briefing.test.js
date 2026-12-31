@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const NOW_ISO = "2026-12-17T08:00:00.000Z";
 const VALID_FINGERPRINT_A = "aaaa1111bbbb2222";
@@ -23,11 +23,7 @@ let render;
 let cardsComponent;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   briefing = /** @type {typeof briefing} */ (
     await vite.ssrLoadModule("/src/lib/morning-briefing.ts")
@@ -150,7 +146,6 @@ function makeSources(overrides = {}) {
     runs: { status: "ok", data: [] },
     heldRuns: { status: "ok", data: { runs: [], hasMore: false } },
     insights: { status: "ok", data: [] },
-    findings: { status: "ok", data: { findings: [], hasMore: false } },
     slots: { status: "ok", data: [] },
     ...overrides,
   };
@@ -165,19 +160,6 @@ describe("morning briefing branch matching and parsers", () => {
     assert.equal(briefing.matchesDefaultBranch("refs/pull/42/merge", "main"), false);
     assert.equal(briefing.matchesDefaultBranch("", "main"), false);
     assert.equal(briefing.matchesDefaultBranch("refs/heads/main", ""), false);
-  });
-
-  it("parses finding states and validated detail links", () => {
-    assert.equal(briefing.parseFindingState("open"), "open");
-    assert.equal(briefing.parseFindingState("closed completed"), "closed completed");
-    assert.equal(briefing.parseFindingState(""), "unknown");
-
-    assert.equal(
-      briefing.findingHref(VALID_FINGERPRINT_A),
-      `/inbox/finding/${VALID_FINGERPRINT_A}`,
-    );
-    assert.equal(briefing.findingHref("short"), "/inbox?kind=finding");
-    assert.equal(briefing.findingHref("../admin"), "/inbox?kind=finding");
   });
 
   it("derives closed BriefingViewState variants from overview state and briefing", () => {
@@ -537,7 +519,7 @@ describe("deriveMorningBriefing", () => {
     );
   });
 
-  it("ranks open insights, flags truncation, and links Sentinel findings to details", () => {
+  it("ranks open insights and flags truncation", () => {
     const derived = briefing.deriveMorningBriefing(
       makeSources({
         projects: {
@@ -552,46 +534,6 @@ describe("deriveMorningBriefing", () => {
             makeInsight({ id: "3", title: "Finished item", rankScore: 99, state: "improved" }),
           ],
         },
-        findings: {
-          status: "ok",
-          data: {
-            hasMore: true,
-            findings: [
-              {
-                fingerprint: VALID_FINGERPRINT_A,
-                title: "Info drift",
-                subject: "worker-1",
-                grade: "low",
-                state: "open",
-                lastSeen: "2026-12-17T07:50:00.000Z",
-              },
-              {
-                fingerprint: VALID_FINGERPRINT_B,
-                title: "Disk critical",
-                subject: "homelab-1",
-                grade: "critical",
-                state: "open",
-                lastSeen: "2026-12-17T07:40:00.000Z",
-              },
-              {
-                fingerprint: VALID_FINGERPRINT_C,
-                title: "Muted alert",
-                subject: "homelab-2",
-                grade: "critical",
-                state: "muted",
-                lastSeen: "2026-12-17T07:59:00.000Z",
-              },
-              {
-                fingerprint: VALID_FINGERPRINT_D,
-                title: "Queue warning",
-                subject: "control",
-                grade: "medium",
-                state: "open",
-                lastSeen: "2026-12-17T07:55:00.000Z",
-              },
-            ],
-          },
-        },
       }),
       NOW_ISO,
     );
@@ -602,18 +544,6 @@ describe("deriveMorningBriefing", () => {
     assert.deepEqual(
       derived.alerts.insights.data.items.map((item) => item.title),
       ["Highest rank", "Lower rank"],
-    );
-
-    assert.equal(derived.alerts.findings.status, "ok");
-    assert.equal(derived.alerts.findings.data.openCount, 3);
-    assert.equal(derived.alerts.findings.data.hasMore, true);
-    assert.deepEqual(
-      derived.alerts.findings.data.items.map((item) => [item.fingerprint, item.grade, item.href]),
-      [
-        [VALID_FINGERPRINT_B, "critical", `/inbox/finding/${VALID_FINGERPRINT_B}`],
-        [VALID_FINGERPRINT_D, "medium", `/inbox/finding/${VALID_FINGERPRINT_D}`],
-        [VALID_FINGERPRINT_A, "low", `/inbox/finding/${VALID_FINGERPRINT_A}`],
-      ],
     );
   });
 
@@ -736,7 +666,7 @@ describe("deriveMorningBriefing", () => {
 });
 
 describe("loadMorningBriefing parallel partial-failure isolation and auth", () => {
-  it("keeps healthy sections populated when Sentinel and Schedules RPCs fail", async () => {
+  it("keeps healthy sections populated when the schedules RPC fails", async () => {
     const unavailable = Object.assign(new Error("14 UNAVAILABLE: upstream down"), {
       code: grpcStatus.UNAVAILABLE,
     });
@@ -758,9 +688,6 @@ describe("loadMorningBriefing parallel partial-failure isolation and auth", () =
       listSlots: async () => {
         throw unavailable;
       },
-      listOpenFindings: async () => {
-        throw unavailable;
-      },
     });
 
     assert.equal(result.capacity.status, "ok");
@@ -772,8 +699,6 @@ describe("loadMorningBriefing parallel partial-failure isolation and auth", () =
     assert.equal(result.defaultBranchFailures.data.failureCount, 1);
     assert.equal(result.alerts.insights.status, "ok");
     assert.equal(result.alerts.insights.data.openCount, 1);
-    assert.equal(result.alerts.findings.status, "error");
-    assert.match(result.alerts.findings.problem, /Sentinel is temporarily unavailable/);
     assert.equal(result.schedule.status, "error");
     assert.match(result.schedule.problem, /Schedule service is temporarily unavailable/);
   });
@@ -799,7 +724,7 @@ describe("loadMorningBriefing parallel partial-failure isolation and auth", () =
 });
 
 describe("MorningBriefingCards SSR", () => {
-  it("renders all five signal groups with one-click detail links and non-live badges", () => {
+  it("renders all signal groups with one-click detail links and non-live badges", () => {
     const data = briefing.deriveMorningBriefing(
       makeSources({
         workers: { status: "ok", data: [makeWorker({ id: "1", maxConcurrency: 12 })] },
@@ -815,22 +740,6 @@ describe("MorningBriefingCards SSR", () => {
           ],
         },
         insights: { status: "ok", data: [makeInsight({ id: "11", title: "Fuzz crash" })] },
-        findings: {
-          status: "ok",
-          data: {
-            hasMore: false,
-            findings: [
-              {
-                fingerprint: VALID_FINGERPRINT_A,
-                title: "High disk usage",
-                subject: "homelab-1",
-                grade: "medium",
-                state: "open",
-                lastSeen: NOW_ISO,
-              },
-            ],
-          },
-        },
         slots: { status: "ok", data: [makeSlot({ publicId: "slot-1", status: "scheduled" })] },
       }),
       NOW_ISO,
@@ -846,20 +755,14 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /href="\/runs\/500"/);
     assert.match(body, /href="\/projects"/);
     assert.match(body, /href="\/inbox\?kind=insight"/);
-    assert.match(body, /href="\/inbox\?kind=finding"/);
     assert.match(body, /href="\/inbox\/insight\/11"/);
-    assert.match(body, new RegExp(`href="/inbox/finding/${VALID_FINGERPRINT_A}"`));
     assert.match(body, /href="\/schedule"/);
     assert.match(body, /href="\/schedule\?slot=slot-1"/);
     assert.match(body, /12/);
     assert.match(body, /Fuzz crash/);
-    assert.match(body, /High disk usage/);
-    assert.match(body, /<\/svg>(?:<!--[^>]*-->|\s)*Medium/);
-    assert.doesNotMatch(body, />warning</);
     assert.doesNotMatch(body, /title="garimpo #501"/);
     assert.doesNotMatch(body, /title="garimpo #500"/);
     assert.doesNotMatch(body, /title="Fuzz crash"/);
-    assert.doesNotMatch(body, /title="High disk usage"/);
     assert.doesNotMatch(body, /title="garimpo"/);
     assert.match(
       body,
@@ -871,14 +774,7 @@ describe("MorningBriefingCards SSR", () => {
 
     const targetSizePattern =
       '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
-    for (const label of [
-      "Machines",
-      "All runs",
-      "Projects",
-      "All insights",
-      "All findings",
-      "Schedule",
-    ]) {
+    for (const label of ["Machines", "All runs", "Projects", "All insights", "Schedule"]) {
       assert.match(
         body,
         new RegExp(`${targetSizePattern}${label}</a>`),
@@ -887,10 +783,10 @@ describe("MorningBriefingCards SSR", () => {
     }
   });
 
-  it("renders onboarding empty states, unknown severities safely, and isolated errors", () => {
+  it("renders onboarding empty states and isolated errors", () => {
     const data = briefing.deriveMorningBriefing(
       makeSources({
-        findings: { status: "error", problem: "Sentinel is temporarily unavailable." },
+        slots: { status: "error", problem: "Schedule unavailable." },
       }),
       NOW_ISO,
     );
@@ -901,12 +797,7 @@ describe("MorningBriefingCards SSR", () => {
 
     const targetSizePattern =
       '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
-    for (const label of [
-      "Pair a machine",
-      "Inspect recent runs",
-      "Register a project",
-      "Book a window",
-    ]) {
+    for (const label of ["Pair a machine", "Inspect recent runs", "Register a project"]) {
       assert.match(
         body,
         new RegExp(`${targetSizePattern}${label}</a>`),
@@ -914,11 +805,11 @@ describe("MorningBriefingCards SSR", () => {
       );
     }
     assert.match(body, /No open insights/);
-    assert.match(body, /Sentinel is temporarily unavailable\./);
-    assert.match(body, /role="alert"[^>]*>[\s\S]*?Sentinel is temporarily unavailable\./);
+    assert.match(body, /Schedule unavailable\./);
+    assert.match(body, /role="alert"[^>]*>[\s\S]*?Schedule unavailable\./);
     const errorStatusRegions = body.match(/role="status"/g) ?? [];
     assert.equal(errorStatusRegions.length, 1);
-    assert.match(body, /aria-label="Retry loading Sentinel findings"/);
+    assert.match(body, /aria-label="Retry loading scheduled windows"/);
     assert.match(body, /Retrying…/);
     assert.match(body, /disabled=""/);
   });
@@ -1111,28 +1002,6 @@ describe("MorningBriefingCards SSR", () => {
       ),
     );
     assert.match(body, /#801/);
-  });
-
-  it("renders inline prose inbox link without negative margins or block height", () => {
-    const base = briefing.deriveMorningBriefing(makeSources(), NOW_ISO);
-    const data = {
-      ...base,
-      alerts: {
-        ...base.alerts,
-        findings: {
-          status: /** @type {const} */ ("ok"),
-          data: { openCount: 2, hasMore: false, items: [] },
-        },
-      },
-    };
-    const { body } = render(cardsComponent, {
-      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
-    });
-    const [proseLink] = body.match(/<a[^>]*href="\/inbox\?kind=finding"[^>]*>inbox<\/a>/) ?? [];
-    assert.ok(proseLink, "expected inline inbox link inside findings prose");
-    assert.match(proseLink, /\bunderline\b/);
-    assert.doesNotMatch(proseLink, /-mx-2/);
-    assert.doesNotMatch(proseLink, /\bmin-h-9\b/);
   });
 
   it("renders priority badges and tooltips on Active & Queued Runs rows", () => {

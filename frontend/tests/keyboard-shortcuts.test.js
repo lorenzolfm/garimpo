@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -8,11 +8,7 @@ let vite;
 let shortcuts;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   shortcuts = /** @type {typeof import("../src/lib/keyboard-shortcuts")} */ (
     await vite.ssrLoadModule("/src/lib/keyboard-shortcuts.ts")
   );
@@ -90,7 +86,6 @@ describe("keyboard shortcut router", () => {
       ["r", "/runs"],
       ["s", "/schedule"],
       ["f", "/performance"],
-      ["d", "/data-sources"],
       ["a", "/admin"],
     ];
 
@@ -250,7 +245,7 @@ describe("keyboard shortcut router", () => {
       shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, "workers").map((s) => s.href),
       ["/machines"],
     );
-    for (const word of ["sentinel", "insights"]) {
+    for (const word of ["insights"]) {
       assert.deepEqual(
         shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, word).map((s) => s.href),
         ["/inbox"],
@@ -439,7 +434,7 @@ describe("keyboard shortcut router", () => {
     );
     assert.deepEqual(
       shortcuts.SECONDARY_NAV_SECTIONS.map((s) => s.href),
-      ["/performance", "/data-sources", "/admin"],
+      ["/performance", "/admin"],
     );
     assert.equal(
       shortcuts.PRIMARY_NAV_SECTIONS.length + shortcuts.SECONDARY_NAV_SECTIONS.length,

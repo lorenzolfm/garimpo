@@ -1,5 +1,4 @@
 import {
-  CHECKS_HREF,
   inboxHref,
   itemHref,
   parseInboxQuery,
@@ -17,16 +16,6 @@ const INSIGHT_STAGES: Readonly<Record<string, Place>> = {
   improved: { tray: "done", state: "resolved" },
   no_change: { tray: "done", state: "resolved" },
   worse: { tray: "done", state: "resolved" },
-};
-
-const FINDING_STATES: Readonly<Record<string, Place>> = {
-  suggested: { tray: "needs-you", state: "suggested" },
-  held: { tray: "needs-you", state: "held" },
-  open: { tray: "in-flight", state: "filed" },
-  quiet: { tray: "in-flight", state: "filed" },
-  closedCompleted: { tray: "done", state: "closed" },
-  closedNotPlanned: { tray: "done", state: "closed" },
-  muted: { tray: "done", state: "muted" },
 };
 
 function placeIn(places: Readonly<Record<string, Place>>, asked: string | null): Place | null {
@@ -50,9 +39,3 @@ export function insightsAddress(params: URLSearchParams): string {
     ...(placeIn(INSIGHT_STAGES, stage) ?? past),
   });
 }
-
-export function sentinelAddress(params: URLSearchParams): string {
-  return inboxWith({ kind: "finding", ...placeIn(FINDING_STATES, params.get("state")) });
-}
-
-export const LEARNING_ADDRESS = `${CHECKS_HREF}#learning`;

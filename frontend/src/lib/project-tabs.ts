@@ -1,9 +1,7 @@
 export const PROJECT_TABS = Object.freeze([
   { id: "overview", label: "Overview" },
-  { id: "loops", label: "Loops" },
   { id: "fuzzing", label: "Fuzzing" },
   { id: "mutants", label: "Mutants" },
-  { id: "observability", label: "Observability" },
   { id: "notifications", label: "Notifications" },
   { id: "secrets", label: "Secrets" },
   { id: "webhooks", label: "Webhooks" },
@@ -24,12 +22,6 @@ export function projectTabHref(slug: string, tab: ProjectTabDefinition): string 
 export function isProjectTabActive(tabId: ProjectTabId, routeId: string | null): boolean {
   if (routeId === "/projects/[slug]/crashes/[artifactId]") {
     return tabId === "fuzzing";
-  }
-  if (routeId === "/projects/[slug]/loops/[loop]") {
-    return tabId === "loops";
-  }
-  if (routeId === "/projects/[slug]/observability/insights/[id]") {
-    return tabId === "observability";
   }
   return routeId === projectTabPath("[slug]", tabId);
 }

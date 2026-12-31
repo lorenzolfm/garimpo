@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 import { assertInvariant, assertNever } from "../src/lib/invariant.ts";
 import {
   UUID_PATTERN,
@@ -76,19 +76,13 @@ describe("shared server proto helpers and preserved module exports", () => {
   let auth;
   /** @type {typeof import("../src/lib/fuzz")} */
   let fuzzLib;
-  /** @type {typeof import("../src/lib/observability")} */
-  let observabilityLib;
   /** @type {typeof import("../src/lib/schedule")} */
   let scheduleLib;
   /** @type {typeof import("../src/lib/proto/garimpo/v1/types")} */
   let protoTypes;
 
   before(async () => {
-    vite = await createServer({
-      server: { middlewareMode: true },
-      appType: "custom",
-      logLevel: "error",
-    });
+    vite = await createTestViteServer({ appType: "custom" });
     proto = /** @type {typeof import("../src/lib/server/proto")} */ (
       await vite.ssrLoadModule("/src/lib/server/proto.ts")
     );
@@ -104,9 +98,6 @@ describe("shared server proto helpers and preserved module exports", () => {
     fuzzLib = /** @type {typeof import("../src/lib/fuzz")} */ (
       await vite.ssrLoadModule("/src/lib/fuzz.ts")
     );
-    observabilityLib = /** @type {typeof import("../src/lib/observability")} */ (
-      await vite.ssrLoadModule("/src/lib/observability.ts")
-    );
     scheduleLib = /** @type {typeof import("../src/lib/schedule")} */ (
       await vite.ssrLoadModule("/src/lib/schedule.ts")
     );
@@ -119,12 +110,9 @@ describe("shared server proto helpers and preserved module exports", () => {
     await vite?.close();
   });
 
-  it("preserves isValidUuid semantics on fuzz, observability, and schedule modules", () => {
+  it("preserves isValidUuid semantics on fuzz and schedule modules", () => {
     assert.equal(fuzzLib.isValidUuid(VALID_UUID), true);
     assert.equal(fuzzLib.isValidUuid(PADDED_UUID), false);
-
-    assert.equal(observabilityLib.isValidUuid(VALID_UUID), true);
-    assert.equal(observabilityLib.isValidUuid(PADDED_UUID), true);
 
     assert.equal(scheduleLib.isValidUuid(VALID_UUID), true);
     assert.equal(scheduleLib.isValidUuid(PADDED_UUID), true);

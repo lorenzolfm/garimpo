@@ -1040,13 +1040,6 @@ export function resolveWorkerServerUrlWithStatus(
   };
 }
 
-export function resolveWorkerServerUrl(
-  configuredUrl: string | undefined,
-  requestUrl: URL,
-): WorkerServerUrl {
-  return resolveWorkerServerUrlWithStatus(configuredUrl, requestUrl).url;
-}
-
 function assertValidMachineName(machineName: string): string {
   const parsed = parseMachineName(machineName);
   assertInvariant(

@@ -1,7 +1,7 @@
 <script lang="ts">
   import InlineCode from "$lib/components/InlineCode.svelte";
   import Button from "$lib/components/ui/Button.svelte";
-  import { headerClaims, runbookOpening, solutionToShow, type ItemView } from "$lib/inbox-item";
+  import { headerClaims, solutionToShow, type ItemView } from "$lib/inbox-item";
 
   interface Props {
     item: ItemView;
@@ -15,7 +15,7 @@
   const claims = $derived(headerClaims(item));
   const solution = $derived(solutionToShow(item));
   const index = $derived(item.solutions.indexOf(solution));
-  const summary = $derived((solution.isRunbook && runbookOpening(item)) || solution.summary);
+  const summary = $derived(solution.summary);
   const heading = "text-xs font-semibold text-fg-secondary";
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
