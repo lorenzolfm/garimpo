@@ -737,10 +737,6 @@ in
   config = lib.mkIf cfg.enable {
     nix.settings = lib.mkMerge [
       (common.cacheSettings cfg)
-      (lib.mkIf (cfg.caches != [ ]) {
-        narinfo-cache-negative-ttl = lib.mkDefault 0;
-        fallback = lib.mkDefault true;
-      })
       (common.nixGcSettings cfg)
       (lib.mkIf cfg.enableNix {
         use-cgroups = lib.mkDefault cgroupsFeatureIsLast;
