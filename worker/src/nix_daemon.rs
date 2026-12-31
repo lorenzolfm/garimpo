@@ -587,19 +587,19 @@ mod tests {
     fn a_daemon_that_ran_out_of_memory_says_so_with_the_worker_and_its_limit() {
         let summary = |limit_mib| {
             crate::nix_daemon::NixDaemonFailure::OutOfMemory {
-                worker: "homelab-2".to_owned(),
+                worker: "ci-server".to_owned(),
                 limit_mib,
             }
             .summary("nix build .#checks.x86_64-linux.test", "3m 59s")
         };
         assert_eq!(
             summary(Some(10_240)),
-            "Infrastructure failure: out of memory on homelab-2 (limit 10 GiB). The kernel killed \
+            "Infrastructure failure: out of memory on ci-server (limit 10 GiB). The kernel killed \
              the Nix daemon during `nix build .#checks.x86_64-linux.test` after 3m 59s."
         );
-        assert!(summary(Some(1_536)).contains("on homelab-2 (limit 1.5 GiB)."));
-        assert!(summary(Some(512)).contains("on homelab-2 (limit 0.5 GiB)."));
-        assert!(summary(None).contains("out of memory on homelab-2. The kernel"));
+        assert!(summary(Some(1_536)).contains("on ci-server (limit 1.5 GiB)."));
+        assert!(summary(Some(512)).contains("on ci-server (limit 0.5 GiB)."));
+        assert!(summary(None).contains("out of memory on ci-server. The kernel"));
     }
 
     #[test]

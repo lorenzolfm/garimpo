@@ -1690,7 +1690,7 @@ mod tests {
 
     #[test]
     fn worker_blocked_ci_slots_gauge_zeroes_removed_workers() {
-        let w1: database::types::WorkerName = "homelab-2".parse().unwrap();
+        let w1: database::types::WorkerName = "ci-server".parse().unwrap();
         let w2: database::types::WorkerName = "desktop".parse().unwrap();
         let shown = std::collections::BTreeSet::from([w1.clone(), w2.clone()]);
         let current = [database::queries::metrics::WorkerBlockedCiSlots {

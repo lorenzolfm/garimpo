@@ -3,19 +3,19 @@
 - **Status:** Proposed
 - **Date:** 2026-12-12
 - **Issue:** [lorenzolfm/garimpo#7](https://github.com/lorenzolfm/garimpo/issues/7)
-- **Related:** [2026-12-12 CI Audit](audit-2026-12-12.md), [lorenzolfm/garimpo#3](https://github.com/lorenzolfm/garimpo/issues/3) (`garimpo` batch offloading), [lorenzolfm/garimpo#4](https://github.com/lorenzolfm/garimpo/issues/4) (self-hosted security guardrails), [lorenzolfm/garimpo#5](https://github.com/lorenzolfm/garimpo/issues/5) (`homelab-2` runners), [lorenzolfm/garimpo#6](https://github.com/lorenzolfm/garimpo/issues/6) (ADR-001 shared Rust + Nix CI)
+- **Related:** [2026-12-12 CI Audit](audit-2026-12-12.md), [lorenzolfm/garimpo#3](https://github.com/lorenzolfm/garimpo/issues/3) (`garimpo` batch offloading), [lorenzolfm/garimpo#4](https://github.com/lorenzolfm/garimpo/issues/4) (self-hosted security guardrails), [lorenzolfm/garimpo#5](https://github.com/lorenzolfm/garimpo/issues/5) (`ci-server` runners), [lorenzolfm/garimpo#6](https://github.com/lorenzolfm/garimpo/issues/6) (ADR-001 shared Rust + Nix CI)
 
 ---
 
 ## 1. Context & Empirical Baseline
 
-Two separate capacity questions sit outside the core `homelab-2` PR CI build-out:
+Two separate capacity questions sit outside the core `ci-server` PR CI build-out:
 
 1. **Protecting and optionally leveraging the `nixos` workstation:**
    - Hardware (`hosts/desktop/configuration.nix`, `hardware-configuration.nix`): AMD Ryzen 9 9950X (**16 cores / 32 threads**), **60 GiB RAM** + **30 GiB zram swap** (`swapDevices = []`), NVIDIA discrete GPU, LUKS-encrypted NVMe root, `America/Sao_Paulo` timezone, Hyprland (`hyprland-uwsm`) + Steam/GE-Proton/Assetto Corsa/PCSX2/DuckStation (`hosts/desktop/gaming.nix`).
-   - It is **10–20× faster** than 2–4 vCPU GitHub-hosted runners and ~2× faster per core than `homelab-2`, and stays powered on continuously (no auto-suspend configured).
+   - It is **10–20× faster** than 2–4 vCPU GitHub-hosted runners and ~2× faster per core than `ci-server`, and stays powered on continuously (no auto-suspend configured).
    - However, it is the primary interactive work and gaming workstation and holds high-value personal secrets (`/home/lorenzo/.ssh`, `~/.gnupg`, `~/.sparrow`, `/var/lib/sops-nix/key.txt`, personal documents, host Docker daemon). It already runs scheduled maintenance (`borgmatic.timer` daily at `00:00` + up to `10m` randomized delay, `oss-board` at `:07`, `disk-cleanup` at `:17`).
-   - Meanwhile, `garimpo` (`lorenzolfm/garimpo`, `docs/design/005-runner-and-isolation.md`) runs on `homelab-2` (24-core Intel i7) with a conservative default budget of **2 concurrent slots, 6 cores (`6000m`), and 8 GiB RAM (`8192Mi`)** so it never starves Kubernetes control-plane services, `postgres`, `bitcoind`, or `lnd`. As `scaffold`, `serialmint`, `garimpo`, and `elo` move nightly `libFuzzer` + full `cargo-mutants` sweeps onto `garimpo` (Issue #3), `homelab-2`'s 6-core budget may become saturated overnight.
+   - Meanwhile, `garimpo` (`lorenzolfm/garimpo`, `docs/design/005-runner-and-isolation.md`) runs on `ci-server` (24-core Intel i7) with a conservative default budget of **2 concurrent slots, 6 cores (`6000m`), and 8 GiB RAM (`8192Mi`)** so it never starves Kubernetes control-plane services, `postgres`, `bitcoind`, or `lnd`. As `scaffold`, `serialmint`, `garimpo`, and `elo` move nightly `libFuzzer` + full `cargo-mutants` sweeps onto `garimpo` (Issue #3), `ci-server`'s 6-core budget may become saturated overnight.
 
 2. **Automating `lorenzolfm/lune`'s multi-arch builds and cache uploads:**
    - `lune` is a high-velocity public Rust + Nix repository (**1,485 workflow runs in 14 days**) targeting `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, and path-filtered `ios` (`xcode-27`, Xcode `27.2` + `iPhone-17` simulator).
@@ -45,13 +45,13 @@ Two separate capacity questions sit outside the core `homelab-2` PR CI build-out
 
 ## 2. Decisions Summary
 
-1. **Keep `nixos` completely out of daytime PR CI by default.** Do not register GitHub Actions runners on `nixos`, and do not add `nixos` as a synchronous remote Nix builder for daytime PRs. All `x86_64-linux` PR CI belongs on `homelab-2` (Issues #5 and #6).
-2. **Design `nixos` as an optional, Phase-3, pull-based off-hours/idle-only `garimpo` worker (never a Kubernetes node).** Enable it only if `homelab-2`'s 6-core `garimpo` budget proves insufficient for overnight fuzzing and full mutation sweeps. When enabled, enforce **four independent layers of workstation protection**:
+1. **Keep `nixos` completely out of daytime PR CI by default.** Do not register GitHub Actions runners on `nixos`, and do not add `nixos` as a synchronous remote Nix builder for daytime PRs. All `x86_64-linux` PR CI belongs on `ci-server` (Issues #5 and #6).
+2. **Design `nixos` as an optional, Phase-3, pull-based off-hours/idle-only `garimpo` worker (never a Kubernetes node).** Enable it only if `ci-server`'s 6-core `garimpo` budget proves insufficient for overnight fuzzing and full mutation sweeps. When enabled, enforce **four independent layers of workstation protection**:
    - Hard off-hours schedule (`00:30–07:00 America/Sao_Paulo`, retrying every 15m inside `00:30–06:30`, draining cleanly at `06:55`, with a hard `06:59` stop timer and `borgmatic.service` guard).
    - Continuous fail-closed local activity/gaming veto + immediate graceful preemption (`Steam`/Proton/emulators/OBS without false positives on `obsidian`, fail-closed NVIDIA GPU utilization + compute/3D client check, and manual inhibit / `systemd-inhibit` override; a separate `lorenzo` user-session Hyprland publisher is required before any future daytime expansion).
    - Strict systemd cgroup v2 resource containment (`garimpo-worker.slice`: `CPUWeight=10`, `CPUQuota=1600%`, `IOSchedulingClass=idle`, `MemoryHigh=24G`, `MemoryMax=32G`, `MemorySwapMax=0`, `OOMScoreAdjust=500`).
    - Unprivileged rootless OCI isolation (`podman --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65532:65532 --userns=keep-id:uid=65532,gid=65532 --init`, never host `docker.sock`, outbound-only Tailscale connection, zero inbound firewall ports, digest-pinned `ghcr.io/lorenzolfm/*` allowlist).
-3. Keep hosted runners for ARM, Darwin and iOS. Offload trusted Linux jobs to `homelab-2`
+3. Keep hosted runners for ARM, Darwin and iOS. Offload trusted Linux jobs to `ci-server`
    and use Garimpo's signed cache wherever workers can reach it.
 
 ---
@@ -67,19 +67,19 @@ The off-hours fuzzing and mutation jobs proposed here receive no upload target.
 - `nixos` will **never** register as a GitHub Actions self-hosted runner or `buildbot-nix` daytime worker.
 - Rationale:
   - PR CI triggers synchronously during Lorenzo's active coding hours, causing CPU/cache contention (`rust-analyzer`, compilers, browser, audio, video calls), fan acoustic spikes, and disk I/O jitter.
-  - With a warm Nix store, the always-on 24-core Intel i7 on `homelab-2` already delivers
+  - With a warm Nix store, the always-on 24-core Intel i7 on `ci-server` already delivers
     1–3 min PR CI for `x86_64-linux` at $0/month (Issues #5 and #6).
-  - If `homelab-2` ever saturates for daytime PRs, the agreed escalation path in [audit-2026-12-12.md](audit-2026-12-12.md) is dedicated cloud hardware (Hetzner Server Auction), not degrading the workstation.
+  - If `ci-server` ever saturates for daytime PRs, the agreed escalation path in [audit-2026-12-12.md](audit-2026-12-12.md) is dedicated cloud hardware (Hetzner Server Auction), not degrading the workstation.
 
 ### 3.2 Evaluating Topology Options for an Off-Hours `garimpo` Worker
 
-`garimpo`'s v1 control plane (`lorenzolfm/garimpo`) currently runs on `homelab-2` and executes `batch/v1` `Job` pods via `runner::K8sClient` sharing the `ReadWriteOnce` `hostPath` PVC `/mnt/data/garimpo`. However, `garimpo` already defines clean architectural seams: `runner::Runner` (`submit`, `poll`, `cancel`, `read_logs`), `scheduler::CapacityUnit` / `CapacityUnitId`, `IdleCandidate`, `plan_tick_with_idle`, and the bounded graceful-stop protocol (`RequestGracefulStop` → `grace_period` → `ForceKill`).
+`garimpo`'s v1 control plane (`lorenzolfm/garimpo`) currently runs on `ci-server` and executes `batch/v1` `Job` pods via `runner::K8sClient` sharing the `ReadWriteOnce` `hostPath` PVC `/mnt/data/garimpo`. However, `garimpo` already defines clean architectural seams: `runner::Runner` (`submit`, `poll`, `cancel`, `read_logs`), `scheduler::CapacityUnit` / `CapacityUnitId`, `IdleCandidate`, `plan_tick_with_idle`, and the bounded graceful-stop protocol (`RequestGracefulStop` → `grace_period` → `ForceKill`).
 
 | Option | How `garimpo` Dispatches to `nixos` | Pros | Cons / Risks | Verdict |
 |---|---|---|---|---|
-| **A. Join `nixos` as a `kubeadm` worker node** (tainted `off-hours=true:NoSchedule`) | K8s `batch/v1` Jobs scheduled onto `nixos` via `nodeSelector` | Reuses `K8sClient` manifest generator unchanged | **Unacceptable workstation risk:** joins daily desktop to production cluster (`kubelet`, `containerd`, Calico CNI interfering with `nftables`/Docker/gaming networking); desktop reboots/updates cause `NotReady` node alerts; PVC `/mnt/data/garimpo` is `ReadWriteOnce` `hostPath` on `homelab-2` so jobs still cannot mount it without adding NFS/Longhorn; compromises cluster-to-workstation trust boundary | **Reject** |
-| **B. Push-based SSH `Runner` from `homelab-2` to `nixos`** | Control plane SSHes into `nixos` over Tailscale and invokes `systemd-run` / `podman` | Simpler control-plane RPC (no worker agent loop) | Requires `homelab-2` pod to hold an SSH private key authorized on `nixos` (breaks least-privilege if `garimpo` pod is compromised; requires opening Calico egress from `garimpo` pod to `nixos:22`); awkward local preemption when user sits down | **Reject** |
-| **C. Pull-based `garimpo-worker` daemon on `nixos` (outbound gRPC over Tailscale)** | `nixos` runs a dedicated NixOS systemd service that connects outbound to `garimpo` on `homelab-2` only during allowed off-hours/idle windows, advertises a `CapacityUnitId` (e.g. `nixos-offhours-1`), leases one job at a time, runs it in rootless `podman --network=none`, and uploads artifacts/logs on completion or preemption | **Zero inbound ports on `nixos`**; **no SSH keys on `homelab-2`**; workstation has 100% unilateral sovereignty to stop leasing or preempt immediately on gaming/activity; cleanly maps to `garimpo`'s existing `CapacityUnit` + `StopReason` + `Runner` abstractions; matches `garimpo`'s zero-egress job security invariants | Requires adding a lightweight worker-lease + fencing gRPC service, digest pinning, and bounded corpus/artifact sync endpoints to `garimpo` (Phase 3 work) | **Recommend** |
+| **A. Join `nixos` as a `kubeadm` worker node** (tainted `off-hours=true:NoSchedule`) | K8s `batch/v1` Jobs scheduled onto `nixos` via `nodeSelector` | Reuses `K8sClient` manifest generator unchanged | **Unacceptable workstation risk:** joins daily desktop to production cluster (`kubelet`, `containerd`, Calico CNI interfering with `nftables`/Docker/gaming networking); desktop reboots/updates cause `NotReady` node alerts; PVC `/mnt/data/garimpo` is `ReadWriteOnce` `hostPath` on `ci-server` so jobs still cannot mount it without adding NFS/Longhorn; compromises cluster-to-workstation trust boundary | **Reject** |
+| **B. Push-based SSH `Runner` from `ci-server` to `nixos`** | Control plane SSHes into `nixos` over Tailscale and invokes `systemd-run` / `podman` | Simpler control-plane RPC (no worker agent loop) | Requires `ci-server` pod to hold an SSH private key authorized on `nixos` (breaks least-privilege if `garimpo` pod is compromised; requires opening Calico egress from `garimpo` pod to `nixos:22`); awkward local preemption when user sits down | **Reject** |
+| **C. Pull-based `garimpo-worker` daemon on `nixos` (outbound gRPC over Tailscale)** | `nixos` runs a dedicated NixOS systemd service that connects outbound to `garimpo` on `ci-server` only during allowed off-hours/idle windows, advertises a `CapacityUnitId` (e.g. `nixos-offhours-1`), leases one job at a time, runs it in rootless `podman --network=none`, and uploads artifacts/logs on completion or preemption | **Zero inbound ports on `nixos`**; **no SSH keys on `ci-server`**; workstation has 100% unilateral sovereignty to stop leasing or preempt immediately on gaming/activity; cleanly maps to `garimpo`'s existing `CapacityUnit` + `StopReason` + `Runner` abstractions; matches `garimpo`'s zero-egress job security invariants | Requires adding a lightweight worker-lease + fencing gRPC service, digest pinning, and bounded corpus/artifact sync endpoints to `garimpo` (Phase 3 work) | **Recommend** |
 
 ### 3.3 Security & Isolation Boundary on `nixos`
 
@@ -115,7 +115,7 @@ Because `nixos` holds Lorenzo's SSH/GPG/Bitcoin keys and `sops-nix` age key, any
 To guarantee **zero perceivable impact** during work or gaming — even during late-night gaming sessions — combine four orthogonal controls:
 
 #### 1. Hard Time Window (`00:30–07:00 America/Sao_Paulo`)
-- Starts strictly inside **`00:30–06:30`** (after `borgmatic.timer` at `00:00` + up to `10m` randomized delay finishes hot backups to `homelab-2` and Contabo) and drains at **`06:55`**, exiting cleanly (`0`) before **`07:00`** so morning work starts with zero worker processes and zero false `systemd --failed` units.
+- Starts strictly inside **`00:30–06:30`** (after `borgmatic.timer` at `00:00` + up to `10m` randomized delay finishes hot backups to `ci-server` and Contabo) and drains at **`06:55`**, exiting cleanly (`0`) before **`07:00`** so morning work starts with zero worker processes and zero false `systemd --failed` units.
 - **Avoid single-shot starvation and `RuntimeMaxSec` drift:**
   - Trigger `garimpo-worker.service` every 15 minutes inside `00:30..06:30 America/Sao_Paulo` (`Persistent = false`). If Lorenzo is still gaming at `00:30`, `ExecCondition` cleanly skips startup and the timer retries at `00:45`, `01:00`, etc. (if already active, systemd coalesces the trigger as a no-op). Because `Persistent = false`, waking or rebooting `nixos` at 10:00 AM never triggers a catch-up run during work hours.
   - Have `garimpo-worker` exit cleanly with status `0` once `06:55` arrives and its active run finishes draining (instead of relying on `RuntimeMaxSec` as the normal shutdown mechanism, which marks the systemd unit `failed` every morning and does not enforce a wall-clock `07:00` cutoff if the service was ever started manually at `02:00`).
@@ -142,7 +142,7 @@ All `garimpo-worker` processes and spawned rootless `podman` containers live ins
 | Parameter | Value | Why |
 |---|---|---|
 | `CPUWeight` | `10` (vs default `100`) | Interactive desktop (`user.slice`, weight `100`) gets >90% priority under any contention |
-| `CPUQuota` | `1600%` (16 of 32 threads) | Delivers ~8× `homelab-2` per-slot throughput (or 2 slots × 8 threads) while capping sustained PPT/thermals and keeping fan noise quiet overnight |
+| `CPUQuota` | `1600%` (16 of 32 threads) | Delivers ~8× `ci-server` per-slot throughput (or 2 slots × 8 threads) while capping sustained PPT/thermals and keeping fan noise quiet overnight |
 | `CPUSchedulingPolicy` | `idle` (`SCHED_IDLE`) + `Nice=19` | Kernel only schedules worker threads when no normal desktop thread is runnable |
 | `IOSchedulingClass` | `idle` | Matches `disk-cleanup.nix` & `oss-board.nix`; zero NVMe latency impact on desktop I/O |
 | `MemoryHigh` | `24G` | Smooth cgroup v2 throttling well below 60 GiB RAM (leaves >= 36 GiB for open browsers/IDEs/caches) |
@@ -152,7 +152,7 @@ All `garimpo-worker` processes and spawned rootless `podman` containers live ins
 | `earlyoom` `--prefer` | Optionally add `cargo-mutants` to `hosts/desktop/configuration.nix` | Secondary hint (note `earlyoom --prefer` matches 15-char process `comm` names, so `OOMScoreAdjust=500` on the service is the authoritative guard for arbitrary fuzz target binaries) |
 
 #### 4. Pull-Worker Lease, Fencing & Artifact Synchronization Contract
-Because `garimpo`'s authoritative store is Postgres + the `ReadWriteOnce` `hostPath` PVC `/mnt/data/garimpo` on `homelab-2` (`docs/design/003-artifacts-and-storage.md`):
+Because `garimpo`'s authoritative store is Postgres + the `ReadWriteOnce` `hostPath` PVC `/mnt/data/garimpo` on `ci-server` (`docs/design/003-artifacts-and-storage.md`):
 - **Do NOT mount `/mnt/data/garimpo` over NFS onto `nixos`** (adds failure modes, UID mapping headaches, and exposes cluster storage directly to a desktop).
 - Extend `garimpo` with worker-scoped Tailscale gRPC/HTTPS endpoints enforcing strict **lease fencing and bounded I/O**:
   1. **Bounded lease + heartbeat + monotonic fencing token (`lease_id`):**
@@ -168,7 +168,7 @@ Because `garimpo`'s authoritative store is Postgres + the `ReadWriteOnce` `hostP
 
 ### 3.5 Concrete NixOS Module Sketch (`hosts/desktop/garimpo-worker.nix`)
 
-This module is **disabled by default** (`services.garimpoWorker.enable = false;`) until `garimpo` implements the pull-worker lease RPC + digest pinning and `homelab-2`'s baseline nightly capacity is measured:
+This module is **disabled by default** (`services.garimpoWorker.enable = false;`) until `garimpo` implements the pull-worker lease RPC + digest pinning and `ci-server`'s baseline nightly capacity is measured:
 
 ```nix
 # hosts/desktop/garimpo-worker.nix (draft — opt-in, disabled by default)
@@ -446,9 +446,9 @@ in {
 
 ### 3.6 When Should We Actually Build & Enable This?
 
-**Not before Issue #3 (`garimpo` on `homelab-2`) is running in production.**
-- First, measure actual nightly utilization on `homelab-2` (6 cores / 8 GiB default, tunable up to ~10–12 cores overnight when `homelab-2` PR CI is quiet).
-- Trigger to build and enable `garimpo-worker` on `nixos`: if combined nightly fuzzing (`scaffold` 13 targets + `elo` + `garimpo`) and full `cargo-mutants` sweeps (`serialmint`, `garimpo`, `elo`) routinely exceed `homelab-2`'s overnight slot capacity or leave `incomplete` mutation runs. At that point, the 9950X (16 threads in `garimpo-worker.slice`) adds ~5–10× overnight mutation/fuzzing throughput at **$0/month** with zero daytime disruption.
+**Not before Issue #3 (`garimpo` on `ci-server`) is running in production.**
+- First, measure actual nightly utilization on `ci-server` (6 cores / 8 GiB default, tunable up to ~10–12 cores overnight when `ci-server` PR CI is quiet).
+- Trigger to build and enable `garimpo-worker` on `nixos`: if combined nightly fuzzing (`scaffold` 13 targets + `elo` + `garimpo`) and full `cargo-mutants` sweeps (`serialmint`, `garimpo`, `elo`) routinely exceed `ci-server`'s overnight slot capacity or leave `incomplete` mutation runs. At that point, the 9950X (16 threads in `garimpo-worker.slice`) adds ~5–10× overnight mutation/fuzzing throughput at **$0/month** with zero daytime disruption.
 
 ---
 
@@ -468,7 +468,7 @@ The 2026-12-12 audit identified four sources of build latency.
 
 | Option | Architecture | PR Latency (`lune`) | Reliability / Ops Burden | Cost | Verdict |
 |---|---|---|---|---|---|
-| **1. `macbook` as a synchronous remote Nix builder** (`nix.buildMachines` from `homelab-2` over Tailscale SSH) | `homelab-2` dispatches `aarch64-darwin` and `aarch64-linux` (`linux-builder`) derivations to `macbook.tail174781.ts.net` | ~3–5m when MacBook is awake & plugged in; **timeouts/fallbacks** when asleep or off-tailnet | **High fragility:** `hosts/darwin/configuration.nix` sleeps `macbook` after 60m even on AC (`power.sleep.computer = 60`); SSH builds disrupt laptop battery/thermals/fan when Lorenzo is working on it; `linux-builder`'s 20 GiB `nixos.qcow2` disk fills rapidly under 1,485 runs/14d; `nix.buildMachines` fallback behavior mid-eval/build is brittle when the remote host drops mid-derivation | $0/mo | **Reject as synchronous CI path** |
+| **1. `macbook` as a synchronous remote Nix builder** (`nix.buildMachines` from `ci-server` over Tailscale SSH) | `ci-server` dispatches `aarch64-darwin` and `aarch64-linux` (`linux-builder`) derivations to `macbook.tail174781.ts.net` | ~3–5m when MacBook is awake & plugged in; **timeouts/fallbacks** when asleep or off-tailnet | **High fragility:** `hosts/darwin/configuration.nix` sleeps `macbook` after 60m even on AC (`power.sleep.computer = 60`); SSH builds disrupt laptop battery/thermals/fan when Lorenzo is working on it; `linux-builder`'s 20 GiB `nixos.qcow2` disk fills rapidly under 1,485 runs/14d; `nix.buildMachines` fallback behavior mid-eval/build is brittle when the remote host drops mid-derivation | $0/mo | **Reject as synchronous CI path** |
 | **2. Self-hosted GHA runner on `macbook`** | GitHub Actions runner installed on personal MacBook | Fast when online | **Unacceptable:** queues indefinitely when MacBook is asleep/on the road; exposes personal laptop to CI execution; requires fork-PR security isolation on macOS | $0/mo | **Reject** |
 | **3. Dedicated always-on Mac mini M4 (homelab)** | Always-on Apple Silicon box on LAN with persistent `/nix/store` + LAN binary cache | **~2–3m** for `aarch64-darwin` + `aarch64-linux` | High reliability, zero laptop disruption | ~$599–799 capex | **Defer** (only if `lune` PR latency on `macos-latest` becomes a daily blocker after Tier 1+2 optimizations) |
 | **4. Hybrid** | Linux on site, ARM and iOS hosted | See §4.3 | Independent of laptops | $0 | Yes |
@@ -477,13 +477,13 @@ The 2026-12-12 audit identified four sources of build latency.
 
 #### Tier 1 — Immediate, Zero-Hardware-Dependency Improvements (Do First)
 
-1. **Move trusted `x86_64-linux` jobs (`tested`, `lint-linux`, `lint-cross`, `daemon[x86_64-linux]`, `release[x86_64-linux]`) to `homelab-2` (coordinated with Issues #4, #5, #6):**
-   - Route to `homelab-2` **only** on allowlisted same-repo events (`github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)`); fork PRs (even if re-run by `lorenzolfm`) fall back to `ubuntu-latest`. *(Updated per `#204` / `lorenzolfm/homelab#704` to drop the `lorenzolfm`-only actor gate while Lorenzo is the sole human contributor; `#203` tracks a multi-contributor trust policy.)*
+1. **Move trusted `x86_64-linux` jobs (`tested`, `lint-linux`, `lint-cross`, `daemon[x86_64-linux]`, `release[x86_64-linux]`) to `ci-server` (coordinated with Issues #4, #5, #6):**
+   - Route to `ci-server` **only** on allowlisted same-repo events (`github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)`); fork PRs (even if re-run by `lorenzolfm`) fall back to `ubuntu-latest`. *(Updated per `#204` / `lorenzolfm/homelab#704` to drop the `lorenzolfm`-only actor gate while Lorenzo is the sole human contributor; `#203` tracks a multi-contributor trust policy.)*
    - **Integration constraints for `lune` and `homelab`**
-     - **Never trust PR-controlled `runner` labels:** `lune`'s `tested` job currently reads `runner` strings from `.#testedTargets` in the checked-out `flake.nix`. When routing `x86_64-linux` to `homelab-2`, compute `daemon`'s `runs-on` from the workflow-side trusted guard (never allowing a PR's `flake.nix` to select a self-hosted runner), and run `tested` itself on `homelab-2` only when that same trusted guard passes.
-     - **Gate ephemeral-VM bootstrap steps on `homelab-2`:** Skip `cachix/install-nix-action`, `tailscale/github-action`, and `actions/cache/(restore|save)` when running on a persistent `homelab-2` runner pod (`runner.environment != 'self-hosted'`), and update `lune/nix/ci-cache.nix`'s `workflowAuditJq` in lockstep so `checks.x86_64-linux.ci-cache` stays green.
+     - **Never trust PR-controlled `runner` labels:** `lune`'s `tested` job currently reads `runner` strings from `.#testedTargets` in the checked-out `flake.nix`. When routing `x86_64-linux` to `ci-server`, compute `daemon`'s `runs-on` from the workflow-side trusted guard (never allowing a PR's `flake.nix` to select a self-hosted runner), and run `tested` itself on `ci-server` only when that same trusted guard passes.
+     - **Gate ephemeral-VM bootstrap steps on `ci-server`:** Skip `cachix/install-nix-action`, `tailscale/github-action`, and `actions/cache/(restore|save)` when running on a persistent `ci-server` runner pod (`runner.environment != 'self-hosted'`), and update `lune/nix/ci-cache.nix`'s `workflowAuditJq` in lockstep so `checks.x86_64-linux.ci-cache` stays green.
      - Configure [the daemon](worker.md#workers-and-developers) to trust the signed cache.
-     - **Inotify headroom:** `homelab-2` runner pods must inherit `fs.inotify.max_user_instances >= 1280` from the host kernel (matching `ci.yml` line 608 so `sudo sysctl` is never invoked inside a non-root pod).
+     - **Inotify headroom:** `ci-server` runner pods must inherit `fs.inotify.max_user_instances >= 1280` from the host kernel (matching `ci.yml` line 608 so `sudo sysctl` is never invoked inside a non-root pod).
    - `tested` drops from **40–45s → ~3–5s** (no Nix install, no Tailscale bootstrap, LAN-local binary cache check).
    - `lint-linux`, `lint-cross`, and `daemon[x86_64-linux]` drop from **3.5–5.5m → ~1–2m** with a persistent `/nix/store` and zero WAN NAR uploads (LAN binary cache push in <2s).
 
@@ -504,9 +504,9 @@ The 2026-12-12 audit identified four sources of build latency.
 | Phase | Scope | Repos Touched | Success / Verification Criteria |
 |---|---|---|---|
 | **Phase 0 (Now — Policy)** | Enforce `nixos` zero-daytime-CI rule; keep `nixos` unregistered from GHA/PR CI. | `lorenzolfm/garimpo` (this ADR) | No runner services exist on `nixos`; daytime work and gaming have 0% CI contention. |
-| **Phase 1** | Move trusted Linux checks | `lune` | Measure warm builds on `homelab-2`. |
+| **Phase 1** | Move trusted Linux checks | `lune` | Measure warm builds on `ci-server`. |
 | **Phase 2** | Optional idle worker | `nixos` | Verify preemption on user activity. |
-| **Phase 3 (Conditional — `nixos` Off-Hours `garimpo` Worker)** | Only after Issue #3 runs on `homelab-2` for >= 2 weeks and shows overnight slot saturation: implement digest-pinned `RunSpec.image`, pull-worker lease + heartbeat + fencing (`lease_id`), and bounded artifact-delta sync in `lorenzolfm/garimpo`, then enable `hosts/desktop/garimpo-worker.nix`. | `lorenzolfm/garimpo`, `lorenzolfm/nixos` | 1. Worker never runs outside `00:30–07:00 America/Sao_Paulo` (verified across reboots with `Persistent=false`, late-night retry inside `00:30–06:30`, clean exit at `06:55` drain, and `06:59` hard stop timer).<br>2. Launching Steam/Proton/PCSX2/OBS (without false positives on Obsidian) or `garimpo-desktop pause` preempts an active job within <= 15s via `--init` `SIGTERM` forwarding and preserves partial corpora/mutant outcomes.<br>3. `garimpo-worker` containers enforce `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id:uid=65532,gid=65532`, digest-pinned `ghcr.io/lorenzolfm/*` images, and zero access to `/home/lorenzo`, `/var/lib/sops-nix`, or `/var/run/docker.sock`. |
+| **Phase 3 (Conditional — `nixos` Off-Hours `garimpo` Worker)** | Only after Issue #3 runs on `ci-server` for >= 2 weeks and shows overnight slot saturation: implement digest-pinned `RunSpec.image`, pull-worker lease + heartbeat + fencing (`lease_id`), and bounded artifact-delta sync in `lorenzolfm/garimpo`, then enable `hosts/desktop/garimpo-worker.nix`. | `lorenzolfm/garimpo`, `lorenzolfm/nixos` | 1. Worker never runs outside `00:30–07:00 America/Sao_Paulo` (verified across reboots with `Persistent=false`, late-night retry inside `00:30–06:30`, clean exit at `06:55` drain, and `06:59` hard stop timer).<br>2. Launching Steam/Proton/PCSX2/OBS (without false positives on Obsidian) or `garimpo-desktop pause` preempts an active job within <= 15s via `--init` `SIGTERM` forwarding and preserves partial corpora/mutant outcomes.<br>3. `garimpo-worker` containers enforce `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id:uid=65532,gid=65532`, digest-pinned `ghcr.io/lorenzolfm/*` images, and zero access to `/home/lorenzo`, `/var/lib/sops-nix`, or `/var/run/docker.sock`. |
 
 ---
 

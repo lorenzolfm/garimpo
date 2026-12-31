@@ -360,7 +360,7 @@ For 5 minutes after an infrastructure failure, the worker that failed takes the 
 other worker can. To send these retries to a reliable machine, mark that worker as a fallback:
 
 ```sh
-garimpo admin worker update --machine homelab-2 --fallback
+garimpo admin worker update --machine ci-server --fallback
 ```
 
 Clear the flag with `--no-fallback`, or change it on the Machines page: Edit, then **Fallback
@@ -821,7 +821,7 @@ within a CPU and memory budget bounded by fresh live headroom (see
 [008-placement.md](design/008-placement.md#step-2-530--implemented-budget-based-leasing-on-one-worker)):
 
 ```sh
-garimpo admin worker update --machine homelab-2 \
+garimpo admin worker update --machine ci-server \
   --budget-cores-millicores 12000 \
   --budget-memory-mib 12288 \
   --budget-max-jobs 8 \
@@ -832,7 +832,7 @@ To switch immediately back to fixed slots without a release or restart (keeping 
 `--budget` can re-enable it, or `--clear-budget` to remove it):
 
 ```sh
-garimpo admin worker update --machine homelab-2 --fixed-slots
+garimpo admin worker update --machine ci-server --fixed-slots
 ```
 
 The `/machines` page also shows each worker's configured budget. Its **Edit** form switches between
@@ -1041,7 +1041,7 @@ Every file shipped by the image lives outside `/nix/store` (`includeStorePaths =
 - `/usr/bin/git` and `/usr/libexec/git-core/git-remote-http` (plus relative symlinks `git-remote-https -> git-remote-http` and `git-upload-pack -> ../../bin/git`) — statically linked musl `git` built with `RUNTIME_PREFIX=YesPlease` against static `curlMinimal` + OpenSSL, so `git` resolves `libexec/git-core` and `share/git-core/templates` relative to `/usr/bin/git` with no `/nix/store` references.
 - `/etc/ssl/certs/ca-bundle.crt` (regular file, plus symlink `ca-certificates.crt -> ca-bundle.crt`) — Mozilla CA bundle copied into the image rather than symlinked into `/nix/store`.
 - `/etc/nix/nix.conf` — regular file setting `experimental-features = nix-command flakes`, because `garimpo-worker` clears child job environments (`ScrubbedEnv`) and does not forward the host’s `NIX_CONFIG`.
-- Default `User`: `65532:65532` (non-root). Deployments override this when the Nix daemon's `allowed-users` requires a specific UID (such as `1001` on `homelab-2`).
+- Default `User`: `65532:65532` (non-root). Deployments override this when the Nix daemon's `allowed-users` requires a specific UID (such as `1001` on `ci-server`).
 - Default `Env`:
   - `HOME=/var/lib/garimpo-worker`
   - `PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin`
@@ -1055,11 +1055,11 @@ The `nix` client binary itself is not baked into the image; it comes from the sh
 
 `checks.<system>.server.workerImage` enforces an exact allowlist of image files and required directories (including `/tmp` mode `1777`), verifies that all shipped binaries are valid statically linked ELF executables (no `PT_INTERP` or `DT_NEEDED`), checks that zero `/nix/store/...` entries or absolute/escaping symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, smoke-tests relocated `git` fetch/checkout and `git-remote-https` dispatch, and negatively tests that injecting `/nix/store/...` paths, extra binaries, non-ELF scripts, or absolute/escaping symlinks fails verification.
 
-## Kubernetes pod shape (`homelab-2`)
+## Kubernetes pod shape (`ci-server`)
 
-Example Deployment for `lorenzolfm/homelab#562` running over the shared `github-runner-nix-daemon` store on `homelab-2`.
+Example Deployment for `lorenzolfm/homelab#562` running over the shared `github-runner-nix-daemon` store on `ci-server`.
 
-Prerequisites on `homelab-2`:
+Prerequisites on `ci-server`:
 
 - Pre-create the persistent state directory owned by UID/GID `1001` (`runner`) so restarts keep the paired worker credential (`0600`):
   ```bash
@@ -1095,7 +1095,7 @@ spec:
         app: garimpo-worker
     spec:
       nodeSelector:
-        kubernetes.io/hostname: homelab-2
+        kubernetes.io/hostname: ci-server
       priorityClassName: ci-runner-low
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -1120,7 +1120,7 @@ spec:
             - --server
             - http://garimpo:50051
             - --name
-            - homelab-2
+            - ci-server
             - --state-dir
             - /var/lib/garimpo-worker
             - --token-file
@@ -1128,7 +1128,7 @@ spec:
             - --max-concurrency
             - "2"
             - --label
-            - homelab-2
+            - ci-server
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -1218,7 +1218,7 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
 rm -rf "$empty_store"
 ```
 
-Verify `git` checkout + `nix flake check` through the host Nix daemon (matching the homelab-2 mount layout):
+Verify `git` checkout + `nix flake check` through the host Nix daemon (matching the ci-server mount layout):
 
 ```bash
 nix_pkg="$(dirname "$(dirname "$(readlink -f "$(command -v nix)")")")"

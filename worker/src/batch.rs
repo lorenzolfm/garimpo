@@ -2058,7 +2058,7 @@ mod tests {
             crate::batch::BatchBackend::Podman { binary: std::path::PathBuf::from("podman") },
             crate::batch::BatchBackend::Kubernetes {
                 namespace: "garimpo".to_owned(),
-                node_name: "homelab-2".to_owned(),
+                node_name: "ci-server".to_owned(),
                 pvc_name: "garimpo-data".to_owned(),
                 priority_class_name: None,
                 image_pull_secrets: Vec::new(),

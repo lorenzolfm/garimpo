@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn evaluate_target_admissibility_admissible_when_fitting_homelab_lane() {
-        let workers = fleet(vec![worker("homelab-2", 2000, 1536)]);
+        let workers = fleet(vec![worker("ci-server", 2000, 1536)]);
         let result = super::evaluate_target_admissibility(
             target("fuzz_parser", database::types::BatchKind::Fuzz, 2000, 1536),
             &workers,
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn evaluate_target_admissibility_flags_garimpo_mutants_against_2000m_1536mi_lane() {
-        let workers = fleet(vec![worker("homelab-2", 2000, 1536)]);
+        let workers = fleet(vec![worker("ci-server", 2000, 1536)]);
         let result = super::evaluate_target_admissibility(
             target("garimpo-mutants", database::types::BatchKind::Mutation, 8000, 4096),
             &workers,
@@ -539,7 +539,7 @@ mod tests {
 
     #[test]
     fn evaluate_target_admissibility_checks_scheduled_worker_even_if_larger_worker_exists() {
-        let workers = fleet(vec![worker("homelab-2", 2000, 1536), worker("desktop-1", 8000, 8192)]);
+        let workers = fleet(vec![worker("ci-server", 2000, 1536), worker("desktop-1", 8000, 8192)]);
         let result = super::evaluate_target_admissibility(
             target("garimpo-mutants", database::types::BatchKind::Mutation, 4000, 2048),
             &workers,
@@ -547,7 +547,7 @@ mod tests {
         );
         assert_eq!(result.status(), "inadmissible");
         let reason = result.reason().unwrap();
-        assert!(reason.contains("homelab-2"), "unexpected reason: {reason}");
+        assert!(reason.contains("ci-server"), "unexpected reason: {reason}");
     }
 
     #[test]

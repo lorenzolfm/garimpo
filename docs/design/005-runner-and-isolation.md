@@ -13,12 +13,12 @@ The homelab is a 3-node bare-metal `kubeadm` cluster:
 | ----------- | ------------------------- | ---------- | ------------------------------------- |
 | `homelab-0` | arm64 RPi 4               | No         | Low CPU/RAM; wrong arch for targets.  |
 | `homelab-1` | arm64 RPi 4 (NFS / media) | No         | Low CPU/RAM; media/storage workloads. |
-| `homelab-2` | amd64 i7 (24 cores, CP)   | Yes        | High CPU/RAM; runs amd64 workloads.   |
+| `ci-server` | amd64 i7 (24 cores, CP)   | Yes        | High CPU/RAM; runs amd64 workloads.   |
 
-`homelab-2` also hosts the Kubernetes control plane, `postgres`, `bitcoind`, `lnd`, `elo-fuzz`,
+`ci-server` also hosts the Kubernetes control plane, `postgres`, `bitcoind`, `lnd`, `elo-fuzz`,
 and `despesas-backend`. `garimpo` must never starve those workloads or trigger kernel OOM kills.
 
-### Default Capacity Budget (`homelab-2`)
+### Default Capacity Budget (`ci-server`)
 
 | Resource          | Default Budget  | Per-Job Slot | Notes                                  |
 | ----------------- | --------------- | ------------ | -------------------------------------- |
@@ -33,11 +33,11 @@ deadline ceiling) are configurable so operators can tune capacity without code c
 
 ## 2. Control Plane Placement vs. Job Execution
 
-`garimpo` (the control plane) and the jobs it schedules both run on `homelab-2`, pinned via:
+`garimpo` (the control plane) and the jobs it schedules both run on `ci-server`, pinned via:
 
 ```yaml
 nodeSelector:
-  kubernetes.io/hostname: homelab-2
+  kubernetes.io/hostname: ci-server
 ```
 
 Although co-located on the same physical machine, they never share a process tree, filesystem
@@ -50,10 +50,10 @@ namespace, ServiceAccount, or network policy:
   token mounted and zero network access.
 - Both the `garimpo` control plane and its runner Jobs mount the same `ReadWriteOnce` PVC
   (`garimpo-data` -> `/mnt/data/garimpo`, `type: Directory`, owned by `65532:65532`), which works
-  cleanly because both Pods are pinned to `homelab-2`.
+  cleanly because both Pods are pinned to `ci-server`.
 
 A Kubernetes batch worker can run as a different UID from the Job. For example, the Nix daemon
-on `homelab-2` accepts worker UID 1001 and the Job runs as 65532. Use a volume that supports POSIX
+on `ci-server` accepts worker UID 1001 and the Job runs as 65532. Use a volume that supports POSIX
 ACLs and maps the same numeric IDs in both pods. Give the worker and Job access to the batch
 directory and its descendants. For a new directory owned by the worker, install the ACL before
 either pod creates subdirectories.
@@ -200,7 +200,7 @@ through ArgoCD GitOps in `lorenzolfm/homelab`:
    `/readyz` HTTP probes, per-app Calico `NetworkPolicy` manifests, Bitnami `SealedSecret` for
    runtime secrets, shared `postgres:5432` database in `default`, and Tailscale Ingress for private
    operator access.
-3. **Node storage bootstrap:** `/mnt/data/garimpo` on `homelab-2` is provisioned with
+3. **Node storage bootstrap:** `/mnt/data/garimpo` on `ci-server` is provisioned with
    `install -d -o 65532 -g 65532 -m 700 /mnt/data/garimpo` so the `hostPath` (`type: Directory`)
    PersistentVolume never falls back to a root-owned directory.
 

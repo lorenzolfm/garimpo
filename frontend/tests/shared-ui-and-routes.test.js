@@ -162,7 +162,7 @@ describe("accessible table headers and UTC timestamps", () => {
           workers: [
             {
               id: "7",
-              name: "homelab-2",
+              name: "ci-server",
               status: "online",
               os: "linux",
               arch: "x86_64",
@@ -170,7 +170,7 @@ describe("accessible table headers and UTC timestamps", () => {
               memoryMib: 32768,
               diskFreeMib: "204800",
               capabilities: ["nix"],
-              labels: ["homelab-2"],
+              labels: ["ci-server"],
               maxConcurrency: 4,
               paused: false,
               acceptingWork: true,

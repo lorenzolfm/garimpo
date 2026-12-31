@@ -1952,7 +1952,7 @@ mod tests {
         let t_repair = t0 + time::Duration::hours(2);
         let t_end = t0 + time::Duration::hours(4);
 
-        let machine_name = database::types::WorkerName::try_from("homelab-2").unwrap();
+        let machine_name = database::types::WorkerName::try_from("ci-server").unwrap();
         let old_id = database::types::WorkerId::try_from(1).unwrap();
         let new_id = database::types::WorkerId::try_from(5).unwrap();
         let workers = vec![

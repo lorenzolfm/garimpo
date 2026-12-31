@@ -89,7 +89,7 @@ function makeSlot(overrides = {}) {
     scheduleDate: "2026-12-22",
     scheduleTimeZone: "UTC",
     kind: "mutation",
-    capacityUnit: "homelab-2",
+    capacityUnit: "ci-server",
     startsAt: "2026-12-22T01:00:00.000Z",
     endsAt: "2026-12-22T05:00:00.000Z",
     status: "completed",
@@ -573,7 +573,7 @@ describe("WeekCalendar typography, visible CI note, and mobile touch targets", (
       endsAt: "2026-12-22T12:00:00.000Z",
       status: "completed",
       runState: "succeeded",
-      capacityUnit: "homelab-2",
+      capacityUnit: "ci-server",
     });
     /** @type {import("../src/lib/schedule").CiScheduleView[]} */
     const ciSchedules = [

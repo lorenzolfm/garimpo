@@ -487,7 +487,7 @@ where
 }
 
 const fn default_ceiling_mib() -> std::num::NonZeroU32 {
-    crate::nix::HOMELAB_2_NIX_DAEMON_CEILING
+    crate::nix::CI_SERVER_NIX_DAEMON_CEILING
 }
 
 fn parse_flake_ref_opt(option: &'static str, raw: String) -> Result<String, UsageError> {

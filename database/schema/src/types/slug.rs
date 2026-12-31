@@ -98,7 +98,7 @@ mod tests {
     #[test]
     fn project_slug_and_worker_name_accept_kebab_case_up_to_64_bytes() {
         let max = "a".repeat(crate::types::slug::SLUG_SIZE_MAX);
-        for text in ["a", "0", "elo", "homelab-2-worker-1", max.as_str()] {
+        for text in ["a", "0", "elo", "ci-server-worker-1", max.as_str()] {
             let slug: crate::types::slug::ProjectSlug = text.parse().unwrap();
             assert_eq!(&*slug, text);
             assert_eq!(slug.into_string(), text);

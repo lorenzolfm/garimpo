@@ -302,7 +302,7 @@ is broken.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of
-  every worker that evaluates garimpo, or that worker refuses the evaluation. Raise homelab-2's
+  every worker that evaluates garimpo, or that worker refuses the evaluation. Raise ci-server's
   ceiling in homelab first. The `server` check alone needs about 4 GiB, because
   `nix/deploy-gates.nix` forces every check.
 - `ci.yml` has its own copy of the worker's inputs. `workerDeploy` checks it.

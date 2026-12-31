@@ -28,7 +28,7 @@ impl Setup {
         let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
         let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
         let (pool, close) = connect(&test_database, &clock);
-        let worker_id = pair_worker(&pool, "homelab-2").await;
+        let worker_id = pair_worker(&pool, "ci-server").await;
         Self { test_database, pool, _close: close, clock, worker_id }
     }
 

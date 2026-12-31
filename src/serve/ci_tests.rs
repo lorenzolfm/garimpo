@@ -198,7 +198,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 
     let issued = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -212,7 +212,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 
     let pair_request = || crate::proto::PairRequest {
         pairing_token: issued.token.clone(),
-        name: "homelab-2".to_owned(),
+        name: "ci-server".to_owned(),
         target: Some(crate::proto::WorkerTargetInput {
             target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
         }),
@@ -239,7 +239,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let paired = worker_client.pair(pair_request()).await.unwrap().into_inner();
     let worker = paired.worker.unwrap();
     let bearer = paired.bearer_token;
-    assert_eq!(worker.labels, ["homelab-2", "nix"]);
+    assert_eq!(worker.labels, ["ci-server", "nix"]);
 
     let Err(replay) = worker_client.pair(pair_request()).await else {
         panic!("expected replayed pairing token to fail");
@@ -898,7 +898,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: issued.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -1046,7 +1046,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         got.jobs[0]
             .summary_markdown
             .as_deref()
-            .is_some_and(|summary| summary.contains("homelab-2")),
+            .is_some_and(|summary| summary.contains("ci-server")),
         "{:?}",
         got.jobs[0].summary_markdown,
     );
@@ -1150,7 +1150,7 @@ default_labels = [\"nix\"]
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: vec!["nix".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
-            machine_name: Some("homelab-2".to_owned()),
+            machine_name: Some("ci-server".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
                 rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
             }),
@@ -1186,14 +1186,14 @@ default_labels = [\"nix\"]
         })
         .await
     else {
-        panic!("expected pairing token bound to homelab-2 to reject wrong-host");
+        panic!("expected pairing token bound to ci-server to reject wrong-host");
     };
     assert_eq!(mismatch.code(), tonic::Code::PermissionDenied);
 
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: bound.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -1219,7 +1219,7 @@ default_labels = [\"nix\"]
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(paired.worker.unwrap().name, "homelab-2");
+    assert_eq!(paired.worker.unwrap().name, "ci-server");
     close_pool.close();
 }
 
@@ -1461,7 +1461,7 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: vec![],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: Some("homelab-2".to_owned()),
+            machine_name: Some("ci-server".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
                 rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
             }),
@@ -1472,7 +1472,7 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: issued.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -1645,7 +1645,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: vec![],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: Some("homelab-2".to_owned()),
+            machine_name: Some("ci-server".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
                 rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
             }),
@@ -1656,7 +1656,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: issued.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -1796,7 +1796,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
     assert_eq!(perf.check_duration_series.len(), 1);
     assert_eq!(perf.check_duration_series[0].check_name, "nix-flake-check");
     assert_eq!(perf.worker_utilisation.len(), 1);
-    assert_eq!(perf.worker_utilisation[0].worker_name, "homelab-2");
+    assert_eq!(perf.worker_utilisation[0].worker_name, "ci-server");
 
     let listed = control
         .list_insights(crate::proto::ListInsightsRequest {
@@ -3058,7 +3058,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: pairing.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -3451,7 +3451,7 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: Vec::new(),
             ttl: None,
-            machine_name: Some("homelab-2".to_owned()),
+            machine_name: Some("ci-server".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
                 rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
             }),
@@ -3472,7 +3472,7 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
     let bearer = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: pairing.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -3659,7 +3659,7 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
             (labels, point.value())
         })
         .collect();
-    let labels = [("check.name", "test"), ("worker.name", "homelab-2")];
+    let labels = [("check.name", "test"), ("worker.name", "ci-server")];
     let labels = labels.map(|(key, value)| (key.to_owned(), value.to_owned())).into();
     assert_eq!(counts, [(labels, 1)], "only the attempt that ran out of memory counts");
 }
@@ -3697,7 +3697,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
 
     let issued = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -3710,7 +3710,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: issued.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -3747,7 +3747,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
             installation_id: 9002,
             visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
             trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: None,
             enabled: true,
             create_only: false,
@@ -3783,7 +3783,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                     required_arch: Some(crate::proto::WorkerArchInput {
                         arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                     }),
-                    required_labels: vec!["homelab-2".to_owned()],
+                    required_labels: vec!["ci-server".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
                     reuse_key: None,
@@ -3797,7 +3797,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                     required_arch: Some(crate::proto::WorkerArchInput {
                         arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                     }),
-                    required_labels: vec!["homelab-2".to_owned()],
+                    required_labels: vec!["ci-server".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
                     reuse_key: None,
@@ -3921,7 +3921,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
 
     let issued = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -3934,7 +3934,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: issued.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -3971,7 +3971,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
             installation_id: 9525,
             visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
             trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: None,
             enabled: true,
             create_only: false,
@@ -4031,7 +4031,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
         required_arch: Some(crate::proto::WorkerArchInput {
             arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
         }),
-        required_labels: vec!["homelab-2".to_owned()],
+        required_labels: vec!["ci-server".to_owned()],
         spec_json: serde_json::json!({
             "flake_ref": ".",
             "flake_attr": format!("checks.x86_64-linux.{name}"),
@@ -4103,7 +4103,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab-2".to_owned()],
+                required_labels: vec!["ci-server".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
                 reuse_key: None,
@@ -5223,7 +5223,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
         gate: Some(garimpo_worker::gate::GateConfig {

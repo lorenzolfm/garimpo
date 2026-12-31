@@ -369,7 +369,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         features::ci_workers::pair_worker(
             &pool,
             pairing.token.as_str(),
-            database::types::WorkerName::try_from("homelab-2").unwrap(),
+            database::types::WorkerName::try_from("ci-server").unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
@@ -627,7 +627,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     assert_eq!(run_detail["run"]["priority"], serde_json::json!("high"));
     assert_eq!(run_detail["run"]["priority_reason"], serde_json::json!("push"));
     assert_eq!(run_detail["jobs"].as_array().unwrap().len(), 2);
-    assert_eq!(run_detail["jobs"][0]["worker_name"], serde_json::json!("homelab-2"));
+    assert_eq!(run_detail["jobs"][0]["worker_name"], serde_json::json!("ci-server"));
     assert_eq!(run_detail["jobs"][0]["state"], serde_json::json!("running"));
 
     let log_tail = tool_json(
@@ -701,7 +701,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
             .await,
     );
     assert_eq!(workers["workers"].as_array().unwrap().len(), 1);
-    assert_eq!(workers["workers"][0]["name"], serde_json::json!("homelab-2"));
+    assert_eq!(workers["workers"][0]["name"], serde_json::json!("ci-server"));
     assert_eq!(workers["workers"][0]["online"], serde_json::json!(true));
     assert_eq!(
         workers["workers"][0]["current_jobs"][0]["job_public_id"],

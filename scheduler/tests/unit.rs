@@ -51,7 +51,7 @@ fn slot(
 
 #[test]
 fn capacity_unit_id_validation_and_serde() {
-    for valid in ["a", "0", "homelab-2-slot-1", "worker_01", &"a".repeat(64)] {
+    for valid in ["a", "0", "ci-server-slot-1", "worker_01", &"a".repeat(64)] {
         let parsed = scheduler::CapacityUnitId::new(valid).unwrap();
         assert_eq!(parsed.as_str(), valid);
         assert_eq!(parsed.to_string(), valid);

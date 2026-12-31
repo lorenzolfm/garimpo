@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn dns_subdomain_validation_accepts_nodes_and_pods_and_rejects_traversal() {
-        for good in ["homelab-2", "garimpo-abc123-xyz99", "node.cluster.local"] {
+        for good in ["ci-server", "garimpo-abc123-xyz99", "node.cluster.local"] {
             assert!(crate::spec::validate_dns_subdomain(good).is_ok(), "{good}");
         }
         for bad in ["", "../secrets", "pod/log", "pod?x=1", "a..b", ".leading", "trailing.", "A.b"]

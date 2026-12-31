@@ -833,7 +833,7 @@ slug = \"control-plane\"
 repo = \"lorenzolfm/garimpo\"
 github_repo_id = 101
 visibility = \"public\"
-default_labels = [\"nix\", \"homelab-2\"]
+default_labels = [\"nix\", \"ci-server\"]
 
 [[projects]]
 repo = \"lorenzolfm/elo\"
@@ -851,7 +851,7 @@ enabled = false
         assert_eq!(declared[0].visibility, database::types::ProjectVisibility::Public);
         assert_eq!(declared[0].mode, database::types::ProjectMode::Gate);
         assert!(declared[0].enabled);
-        assert_eq!(declared[0].default_labels.to_strings(), ["nix", "homelab-2"]);
+        assert_eq!(declared[0].default_labels.to_strings(), ["nix", "ci-server"]);
 
         assert_eq!(declared[1].slug.as_str(), "elo");
         assert_eq!(declared[1].visibility, database::types::ProjectVisibility::Private);

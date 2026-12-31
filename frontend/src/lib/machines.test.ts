@@ -297,9 +297,9 @@ describe("pairing token TTL options and expired token draft recovery", () => {
       ttl: "24h",
     });
 
-    const fallback = buildPairingRecoveryDraft({ machineName: "homelab-2", labels: ["nix"] });
+    const fallback = buildPairingRecoveryDraft({ machineName: "ci-server", labels: ["nix"] });
     assert.deepEqual(fallback, {
-      machineName: "homelab-2",
+      machineName: "ci-server",
       labels: "nix",
       codeRule: "named-projects",
       codeProjects: "",

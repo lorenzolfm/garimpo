@@ -197,7 +197,7 @@ async fn start_worker(
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch,
         gate: None,
@@ -2279,7 +2279,7 @@ esac
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary: podman },
@@ -2978,7 +2978,7 @@ ci_slot_weight = 3
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: std::num::NonZeroU32::new(2_048).unwrap(),
         batch: Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Local,

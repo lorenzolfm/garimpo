@@ -282,7 +282,7 @@ kubectl exec deploy/garimpo -c garimpo -- \
     --accept person-pushed
 ```
 
-- `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `homelab-2`, `desktop`, `macbook`).
+- `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `ci-server`, `desktop`, `macbook`).
 - `--ttl` accepts `s`, `m`, `h` units (e.g. `15m`, `1h`, `24h`; defaults to `15m`; maximum `24h`).
 - `--accept any-run`, `--accept person-pushed`, or `--accept-project <slug>` says [whose code the machine runs](worker.md#whose-code-a-worker-accepts). Without it the machine pairs but accepts no job until `admin worker update` sets the rule. Re-pairing starts over, so pass it again.
 - `--label` is optional and repeatable; server-side labels on the token are merged into the worker's labels on pairing. The label `deploy` is reserved for [workers that run steps with secrets](worker.md#steps-with-secrets).
@@ -293,16 +293,16 @@ Pipe the token straight into a SealedSecret in `lorenzolfm/homelab` (`apps/garim
 
 ```bash
 kubectl exec deploy/garimpo -c garimpo -- \
-  /proc/1/exe admin pairing-token create --machine homelab-2 --ttl 24h --accept any-run \
-  | kubectl create secret generic garimpo-worker-homelab-2-token \
+  /proc/1/exe admin pairing-token create --machine ci-server --ttl 24h --accept any-run \
+  | kubectl create secret generic garimpo-worker-ci-server-token \
       --namespace default \
       --from-file=token=/dev/stdin \
       --dry-run=client -o yaml \
   | kubeseal --scope strict --format yaml \
-  > apps/garimpo/garimpo-worker-homelab-2-token.sealedsecret.yaml
+  > apps/garimpo/garimpo-worker-ci-server-token.sealedsecret.yaml
 ```
 
-Commit and push the SealedSecret + worker manifest (`--name homelab-2`, `--token-file /run/secrets/token`, `--state-dir /var/lib/garimpo-worker`). Once Argo CD syncs and the worker starts:
+Commit and push the SealedSecret + worker manifest (`--name ci-server`, `--token-file /run/secrets/token`, `--state-dir /var/lib/garimpo-worker`). Once Argo CD syncs and the worker starts:
 - On first boot (no `<state-dir>/credential`), `garimpo-worker` redeems `--token-file`, writes `<state-dir>/credential` (`0600`), and begins heartbeating.
 - On subsequent restarts, `garimpo-worker` uses `<state-dir>/credential` directly; the consumed pairing token is ignored.
 
@@ -547,9 +547,9 @@ manual run of any branch always checks. Pushes and pull requests leave both step
 - The day is the one on which the run was created. A rerun on Tuesday of Monday's run checks again.
 - `properties` builds the `test` check with other settings. Its Postgres is inside the build, on
   disk, so Nix removes it however the sweep ends. It doesn't use `dev test` because the worker on
-  homelab-2 has no `/bin/sh`, which Postgres needs to start.
+  ci-server has no `/bin/sh`, which Postgres needs to start.
 - `properties` runs only on a worker with the label `big`, which is the desktop. The build needs about
-  10 GiB, but garimpo doesn't count what a step builds, so on homelab-2 it put the sweep beside other
+  10 GiB, but garimpo doesn't count what a step builds, so on ci-server it put the sweep beside other
   builds and the Nix daemon ran out of memory.
 - Every nightly run has the `properties` step, also when it checks nothing. While the desktop is off,
   no nightly run ends, and garimpo only notifies when a run ends. So until the desktop is back, you
@@ -601,7 +601,7 @@ Rolling back leaves cancelled work and revoked tokens in place.
    gh workflow run ci.yml --repo lorenzolfm/garimpo --ref main
    ```
 
-3. It runs on GitHub's machines, so homelab-2 can be down. The checks take about an hour if the
+3. It runs on GitHub's machines, so ci-server can be down. The checks take about an hour if the
    dependencies or anything in `nix/` changed since the last cached build, and less otherwise. A push
    to `main` with such a change and a job every five days keep that cache warm.
 4. If the worker moves, the Nix daemon's observer moves too, even if its code is the same. That

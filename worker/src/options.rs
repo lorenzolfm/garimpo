@@ -575,7 +575,7 @@ impl RunOptions {
             .map(|raw| absolute_path("--caffeinate-per-job", raw))
             .transpose()?;
         let memory_ceiling_mib = match given.memory_ceiling_mib {
-            None => crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+            None => crate::nix::CI_SERVER_NIX_DAEMON_CEILING,
             Some(raw) => raw
                 .parse::<std::num::NonZeroU32>()
                 .ok()
@@ -1227,13 +1227,13 @@ mod tests {
     }
 
     const REQUIRED: [&str; 6] =
-        ["--server", "http://garimpo:50051", "--name", "homelab-2", "--state-dir", "/var/lib/w"];
+        ["--server", "http://garimpo:50051", "--name", "ci-server", "--state-dir", "/var/lib/w"];
 
     #[test]
     fn takes_the_required_options_and_defaults_the_rest() {
         let options = parse(&REQUIRED).unwrap();
         assert_eq!(options.server, "http://garimpo:50051");
-        assert_eq!(options.name, "homelab-2");
+        assert_eq!(options.name, "ci-server");
         assert_eq!(options.state_dir, std::path::PathBuf::from("/var/lib/w"));
         assert_eq!(options.token_file, None);
         assert_eq!(options.max_concurrency.get(), 1);
@@ -1243,7 +1243,7 @@ mod tests {
         assert_eq!(options.job_timeout, crate::options::JOB_TIMEOUT_DEFAULT);
         assert_eq!(options.nix_binary, "nix");
         assert_eq!(options.nix_eval_jobs_binary, "nix-eval-jobs");
-        assert_eq!(options.memory_ceiling_mib, crate::nix::HOMELAB_2_NIX_DAEMON_CEILING);
+        assert_eq!(options.memory_ceiling_mib, crate::nix::CI_SERVER_NIX_DAEMON_CEILING);
         assert_eq!(options.ci_slot_memory_mib, crate::options::CI_SLOT_MEMORY_DEFAULT);
     }
 
@@ -1254,7 +1254,7 @@ mod tests {
             "--max-concurrency",
             "2",
             "--label",
-            "homelab-2",
+            "ci-server",
             "--label",
             "nix",
             "--token-file",
@@ -1280,7 +1280,7 @@ mod tests {
         ]);
         let options = parse(&arguments).unwrap();
         assert_eq!(options.max_concurrency.get(), 2);
-        assert_eq!(options.labels, ["homelab-2", "nix"]);
+        assert_eq!(options.labels, ["ci-server", "nix"]);
         assert_eq!(options.token_file, Some(std::path::PathBuf::from("/run/credentials/token")));
         assert_eq!(options.command, ["nix", "build", "-L"]);
         assert_eq!(options.git_base_url, "file:///srv/git");

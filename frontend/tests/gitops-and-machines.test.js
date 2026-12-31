@@ -83,7 +83,7 @@ describe("projects page", () => {
               defaultBranch: "main",
               visibility: "public",
               mode: "gate",
-              labels: ["nix", "homelab-2"],
+              labels: ["nix", "ci-server"],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,
               enabled: true,
@@ -144,7 +144,7 @@ describe("projects page", () => {
     assert.match(body, /disabled=""[^>]*aria-label="Run paused-repo"/);
     assert.doesNotMatch(body, /lorenzolfm\/homelab/);
     assert.doesNotMatch(body, /trusted: lorenzolfm/);
-    assert.doesNotMatch(body, /labels: nix, homelab-2/);
+    assert.doesNotMatch(body, /labels: nix, ci-server/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
     assert.match(body, /role="status"[^>]*>[\s\S]*Loading undeclared repositories…/);
     assert.doesNotMatch(body, /Install the GitHub App on/);
@@ -667,7 +667,7 @@ describe("machines page", () => {
           workers: [
             {
               id: "7",
-              name: "homelab-2",
+              name: "ci-server",
               status: "online",
               os: "linux",
               arch: "x86_64",
@@ -675,7 +675,7 @@ describe("machines page", () => {
               memoryMib: 32768,
               diskFreeMib: "204800",
               capabilities: ["nix", "podman"],
-              labels: ["homelab-2", "nix"],
+              labels: ["ci-server", "nix"],
               maxConcurrency: 4,
               paused: false,
               acceptingWork: true,
@@ -686,7 +686,7 @@ describe("machines page", () => {
         },
       },
     });
-    assert.match(body, /homelab-2/);
+    assert.match(body, /ci-server/);
     assert.match(body, /online/);
     assert.match(body, /Linux \/ x86-64/);
     assert.match(body, /16 cores/);
@@ -734,7 +734,7 @@ describe("machines page", () => {
           workers: [
             {
               id: "1",
-              name: "homelab-2",
+              name: "ci-server",
               status: "online",
               os: "linux",
               arch: "x86_64",
@@ -837,7 +837,7 @@ describe("machines page", () => {
           workers: [
             {
               id: "1",
-              name: "homelab-2",
+              name: "ci-server",
               status: "online",
               os: "linux",
               arch: "x86_64",
@@ -857,17 +857,17 @@ describe("machines page", () => {
         form: null,
       },
     });
-    assert.match(body, /Drain homelab-2\?/);
+    assert.match(body, /Drain ci-server\?/);
     assert.match(body, /action="\?\/drain"/);
     assert.match(body, /id="confirm-drain-1"/);
     assert.match(body, />Confirm drain</);
-    assert.match(body, /aria-label="Cancel drain homelab-2"/);
+    assert.match(body, /aria-label="Cancel drain ci-server"/);
   });
 
   it("renders Drain and Revoke confirmations in full-width rows with stable actions", () => {
     const worker = {
       id: "1",
-      name: "homelab-2",
+      name: "ci-server",
       status: "online",
       os: "linux",
       arch: "x86_64",
@@ -902,7 +902,7 @@ describe("machines page", () => {
       drainHtml,
       /id="drain-btn-1"[^>]*name="cancel"[^>]*aria-expanded="true"[^>]*aria-controls="drain-row-1"/,
     );
-    assert.match(drainHtml, /aria-label="Cancel drain confirmation for homelab-2"/);
+    assert.match(drainHtml, /aria-label="Cancel drain confirmation for ci-server"/);
     assert.match(drainHtml, /id="edit-btn-1"/);
     assert.match(drainHtml, /id="revoke-btn-1"/);
     assert.match(drainHtml, /id="confirm-drain-1"[^>]*class="[^"]*border-status-warning-dot/);
@@ -924,7 +924,7 @@ describe("machines page", () => {
     assert.match(revokeHtml, /id="cancel-revoke-1"/);
     assert.match(revokeHtml, /id="revoke-btn-1"[^>]*name="cancel"[^>]*aria-expanded="true"/);
     assert.match(revokeHtml, /id="revoke-btn-1"[^>]*aria-controls="revoke-row-1"/);
-    assert.match(revokeHtml, /aria-label="Cancel revoke confirmation for homelab-2"/);
+    assert.match(revokeHtml, /aria-label="Cancel revoke confirmation for ci-server"/);
     assert.match(revokeHtml, /Running jobs will be interrupted/);
     assert.match(revokeHtml, /id="drain-btn-1"/);
     assert.match(revokeHtml, /id="edit-btn-1"/);
@@ -2160,7 +2160,7 @@ describe("machines page", () => {
   it("reports held CI slots in summarizeFleet and on /machines", () => {
     const worker = {
       id: "1",
-      name: "homelab-2",
+      name: "ci-server",
       status: /** @type {const} */ ("online"),
       os: "linux",
       arch: "x86_64",
@@ -2168,7 +2168,7 @@ describe("machines page", () => {
       memoryMib: 32768,
       diskFreeMib: "100000",
       capabilities: ["nix", "fuzz"],
-      labels: ["homelab-2"],
+      labels: ["ci-server"],
       maxConcurrency: 4,
       blockedCiSlots: 2,
       blockedCiSlotsBy: "mutation:garimpo-mutants",
@@ -2212,9 +2212,9 @@ describe("machines page", () => {
     assert.match(
       body,
       new RegExp(
-        '<a[^>]*href="/schedule\\?machine=homelab-2"[^>]*' +
+        '<a[^>]*href="/schedule\\?machine=ci-server"[^>]*' +
           'aria-label="2 of 4 CI slots held by mutation:garimpo-mutants\\. ' +
-          'View schedule for homelab-2"',
+          'View schedule for ci-server"',
       ),
     );
     assert.match(body, /Ready \/ total slots[\s\S]*?>\s*2\s*<[\s\S]*?>\s*\/\s*<[\s\S]*?>\s*4\s*</);
@@ -2564,13 +2564,13 @@ describe("machines page", () => {
 
     const sampleWorker = {
       id: 1n,
-      name: "homelab-2",
+      name: "ci-server",
       status: 1,
       os: 1,
       arch: 1,
       hardware: { cpuCores: 16, memoryMib: 65536, diskFreeMib: 419840n },
       capabilities: { nix: true, nixEvalJobs: true, fuzz: false, mutation: false },
-      labels: ["homelab-2"],
+      labels: ["ci-server"],
       maxConcurrency: 6,
       paused: false,
       acceptingWork: true,
@@ -2736,7 +2736,7 @@ describe("machines page", () => {
   it("renders Trusted Nix build publishers summary, rows, empty state, and degraded error", () => {
     const worker = {
       id: "1",
-      name: "homelab-2",
+      name: "ci-server",
       status: /** @type {const} */ ("online"),
       os: "linux",
       arch: "x86_64",
@@ -2744,7 +2744,7 @@ describe("machines page", () => {
       memoryMib: 65536,
       diskFreeMib: "419840",
       capabilities: ["nix"],
-      labels: ["homelab-2"],
+      labels: ["ci-server"],
       maxConcurrency: 6,
       paused: false,
       acceptingWork: true,
@@ -2841,7 +2841,7 @@ describe("machines page", () => {
       },
     });
     assert.match(degraded.body, /Could not list Nix build publishers: control service unavailable/);
-    assert.match(degraded.body, /homelab-2/);
+    assert.match(degraded.body, /ci-server/);
   });
 
   it("renders fresh, stale, and unknown worker headroom cleanly", () => {
@@ -2944,7 +2944,7 @@ describe("machines page", () => {
           workers: [
             {
               id: "12",
-              name: "homelab-2",
+              name: "ci-server",
               status: "online",
               headroom: null,
               budgetLeasing: true,
@@ -2963,7 +2963,7 @@ describe("machines page", () => {
               memoryMib: 31928,
               diskFreeMib: "200000",
               capabilities: ["nix"],
-              labels: ["homelab-2"],
+              labels: ["ci-server"],
               maxConcurrency: 4,
               paused: false,
               acceptingWork: true,

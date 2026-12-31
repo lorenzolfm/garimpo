@@ -1720,7 +1720,7 @@ mod tests {
     #[test]
     fn proto_target_admissibility_maps_garimpo_mutants_inadmissible_against_2000m_1536mi_lane() {
         let workers = [database::queries::ci_workers::ActiveBatchLaneWorker {
-            name: database::types::WorkerName::try_from("homelab-2".to_owned()).unwrap(),
+            name: database::types::WorkerName::try_from("ci-server".to_owned()).unwrap(),
             lane: database::types::ci::BatchLaneCapacity {
                 max_cpu_millicores: database::types::PositiveInteger::try_from(2000).unwrap(),
                 max_memory_mib: database::types::PositiveInteger::try_from(1536).unwrap(),

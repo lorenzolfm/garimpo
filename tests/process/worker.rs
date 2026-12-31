@@ -102,7 +102,7 @@ pub(super) fn spawn_worker_with_ttl(
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
         gate: None,

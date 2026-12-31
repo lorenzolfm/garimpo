@@ -2215,7 +2215,7 @@ mod tests {
         let second_reserved =
             budget_seat(sample_worker(2, "nix-builder-02"), roomy, 2, true, Some(413));
         let below_floor = budget_seat(sample_worker(3, "mac-mini-ci"), cramped, 2, false, None);
-        let too_small = budget_seat(sample_worker(4, "homelab-2"), cramped, 2, true, None);
+        let too_small = budget_seat(sample_worker(4, "ci-server"), cramped, 2, true, None);
         let full = budget_seat(sample_worker(5, "desktop"), roomy, 0, true, None);
         let waiting = super::WaitingJob { job: &job, lane: super::ReadyLane::Build };
         let sizes = sample_sizes(&job);
@@ -2396,14 +2396,14 @@ mod tests {
             lane_request: crate::queries::ci_runs::BatchLaneRequest::default(),
         };
         let waiting = super::WaitingJob { job: &job, lane };
-        let occupied = || fixed_seat(batch_worker(1, "homelab-2"), 2, 0);
+        let occupied = || fixed_seat(batch_worker(1, "ci-server"), 2, 0);
         let cramped = || budget_seat(shared_worker(2, "desktop"), CRAMPED, 2, true, None);
         let open = || fixed_seat(batch_worker(3, "server"), 0, 1);
         let nothing = super::ReadyQueue::default();
 
         assert_eq!(
             waiting.reason(&[occupied(), cramped()], &facts, &sizes, &nothing, now),
-            "no free batch slot on homelab-2; desktop does not have 8.0 GiB and 4.0 cores free",
+            "no free batch slot on ci-server; desktop does not have 8.0 GiB and 4.0 cores free",
         );
         assert_eq!(
             waiting.reason(&[occupied(), open()], &facts, &sizes, &nothing, now),
@@ -2481,13 +2481,13 @@ mod tests {
         booked.job.lane.kind = crate::types::JobKind::Fuzz;
         booked.job.slot_worker = Some("desktop".to_owned());
         assert!(booked.runs_on(&batch_worker(2, "desktop")));
-        assert!(!booked.runs_on(&batch_worker(3, "homelab-2")));
+        assert!(!booked.runs_on(&batch_worker(3, "ci-server")));
 
         let mut pinned = rival(3);
         pinned.job.lane.kind = crate::types::JobKind::Fuzz;
         pinned.job.idle_worker = Some("desktop".to_owned());
         assert!(pinned.runs_on(&batch_worker(2, "desktop")));
-        assert!(!pinned.runs_on(&batch_worker(3, "homelab-2")));
+        assert!(!pinned.runs_on(&batch_worker(3, "ci-server")));
     }
 
     #[test]

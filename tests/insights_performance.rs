@@ -97,7 +97,7 @@ async fn seed_project_and_worker(
     pool: &database::Pool,
 ) -> (database::types::ProjectId, database::types::WorkerId) {
     let project_id = seed_project(pool, "garimpo", 42_001).await;
-    let worker_name = database::types::WorkerName::try_from("homelab-2").unwrap();
+    let worker_name = database::types::WorkerName::try_from("ci-server").unwrap();
     let ttl =
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_mins(15))
             .unwrap();
@@ -145,7 +145,7 @@ async fn seed_project_and_worker(
 }
 
 #[tokio::test]
-async fn performance_signals_for_garimpo_on_homelab_2() {
+async fn performance_signals_for_garimpo_on_ci_server() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
     let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(10)));
@@ -291,7 +291,7 @@ async fn performance_signals_for_garimpo_on_homelab_2() {
     assert_eq!(perf.check_duration_series[1].flaky_commits, 1);
 
     assert_eq!(perf.worker_utilisation.len(), 1);
-    assert_eq!(perf.worker_utilisation[0].worker_name, "homelab-2");
+    assert_eq!(perf.worker_utilisation[0].worker_name, "ci-server");
     assert!(perf.worker_utilisation[0].total_busy_seconds > 400.0);
     assert!(perf.worker_utilisation[0].overall_utilisation > 0.0);
     assert!(perf.worker_utilisation[0].overall_utilisation <= 1.0);
@@ -1823,7 +1823,7 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
         None,
     );
     assert!(body.contains("on `fleet`"));
-    for private_detail in ["app-2", "homelab-2", "nix-flake-check"] {
+    for private_detail in ["app-2", "ci-server", "nix-flake-check"] {
         assert!(!body.contains(private_detail));
     }
     assert!(cards.iter().any(|c| c.action.as_str().contains("workspace-tests")));
@@ -5376,7 +5376,7 @@ fn reflect_once_batches_fleet_reads_and_bulk_writes_across_projects() {
                      baseline_window_end, baseline_sample_count, threshold_ratio, \
                      reflect_window_days, reflect_min_runs, github_issue_number, state, \
                      tracking_started_at, created_at, updated_at) \
-                     VALUES (uuidv7(), $1, 'ci', 'worker_utilisation', 'machine', 'homelab-2', \
+                     VALUES (uuidv7(), $1, 'ci', 'worker_utilisation', 'machine', 'ci-server', \
                      'Worker load down', 'Balance jobs', '{}', '[]', 0.8, 10, 0.9, \
                      to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 2, \
                      203, 'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2)) \
@@ -5395,7 +5395,7 @@ fn reflect_once_batches_fleet_reads_and_bulk_writes_across_projects() {
                      baseline_window_end, baseline_sample_count, threshold_ratio, \
                      reflect_window_days, reflect_min_runs, github_issue_number, state, \
                      tracking_started_at, created_at, updated_at) \
-                     VALUES (uuidv7(), $1, 'ci', 'worker_utilisation', 'machine', 'homelab-2', \
+                     VALUES (uuidv7(), $1, 'ci', 'worker_utilisation', 'machine', 'ci-server', \
                      'Worker load up', 'Add capacity', '{}', '[]', 0.8, 10, 0.00001, \
                      to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 2, \
                      204, 'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2)) \

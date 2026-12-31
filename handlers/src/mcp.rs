@@ -1142,7 +1142,7 @@ mod tests {
                         state: "failed".to_owned(),
                         attempt: 1,
                         max_attempts: 2,
-                        worker_name: Some("homelab-2".to_owned()),
+                        worker_name: Some("ci-server".to_owned()),
                         exit_code: Some(1),
                         network_failure: false,
                         failure_cause: Some("code".to_owned()),
@@ -1319,7 +1319,7 @@ mod tests {
                 serde_json::to_value(crate::mcp::tools::ListWorkersOutput {
                     workers: vec![crate::mcp::tools::McpWorkerOutput {
                         id: 1,
-                        name: "homelab-2".to_owned(),
+                        name: "ci-server".to_owned(),
                         online: true,
                         status: "online".to_owned(),
                         gate: Some(crate::mcp::tools::McpWorkerGateOutput {
@@ -2213,7 +2213,7 @@ mod tests {
     #[test]
     fn mcp_target_serialization_flags_inadmissible_garimpo_mutants_against_2000m_1536mi_lane() {
         let workers = [database::queries::ci_workers::ActiveBatchLaneWorker {
-            name: database::types::WorkerName::try_from("homelab-2".to_owned()).unwrap(),
+            name: database::types::WorkerName::try_from("ci-server".to_owned()).unwrap(),
             lane: database::types::ci::BatchLaneCapacity {
                 max_cpu_millicores: database::types::PositiveInteger::try_from(2000).unwrap(),
                 max_memory_mib: database::types::PositiveInteger::try_from(1536).unwrap(),

@@ -30,7 +30,7 @@ function makeSchedule(overrides = {}) {
     projectPublicId: PROJECT_ID,
     projectSlug: "garimpo",
     kind: "fuzz",
-    capacityUnit: "homelab-2",
+    capacityUnit: "ci-server",
     daysOfWeek: scheduleLib.everyNightDays(),
     startMinuteOfDay: 90,
     timeZone: "UTC",
@@ -283,7 +283,7 @@ describe("ScheduledRunsSection", () => {
               state: "cancelled",
               startedAt: "2026-12-22T01:30:00.000Z",
               finishedAt: "2026-12-22T01:31:00.000Z",
-              failureReason: "Not started before its slot ended: homelab-2 offline",
+              failureReason: "Not started before its slot ended: ci-server offline",
             },
           }),
           makeSchedule({
@@ -305,7 +305,7 @@ describe("ScheduledRunsSection", () => {
     });
 
     assert.match(body, /Last scheduled run cancelled/);
-    assert.match(body, /Not started before its slot ended: homelab-2 offline/);
+    assert.match(body, /Not started before its slot ended: ci-server offline/);
     assert.match(body, /href="\/runs\/201"/);
     assert.match(body, /Run #201 →/);
     assert.match(body, />Cancelled</);

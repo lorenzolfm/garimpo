@@ -655,7 +655,7 @@ describe("schedule pure logic", () => {
         scheduleDate: null,
         scheduleTimeZone: "UTC",
         kind: /** @type {"mutation"} */ ("mutation"),
-        capacityUnit: "homelab-2",
+        capacityUnit: "ci-server",
         startsAt: "2026-12-16T23:00:00.000Z",
         endsAt: "2026-12-16T23:59:00.000Z",
         status: /** @type {"scheduled"} */ ("scheduled"),
@@ -734,7 +734,7 @@ describe("schedule pure logic", () => {
 
     const otherMachine = scheduleLib.checkBookingConflicts(
       {
-        capacityUnit: "homelab-2",
+        capacityUnit: "ci-server",
         repeat: "every_night",
         startDate: "2026-12-17",
         startTime: "03:00",
@@ -2777,7 +2777,7 @@ describe("schedule SSR and accessibility", () => {
       }),
       weekSlot({
         publicId: "slot-thu-2",
-        capacityUnit: "homelab-2",
+        capacityUnit: "ci-server",
         startsAt: "2026-12-24T14:00:00.000Z",
         endsAt: "2026-12-24T18:00:00.000Z",
         status: "active",
@@ -4419,7 +4419,7 @@ describe("idle fuzzing runs on /schedule", () => {
           idleRunsProblem: null,
           loadedAt: "2026-12-27T12:00:00.000Z",
           weekStart: "2026-12-28",
-          machineFilter: "homelab-2",
+          machineFilter: "ci-server",
           projectFilter: null,
           kindFilter: null,
           selectedSlotId: null,
@@ -4444,6 +4444,6 @@ describe("idle fuzzing runs on /schedule", () => {
     const idleSectionStart = body.indexOf("Idle fuzzing runs");
     assert.ok(idleSectionStart >= 0);
     const idleSection = body.slice(idleSectionStart, idleSectionStart + 600);
-    assert.doesNotMatch(idleSection, /Filtered: homelab-2/);
+    assert.doesNotMatch(idleSection, /Filtered: ci-server/);
   });
 });

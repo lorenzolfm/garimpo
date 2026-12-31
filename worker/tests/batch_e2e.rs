@@ -20,7 +20,7 @@ fn cli_parses_run_batch_for_k8s_podman_and_local_backends() {
         "--namespace",
         "garimpo",
         "--node-name",
-        "homelab-2",
+        "ci-server",
         "--pvc-name",
         "garimpo-data",
         "--image-pull-secret",
@@ -32,7 +32,7 @@ fn cli_parses_run_batch_for_k8s_podman_and_local_backends() {
         garimpo_worker::Command::RunBatch {
             backend: garimpo_worker::batch::BatchBackend::Kubernetes {
                 namespace: "garimpo".to_owned(),
-                node_name: "homelab-2".to_owned(),
+                node_name: "ci-server".to_owned(),
                 pvc_name: "garimpo-data".to_owned(),
                 priority_class_name: None,
                 image_pull_secrets: vec!["ghcr-pull".to_owned()],
@@ -194,7 +194,7 @@ async fn a_shutdown_ends_the_podman_probe() {
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary: podman },

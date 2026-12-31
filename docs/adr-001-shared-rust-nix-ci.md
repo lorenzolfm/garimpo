@@ -4,7 +4,7 @@
 - **Date:** 2026-12-12
 - **Issue:** [lorenzolfm/garimpo#6](https://github.com/lorenzolfm/garimpo/issues/6)
 - **Scope:** `elo`, `serialmint`, `garimpo`, `scaffold`, `lune`, `pg-state-machine`, `wt`
-- **Related Issues:** `#1` (private billing unblock), `#2` (quick workflow fixes), `#3` (`garimpo` nightly fuzz/mutants), `#4` (runner security policy), `#5` (`homelab-2` self-hosted runners), `#7` (off-hours desktop & `lune` multi-arch)
+- **Related Issues:** `#1` (private billing unblock), `#2` (quick workflow fixes), `#3` (`garimpo` nightly fuzz/mutants), `#4` (runner security policy), `#5` (`ci-server` self-hosted runners), `#7` (off-hours desktop & `lune` multi-arch)
 
 > **Garimpo today.** This proposal records the shared CI design from December 2026.
 > Garimpo now runs PR checks and [hosts its own signed Nix cache](worker.md#binary-cache-uploads).
@@ -20,10 +20,10 @@ Seven active Rust + Nix repositories under `lorenzolfm` currently maintain **~2,
 Any unified CI architecture must satisfy **four hard constraints**:
 
 1. **Homelab-first self-hosting at $0/month marginal cost:**
-   - Primary 24/7 execution host is `homelab-2` — a bare-metal amd64 Intel i7 running **Ubuntu/Debian kubeadm Kubernetes** (control-plane node, Argo CD GitOps, Calico `NetworkPolicy`, Pod Security Standards `restricted`, a LAN binary cache, and `garimpo`). Crucially, **`homelab-2` is NOT NixOS** (only the Contabo `vps` host runs NixOS).
+   - Primary 24/7 execution host is `ci-server` — a bare-metal amd64 Intel i7 running **Ubuntu/Debian kubeadm Kubernetes** (control-plane node, Argo CD GitOps, Calico `NetworkPolicy`, Pod Security Standards `restricted`, a LAN binary cache, and `garimpo`). Crucially, **`ci-server` is NOT NixOS** (only the Contabo `vps` host runs NixOS).
    - The `nixos` workstation (Ryzen 9 9950X) must remain untouched during work hours.
 2. **Strict fork-PR safety:**
-   - Self-hosted machines must **never** execute code (or evaluate untrusted Nix expressions) from fork PRs. *(Originally this also required PRs to be authored by `lorenzolfm`; [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) and [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704) dropped the single-actor gate so same-repo bot PRs run on `homelab-2` while Lorenzo is the sole human contributor, with a declared multi-contributor policy tracked in [`#203`](https://github.com/lorenzolfm/garimpo/issues/203).)*
+   - Self-hosted machines must **never** execute code (or evaluate untrusted Nix expressions) from fork PRs. *(Originally this also required PRs to be authored by `lorenzolfm`; [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) and [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704) dropped the single-actor gate so same-repo bot PRs run on `ci-server` while Lorenzo is the sole human contributor, with a declared multi-contributor policy tracked in [`#203`](https://github.com/lorenzolfm/garimpo/issues/203).)*
    - Security must be enforced with **defense in depth** (repository approval settings + workflow routing + dispatcher/runner-level validation), not solely in PR-modifiable YAML.
    - External contributors opening fork PRs on public repos (`elo`, `serialmint`, `garimpo`, `lune`, `wt`) should still receive automated CI feedback (via ephemeral GitHub-hosted `ubuntu-latest`).
 3. **Full coverage of both pure Nix builds and impure / platform-specific CI steps:**
@@ -79,10 +79,10 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 ### 3.1 Side-by-Side Matrix
 
-| Dimension | Option 1: Reusable GHA Workflows + Shared Nix CI Flake (`lorenzolfm/nix-ci`) | Option 2: `buildbot-nix` on `homelab-2` | Option 3: Custom Nix-Native Daemon in `garimpo` (`nix-fast-build` + Checks API) |
+| Dimension | Option 1: Reusable GHA Workflows + Shared Nix CI Flake (`lorenzolfm/nix-ci`) | Option 2: `buildbot-nix` on `ci-server` | Option 3: Custom Nix-Native Daemon in `garimpo` (`nix-fast-build` + Checks API) |
 |---|---|---|---|
-| **Fit on `homelab-2`** | High (JIT runners) | Poor (NixOS module) | Medium (batch isolation) |
-| **Fork-PR Safety** | **Strong + Complete UX** — Same-repo non-fork events route to `homelab-2` (dropped the `lorenzolfm`-only actor gate in `#204`; `#203` tracks a multi-contributor allowlist); fork PRs fall back automatically to free GitHub-hosted `ubuntu-latest`. Defense-in-depth at repo setting + workflow + Issue #5 JIT dispatcher. | **Weak / Split-Brain** — Evaluates incoming PRs via `nix-eval-jobs` on self-hosted workers. Blocking forks leaves external PRs with **zero CI** unless you maintain a duplicate GHA workflow for forks. | **Strong on homelab, Split-Brain on forks** — Rust webhook handler easily rejects forks before creating k8s Jobs, **but** external fork PRs still require a duplicate GHA workflow to get CI feedback. |
+| **Fit on `ci-server`** | High (JIT runners) | Poor (NixOS module) | Medium (batch isolation) |
+| **Fork-PR Safety** | **Strong + Complete UX** — Same-repo non-fork events route to `ci-server` (dropped the `lorenzolfm`-only actor gate in `#204`; `#203` tracks a multi-contributor allowlist); fork PRs fall back automatically to free GitHub-hosted `ubuntu-latest`. Defense-in-depth at repo setting + workflow + Issue #5 JIT dispatcher. | **Weak / Split-Brain** — Evaluates incoming PRs via `nix-eval-jobs` on self-hosted workers. Blocking forks leaves external PRs with **zero CI** unless you maintain a duplicate GHA workflow for forks. | **Strong on homelab, Split-Brain on forks** — Rust webhook handler easily rejects forks before creating k8s Jobs, **but** external fork PRs still require a duplicate GHA workflow to get CI feedback. |
 | **Impure / Docker / GHCR / Multi-Arch Coverage** | **100%** — One system runs `nix-fast-build` checks, `dev deny`, `dev lint --against HEAD^1`, Docker smoke tests, GHCR publish, weekly `security.yml` + `nixpkgs` auto-PRs, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Only runs pure flake `checks.*` / `packages.*`. Every repo still needs GHA workflows for `dev deny`, `dev lint`, Docker smoke, GHCR push, `security.yml`, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Same limitation unless you rebuild GitHub Actions features (Docker-in-Docker, GHCR auth, PR creation, macOS runners) inside `garimpo`. |
 | **Per-Repo YAML Boilerplate** | **~20–30 lines** per repo (down from 180–647 lines, **~88–92% reduction**); zero duplication of caching or routing logic. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. |
 | **Shared Nix Deduplication** | **Yes** — Public `lorenzolfm/nix-ci` flake exports `nix-ci-run` + reusable `lib.*` check builders (`fmtNix`, `vulnixWhitelist`, `checkedImage`, etc.). | No (requires a separate shared flake anyway). | No (requires a separate shared flake anyway). |
@@ -94,10 +94,10 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 #### Why Not Option 2 (`buildbot-nix`)?
 `buildbot-nix` shines for NixOS-based multi-maintainer organizations whose CI is 100% pure Nix derivations and who are comfortable evaluating contributor PRs on dedicated NixOS builders. Here, four structural mismatches make it the wrong fit:
-1. **`homelab-2` is kubeadm Kubernetes on Ubuntu/Debian, not NixOS.** Packaging and maintaining Buildbot master + worker + Nix daemon outside NixOS modules (or fighting Pod Security Standards `restricted`) adds permanent operational tax.
+1. **`ci-server` is kubeadm Kubernetes on Ubuntu/Debian, not NixOS.** Packaging and maintaining Buildbot master + worker + Nix daemon outside NixOS modules (or fighting Pod Security Standards `restricted`) adds permanent operational tax.
 2. **Fork-PR hard constraint.** Running `nix-eval-jobs` on untrusted fork PRs on the homelab k8s control-plane node violates the zero-untrusted-execution constraint; blocking forks forces keeping GHA workflows for forks anyway.
 3. **Split-brain CI.** Six of seven repos need online `cargo-deny`, git-history `dev lint`, Docker smoke tests, GHCR publish, and `nixpkgs` auto-PRs — none of which `buildbot-nix` replaces.
-4. **Public log exposure vs. contributor visibility.** Exposing Buildbot's web UI on the internet widens `homelab-2`'s attack surface; keeping it Tailscale-only hides failure logs on public repos (`elo`, `serialmint`, `garimpo`, `lune`, `wt`).
+4. **Public log exposure vs. contributor visibility.** Exposing Buildbot's web UI on the internet widens `ci-server`'s attack surface; keeping it Tailscale-only hides failure logs on public repos (`elo`, `serialmint`, `garimpo`, `lune`, `wt`).
 
 #### Why Not Option 3 (Custom `nix-fast-build` Daemon in `garimpo`)?
 `garimpo` is well-engineered for its actual job: **booked-slot, zero-egress (`garimpo-job-deny`) nightly fuzzing and full mutation sweeps** (Issue #3). Turning `garimpo` into a full PR CI engine creates three concrete problems:
@@ -114,7 +114,7 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 Adopt **Option 1: Reusable GitHub Workflows + Shared Nix CI Flake**, hosted in a **new public sibling repository `lorenzolfm/nix-ci`**, paired with:
 
-- **`homelab-2` self-hosted GHA runners (Issue #5)** with a persistent warm `/nix/store` and LAN-local cache access for same-repo non-fork runs.
+- **`ci-server` self-hosted GHA runners (Issue #5)** with a persistent warm `/nix/store` and LAN-local cache access for same-repo non-fork runs.
 - **`nix-fast-build` (via `nix-ci-run`) inside a single consolidated CI job** per architecture, replacing 4–14 fragmented VMs per PR with one warm-store container evaluating and building all flake checks and packages in parallel.
 - **`garimpo` (Issue #3) kept strictly focused** on zero-egress nightly batch fuzzing and full mutation-testing sweeps.
 - **Keep this repository (now `lorenzolfm/garimpo` per ADR-003) private** for homelab audits,
@@ -126,7 +126,7 @@ Adopt **Option 1: Reusable GitHub Workflows + Shared Nix CI Flake**, hosted in a
 ### Scope Boundary for `lune`
 `lune` has unique requirements (path-based change planner, `nix store verify` pre-check, 3-arch Linux/macOS matrix, `xcode-27` iOS simulator, Swift/TLA+/TypeScript checks). Rather than complicating `rust-nix-ci.yml` with `lune`-only branches, `lune` will:
 1. Consume `nix-ci-run` and shared Nix helpers from `lorenzolfm/nix-ci` for its `x86_64-linux` / `aarch64-linux` / `aarch64-darwin` Nix jobs.
-2. Adopt the standardized fork-safe self-hosted runner routing on `x86_64-linux` (`homelab-2`).
+2. Adopt the standardized fork-safe self-hosted runner routing on `x86_64-linux` (`ci-server`).
 3. Keep its specialized path-filter (`code`), multi-arch matrix orchestration, `ios` (`xcode-27`), and `pr-title.yml` in `lune/.github/workflows/` (with multi-arch caching/MacBook builder tracked in Issue #7).
 
 ---
@@ -188,7 +188,7 @@ A working prototype of Option 1 lives under [`prototypes/shared-ci/`](../prototy
 
 Executed locally on 2026-12-12 using `GITHUB_ACTIONS=true nix run path:./prototypes/shared-ci#nix-ci-run` against clean git checkouts (`git+file://...`) on the local Linux workstation (AMD Ryzen 9 9950X, `--eval-workers 4`) to validate parallel evaluation, shared `cargoArtifacts` consolidation, failure UX, and `nix-ci-run` overhead.
 
-> **Hardware calibration note:** These numbers validate the **architectural consolidation and warm-store DX** on fast local hardware. `homelab-2` (Intel i7) will be ~2–3× slower on cold Rust compilation than the 9950X, while still delivering ~1–3 minute incremental warm-store PRs versus 15–25+ minutes on 2–4 vCPU ephemeral GitHub-hosted runners. Exact `homelab-2` wall-time calibration is tracked in Issue #5.
+> **Hardware calibration note:** These numbers validate the **architectural consolidation and warm-store DX** on fast local hardware. `ci-server` (Intel i7) will be ~2–3× slower on cold Rust compilation than the 9950X, while still delivering ~1–3 minute incremental warm-store PRs versus 15–25+ minutes on 2–4 vCPU ephemeral GitHub-hosted runners. Exact `ci-server` wall-time calibration is tracked in Issue #5.
 
 #### Benchmark 1: `lorenzolfm/serialmint` (Public — Family A Service)
 - **Targets evaluated & built in 1 job:** 12 total (`10 checks.x86_64-linux.*` + `packages.x86_64-linux.default` + `packages.x86_64-linux.image`).
@@ -236,7 +236,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 
 ### Prerequisites
 - **Issue #1** (unblock private repo GHA billing) and **Issue #4** (enable *"Require approval for all outside collaborators"* on all public repos).
-- **Issue #5** (`homelab-2` self-hosted runners with warm `/nix/store`, LAN cache, and dispatcher-level non-fork enforcement) — can roll out in parallel because `rust-nix-ci.yml` defaults gracefully to `ubuntu-latest` whenever `vars.SELF_HOSTED_RUNNER` is unset!
+- **Issue #5** (`ci-server` self-hosted runners with warm `/nix/store`, LAN cache, and dispatcher-level non-fork enforcement) — can roll out in parallel because `rust-nix-ci.yml` defaults gracefully to `ubuntu-latest` whenever `vars.SELF_HOSTED_RUNNER` is unset!
 - **Issue #3** (move scheduled `fuzz.yml` and heavy `mutants` sweeps to `garimpo`) — removes the remaining 60–273 min batch jobs from PR/cron GHA workflows.
 
 ### Phase 1: Bootstrap Public `lorenzolfm/nix-ci` Repository
@@ -248,16 +248,16 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 ### Phase 2: Pilot on 2 Repos (1 Private + 1 Public)
 1. **`lorenzolfm/pg-state-machine` (Private pilot):**
    - Replace 180-line `ci.yml` with ~22-line caller (`examples/pg-state-machine-ci.yml`).
-   - Verify cold/warm PR latency on `homelab-2` (`vars.SELF_HOSTED_RUNNER`), confirm `$GITHUB_STEP_SUMMARY` table and `dev deny` pass, and confirm zero GHA hosted-minute burn.
+   - Verify cold/warm PR latency on `ci-server` (`vars.SELF_HOSTED_RUNNER`), confirm `$GITHUB_STEP_SUMMARY` table and `dev deny` pass, and confirm zero GHA hosted-minute burn.
 2. **`lorenzolfm/wt` (Public pure-Nix pilot) or `lorenzolfm/serialmint` (Public service pilot):**
    - Extract `serialmint`'s Docker image smoke test into `scripts/ci/smoke-image.sh`.
    - Replace 315-line `ci.yml` + 214-line `security.yml` (529 lines total) with ~30-line `ci.yml` + ~18-line `security.yml` callers.
-   - Test a simulated external/fork PR (or secondary GitHub test account) to verify **automatic fallback to `ubuntu-latest`** with zero `homelab-2` execution.
+   - Test a simulated external/fork PR (or secondary GitHub test account) to verify **automatic fallback to `ubuntu-latest`** with zero `ci-server` execution.
 
 ### Phase 3: Migrate Remaining `scaffold` Family (`scaffold`, `garimpo`)
 1. Extract image smoke-test script (`scripts/ci/smoke-image.sh`) in `scaffold` and `garimpo` (same pattern as `serialmint`).
 2. Replace `ci.yml` + `security.yml` in both repos with ~45-line `ci.yml` (calling `rust-nix-ci.yml` + `rust-nix-publish.yml`) + ~18-line `security.yml` callers pointing at pinned `lorenzolfm/nix-ci` SHA (`garimpo` passes `extra_outputs: packages.x86_64-linux.default packages.x86_64-linux.image packages.x86_64-linux.webImage` and 2 GHCR targets in `images_json`).
-   - *Note on Docker smoke tests vs. PSS `restricted`:* GHCR publishing uses `skopeo` (`nix-ci-publish`) and requires **no Docker daemon**, so it runs directly on rootless `homelab-2` pods with a warm `/nix/store`. If a repo's `image_smoke_script` invokes `docker run`, either run the smoke test with rootless runtime support or omit `image_smoke_*` on PSS `restricted` pods and run the smoke test in a lightweight `ubuntu-latest` job (tracked alongside runner image design in Issue #5).
+   - *Note on Docker smoke tests vs. PSS `restricted`:* GHCR publishing uses `skopeo` (`nix-ci-publish`) and requires **no Docker daemon**, so it runs directly on rootless `ci-server` pods with a warm `/nix/store`. If a repo's `image_smoke_script` invokes `docker run`, either run the smoke test with rootless runtime support or omit `image_smoke_*` on PSS `restricted` pods and run the smoke test in a lightweight `ubuntu-latest` job (tracked alongside runner image design in Issue #5).
 3. Retire `fuzz.yml` in `scaffold` and `garimpo` once Issue #3 (`garimpo` nightly scheduler) is live.
 4. *(Optional Nix deduplication)* Gradually import `nix-ci.lib.${system}.{mkFmtNix, mkVulnixWhitelistCheck, mkCheckedImage, ...}` into `scaffold`, `serialmint`, `garimpo`, and `pg-state-machine` to shrink their 450–964 line `flake.nix` files and expose `checks.<system>.test` directly.
 
@@ -270,7 +270,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 
 ### Phase 5: Partial Adoption on `lune`
 1. Keep `lune`'s path-based diff planner (`code`), multi-arch matrix, `xcode-27` iOS simulator, and `pr-title.yml` in `lune/.github/workflows/`.
-2. Switch `lune`'s `x86_64-linux` lint/daemon/release jobs to invoke `nix-ci-run` on `homelab-2` for same-repo non-fork runs (falling back to `ubuntu-latest` for forks), eliminating WAN cache pushes from Linux GHA runners.
+2. Switch `lune`'s `x86_64-linux` lint/daemon/release jobs to invoke `nix-ci-run` on `ci-server` for same-repo non-fork runs (falling back to `ubuntu-latest` for forks), eliminating WAN cache pushes from Linux GHA runners.
 
 ### Expected Impact Summary
 
@@ -282,7 +282,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 | `pg-state-machine` (Private) | 180 | ~22 (`ci`) | 5 → **1** |
 | `elo` (Public) | 243 | ~30 (`ci`) | 14 → **1** |
 | `wt` (Public) | 35 | ~18 (`ci`) | 4 → **1** |
-| `lune` (Public, partial) | 919 | ~750 *(uses `nix-ci-run` + `homelab-2` on x86_64)* | 5–6 → **1** (`x86_64-linux`) + arm/mac/iOS |
+| `lune` (Public, partial) | 919 | ~750 *(uses `nix-ci-run` + `ci-server` on x86_64)* | 5–6 → **1** (`x86_64-linux`) + arm/mac/iOS |
 | **Total (6 full-migration repos)** | **2,258 lines** | **~218 lines (-90%)** | **38+ VMs/PR → 6 consolidated jobs** |
 
 ---
@@ -293,7 +293,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 - **Single source of truth:** Fixing caching, runner routing, or pinned action SHAs happens once in `lorenzolfm/nix-ci` and propagates via Renovate SHA bumps.
 - **Zero split-brain CI:** Pure Nix checks, online `cargo-deny`, git-history lints, Docker smoke tests, GHCR pushes, and weekly `nixpkgs` auto-PRs all remain visible in one native GitHub PR UI.
 - **Zero homelab exposure to forks** while preserving full automated CI feedback for external contributors via free `ubuntu-latest`.
-- **Clean separation of concerns:** `homelab-2` runners + `nix-ci` own interactive PR CI; `garimpo` keeps its strict zero-egress security boundary for nightly fuzzing and mutation sweeps.
+- **Clean separation of concerns:** `ci-server` runners + `nix-ci` own interactive PR CI; `garimpo` keeps its strict zero-egress security boundary for nightly fuzzing and mutation sweeps.
 
 ### Risks & Mitigations
 - **Risk: Caller workflow SHA drift across 7 repos.**
@@ -301,6 +301,6 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 - **Risk: Single consolidated job hides which individual check failed.**
   - *Mitigation:* Validated in prototype — `nix-fast-build` creates native per-check foldable `::group::` sections, and `nix-ci-run` prints a per-target Markdown table to `$GITHUB_STEP_SUMMARY` plus individual `::error::` annotations.
 - **Risk: GitHub later revives a self-hosted runner fee on private repos.**
-  - *Mitigation (Exit Hatch):* Because all 7 repos standardize on `checks.<system>.*` + `nix-fast-build`, pure Nix checks on private repos (`scaffold`, `pg-state-machine`) can be shifted to a lightweight Checks API webhook runner on `homelab-2` without changing a single `flake.nix`.
-- **Risk: `homelab-2` Intel i7 proves slower than expected under concurrent PR bursts.**
-  - *Mitigation:* Issue #5 benchmarks actual `homelab-2` PR latency; if insufficient, the exact same `lorenzolfm/nix-ci` workflows work unchanged by pointing `vars.SELF_HOSTED_RUNNER` at a Hetzner auction box or off-hours overflow runner.
+  - *Mitigation (Exit Hatch):* Because all 7 repos standardize on `checks.<system>.*` + `nix-fast-build`, pure Nix checks on private repos (`scaffold`, `pg-state-machine`) can be shifted to a lightweight Checks API webhook runner on `ci-server` without changing a single `flake.nix`.
+- **Risk: `ci-server` Intel i7 proves slower than expected under concurrent PR bursts.**
+  - *Mitigation:* Issue #5 benchmarks actual `ci-server` PR latency; if insufficient, the exact same `lorenzolfm/nix-ci` workflows work unchanged by pointing `vars.SELF_HOSTED_RUNNER` at a Hetzner auction box or off-hours overflow runner.

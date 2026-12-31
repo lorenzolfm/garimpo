@@ -11460,8 +11460,8 @@ mod budget_selector_tests {
             (job_id(12), crate::queries::ci_runs::UnreadyReason::SecretsRefused),
         ]);
         let mut placement = crate::queries::placement::PlacementWaits::default();
-        placement.reasons.insert(job_id(13), "no free build slot on homelab-2".to_owned());
-        placement.reasons.insert(job_id(14), "no free build slot on homelab-2".to_owned());
+        placement.reasons.insert(job_id(13), "no free build slot on ci-server".to_owned());
+        placement.reasons.insert(job_id(14), "no free build slot on ci-server".to_owned());
 
         let reasons = crate::queries::ci_runs::resolve_job_wait_reasons(
             &targets,
@@ -11477,7 +11477,7 @@ mod budget_selector_tests {
             (job_id(11), "waiting for jobs build, lint"),
             (job_id(12), "secrets are not allowed for this run"),
             (job_id(13), "retry backoff — next attempt in 30s"),
-            (job_id(14), "no free build slot on homelab-2"),
+            (job_id(14), "no free build slot on ci-server"),
             (job_id(15), "waiting for next worker poll"),
         ];
         let expected: std::collections::BTreeMap<_, _> =

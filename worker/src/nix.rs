@@ -4,9 +4,9 @@ use std::hash::Hasher as _;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncReadExt as _;
 
-pub const HOMELAB_2_NIX_DAEMON_CEILING_MIB: u32 = 8_192;
-pub const HOMELAB_2_NIX_DAEMON_CEILING: std::num::NonZeroU32 =
-    std::num::NonZeroU32::MIN.saturating_add(HOMELAB_2_NIX_DAEMON_CEILING_MIB - 1);
+pub const CI_SERVER_NIX_DAEMON_CEILING_MIB: u32 = 8_192;
+pub const CI_SERVER_NIX_DAEMON_CEILING: std::num::NonZeroU32 =
+    std::num::NonZeroU32::MIN.saturating_add(CI_SERVER_NIX_DAEMON_CEILING_MIB - 1);
 pub const DEFAULT_WORKER_MEMORY_MIB: u32 = 2_048;
 pub const MIN_WORKER_MEMORY_MIB: u32 = 512;
 pub const MAX_EVAL_WORKERS: u16 = 8;
@@ -29,10 +29,10 @@ const STDERR_TAIL_CAP: std::num::NonZeroUsize =
     };
 const TEMP_DIR_CREATE_ATTEMPTS_MAX: usize = 64;
 
-const _: () = assert!(HOMELAB_2_NIX_DAEMON_CEILING.get() == HOMELAB_2_NIX_DAEMON_CEILING_MIB);
+const _: () = assert!(CI_SERVER_NIX_DAEMON_CEILING.get() == CI_SERVER_NIX_DAEMON_CEILING_MIB);
 const _: () = assert!(MIN_WORKER_MEMORY_MIB > 0);
 const _: () = assert!(DEFAULT_WORKER_MEMORY_MIB >= MIN_WORKER_MEMORY_MIB);
-const _: () = assert!(HOMELAB_2_NIX_DAEMON_CEILING_MIB >= DEFAULT_WORKER_MEMORY_MIB);
+const _: () = assert!(CI_SERVER_NIX_DAEMON_CEILING_MIB >= DEFAULT_WORKER_MEMORY_MIB);
 const _: () = assert!(MAX_EVAL_WORKERS > 0);
 const _: () = assert!(MAX_EVAL_LINE_BYTES > 0);
 const _: () = assert!(MAX_EVAL_JOBS > 0);
@@ -213,8 +213,8 @@ impl EvalLimits {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_homelab_2(cpu_cores: std::num::NonZeroU32) -> Result<Self, NixError> {
-        Self::for_memory_ceiling(HOMELAB_2_NIX_DAEMON_CEILING, cpu_cores)
+    pub(crate) fn for_ci_server(cpu_cores: std::num::NonZeroU32) -> Result<Self, NixError> {
+        Self::for_memory_ceiling(CI_SERVER_NIX_DAEMON_CEILING, cpu_cores)
     }
 
     pub fn apply_config_overrides(
@@ -1643,9 +1643,9 @@ fn format_nix_check_run_summary(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn homelab_2_eval_limits_respect_8_gib_ceiling_and_reject_over_budget() {
+    fn ci_server_eval_limits_respect_8_gib_ceiling_and_reject_over_budget() {
         let cores_16 = std::num::NonZeroU32::new(16).unwrap();
-        let limits = crate::nix::EvalLimits::for_homelab_2(cores_16).unwrap();
+        let limits = crate::nix::EvalLimits::for_ci_server(cores_16).unwrap();
         assert_eq!(limits.memory_ceiling_mib().get(), 8_192);
         assert!(limits.total_eval_budget_mib() <= 6_144);
         assert!(limits.total_eval_budget_mib() < 8_192);
@@ -1682,7 +1682,7 @@ mod tests {
     #[test]
     fn builds_memory_bounded_nix_eval_jobs_and_nix_build_arguments() {
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(8).unwrap()).unwrap();
         let args = crate::nix::build_nix_eval_jobs_args(".", "checks.x86_64-linux", limits, true);
         assert_eq!(
             args,
@@ -1857,7 +1857,7 @@ mod tests {
         std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(8).unwrap()).unwrap();
         let mut exec_cfg = crate::nix::NixExecutorConfig::new(
             limits,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -2010,7 +2010,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
         .unwrap();
         std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut exec = crate::nix::NixExecutorConfig::new(
             limits,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -2058,7 +2058,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
         std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut exec_cfg = crate::nix::NixExecutorConfig::new(
             limits,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -2128,7 +2128,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             eval_stats: None,
         };
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut exec_cfg =
             crate::nix::NixExecutorConfig::new(limits, crate::secrets::WorkerRuntimeEnv::default());
         exec_cfg.nix_binary = "/nonexistent/nix-binary".to_owned();
@@ -2181,7 +2181,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             eval_stats: None,
         };
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv {
             xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
             ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
@@ -2209,7 +2209,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
     #[test]
     fn eval_target_budget_stays_within_memory_ceiling() {
         let homelab =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(8).unwrap()).unwrap();
         assert_eq!(homelab.workers().get(), 3);
 
         let (p1, l1) = crate::nix::eval_target_budget(homelab, 1);
@@ -2286,7 +2286,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
         std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(8).unwrap()).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv {
             xdg_cache_home: Some("/var/lib/garimpo-worker/cache".to_owned()),
             ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
@@ -2355,7 +2355,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             eval_stats: None,
         };
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv {
             nix_remote: Some("ssh-ng://remote-builder".to_owned()),
             ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()

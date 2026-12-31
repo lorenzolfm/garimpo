@@ -11,13 +11,13 @@ For lease priority, aging, dedicated lanes, Nix roots, and slot booking, see
 Garimpo originally placed jobs with fixed per-worker slot counts and first-come pull
 leasing:
 
-- **Fixed slots ignore job size and live load.** `homelab-2` runs four builds at once
+- **Fixed slots ignore job size and live load.** `ci-server` runs four builds at once
   whether they are 21-second lints or multi-gigabyte Rust builds. Four lints wait behind
   four long builds; raising fixed slots to six stalled the node on memory on 2026-12-19.
 - **No worker headroom telemetry.** Workers reported static totals (`WorkerHardware`:
   total cores, total RAM, state-dir free disk), never free cores or available memory now.
 - **First-come pull never compares workers.** A job went to whichever matching worker
-  asked first, and projects pinned `default_labels = ["homelab-2"]`, leaving faster
+  asked first, and projects pinned `default_labels = ["ci-server"]`, leaving faster
   workstations (such as the 32-thread / 60 GiB desktop) idle.
 - **All-or-nothing workstation gates.** Workstations stopped every job on the first key
   press and ran nothing while the owner worked, even when mostly idle, while host Nix
@@ -25,7 +25,7 @@ leasing:
 
 Measured on 2026-12-21 after dedicated eval and cached-build lanes (#524): real builds and
 steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for a
-`homelab-2` build slot.
+`ci-server` build slot.
 
 ## Design Principles
 
@@ -57,7 +57,7 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | Step | Issue | Scope | Status |
 | --- | --- | --- | --- |
 | 1 | #529 | Live worker headroom, per-attempt job sizing, expected size, visibility, metrics | **Implemented** |
-| 1b | #536 | Cross-pod Nix daemon observer for headroom and build sizing (`homelab-2`) | **Implemented** |
+| 1b | #536 | Cross-pod Nix daemon observer for headroom and build sizing (`ci-server`) | **Implemented** |
 | 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | **Implemented** |
 | 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | **Implemented** |
 | 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds | **Implemented** |
@@ -102,7 +102,7 @@ An older worker that omits `headroom` continues to work; its headroom reads as u
      Kubernetes Downward API (`resourceFieldRef` targeting `nix-daemon`), requiring no host
      `/sys` or cgroup mounts. The worker also reports that pod's CPU limit as its number of cores
      ([Step 8](#2-how-many-cores-a-worker-has)).
-  Reporting against the tightest limit ensures containerized workers such as `homelab-2`
+  Reporting against the tightest limit ensures containerized workers such as `ci-server`
   (Kubernetes pod `resources.limits.memory` for both the worker and the Nix daemon pod) and
   cgroup-limited Nix daemons never report the host node's unreserved total as free.
 - **macOS:** Reads `vm_stat` and computes
@@ -213,7 +213,7 @@ strategy:
      spikes shorter than one sample tick can be under-counted. CPU time is within one
      sample tick (**<= 150 ms** Linux, **<= 500 ms** macOS; **< 2%** on builds >= 10 s).
 3. **Tier 3 — Cross-pod Nix daemon observer (`--nix-daemon-observer <socket>`, Step 1b /
-   #536, e.g. `homelab-2`):**
+   #536, e.g. `ci-server`):**
    When the worker and `nix-daemon` run in separate Kubernetes pods (sibling PID
    namespaces), `SO_PEERCRED` reports client PID `0` to the daemon. Older handlers can
    appear as `nix-daemon 0`, so the worker cannot match by peer PID. A small
@@ -460,7 +460,7 @@ and delivers it in `LeasedJobAssignment.assigned_cores`:
 - **The running job itself:** Not killed for exceeding its expected size; it runs to completion
   (subject to normal timeouts and OS/cgroup limits) and records its actual peak memory and cores.
 - **Sibling and subsequent jobs on the worker:** Already-running jobs continue undisturbed. Every
-  10 seconds, `HeadroomSampler` (and the Nix daemon observer on `homelab-2`) reports lower live
+  10 seconds, `HeadroomSampler` (and the Nix daemon observer on `ci-server`) reports lower live
   `memory_available_mib` and `cores_free_millicores`, immediately shrinking `free_mem` and
   `free_cores` for new leases and pausing all new build leases if live memory drops below
   `budget_memory_floor_mib`.
@@ -609,28 +609,28 @@ lease order, aging, and budget reservations.
 ### 5. What You Can See
 
 - Each job shows the worker it ran on and what decided it (`jobs.placement`, on the run page and as
-  `placement` in MCP `get_run`), for example `best score: 7.0 job slots; next is homelab-2 with 3.0
-  job slots`, `already built it, with 3.0 job slots; next is homelab-2 with 7.0 job slots`, `tie
+  `placement` in MCP `get_run`), for example `best score: 7.0 job slots; next is ci-server with 3.0
+  job slots`, `already built it, with 3.0 job slots; next is ci-server with 7.0 job slots`, `tie
   with desktop at 7.0 job slots, kept by the fallback worker`, or `offered to desktop, which did not
   take it within 15 s`.
 - Each queued job says what it waits for, as `wait_reason` in MCP `get_run` and in the summary of
   its GitHub check at the time garimpo publishes it. The run page shows the first two kinds and
   offers:
   - No worker has room: `no able worker has 6.0 GiB and 2.0 cores free`,
-    `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
+    `paused below memory floor on ci-server`, `draining for job #412 on ci-server`,
     `no able worker has 6.0 cores that no other job has reserved`, or
-    `no free batch slot on homelab-2`.
+    `no free batch slot on ci-server`.
   - No worker takes it: `desktop does not accept this commit: a bot pushed it`,
-    `homelab-2 is paused by an operator`, `no x86_64 deploy worker is configured`, or
+    `ci-server is paused by an operator`, `no x86_64 deploy worker is configured`, or
     `secrets are not allowed for this run`. A worker that accepts only named projects says
     `it accepts only other projects`, without their names, because the summary of a public
     repository's check is public.
   - It isn't ready: `waiting for jobs build, lint` or
     `run is held — waiting for a person to release it`.
   - It waits for its turn: `offered to desktop for up to 15 s`,
-    `waiting behind 2 ready CI jobs for homelab-2` (a batch job goes after CI),
-    `waiting for next worker poll on homelab-2`, or `waiting with 3 other ready jobs of the same or
-    higher priority for homelab-2`. The count has the jobs that these workers could run in the same
+    `waiting behind 2 ready CI jobs for ci-server` (a batch job goes after CI),
+    `waiting for next worker poll on ci-server`, or `waiting with 3 other ready jobs of the same or
+    higher priority for ci-server`. The count has the jobs that these workers could run in the same
     queue. It isn't a position, because the
     [lease order](002-slots-and-runs.md#lease-order) also looks at the work that is left and at
     aging.
@@ -640,7 +640,7 @@ lease order, aging, and budget reservations.
 ### 6. Unpinning Projects (for `lorenzolfm/homelab`)
 
 `apps/garimpo/projects.yaml` pins every project except `lune` through `[defaults]`
-`default_labels = ["homelab-2"]`. A project loses its pin when its own `[[projects]]` entry says
+`default_labels = ["ci-server"]`. A project loses its pin when its own `[[projects]]` entry says
 `default_labels = []`. The defaults keep the pin until the last project has moved.
 
 **Before the first project moves:**
@@ -648,12 +648,12 @@ lease order, aging, and budget reservations.
 1. Set the rules. Workers that exist today are on `any_run`:
 
    ```sh
-   garimpo admin worker update --machine homelab-2 --accept any-run --fallback
+   garimpo admin worker update --machine ci-server --accept any-run --fallback
    garimpo admin worker update --machine macbook --accept person-pushed
    ```
 
 2. Pair the desktop with `--accept person-pushed` on its pairing token (Step 4). Until it is
-   paired, `homelab-2` is the only x86_64 CI worker, and removing a pin changes nothing for x86_64
+   paired, `ci-server` is the only x86_64 CI worker, and removing a pin changes nothing for x86_64
    jobs. `lune` has no pin, so its jobs are the first that the desktop gets.
 
 **Order**, one project per pull request, each after a day of runs of the one before:
@@ -679,7 +679,7 @@ It is paid again after garbage collection.
 
 **Going back** needs no release:
 
-- One project: put `default_labels = ["homelab-2"]` back in its entry. New runs are pinned. Jobs
+- One project: put `default_labels = ["ci-server"]` back in its entry. New runs are pinned. Jobs
   that were already created keep their labels, so rerun with a new push if they must move.
 - One machine, at once: `garimpo admin worker update --machine desktop --pause`, or
   `--accept nothing`. Running jobs finish.
@@ -872,7 +872,7 @@ keeps its results, a run out of memory, and that no container outlives the worke
 
 ## Step 6 (#609 — Implemented): Budgets on Shared Nodes
 
-On 2026-12-23, `homelab-2` leased by a budget of 12 cores and 12 GiB. The builds stayed within it.
+On 2026-12-23, `ci-server` leased by a budget of 12 cores and 12 GiB. The builds stayed within it.
 Still, after 20 minutes the node had 1 GiB of memory available, the root disk was 100% busy reading
 page cache back, and the load went from 30 to 624. Two things were missing.
 
@@ -920,7 +920,7 @@ machine meets.
 
 ## Step 7 (#723 — Implemented): The Memory of the Nix Daemon
 
-All Nix builds of `homelab-2` run inside one Nix daemon, in a pod with a limit of 10 GiB. Between 09:00
+All Nix builds of `ci-server` run inside one Nix daemon, in a pod with a limit of 10 GiB. Between 09:00
 and 14:05 UTC on 2026-12-26, that daemon restarted about 12 times. Kubernetes only keeps the reason of
 the last restart, and that one was an out-of-memory kill. Each time, every build in the daemon died, and
 the jobs ended with "maybe it crashed?". Two things were wrong. Fixed slots never compared the size of a
@@ -931,13 +931,13 @@ expected size of `server` was 262 MiB, although it compiles the whole server.
 
 A worker that has a Nix daemon observer sends the daemon's memory limit in each heartbeat. The
 observer gets it from `--daemon-memory-limit-bytes`, or from the daemon's cgroup with
-`--daemon-cgroup`. On `homelab-2` the Kubernetes Downward API fills in the option from the pod's own
+`--daemon-cgroup`. On `ci-server` the Kubernetes Downward API fills in the option from the pod's own
 limit, so the number is only in one place. The server needs no setting, and a changed limit counts
 from the first heartbeat after the pod restarts with it.
 
 - The server stores the limit (`workers.nix_daemon_memory_limit_mib`) and works out the **room** for
   builds: the limit minus 1 GiB, or minus a quarter of a limit below 4 GiB. That part is for the
-  daemon itself, the evaluator's requests to it and measurements that are a little low. `homelab-2` has
+  daemon itself, the evaluator's requests to it and measurements that are a little low. `ci-server` has
   a room of 9,216 MiB.
 - While the observer doesn't answer, for example because the daemon restarts, the last limit stays.
 - A worker without an observer, or whose daemon has no limit, sends nothing and has no such bound.
@@ -984,7 +984,7 @@ samples replace that one, or for 30 days.
 ### 4. When It Still Runs Out of Memory
 
 The worker counts the kernel's kills (`oom_kill` in `/proc/vmstat`) from the start of the job. If the
-connection to the daemon breaks and the count went up, the job's summary says "out of memory on homelab-2
+connection to the daemon breaks and the count went up, the job's summary says "out of memory on ci-server
 (limit 10 GiB)" and not "Nix daemon disconnected". The count is the node's, so a kill in another pod
 during the same job can be the wrong reason when the daemon restarts for another one.
 
@@ -1006,14 +1006,14 @@ floor also applies to later runs of the same project, job name and architecture 
 
 - `/machines`, `garimpo admin worker list` and `nix_daemon_memory` in MCP `list_workers` show the limit
   and the room.
-- A waiting job says `homelab-2 can't run it: it needs 10.1 GiB, and the Nix daemon there has 9.0 GiB
-  for builds` or `waiting for 6.5 GiB of the Nix daemon's memory on homelab-2`.
+- A waiting job says `ci-server can't run it: it needs 10.1 GiB, and the Nix daemon there has 9.0 GiB
+  for builds` or `waiting for 6.5 GiB of the Nix daemon's memory on ci-server`.
 
 ### 6. Tests
 
-`database/tests/placement.rs` leases six jobs to `homelab-2` in six orders, on fixed slots and by budget.
+`database/tests/placement.rs` leases six jobs to `ci-server` in six orders, on fixed slots and by budget.
 The four large sizes were measured on 2026-12-26: `test`, `server`, `clippy` and `quickstartFlags`. No
-plan leases more than the room, and `test` never starts there. Another test gives `homelab-2` and the
+plan leases more than the room, and `test` never starts there. Another test gives `ci-server` and the
 desktop one run, and `test` goes to the desktop.
 
 ---
@@ -1050,7 +1050,7 @@ It is the `cpu_cores` of its heartbeat, or the budget's cores while a worker wit
 slots because its headroom is unknown.
 
 With `--nix-daemon-observer`, the builds run in the Nix daemon's pod and not in the worker's. So the
-worker reports the CPU limit of that pod, but never more CPUs than the node has. Before, `homelab-2`
+worker reports the CPU limit of that pod, but never more CPUs than the node has. Before, `ci-server`
 reported the 8 cores of its own pod, which run no build. The worker keeps the last limit when the
 observer doesn't answer.
 

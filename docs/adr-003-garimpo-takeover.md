@@ -41,7 +41,7 @@ None of the old repo's post-bootstrap commits changed a scaffold Rust crate. The
 
 ### 1.2 What each repo has today
 
-**Old `garimpo`** (13 merged PRs, old#20–old#41): pure, well-tested domain crates `scheduler`, `artifacts`, `project_config` and `runner`; a domain migration (`projects`, `targets`, `slots`, `runs`, `run_targets`, `run_artifacts`); `ProjectsService`, `SlotsService` and `RunsService` protos whose handlers all return `UNIMPLEMENTED`; the full admin sign-in UI (password, passkeys, TOTP); a 1,234-line job entrypoint wrapper (`nix/runner-entrypoint.nix`); and GitHub Actions workflows. It is **deployed** on homelab-2: `lorenzolfm/homelab#519` (merged 2026-12-12) added `apps/garimpo/` and `argocd/apps/garimpo.yaml`, with images `ghcr.io/lorenzolfm/garimpo:sha-20cf773…` and `garimpo-web:sha-20cf773…`, a `garimpo` Postgres database, a `garimpo-data` hostPath PV at `/mnt/data/garimpo`, and a `tailscale-garimpo` ingress. That deployed commit (old#22) predates the domain migration (old#27), so the deployed database holds only the baseline schema and no domain data.
+**Old `garimpo`** (13 merged PRs, old#20–old#41): pure, well-tested domain crates `scheduler`, `artifacts`, `project_config` and `runner`; a domain migration (`projects`, `targets`, `slots`, `runs`, `run_targets`, `run_artifacts`); `ProjectsService`, `SlotsService` and `RunsService` protos whose handlers all return `UNIMPLEMENTED`; the full admin sign-in UI (password, passkeys, TOTP); a 1,234-line job entrypoint wrapper (`nix/runner-entrypoint.nix`); and GitHub Actions workflows. It is **deployed** on ci-server: `lorenzolfm/homelab#519` (merged 2026-12-12) added `apps/garimpo/` and `argocd/apps/garimpo.yaml`, with images `ghcr.io/lorenzolfm/garimpo:sha-20cf773…` and `garimpo-web:sha-20cf773…`, a `garimpo` Postgres database, a `garimpo-data` hostPath PV at `/mnt/data/garimpo`, and a `tailscale-garimpo` ingress. That deployed commit (old#22) predates the domain migration (old#27), so the deployed database holds only the baseline schema and no domain data.
 
 **This repo**: the bootstrap (#11 / #23) plus a `garimpo-worker` that only prints machine info. No domain schema yet (#12 is open). No GitHub Actions; CI is meant to be this product itself (#28).
 
@@ -54,7 +54,7 @@ The two backlogs already overlap:
 - **Schema.** Old `projects` / `runs` vs #12's `projects` / `runs` / `jobs`, both written in the same style.
 - **Isolated execution.** The old `runner` crate (K8s `batch/v1` Job with zero egress) vs #22 §2.
 - **Artifacts.** The old `artifacts` crate (corpus, crashes, `cargo-mutants` reports) vs #22 §3.
-- **Deployment.** `apps/garimpo/` is live on homelab-2. #25 plans a second app, `apps/ci/`, with its own Postgres tenant and tailnet host on the same node.
+- **Deployment.** `apps/garimpo/` is live on ci-server. #25 plans a second app, `apps/ci/`, with its own Postgres tenant and tailnet host on the same node.
 
 One maintainer and one homelab node cannot keep two control planes, two UIs and two deployments in step.
 
@@ -101,7 +101,7 @@ Because the old product was already called `garimpo`, the rename removes transla
    replaces the redirect from step 2, and GitHub redirects the former name to it.
 4. **Done** (#86). Update `repository` in `Cargo.toml` and `worker/Cargo.toml`, the flake
    `meta.homepage` values, and repository links in docs.
-5. GHCR: packages `garimpo` and `garimpo-web` already exist. They are private, have 13 versions each, and are linked to the old repo's ID. Pushes from the renamed repo would land in packages it does not own. Once homelab-2 no longer pulls them (§9), delete both packages so #24 recreates them linked to this repo. The other option is to grant this repo write access in each package's settings. Deleting is simpler, and the old versions have no value.
+5. GHCR: packages `garimpo` and `garimpo-web` already exist. They are private, have 13 versions each, and are linked to the old repo's ID. Pushes from the renamed repo would land in packages it does not own. Once ci-server no longer pulls them (§9), delete both packages so #24 recreates them linked to this repo. The other option is to grant this repo write access in each package's settings. Deleting is simpler, and the old versions have no value.
 6. After #31: point the old README at this repo and archive it.
 
 Consequences to expect:
@@ -123,7 +123,7 @@ Each old concept, where it lives in the old code, and where it goes here. "No ho
 | Config import (`ImportProjectConfig`, hybrid sync) | old design 004 §1 | Sync on push to the default branch through `/webhooks/github` (#27), plus a manual "re-sync" in the UI (#17) | This keeps old design 004's rule that scheduling never fetches from git. The CI path (#14) still reads the file at the run's commit. |
 | `[triggers]` (`on_push`, `on_pull_request`, `branches`) and `evaluate_trigger` | `project_config::webhook` | #14 per-step `when` and #15's trust gate | Batch targets run on schedule. Push/PR checks are steps. |
 | Webhook HMAC verifier | `project_config::webhook::verify_github_signature` (old#39) | `/webhooks/github` (#27, #15) | One implementation. Reuse the verifier as is. The payload parser lacks what #27 requires: `sender.login`, `pull_request.head.repo.id`, and `X-GitHub-Delivery` dedup. Extend it, and move it out of `project_config`. |
-| Capacity unit (exclusive slice with CPU/memory budget) | `scheduler::CapacityUnit`, `slots.capacity_unit` | A worker (#13) with `max_concurrency` and advertised resources (#16) | On homelab-2 the old default budget (2 jobs, 6000m CPU, 8 GiB; old design 005 §1) becomes that worker's batch limits. |
+| Capacity unit (exclusive slice with CPU/memory budget) | `scheduler::CapacityUnit`, `slots.capacity_unit` | A worker (#13) with `max_concurrency` and advertised resources (#16) | On ci-server the old default budget (2 jobs, 6000m CPU, 8 GiB; old design 005 §1) becomes that worker's batch limits. |
 | Slots and booking (`[starts_at, ends_at)` per project and kind, no overlap per capacity unit) | `scheduler::booking`, `slots` table, `slots_no_overlap` trigger, `SlotsService` | Batch windows (#22 §1, ADR-002's off-hours window) | Per-project booking is not carried over. See §6. |
 | Idle fill (`idle_eligible`, `plan_tick_with_idle`) | `scheduler::planner` | Idle batch class (#22 §1) | Same semantics: a batch job yields when higher-priority work arrives. |
 | Tick planner (`StartSlot`, `RequestGracefulStop`, `ForceKill`, grace period) | `scheduler::planner::plan_tick` | Batch side of #16, with preemption by #13 | Keep the crate as the batch planner. #16's interactive matcher stays separate. |
@@ -138,7 +138,7 @@ Each old concept, where it lives in the old code, and where it goes here. "No ho
 | `Runner` trait, `K8sClient` (hand-written on `hyper` + `rustls`, no `kube` crate), Job manifest invariants | `runner::{spec,k8s_client,k8s_manifest}` | Zero-egress sandbox backend in `garimpo-worker` (#22 §2) | Moves from the server to the worker. The `batch/jobs` RBAC moves to the worker's ServiceAccount. |
 | `LocalRunner` | `runner::local` | Dev and test backend for `garimpo-worker` | Not isolated (old design 005 §5). `podman --network=none` (#22 §2) is new work. |
 | Job-pod `NetworkPolicy` that denies everything | `deploy/homelab/netpol.yaml` (`garimpo-job-deny`) | #22 §2, homelab manifests (#25 / #31) | Keep the `allow-dns-egress` exclusion for `app: garimpo-job`. |
-| Storage layout `/data/projects/<slug>/{corpus,crashes,reports,logs}` | `artifacts::layout`, old design 003 | #22 §3 | The old design shares one RWO PVC between the control plane and job pods. With remote workers, the server owns the store and workers move corpora as #22 §3 describes. The K8s backend on homelab-2 can keep a local corpus cache. |
+| Storage layout `/data/projects/<slug>/{corpus,crashes,reports,logs}` | `artifacts::layout`, old design 003 | #22 §3 | The old design shares one RWO PVC between the control plane and job pods. With remote workers, the server owns the store and workers move corpora as #22 §3 describes. The K8s backend on ci-server can keep a local corpus cache. |
 | libFuzzer output parsing, crash kinds, crash file names | `artifacts::libfuzzer` | #22 §3 crash capture | Same crash name format as #22: `<target>-<commit>-<kind>-<sha256>`. |
 | `cargo-mutants` `outcomes.json` parsing and run-to-run diff | `artifacts::mutants` | #22 §3 outcome ingestion | — |
 | Corpus minimization (`-merge=1` into staging, atomic swap) | `artifacts::corpus`, `runner::corpus_merge` | Worker-side pre-fuzz minimization (#905, `worker::corpus_merge`) | Implemented: runs under a per-target corpus lock inside the target's slot and batch limits, with crash-safe backup-and-rename swap and startup/pre-run recovery. |
@@ -215,7 +215,7 @@ The old model books a capacity unit for one project and kind over a fixed `[star
 Here, the scheduler serves PR CI first (#16), and batch work fills off-hours windows and idle capacity (#22 §1, ADR-002). Per-project manual booking does not fit that, so:
 
 - **Dropped:** the `slots` table, `SlotsService`, the booking calendar (old#18), and `runs.slot_id`.
-- **Replaced by:** batch windows, configured per worker or label (for example homelab-2 every night, and the desktop 00:30–07:00 per ADR-002). Batch jobs lease only inside a window or when the worker is idle. They yield to interactive jobs through #13's preemption.
+- **Replaced by:** batch windows, configured per worker or label (for example ci-server every night, and the desktop 00:30–07:00 per ADR-002). Batch jobs lease only inside a window or when the worker is idle. They yield to interactive jobs through #13's preemption.
 - **Kept from `scheduler`:** the graceful-stop protocol (`stopping` → flush → `ForceKill` at the window end or after the grace period), the fuzz budget split and crash redistribution, and `plan_tick_with_idle`'s rule of never starting idle work inside an upcoming window's grace period.
 - **Kept from the old run semantics:** fuzz runs end at their time budget. A mutation run that reaches the window end ends `incomplete` and keeps `tested / total`. It does not push back the next window.
 - **Manual runs:** "Run now" for a batch target (#26 style) with an explicit time budget replaces one-off booking.
@@ -228,7 +228,7 @@ Open question for #22: does the window budget belong to the worker (capacity) or
 
 ### 7.1 No data migration
 
-Neither repo has production data. The old `garimpo` database on homelab-2 was migrated by the `sha-20cf773` image, which predates the domain migration. It holds only the baseline schema and test admin accounts. Drop and recreate it at cutover (§9) rather than reasoning about which migration versions it has recorded. The old `2026-12-12-130000-0000_domain` migration is not copied. Its contents go into #12's migration, renamed to #12's model.
+Neither repo has production data. The old `garimpo` database on ci-server was migrated by the `sha-20cf773` image, which predates the domain migration. It holds only the baseline schema and test admin accounts. Drop and recreate it at cutover (§9) rather than reasoning about which migration versions it has recorded. The old `2026-12-12-130000-0000_domain` migration is not copied. Its contents go into #12's migration, renamed to #12's model.
 
 ### 7.2 Table by table
 
@@ -284,7 +284,7 @@ Issue bodies here that still describe garimpo as a separate service and need rew
 1. **Now:** freeze the old repo. Merge #32 (and the §5.4 leftovers). Merge this ADR.
 2. **#30, steps 1–3 of §5.3:** the pure crates, `runner` and the entrypoint land here. Nothing is deployed yet.
 3. **#25 replaces `apps/garimpo/` in place** in `lorenzolfm/homelab`. Do not add `apps/ci/`. Drop and recreate the `garimpo` database. Seal fresh keys (#25 already requires that). Move the `batch/jobs` Role from the server's ServiceAccount to the worker's. Keep the `garimpo-data` PV only if the worker's K8s backend uses it as a corpus cache. Otherwise delete it and `/mnt/data/garimpo`.
-4. **GHCR:** once homelab-2 runs images built from this repo, delete the old `garimpo` and `garimpo-web` packages (§3.2 step 5) before #24's first push, or grant this repo access.
+4. **GHCR:** once ci-server runs images built from this repo, delete the old `garimpo` and `garimpo-web` packages (§3.2 step 5) before #24's first push, or grant this repo access.
 5. **GitHub repo rename** (§3.2 steps 2–4). Done 2026-12-13.
 6. **#31:** nightly fuzz and mutants for `scaffold`, `serialmint` and `elo` run here for 7 nights. Then remove the per-repo `fuzz.yml` / heavy `mutants` jobs, and the homelab `apps/elo-fuzz` CronJob (01:00 nightly, `ghcr.io/lorenzolfm/elo-fuzz:main`), which this replaces. Archive the old repo.
 
@@ -294,7 +294,7 @@ Issue bodies here that still describe garimpo as a separate service and need rew
 
 **Gains**
 
-- One scheduler, one schema, one UI, one deployment and one Postgres tenant on homelab-2.
+- One scheduler, one schema, one UI, one deployment and one Postgres tenant on ci-server.
 - About 9,800 lines of tested pure Rust (`scheduler`, `artifacts`, `project_config`, `runner`) and ~3,700 lines of admin UI arrive already written. #17, #22 and #27 shrink accordingly.
 - The webhook verifier, the job-pod security invariants, and the crash-name format each have one owner.
 

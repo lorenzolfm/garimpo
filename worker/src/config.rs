@@ -2922,7 +2922,7 @@ max_memory_size_mib = 2048
 name = "deny"
 nix_run = ".#dev -- deny"
 timeout_secs = 300
-labels = ["homelab-2"]
+labels = ["ci-server"]
 
 [[steps]]
 name = "lint-history"
@@ -2934,7 +2934,7 @@ name = "publish-ghcr"
 needs = ["deny", "lint-history"]
 when = { branch = ["main"], event = ["push"] }
 arch = "x86_64-linux"
-labels = ["homelab-2"]
+labels = ["ci-server"]
 timeout_secs = 600
 env = { IMAGE_REPO = "ghcr.io/lorenzolfm/serialmint" }
 secrets = ["GHCR_TOKEN"]

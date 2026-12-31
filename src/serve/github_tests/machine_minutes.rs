@@ -147,7 +147,7 @@ impl Budget {
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab-2".to_owned()],
+                required_labels: vec!["ci-server".to_owned()],
                 spec_json: build.spec(name).to_string(),
                 max_attempts: Some(1),
                 reuse_key: None,
@@ -272,7 +272,7 @@ pub(super) async fn configure(
                     },
                 ),
             ),
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: Some(CONFIG.to_owned()),
             enabled: true,
             cache_name: None,

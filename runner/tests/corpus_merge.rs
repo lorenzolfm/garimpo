@@ -80,7 +80,7 @@ fn merge_run_spec_and_k8s_manifest_preserve_all_security_invariants() {
     assert_eq!(pod_spec["restartPolicy"], "Never");
     assert_eq!(pod_spec["automountServiceAccountToken"], false);
     assert_eq!(pod_spec["enableServiceLinks"], false);
-    assert_eq!(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "homelab-2");
+    assert_eq!(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "ci-server");
 
     let pod_security = &pod_spec["securityContext"];
     assert_eq!(pod_security["runAsNonRoot"], true);

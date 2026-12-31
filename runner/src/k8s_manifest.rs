@@ -1,5 +1,5 @@
 pub const RUNNER_CONTAINER_NAME: &str = "runner";
-pub const DEFAULT_NODE_NAME: &str = "homelab-2";
+pub const DEFAULT_NODE_NAME: &str = "ci-server";
 pub const DEFAULT_PVC_NAME: &str = "garimpo-data";
 pub const DEFAULT_NAMESPACE: &str = "default";
 pub const DEFAULT_RUN_AS_USER: std::num::NonZeroU32 = crate::spec::nonzero_u32(65_532);
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(pod_spec["restartPolicy"], "Never");
         assert_eq!(pod_spec["automountServiceAccountToken"], false);
         assert_eq!(pod_spec["enableServiceLinks"], false);
-        assert_eq!(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "homelab-2");
+        assert_eq!(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "ci-server");
         assert_eq!(pod_spec["imagePullSecrets"], serde_json::json!([]));
 
         let pod_security = &pod_spec["securityContext"];

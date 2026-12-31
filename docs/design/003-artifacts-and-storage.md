@@ -8,13 +8,13 @@ repositories (addresses issue #2; implemented alongside the `artifacts` crate in
 
 ## 1. Storage Backend
 
-`garimpo` stores raw run artifacts on a local PersistentVolume on `homelab-2` mounted at
+`garimpo` stores raw run artifacts on a local PersistentVolume on `ci-server` mounted at
 `/mnt/data/garimpo` (matching `homelab/apps/elo-fuzz`), while indexing artifact metadata, digests,
 acknowledgment state, and parsed run summaries in Postgres (`run_artifacts` and
 `runs.summary_json`).
 
 - **Why local PV + Postgres for MVP:**
-  - `garimpo` and its runner jobs execute on `homelab-2`, sharing the volume through a single PVC
+  - `garimpo` and its runner jobs execute on `ci-server`, sharing the volume through a single PVC
     (`K8S_JOB_PVC_NAME`, configured on the control plane as `DATA_DIR`).
   - No MinIO or S3 service, bucket credentials, or object-sync lifecycle is required for MVP.
   - LibFuzzer mutates and merges corpora in place over thousands of small files; direct POSIX

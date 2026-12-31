@@ -4618,8 +4618,8 @@ mod tests {
 
         let lost_workers = database::types::ci::LostWorkers::parse(vec![
             "desktop".to_owned(),
-            "homelab-2".to_owned(),
-            "homelab-2".to_owned(),
+            "ci-server".to_owned(),
+            "ci-server".to_owned(),
         ])
         .unwrap();
         let lost_summary = database::types::SummaryMarkdown::try_from(
@@ -4643,7 +4643,7 @@ mod tests {
             crate::github::check_run_output_header("https://ci.example", &lost_ctx);
         assert!(lost_title.ends_with(": worker lost"), "lost title: {lost_title}");
         assert!(lost_text.contains("desktop"), "{lost_text}");
-        assert!(lost_text.contains("homelab-2"), "{lost_text}");
+        assert!(lost_text.contains("ci-server"), "{lost_text}");
 
         let mut spoofed_infra_ctx = make_context(
             database::types::ProjectMode::Gate,

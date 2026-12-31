@@ -19,7 +19,7 @@ impl Ci {
             .ok_or("a wait of 10 seconds is valid")?;
         let connections = std::num::NonZeroU16::new(2).ok_or("two connections")?;
         let pool = database::testing::pool(test_database.url(), connections, wait)?;
-        let worker = worker(&client, "homelab-2").await?;
+        let worker = worker(&client, "ci-server").await?;
         Ok(Self { _test_database: test_database, client, pool, worker })
     }
 
