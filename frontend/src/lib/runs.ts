@@ -4,6 +4,12 @@ import type { FailureCauseName } from "$lib/failures";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { jobStateLabel } from "$lib/labels";
+import {
+  captureDeleteFocusNeighbors,
+  deleteFocusCandidateIds,
+  type DeleteFocusNeighbors,
+  type DeleteFocusOutcome,
+} from "$lib/list-focus";
 
 export type RunPriority = "high" | "normal" | "low";
 
@@ -1198,6 +1204,62 @@ export function buildRunsUrl(filters: Partial<RunsFilters>, show?: number): stri
   }
   const query = params.toString();
   return query === "" ? "/runs" : `/runs?${query}`;
+}
+
+export const RUNS_FILTER_FALLBACK_ID = "runs-filter-project";
+export const RUNS_RELEASE_BANNER_LINK_ID = "runs-release-banner-link";
+
+export function releaseRunButtonId(runId: string): string {
+  assertInvariant(runId.trim().length > 0, "runId must be non-empty");
+  return `release-run-${runId}`;
+}
+
+export function runRowLinkId(runId: string): string {
+  assertInvariant(runId.trim().length > 0, "runId must be non-empty");
+  return `run-link-${runId}`;
+}
+
+export function captureHeldRunFocusNeighbors(
+  heldRunIds: readonly string[],
+  releasingRunId: string,
+): DeleteFocusNeighbors {
+  const index = heldRunIds.indexOf(releasingRunId);
+  const nearbyRunIds = index === -1 ? [] : heldRunIds.slice(Math.max(0, index - 1), index + 2);
+  return captureDeleteFocusNeighbors(nearbyRunIds, releasingRunId);
+}
+
+export function releaseRunFocusCandidateIds(
+  neighbors: DeleteFocusNeighbors,
+  outcome: DeleteFocusOutcome,
+  firstHeldRunId: string | null,
+): string[] {
+  return [
+    ...deleteFocusCandidateIds(neighbors, outcome, firstHeldRunId).map(releaseRunButtonId),
+    runRowLinkId(neighbors.deletingId),
+    RUNS_RELEASE_BANNER_LINK_ID,
+    RUNS_FILTER_FALLBACK_ID,
+  ];
+}
+
+export type HeldRunRelease =
+  | { kind: "released"; runId: string }
+  | { kind: "started_another"; runId: string; startedRunId: string };
+
+export function dismissReleaseBannerFocusCandidateIds(
+  release: HeldRunRelease | null,
+  firstVisibleRunId: string | null,
+): string[] {
+  const runIds: string[] = [];
+  if (release !== null) {
+    runIds.push(release.runId);
+    if (release.kind === "started_another") {
+      runIds.push(release.startedRunId);
+    }
+  }
+  if (firstVisibleRunId !== null) {
+    runIds.push(firstVisibleRunId);
+  }
+  return [...new Set(runIds.map(runRowLinkId)), RUNS_FILTER_FALLBACK_ID];
 }
 
 export function formatWorkerLabel(
