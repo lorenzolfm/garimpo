@@ -1255,17 +1255,56 @@ impl diesel::query_builder::Query for LapsedSweep<'_> {
     type SqlType = (diesel::dsl::AsSelect<EndedRow, diesel::pg::Pg>, diesel::sql_types::Bool);
 }
 
+fn has_duplicate_address(addresses: &[Address]) -> bool {
+    assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
+    let mut remaining = addresses;
+    while let Some((first, rest)) = remaining.split_first() {
+        if rest.contains(first) {
+            return true;
+        }
+        remaining = rest;
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum LapsedOutcome {
+    Buried,
+    Released,
+}
+
+impl LapsedOutcome {
+    const fn attempts_operator(self) -> &'static str {
+        match self {
+            Self::Buried => ">=",
+            Self::Released => "<",
+        }
+    }
+
+    const fn limit_max(self) -> u16 {
+        match self {
+            Self::Buried => BURIED_MAX.get(),
+            Self::Released => RELEASED_MAX.get(),
+        }
+    }
+}
+
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "AstPass::push_bind_param borrows the bind for lifetime 'b"
 )]
-fn push_lapsed_ids_cte<'b>(
+fn push_lapsed_ids_select<'b>(
     out: &mut diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
     now: &'b crate::TransactionAt,
     addresses: &'b [Address],
-    attempts_op: &'static str,
+    outcome: LapsedOutcome,
     limit: &'b i64,
 ) -> diesel::QueryResult<()> {
+    assert!(!addresses.is_empty(), "a lapsed sweep needs at least one address");
+    assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
+    assert!(*limit >= 1, "a lapsed sweep limit of {limit}");
+    let limit_max = i64::from(outcome.limit_max());
+    assert!(*limit <= limit_max, "a lapsed sweep limit of {limit}, past {limit_max}");
     out.push_sql(
         "SELECT id FROM outbox \
          WHERE dead_at IS NULL \
@@ -1277,7 +1316,7 @@ fn push_lapsed_ids_cte<'b>(
     out.push_sql(" AND (kind = 'lasting' OR expires_at > ");
     out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(now)?;
     out.push_sql(") AND attempts ");
-    out.push_sql(attempts_op);
+    out.push_sql(outcome.attempts_operator());
     out.push_sql(" tries_max AND address = ANY(");
     out.push_bind_param::<
         diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
@@ -1292,10 +1331,23 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for LapsedSweep<'_> {
         &'b self,
         mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
     ) -> diesel::QueryResult<()> {
+        assert!(!has_duplicate_address(self.addresses), "duplicate address in lapsed sweep");
         out.push_sql("WITH buried_ids AS (");
-        push_lapsed_ids_cte(&mut out, &self.now, self.addresses, ">=", &self.buried_limit)?;
+        push_lapsed_ids_select(
+            &mut out,
+            &self.now,
+            self.addresses,
+            LapsedOutcome::Buried,
+            &self.buried_limit,
+        )?;
         out.push_sql("), released_ids AS (");
-        push_lapsed_ids_cte(&mut out, &self.now, self.addresses, "<", &self.released_limit)?;
+        push_lapsed_ids_select(
+            &mut out,
+            &self.now,
+            self.addresses,
+            LapsedOutcome::Released,
+            &self.released_limit,
+        )?;
         out.push_sql(
             "), picked AS (\
              SELECT id, TRUE AS bury FROM buried_ids \
@@ -1391,27 +1443,55 @@ fn push_ready_row_select<'b>(
     Ok(())
 }
 
-fn push_claim_update_prefix<'b>(
-    out: &mut diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
-    available_at: &'b time::OffsetDateTime,
-    token: &'b crate::types::Uuidv7,
-) -> diesel::QueryResult<()> {
-    out.push_sql("UPDATE outbox SET attempts = attempts + 1, available_at = ");
-    out.push_bind_param::<diesel::sql_types::Timestamptz, time::OffsetDateTime>(available_at)?;
-    out.push_sql(", claim = ");
-    out.push_bind_param::<crate::schema::sql_types::Uuidv7, crate::types::Uuidv7>(token)?;
-    out.push_sql(", concurrency = ");
-    Ok(())
+#[derive(Clone, Copy)]
+enum ClaimConcurrency<'b> {
+    Fixed(Concurrency),
+    BySerialAddresses(&'b [Address]),
 }
 
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "QueryFragment::walk_ast borrows returning for lifetime 'b"
 )]
-fn push_claim_update_returning<'b>(
+fn push_claim_update<'b>(
     mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    available_at: &'b time::OffsetDateTime,
+    token: &'b crate::types::Uuidv7,
+    concurrency: ClaimConcurrency<'b>,
     returning: &'b diesel::dsl::AsSelect<ClaimedRow, diesel::pg::Pg>,
 ) -> diesel::QueryResult<()> {
+    assert_eq!(available_at.offset(), time::UtcOffset::UTC, "claim available_at {available_at}");
+    let (token_seconds, _) = token
+        .get_timestamp()
+        .unwrap_or_else(|| unreachable!("Uuidv7 always carries a timestamp"))
+        .to_unix();
+    let token_seconds = i64::try_from(token_seconds)
+        .unwrap_or_else(|_| unreachable!("48-bit millisecond timestamp fits in i64 seconds"));
+    assert!(
+        available_at.unix_timestamp() >= token_seconds,
+        "claim available_at {available_at} precedes claim token at {token_seconds}s"
+    );
+    out.push_sql("UPDATE outbox SET attempts = attempts + 1, available_at = ");
+    out.push_bind_param::<diesel::sql_types::Timestamptz, time::OffsetDateTime>(available_at)?;
+    out.push_sql(", claim = ");
+    out.push_bind_param::<crate::schema::sql_types::Uuidv7, crate::types::Uuidv7>(token)?;
+    out.push_sql(", concurrency = ");
+    match concurrency {
+        ClaimConcurrency::Fixed(Concurrency::Concurrent) => out.push_sql("'concurrent'"),
+        ClaimConcurrency::Fixed(Concurrency::Serial) => out.push_sql("'serial'"),
+        ClaimConcurrency::BySerialAddresses(serial) => {
+            assert!(serial.len() <= ADDRESSES_MAX, "{} serial addresses", serial.len());
+            out.push_sql("CASE WHEN outbox.address = ANY(");
+            out.push_bind_param::<
+                diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+                [Address],
+            >(serial)?;
+            out.push_sql(
+                ") THEN 'serial'::outbox_concurrency \
+                 ELSE 'concurrent'::outbox_concurrency END",
+            );
+        },
+    }
     out.push_sql(" WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) RETURNING ");
     diesel::query_builder::QueryFragment::walk_ast(returning, out)
 }
@@ -1444,6 +1524,32 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenConcurren
         &'b self,
         mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
     ) -> diesel::QueryResult<()> {
+        assert!(!self.addresses.is_empty(), "a concurrent claim needs at least one address");
+        assert!(self.addresses.len() <= ADDRESSES_MAX, "{} addresses", self.addresses.len());
+        assert_eq!(
+            self.addresses.len(),
+            self.limits.len(),
+            "unnest requires equal address and limit slices"
+        );
+        assert!(!has_duplicate_address(self.addresses), "duplicate address in concurrent claim");
+        assert!(
+            self.available_at > self.now.get(),
+            "claim available_at {} is not after {}",
+            self.available_at,
+            self.now.get()
+        );
+        let mut limits_total = 0_usize;
+        for &limit in self.limits {
+            assert!(limit >= 1, "a concurrent room limit of {limit}");
+            let limit_usize =
+                usize::try_from(limit).unwrap_or_else(|_| unreachable!("checked >= 1"));
+            limits_total = limits_total.saturating_add(limit_usize);
+        }
+        assert!(
+            limits_total <= usize::from(CLAIMED_MAX.get()),
+            "{limits_total} concurrent rows requested, past {}",
+            CLAIMED_MAX.get()
+        );
         out.push_sql("WITH open_rooms AS (SELECT room.address, room.rows_max FROM unnest(");
         out.push_bind_param::<
             diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
@@ -1469,9 +1575,13 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenConcurren
              LIMIT room.rows_max\
              ) AS candidate) ",
         );
-        push_claim_update_prefix(&mut out, &self.available_at, &self.token)?;
-        out.push_sql("'concurrent'");
-        push_claim_update_returning(out, &self.returning)
+        push_claim_update(
+            out,
+            &self.available_at,
+            &self.token,
+            ClaimConcurrency::Fixed(Concurrency::Concurrent),
+            &self.returning,
+        )
     }
 }
 
@@ -1502,6 +1612,15 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenSerial<'_
         &'b self,
         mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
     ) -> diesel::QueryResult<()> {
+        assert!(!self.addresses.is_empty(), "a serial claim needs at least one address");
+        assert!(self.addresses.len() <= ADDRESSES_MAX, "{} addresses", self.addresses.len());
+        assert!(!has_duplicate_address(self.addresses), "duplicate address in serial claim");
+        assert!(
+            self.available_at > self.now.get(),
+            "claim available_at {} is not after {}",
+            self.available_at,
+            self.now.get()
+        );
         out.push_sql("WITH open_rooms AS (SELECT room.address FROM unnest(");
         out.push_bind_param::<
             diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
@@ -1523,9 +1642,13 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenSerial<'_
              LIMIT 1\
              ) AS candidate) ",
         );
-        push_claim_update_prefix(&mut out, &self.available_at, &self.token)?;
-        out.push_sql("'serial'");
-        push_claim_update_returning(out, &self.returning)
+        push_claim_update(
+            out,
+            &self.available_at,
+            &self.token,
+            ClaimConcurrency::Fixed(Concurrency::Serial),
+            &self.returning,
+        )
     }
 }
 
@@ -1557,6 +1680,21 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimShared<'_> {
         &'b self,
         mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
     ) -> diesel::QueryResult<()> {
+        let addresses_total = self.concurrent.len() + self.serial.len();
+        assert!(addresses_total >= 1, "a shared claim needs at least one address");
+        assert!(addresses_total <= ADDRESSES_MAX, "{addresses_total} addresses");
+        assert!(!has_duplicate_address(self.concurrent), "duplicate concurrent address");
+        assert!(!has_duplicate_address(self.serial), "duplicate serial address");
+        assert!(
+            !self.concurrent.iter().any(|address| self.serial.contains(address)),
+            "shared claim addresses must be disjoint between concurrent and serial"
+        );
+        assert!(
+            self.available_at > self.now.get(),
+            "claim available_at {} is not after {}",
+            self.available_at,
+            self.now.get()
+        );
         out.push_sql("WITH claimable AS (SELECT room.address FROM unnest(");
         out.push_bind_param::<
             diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
@@ -1579,17 +1717,13 @@ impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimShared<'_> {
              FOR UPDATE SKIP LOCKED \
              LIMIT 1) ",
         );
-        push_claim_update_prefix(&mut out, &self.available_at, &self.token)?;
-        out.push_sql("CASE WHEN outbox.address = ANY(");
-        out.push_bind_param::<
-            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
-            [Address],
-        >(self.serial)?;
-        out.push_sql(
-            ") THEN 'serial'::outbox_concurrency \
-             ELSE 'concurrent'::outbox_concurrency END",
-        );
-        push_claim_update_returning(out, &self.returning)
+        push_claim_update(
+            out,
+            &self.available_at,
+            &self.token,
+            ClaimConcurrency::BySerialAddresses(self.serial),
+            &self.returning,
+        )
     }
 }
 
@@ -2801,7 +2935,8 @@ mod tests {
     #[test]
     fn outbox_cte_builders_emit_expected_sql_and_static_query_ids() {
         use diesel::expression::SelectableHelper as _;
-        use diesel::query_builder::{QueryBuilder as _, QueryId as _};
+        use diesel::query_builder::QueryBuilder as _;
+        use diesel::query_builder::QueryId as _;
 
         const {
             assert!(<crate::queries::outbox::LapsedSweep<'_>>::HAS_STATIC_QUERY_ID);
@@ -2825,6 +2960,7 @@ mod tests {
         let limits = [2_i32];
 
         let to_sql = |query: &dyn diesel::query_builder::QueryFragment<diesel::pg::Pg>| {
+            assert!(query.is_safe_to_cache_prepared(&diesel::pg::Pg).unwrap());
             let mut builder = diesel::pg::PgQueryBuilder::default();
             query.to_sql(&mut builder, &diesel::pg::Pg).unwrap();
             builder.finish()
@@ -3010,5 +3146,78 @@ mod tests {
                  RETURNING {claimed_returning}"
             )
         );
+    }
+
+    #[test]
+    #[should_panic = "unnest requires equal address and limit slices"]
+    fn concurrent_claim_cte_refuses_mismatched_address_and_limit_slices() {
+        use diesel::expression::SelectableHelper as _;
+        use diesel::query_builder::QueryFragment as _;
+
+        let now = database_runtime::testing::transaction_at(
+            time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10),
+        );
+        let token = crate::types::Uuidv7::new(now);
+        let addresses = [
+            crate::queries::outbox::Address::new("alpha"),
+            crate::queries::outbox::Address::new("beta"),
+        ];
+        let limits = [1_i32];
+        let query = crate::queries::outbox::ClaimOpenConcurrent {
+            addresses: &addresses,
+            limits: &limits,
+            now,
+            available_at: now.get() + time::Duration::seconds(130),
+            token,
+            returning: crate::queries::outbox::ClaimedRow::as_select(),
+        };
+        let mut builder = diesel::pg::PgQueryBuilder::default();
+        let _ = query.to_sql(&mut builder, &diesel::pg::Pg);
+    }
+
+    #[test]
+    #[should_panic = "shared claim addresses must be disjoint between concurrent and serial"]
+    fn shared_claim_cte_refuses_overlapping_concurrent_and_serial_addresses() {
+        use diesel::expression::SelectableHelper as _;
+        use diesel::query_builder::QueryFragment as _;
+
+        let now = database_runtime::testing::transaction_at(
+            time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10),
+        );
+        let token = crate::types::Uuidv7::new(now);
+        let alpha = [crate::queries::outbox::Address::new("alpha")];
+        let query = crate::queries::outbox::ClaimShared {
+            concurrent: &alpha,
+            serial: &alpha,
+            now,
+            available_at: now.get() + time::Duration::seconds(130),
+            token,
+            returning: crate::queries::outbox::ClaimedRow::as_select(),
+        };
+        let mut builder = diesel::pg::PgQueryBuilder::default();
+        let _ = query.to_sql(&mut builder, &diesel::pg::Pg);
+    }
+
+    #[test]
+    #[should_panic = "a lapsed sweep limit of 0"]
+    fn lapsed_sweep_cte_refuses_non_positive_limit() {
+        use diesel::expression::SelectableHelper as _;
+        use diesel::query_builder::QueryFragment as _;
+
+        let now = database_runtime::testing::transaction_at(
+            time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(10),
+        );
+        let addresses = [crate::queries::outbox::Address::new("alpha")];
+        let query = crate::queries::outbox::LapsedSweep {
+            now,
+            addresses: &addresses,
+            buried_limit: 0,
+            released_limit: 1,
+            buried_error: crate::queries::outbox::OutboxError::cut("buried"),
+            released_error: crate::queries::outbox::OutboxError::cut("released"),
+            returning: crate::queries::outbox::EndedRow::as_select(),
+        };
+        let mut builder = diesel::pg::PgQueryBuilder::default();
+        let _ = query.to_sql(&mut builder, &diesel::pg::Pg);
     }
 }
