@@ -158,6 +158,7 @@ let
     "scripts/fake-control-plane.py"
     "scripts/fake-github.py"
     "scripts/test-quickstart.py"
+    "scripts/verify-image-metadata.py"
     "vulnix.toml"
   ];
   unread = fileset.difference (present [
@@ -175,6 +176,7 @@ let
     "licenses"
     "llms.txt"
     "scripts/publish.py"
+    "scripts/test-verify-image-metadata.py"
     "sgconfig.yml"
     "site"
   ]) (fileset.union readByNix siteFavicon);
