@@ -1,6 +1,6 @@
 const TRIED_MAX: usize = 5;
 pub const AT_START: &str = "At the start";
-pub const BEFORE_DEPLOY: &str = "Just before the deploy";
+pub const BEFORE_DEPLOY: &str = "Just before the merge";
 
 pub(crate) struct Checked {
     watches: Vec<database::queries::fixes::Watch>,
@@ -13,11 +13,13 @@ impl Checked {
         kind: database::queries::inbox::Kind,
     ) -> Result<Self, database::Error> {
         let watches = database::queries::fixes::latest(connection, kind).await?;
+        assert!(watches.iter().all(|watch| watch.item.kind() == kind));
         let archives = if watches.is_empty() {
             Vec::new()
         } else {
             database::queries::inbox::archives(connection, kind).await?
         };
+        assert!(archives.iter().all(|done| done.item.kind() == kind));
         Ok(Self { watches, archives })
     }
 
@@ -26,6 +28,10 @@ impl Checked {
         id: &database::queries::inbox::Item,
     ) -> Option<&database::queries::fixes::Watch> {
         self.watches.iter().find(|watch| watch.item == *id)
+    }
+
+    fn archived_at(&self, id: &database::queries::inbox::Item) -> Option<time::OffsetDateTime> {
+        self.archives.iter().find(|done| done.item == *id).map(|archived| archived.at)
     }
 
     pub(crate) fn pull_request(
@@ -42,22 +48,29 @@ impl Checked {
         changed_at: time::OffsetDateTime,
     ) {
         let Some(watch) = self.watch_of(id) else { return };
-        let archived_at =
-            self.archives.iter().find(|done| done.item == *id).map(|archived| archived.at);
-        overlay(item, watch, archived_at, changed_at);
+        overlay(item, watch, self.archived_at(id), changed_at);
     }
 
-    pub(crate) fn failed_fix(
-        &self,
-        id: &database::queries::inbox::Item,
-    ) -> Option<sentinel::grade::FailedFix> {
-        let watch = self.watch_of(id)?;
-        let database::queries::fixes::Phase::Judged { judged, .. } = &watch.phase else {
-            return None;
-        };
-        let (verdict, at) = settled(judged);
-        let is_archived = self.archives.iter().any(|done| done.item == *id && done.at > at);
-        if is_archived { None } else { failed(verdict) }
+    pub(crate) fn active_items(&self) -> impl Iterator<Item = &database::queries::inbox::Item> {
+        self.watches.iter().filter_map(|watch| {
+            let can_enter_active = match &watch.phase {
+                database::queries::fixes::Phase::Waiting { .. }
+                | database::queries::fixes::Phase::Watching(_) => true,
+                database::queries::fixes::Phase::Judged { judged, .. } => {
+                    let (verdict, at) = settled(judged);
+                    let is_archived =
+                        self.archived_at(&watch.item).is_some_and(|archived| archived > at);
+                    let needs_attention = match verdict {
+                        database::types::fixes::FixVerdict::NotFixed
+                        | database::types::fixes::FixVerdict::Worse
+                        | database::types::fixes::FixVerdict::CantTell => true,
+                        database::types::fixes::FixVerdict::Fixed => false,
+                    };
+                    !is_archived && needs_attention
+                },
+            };
+            can_enter_active.then_some(&watch.item)
+        })
     }
 }
 
@@ -69,10 +82,10 @@ fn settled(
         .map_or((judged.verdict, judged.at), |overruled| (overruled.verdict, overruled.at))
 }
 
-const fn failed(verdict: database::types::fixes::FixVerdict) -> Option<sentinel::grade::FailedFix> {
+const fn failed(verdict: database::types::fixes::FixVerdict) -> Option<crate::grade::FailedFix> {
     match verdict {
-        database::types::fixes::FixVerdict::NotFixed => Some(sentinel::grade::FailedFix::NotFixed),
-        database::types::fixes::FixVerdict::Worse => Some(sentinel::grade::FailedFix::Worse),
+        database::types::fixes::FixVerdict::NotFixed => Some(crate::grade::FailedFix::NotFixed),
+        database::types::fixes::FixVerdict::Worse => Some(crate::grade::FailedFix::Worse),
         database::types::fixes::FixVerdict::Fixed
         | database::types::fixes::FixVerdict::CantTell => None,
     }
@@ -80,21 +93,13 @@ const fn failed(verdict: database::types::fixes::FixVerdict) -> Option<sentinel:
 
 fn is_put_aside(item: &crate::inbox::item::Item) -> bool {
     match item.state {
-        crate::inbox::item::State::Snoozed
-        | crate::inbox::item::State::Muted
-        | crate::inbox::item::State::Dismissed => true,
-        crate::inbox::item::State::Closed => item.note.as_deref() == Some("not planned"),
+        crate::inbox::item::State::Snoozed | crate::inbox::item::State::Dismissed => true,
         crate::inbox::item::State::GotWorse
         | crate::inbox::item::State::NotFixed
         | crate::inbox::item::State::CheckNow
         | crate::inbox::item::State::CantTell
-        | crate::inbox::item::State::ReadyForReview
         | crate::inbox::item::State::Suggested
-        | crate::inbox::item::State::Held
-        | crate::inbox::item::State::Reflect
-        | crate::inbox::item::State::Filing
         | crate::inbox::item::State::Filed
-        | crate::inbox::item::State::InProgress
         | crate::inbox::item::State::Measuring
         | crate::inbox::item::State::Verifying
         | crate::inbox::item::State::Fixed
@@ -118,12 +123,10 @@ fn overlay(
         },
         database::queries::fixes::Phase::Waiting { stuck: None } => match &watch.merge {
             Some(merge) => {
-                let note = format!("#{} is merged and waits for its deploy", *merge.pull_request);
+                let note = format!("#{} was merged", *merge.pull_request);
                 (crate::inbox::item::State::Verifying, note, merge.at)
             },
-            None if item.state.tray() == crate::inbox::item::Tray::Done
-                || item.state == crate::inbox::item::State::Reflect =>
-            {
+            None if item.state.tray() == crate::inbox::item::Tray::Done => {
                 let note = "someone started it again".to_owned();
                 (crate::inbox::item::State::Filed, note, watch.started_at)
             },
@@ -171,23 +174,23 @@ fn overlay(
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cell {
-    pub reading: sentinel::check::Reading,
+    pub reading: crate::check::Reading,
     pub at: time::OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
-    pub check: sentinel::check::Check,
+    pub check: crate::check::Check,
     pub at_start: Option<Cell>,
     pub before_deploy: Option<Cell>,
     pub readings: Vec<(&'static str, Cell)>,
-    pub verdict: Option<sentinel::check::Verdict>,
+    pub verdict: Option<crate::check::Verdict>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decided {
-    pub verdict: sentinel::check::Verdict,
-    pub by_garimpo: sentinel::check::Verdict,
+    pub verdict: crate::check::Verdict,
+    pub by_garimpo: crate::check::Verdict,
     pub reason: String,
     pub at: time::OffsetDateTime,
     pub is_overruled: bool,
@@ -196,7 +199,7 @@ pub struct Decided {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tried {
     pub solution: Option<String>,
-    pub verdict: sentinel::check::Verdict,
+    pub verdict: crate::check::Verdict,
     pub reason: String,
     pub at: time::OffsetDateTime,
 }
@@ -213,7 +216,7 @@ pub enum Stage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fix {
     pub stage: Stage,
-    pub plan: sentinel::check::Plan,
+    pub plan: crate::check::Plan,
     pub solution: Option<String>,
     pub started_at: time::OffsetDateTime,
     pub repository: Option<String>,
@@ -261,7 +264,7 @@ pub(crate) fn tried(watches: &[database::queries::fixes::Watch]) -> Vec<Tried> {
         .iter()
         .filter_map(|watch| {
             let decided = decided(watch)?;
-            (decided.verdict != sentinel::check::Verdict::Fixed).then(|| Tried {
+            (decided.verdict != crate::check::Verdict::Fixed).then(|| Tried {
                 solution: watch.solution.as_ref().map(|title| (**title).to_owned()),
                 verdict: decided.verdict,
                 reason: decided.reason,
@@ -272,23 +275,17 @@ pub(crate) fn tried(watches: &[database::queries::fixes::Watch]) -> Vec<Tried> {
         .collect()
 }
 
-pub(crate) fn measured(watch: &database::queries::fixes::Watch) -> Option<String> {
-    let decided = decided(watch)?;
-    let who = if decided.is_overruled { " (a person's verdict)" } else { "" };
-    Some(format!("{}{who}. {}", decided.verdict.label(), decided.reason))
-}
-
 impl Tried {
     pub(crate) const fn has_failed(&self) -> bool {
         match self.verdict {
-            sentinel::check::Verdict::NotFixed | sentinel::check::Verdict::Worse => true,
-            sentinel::check::Verdict::Fixed | sentinel::check::Verdict::CantTell => false,
+            crate::check::Verdict::NotFixed | crate::check::Verdict::Worse => true,
+            crate::check::Verdict::Fixed | crate::check::Verdict::CantTell => false,
         }
     }
 }
 
-pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -> Option<String> {
-    let is_private = audience == sentinel::render::Audience::Private;
+pub(crate) fn as_prompt(tried: &[Tried], audience: crate::solution::Audience) -> Option<String> {
+    let is_private = audience == crate::solution::Audience::Private;
     let lines: Vec<String> = tried
         .iter()
         .filter(|tried| tried.has_failed())
@@ -306,7 +303,7 @@ pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -
         return None;
     }
     Some(audience.clean(&format!(
-        "## Already tried\n\nThese fixes were deployed and checked. Don't repeat them:\n\n{}",
+        "## Already tried\n\nThese fixes were merged and checked. Don't repeat them:\n\n{}",
         lines.join("\n")
     )))
 }
@@ -314,7 +311,7 @@ pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -
 const fn stage_label(stage: database::types::fixes::FixStage) -> &'static str {
     match stage {
         database::types::fixes::FixStage::Before => AT_START,
-        database::types::fixes::FixStage::Waiting => "Waiting for the deploy",
+        database::types::fixes::FixStage::Waiting => "Waiting for the merge",
         database::types::fixes::FixStage::BeforeDeploy => BEFORE_DEPLOY,
         database::types::fixes::FixStage::Soon => "Soon after",
         database::types::fixes::FixStage::Hour => "After an hour",
@@ -337,7 +334,7 @@ const fn is_after_deploy(stage: database::types::fixes::FixStage) -> bool {
 
 fn table(
     watch: &database::queries::fixes::Watch,
-    plan: &sentinel::check::Plan,
+    plan: &crate::check::Plan,
     stored: &[database::queries::fixes::Reading],
 ) -> Vec<Row> {
     let elapsed_at = |at: time::OffsetDateTime| watch.deployed().map(|deployed| at - deployed.at);
@@ -363,13 +360,13 @@ fn table(
             reads.sort_by_key(|read| read.read_at);
             let verdict = reads.last().and_then(|last| {
                 let is_early = last.stage != database::types::fixes::FixStage::Last;
-                if is_early && check.role != sentinel::check::Role::Guard {
+                if is_early {
                     return None;
                 }
                 let window = time::Duration::minutes(i64::from(check.settles_after_minutes()));
                 elapsed_at(last.read_at).filter(|elapsed| *elapsed >= window)?;
                 let after = crate::fixes::watch::reading_of(last);
-                let measured = sentinel::check::Measured {
+                let measured = crate::check::Measured {
                     check,
                     at_start: at_start.as_ref().map(|cell| &cell.reading),
                     before_deploy: before_deploy.as_ref().map(|cell| &cell.reading),
@@ -390,7 +387,6 @@ fn table(
 
 fn roll_back(
     watch: &database::queries::fixes::Watch,
-    events: &[database::queries::fixes::Event],
     target: Option<&crate::fixes::Target>,
 ) -> String {
     let mut text = match &watch.merge {
@@ -403,22 +399,8 @@ fn roll_back(
                 .map_or_else(String::new, |commit| format!(" (commit {:.10})", commit.as_str()));
             format!("Roll back pull request #{}{commit}{repository}.", *merge.pull_request)
         },
-        None => "garimpo didn't see which change was deployed.".to_owned(),
+        None => "garimpo didn't see which change was merged.".to_owned(),
     };
-    let since = watch.deployed().map(|deployed| deployed.at);
-    let later: Vec<&str> = events
-        .iter()
-        .filter(|event| event.kind == database::types::fixes::FixEventKind::DeployedAgain)
-        .filter(|event| since.is_some_and(|since| event.at >= since))
-        .filter_map(|event| {
-            event.version.as_ref().map(database::types::fixes::RunningVersion::as_str)
-        })
-        .collect();
-    if !later.is_empty() {
-        text.push_str(" Later versions were deployed during the watch, so look at them too: ");
-        text.push_str(&later.join(", "));
-        text.push('.');
-    }
     text.push_str(" garimpo rolls nothing back itself.");
     text
 }
@@ -426,29 +408,27 @@ fn roll_back(
 pub(crate) fn comment(
     decided: &Decided,
     rows: &[Row],
-    audience: sentinel::render::Audience,
+    audience: crate::solution::Audience,
     link: Option<&str>,
 ) -> String {
     let mut text =
-        format!("garimpo checked this fix after its deploy: **{}**.", decided.verdict.label());
+        format!("garimpo checked this fix after the merge: **{}**.", decided.verdict.label());
     if decided.is_overruled {
         text.push_str(" A person decided this verdict.");
     }
-    if audience == sentinel::render::Audience::Private {
+    if audience == crate::solution::Audience::Private {
         text.push_str("\n\n");
         text.push_str(&decided.reason);
         for row in rows {
             let shown = |cell: Option<&Cell>| match cell.map(|cell| &cell.reading) {
-                Some(sentinel::check::Reading::Found(value)) => {
-                    sentinel::config::format_value(*value)
-                },
-                Some(sentinel::check::Reading::Quiet) => "nothing".to_owned(),
-                Some(sentinel::check::Reading::Unreadable(_)) | None => "not read".to_owned(),
+                Some(crate::check::Reading::Found(value)) => crate::text::format_value(*value),
+                Some(crate::check::Reading::Quiet) => "nothing".to_owned(),
+                Some(crate::check::Reading::Unreadable(_)) | None => "not read".to_owned(),
             };
             let is_read =
-                |cell: &&Cell| !matches!(cell.reading, sentinel::check::Reading::Unreadable(_));
+                |cell: &&Cell| !matches!(cell.reading, crate::check::Reading::Unreadable(_));
             let before = match (row.before_deploy.as_ref().filter(is_read), row.check.before) {
-                (None, Some(cited)) => sentinel::config::format_value(cited),
+                (None, Some(cited)) => crate::text::format_value(cited),
                 (before_deploy, _) => shown(before_deploy.or(row.at_start.as_ref())),
             };
             let after = shown(row.readings.last().map(|(_, cell)| cell));
@@ -479,7 +459,7 @@ fn shown(
                 .url(repository.map(|repo| format!("https://github.com/{repo}/pull/{number}")))
         },
         database::types::fixes::FixEventKind::Deployed => {
-            crate::inbox::detail::Event::new(event.at, format!("Deployed{version}"))
+            crate::inbox::detail::Event::new(event.at, format!("Measurement started{version}"))
         },
         database::types::fixes::FixEventKind::DeployedAgain => crate::inbox::detail::Event::new(
             event.at,
@@ -534,7 +514,6 @@ pub(crate) async fn history(
     connection: &mut database::ReadConnection<'_>,
     item: &database::queries::inbox::Item,
     link: Option<&str>,
-    config: Option<&std::sync::Arc<sentinel::config::Config>>,
 ) -> Result<History, database::Error> {
     let watches = database::queries::fixes::watches_of(connection, item).await?;
     let mut history =
@@ -542,33 +521,11 @@ pub(crate) async fn history(
     let Some(latest) = watches.first() else { return Ok(history) };
     let target = crate::fixes::target(connection, item).await?;
     let repository = target.as_ref().map(crate::fixes::Target::repository);
-    let mut latest_events = Vec::new();
     for watch in &watches {
         let events = database::queries::fixes::events(connection, watch.id).await?;
         history.events.extend(events.iter().map(|event| shown(event, repository.as_deref())));
-        if watch.id == latest.id {
-            latest_events = events;
-        }
     }
-    let visibilities = crate::sentinel::suggestions::Visibilities::load(connection).await?;
-    let audience = repository.as_deref().map_or(sentinel::render::Audience::Public, |repository| {
-        let known = crate::insights::audience(repository, &visibilities);
-        let sentinel = config.filter(|_| {
-            matches!(item, database::queries::inbox::Item::Finding(_))
-                && known != sentinel::render::Audience::Private
-        });
-        let declared = sentinel.zip(sentinel::config::Repo::parse(repository).ok());
-        match declared {
-            Some((config, repo))
-                if visibilities.of(&repo).is_none()
-                    && config.visibility_for_repo(&repo)
-                        == sentinel::config::RepoVisibility::Private =>
-            {
-                sentinel::render::Audience::Private
-            },
-            _ => known,
-        }
-    });
+    let audience = crate::insights::audience(connection, repository.as_deref()).await?;
     history.prompt = as_prompt(&history.tried, audience);
     let plan = match crate::fixes::plan_of(latest) {
         Ok(plan) => plan,
@@ -599,9 +556,9 @@ pub(crate) async fn history(
         | database::queries::fixes::Phase::Judged { .. } => None,
     };
     let is_worse =
-        decided.as_ref().is_some_and(|found| found.verdict == sentinel::check::Verdict::Worse);
+        decided.as_ref().is_some_and(|found| found.verdict == crate::check::Verdict::Worse);
     let is_fixed =
-        decided.as_ref().is_some_and(|found| found.verdict == sentinel::check::Verdict::Fixed);
+        decided.as_ref().is_some_and(|found| found.verdict == crate::check::Verdict::Fixed);
     history.fix = Some(Fix {
         stage,
         solution: latest.solution.as_ref().map(|title| (**title).to_owned()),
@@ -622,7 +579,7 @@ pub(crate) async fn history(
         next_look_at: latest.is_open().then_some(latest.next_look_at),
         is_asked: latest.asked_at.is_some(),
         stuck,
-        roll_back: is_worse.then(|| roll_back(latest, &latest_events, target.as_ref())),
+        roll_back: is_worse.then(|| roll_back(latest, target.as_ref())),
         comment: decided
             .as_ref()
             .filter(|_| has_issue)

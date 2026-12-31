@@ -1,9 +1,25 @@
-import type { ListMutationJobsRequest } from "$lib/proto/garimpo/v1/runs";
-import { JobState } from "$lib/proto/garimpo/v1/types";
+import { MutationTool, type ListMutationJobsRequest } from "$lib/proto/garimpo/v1/runs";
+import { JobKind, JobState } from "$lib/proto/garimpo/v1/types";
+import type { MutationTargetView, MutationToolName } from "$lib/mutants";
 import { isValidMutationShardCount } from "$lib/schedule";
-import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
+import { targetAdmissibilityView } from "$lib/server/fuzz";
+import { InvalidResponseError, projects, runs, unary } from "$lib/server/grpc";
 
 const REPORTS_PER_PAGE = 4;
+
+function validateJobTool(jobId: string, tool: MutationTool | undefined): MutationToolName {
+  if (
+    tool === undefined ||
+    tool === MutationTool.UNSPECIFIED ||
+    tool === MutationTool.CARGO_MUTANTS
+  ) {
+    return "cargo_mutants";
+  }
+  if (tool === MutationTool.STRYKER) {
+    return "stryker";
+  }
+  throw new InvalidResponseError(`MutationJob ${jobId} has unknown tool ${String(tool)}`);
+}
 
 function validateJobShard(
   jobId: string,
@@ -42,12 +58,17 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
     const shard = validateJobShard(jobId, job.shardIndex, job.shardCount);
     return {
       rawJobId: job.jobId,
+      jobState: job.state,
       visible: position >= start && position < start + REPORTS_PER_PAGE,
       summary: {
         jobId,
         runId: job.runId.toString(),
         target: job.target,
-        incomplete: job.state === JobState.INCOMPLETE,
+        tool: validateJobTool(jobId, job.tool),
+        incomplete:
+          job.state === JobState.INCOMPLETE ||
+          job.state === JobState.PREEMPTED ||
+          job.state === JobState.CANCELLED,
         shardIndex: shard.shardIndex,
         shardCount: shard.shardCount,
         offset,
@@ -55,7 +76,7 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
     };
   });
   return Promise.all(
-    entries.map(async ({ rawJobId, visible, summary }) => {
+    entries.map(async ({ rawJobId, jobState, visible, summary }) => {
       if (!visible) {
         return { ...summary, details: undefined };
       }
@@ -66,9 +87,32 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
         console.error("GetMutationReport failed", summary.jobId, caught);
         return null;
       });
-      return { ...summary, details };
+      const failedIncomplete =
+        jobState === JobState.FAILED &&
+        details !== null &&
+        (details.total === undefined ||
+          details.caught + details.missed + details.timeout + details.unviable < details.total);
+      return { ...summary, incomplete: summary.incomplete || failedIncomplete, details };
     }),
   );
 }
 
 export type MutationReportView = Awaited<ReturnType<typeof mutationReports>>[number];
+
+export async function projectMutationTargets(slug: string): Promise<MutationTargetView[]> {
+  const client = projects();
+  const response = await unary(client, client.getProject, {
+    lookup: { oneofKind: "slug", slug },
+  });
+  return response.targets
+    .filter((target) => target.kind === JobKind.MUTATION)
+    .map((target) => ({
+      publicId: target.publicId,
+      name: target.name,
+      enabled: target.enabled,
+      cpuMillicores: target.cpuMillicores,
+      memoryMib: target.memoryMib,
+      defaultDurationSeconds: target.defaultDurationSeconds,
+      admissibility: targetAdmissibilityView(target.admissibility),
+    }));
+}

@@ -645,6 +645,7 @@ impl features::webhook_recovery::HookDeliveries for RecordedMeanwhile {
         let event =
             database::queries::github_webhook_deliveries::WebhookEventName::parse("push").unwrap();
         let delivery = features::webhook_recovery::HookDelivery {
+            repository_id: None,
             id: 1,
             guid,
             event,
@@ -692,4 +693,244 @@ async fn a_delivery_recorded_while_its_payload_is_fetched_is_not_reported_lost()
     let swept = recovery.sweep().await;
     assert_eq!((swept.missed, swept.unrecoverable, swept.failed), (1, 0, 0));
     assert_eq!(recovery.sweep().await.missed, 0);
+}
+
+fn checklist(number: u64, head: &str, action: &str, second: u8, body: &str) -> serde_json::Value {
+    let mut payload = own_pull_request(number, head);
+    payload["action"] = action.into();
+    let pr = &mut payload["pull_request"];
+    pr["state"] = if action == "closed" { "closed" } else { "open" }.into();
+    pr["updated_at"] = format!("2026-12-28T00:00:{second:02}Z").into();
+    pr["body"] = body.into();
+    pr["draft"] = true.into();
+    payload
+}
+
+async fn set_before_merge(harness: &crate::serve::github_tests::WalkingHarness, enabled: bool) {
+    configure_checklist(harness, enabled, "gate").await;
+}
+
+async fn configure_checklist(
+    harness: &crate::serve::github_tests::WalkingHarness,
+    enabled: bool,
+    mode: &str,
+) {
+    let repo = crate::serve::github_tests::REPO_ID;
+    let installation = crate::serve::github_tests::INSTALLATION_ID;
+    let projects = format!(
+        r#"
+[[projects]]
+repo = "lorenzolfm/garimpo"
+github_repo_id = {repo}
+installation_id = {installation}
+trusted_authors = ["lorenzolfm", "example-bot[bot]"]
+default_labels = ["homelab-2"]
+mode = "{mode}"
+hold_bot_pull_requests = true
+before_merge_check = {enabled}
+"#
+    );
+    let result = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_projects_toml(&harness.public_db.pool(), &projects),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)),
+        "{result:?}"
+    );
+}
+
+async fn reports(
+    harness: &crate::serve::github_tests::WalkingHarness,
+    project: i64,
+) -> Vec<crate::serve::github_tests::RecordedRequest> {
+    crate::serve::github_tests::wait_until_handled::<features::before_merge::Update>(
+        &harness.public_db.pool(),
+        "project_id",
+        &project.to_string(),
+    )
+    .await;
+    harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|request| request.body["name"] == features::before_merge::CHECK_NAME)
+        .collect()
+}
+
+#[tokio::test]
+async fn before_merge_backfills_and_recovers_edits_without_running_ci() {
+    let mut recovery = Recovery::start().await;
+    let head = "a".repeat(40);
+    let open = checklist(7, &head, "opened", 1, "## Before merge\r\n- [ ] create @dir");
+    let edit = checklist(7, &head, "edited", 2, "## Before merge\n- [x] done");
+    recovery.post("draft", "pull_request", &open).await;
+    recovery.github_lists("missed", "pull_request", &edit, seconds(3), 502);
+    assert_eq!(recovery.sweep().await.missed, 0);
+    assert!(reports(&recovery.harness, recovery.project).await.is_empty());
+    recovery.harness.mock_state.open_pulls.lock().await.push(open["pull_request"].clone());
+    set_before_merge(&recovery.harness, true).await;
+    let checks = reports(&recovery.harness, recovery.project).await;
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].body["head_sha"], head);
+    assert_eq!(checks[0].body["conclusion"], "failure");
+    assert_eq!(checks[0].body["output"]["summary"], "- #7 — create &#64;dir");
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    let checks = reports(&recovery.harness, recovery.project).await;
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1].method, "PATCH");
+    assert_eq!(checks[1].body["conclusion"], "success");
+    recovery.post("late", "pull_request", &open).await;
+    recovery.post("repeat", "pull_request", &edit).await;
+    recovery.post("repeat", "pull_request", &edit).await;
+    assert_eq!(reports(&recovery.harness, recovery.project).await.len(), 2);
+    let clear = checklist(7, &head, "edited", 3, "# Before merging\n* [ ] again");
+    recovery.post("clear", "pull_request", &clear).await;
+    let checks = reports(&recovery.harness, recovery.project).await;
+    assert_eq!(checks[2].path, checks[1].path);
+    assert_eq!(checks[2].body["conclusion"], "failure");
+    assert_eq!(recovery.runs().await, Vec::<crate::proto::Run>::new());
+}
+
+#[tokio::test]
+async fn before_merge_tracks_both_heads_when_a_shared_commit_splits() {
+    let recovery = Recovery::start().await;
+    set_before_merge(&recovery.harness, true).await;
+    let head = "a".repeat(40);
+    let next = "b".repeat(40);
+    let tasks = "# Before merge\n+ [ ] add secret";
+    let post = async |id: &str, body: serde_json::Value| {
+        assert!(recovery.post(id, "pull_request", &body).await.is_success());
+        reports(&recovery.harness, recovery.project).await
+    };
+    let checks = post("first", checklist(7, &head, "opened", 1, "no section")).await;
+    assert_eq!(checks[0].body["conclusion"], "success");
+    let checks = post("second", checklist(8, &head, "opened", 2, tasks)).await;
+    assert_eq!(checks[1].body["conclusion"], "failure");
+    let checks = post("edit", checklist(7, &head, "edited", 3, "")).await;
+    assert_eq!(checks[2].body["conclusion"], "failure");
+    let checks = post("push", checklist(8, &next, "synchronize", 4, tasks)).await;
+    assert_eq!(checks[3].method, "PATCH");
+    assert_eq!(checks[3].path, checks[1].path);
+    assert_eq!(checks[3].body["conclusion"], "success");
+    assert_eq!(checks[4].body["head_sha"], next);
+    assert_eq!(checks[4].body["conclusion"], "failure");
+    let checks = post("reopen", checklist(7, &next, "reopened", 5, "")).await;
+    assert_eq!(checks.last().unwrap().body["conclusion"], "failure");
+    let checks = post("close", checklist(8, &next, "closed", 6, tasks)).await;
+    assert_eq!(checks.last().unwrap().body["conclusion"], "success");
+}
+
+#[tokio::test]
+async fn before_merge_reports_for_a_held_bot_and_rerequest_leaves_it_held() {
+    let bot = crate::serve::github_tests::HELD_BOT;
+    let senders = format!("{bot},lorenzolfm").parse().unwrap();
+    let harness =
+        crate::serve::github_tests::WalkingHarness::start_with_senders(false, senders).await;
+    let mut control =
+        crate::serve::github_tests::ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    set_before_merge(&harness, true).await;
+    let head = "d".repeat(40);
+    let mut payload = checklist(8, &head, "synchronize", 1, "# Before merge\n- [ ] add secret");
+    payload["pull_request"]["draft"] = false.into();
+    payload["pull_request"]["user"]["login"] = bot.into();
+    payload["sender"] = serde_json::json!({"login":bot, "type":"Bot"});
+    let response = crate::serve::github_tests::deliver_webhook(
+        &harness,
+        "pull_request",
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    let run = crate::serve::github_tests::accepted_run_id(&response);
+    crate::serve::github_tests::assert_run_held(&mut control, run).await;
+    let project = crate::serve::github_tests::read_run(&mut control, run).await.project_id;
+    let checks = reports(&harness, project).await;
+    assert_eq!(checks[0].body["conclusion"], "failure");
+    let edit = checklist(8, &head, "edited", 2, "");
+    crate::serve::github_tests::deliver_webhook(
+        &harness,
+        "pull_request",
+        serde_json::to_vec(&edit).unwrap(),
+    )
+    .await;
+    let checks = reports(&harness, project).await;
+    assert_eq!(checks[1].body["conclusion"], "success");
+    let id: i64 = checks[1].path.rsplit('/').next().unwrap().parse().unwrap();
+    let rerun = serde_json::json!({
+        "action":"rerequested", "check_run":{"id":id, "head_sha":head},
+        "repository":edit["repository"], "sender":edit["sender"],
+    });
+    let answer = crate::serve::github_tests::deliver_webhook(
+        &harness,
+        "check_run",
+        serde_json::to_vec(&rerun).unwrap(),
+    )
+    .await;
+    assert_eq!(answer["status"], "ignored");
+    crate::serve::github_tests::assert_run_held(&mut control, run).await;
+}
+
+#[tokio::test]
+async fn before_merge_finds_a_blocker_on_the_second_page_and_forgets_it_when_disabled() {
+    let recovery = Recovery::start().await;
+    let head = "c".repeat(40);
+    let harness = &recovery.harness;
+    let pulls: Vec<_> = (1..=22)
+        .map(|number| {
+            let body = if number == 22 { "# Before merge\n- [ ] do this" } else { "" };
+            checklist(number, &head, "opened", 1, body)["pull_request"].clone()
+        })
+        .collect();
+    *harness.mock_state.open_pulls.lock().await = pulls;
+    set_before_merge(harness, true).await;
+    let checks = reports(harness, recovery.project).await;
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].body["output"]["summary"], "- #22 — do this");
+    set_before_merge(harness, true).await;
+    assert_eq!(reports(harness, recovery.project).await.len(), checks.len());
+    set_before_merge(harness, false).await;
+    harness.mock_state.open_pulls.lock().await.truncate(1);
+    set_before_merge(harness, true).await;
+    let checks = reports(harness, recovery.project).await;
+    let latest = checks.last().unwrap();
+    assert_eq!(latest.method, "PATCH");
+    assert_eq!(latest.body["conclusion"], "success");
+}
+
+#[tokio::test]
+async fn before_merge_refreshes_existing_checks_when_the_mode_changes() {
+    let recovery = Recovery::start().await;
+    let harness = &recovery.harness;
+    let open = checklist(7, &"a".repeat(40), "opened", 1, "# Before merge\n- [ ] deploy");
+    harness.mock_state.open_pulls.lock().await.push(open["pull_request"].clone());
+    for (index, (mode, expected)) in
+        [("shadow", "neutral"), ("gate", "failure"), ("shadow", "neutral")].iter().enumerate()
+    {
+        configure_checklist(harness, true, mode).await;
+        let checks = reports(harness, recovery.project).await;
+        assert_eq!(checks.len(), index + 1);
+        assert_eq!(checks[index].body["conclusion"], *expected);
+        if index > 0 {
+            assert_eq!(checks[index].method, "PATCH");
+        }
+    }
+}
+
+#[tokio::test]
+async fn before_merge_backfills_multiple_pages_of_distinct_heads() {
+    let recovery = Recovery::start().await;
+    let harness = &recovery.harness;
+    let count = u64::from(database::queries::before_merge::HEADS_PER_PAGE.get()) + 1;
+    *harness.mock_state.open_pulls.lock().await = (1..=count)
+        .map(|number| {
+            checklist(number, &format!("{number:040x}"), "opened", 1, "")["pull_request"].clone()
+        })
+        .collect();
+    set_before_merge(harness, true).await;
+    let checks = reports(harness, recovery.project).await;
+    assert_eq!(checks.len(), usize::try_from(count).unwrap());
+    assert_eq!(checks.last().unwrap().body["head_sha"], format!("{count:040x}"));
 }

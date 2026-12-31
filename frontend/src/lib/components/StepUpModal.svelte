@@ -1,50 +1,26 @@
 <script module lang="ts">
-  import type { PasskeyAssertionPayload } from "$lib/webauthn";
-
-  export type StepUpPayload =
-    | {
-        kind: "password";
-        password: string;
-        secondFactorKind: "none";
-      }
-    | {
-        kind: "password";
-        password: string;
-        secondFactorKind: "totp" | "recovery";
-        secondFactorCode: string;
-      }
-    | {
-        kind: "passkey";
-        assertion: PasskeyAssertionPayload;
-      };
-
-  export type StepUpSummaryItem = { label: string; mono?: boolean } & (
-    { value: string; timestamp?: never } | { value?: string; timestamp: string }
-  );
-
-  export class StepUpActionError extends Error {
-    requiredPermission?: string;
-
-    constructor(message: string, requiredPermission?: string) {
-      super(message);
-      this.name = "StepUpActionError";
-      this.requiredPermission = requiredPermission;
-    }
-  }
+  export { StepUpActionError, type StepUpPayload, type StepUpSummaryItem } from "$lib/step-up";
 </script>
 
 <script lang="ts">
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
-  import { AlertBanner, Button, SelectInput, TextInput } from "$lib/components/ui";
-  import { trapDialogTabKey } from "$lib/focus-trap";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { assertInvariant } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import { shortRpcName } from "$lib/permissions";
   import {
+    StepUpActionError,
     isMethodEnabled,
     resolveStepUp,
     type PasskeyEnrollment,
     type StepUpMethod,
+    type StepUpPayload,
+    type StepUpSummaryItem,
     type WebAuthnSupport,
   } from "$lib/step-up";
   import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";
@@ -81,10 +57,17 @@
   const uid = $props.id();
   const titleId = `${uid}-title`;
   const descriptionId = `${uid}-description`;
+  const formId = `${uid}-form`;
   const passwordId = `${uid}-password`;
   const secondFactorKindId = `${uid}-2fa-kind`;
   const secondFactorCodeId = `${uid}-2fa-code`;
   const stepUpGroupId = `${uid}-step-up-method`;
+
+  interface StepUpModalError {
+    readonly message: string;
+    readonly requiredPermission: string | null;
+    readonly sequence: number;
+  }
 
   let webauthnSupport = $state<WebAuthnSupport>("checking");
   let chosenMethod = $state<StepUpMethod | null>(null);
@@ -92,11 +75,10 @@
   let selectedSecondFactor = $state<"totp" | "recovery">("totp");
   let secondFactorCode = $state("");
   let submitting = $state(false);
-  let errorMessage = $state<string | null>(null);
-  let requiredPermission = $state<string | null>(null);
-  let dialogEl = $state<HTMLDivElement | null>(null);
+  let submitError = $state<StepUpModalError | null>(null);
+  let errorBannerEl = $state<HTMLDivElement | null>(null);
   let wasOpen = false;
-  let previouslyFocused: HTMLElement | null = null;
+  let errorSequence = 0;
 
   const resolution = $derived(
     resolveStepUp(webauthnSupport, passkeyEnrollment, totpEnabled, chosenMethod ?? initialMethod),
@@ -110,6 +92,19 @@
     secondFactorCode = "";
   }
 
+  function reportSubmitError(message: string, permission: string | null = null) {
+    const trimmed = message.trim();
+    assertInvariant(trimmed.length > 0, "step-up error message must be non-empty");
+    const normalizedPermission = permission?.trim() || null;
+    errorSequence += 1;
+    assertInvariant(errorSequence > 0, "step-up error sequence must stay positive");
+    submitError = {
+      message: trimmed,
+      requiredPermission: normalizedPermission,
+      sequence: errorSequence,
+    };
+  }
+
   onMount(() => {
     webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
@@ -118,42 +113,24 @@
     if (open && !wasOpen) {
       clearSecrets();
       selectedSecondFactor = "totp";
-      errorMessage = null;
-      requiredPermission = null;
+      submitError = null;
       submitting = false;
       chosenMethod = null;
-      if (typeof document !== "undefined") {
-        previouslyFocused =
-          document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        queueMicrotask(() => {
-          dialogEl?.focus();
-        });
-      }
     } else if (!open && wasOpen) {
       clearSecrets();
       selectedSecondFactor = "totp";
-      errorMessage = null;
-      requiredPermission = null;
+      submitError = null;
       chosenMethod = null;
-      if (previouslyFocused && previouslyFocused.isConnected) {
-        previouslyFocused.focus();
-      }
-      previouslyFocused = null;
     }
     wasOpen = open;
   });
 
-  function handleKeydown(event: KeyboardEvent) {
-    if (!open) {
-      return;
+  $effect(() => {
+    if (open && submitError !== null) {
+      void submitError.sequence;
+      errorBannerEl?.scrollIntoView?.({ block: "nearest" });
     }
-    if (event.key === "Escape" && !submitting) {
-      event.preventDefault();
-      onClose();
-      return;
-    }
-    trapDialogTabKey(event, dialogEl);
-  }
+  });
 
   function handleMethodChange(nextMethod: StepUpMethod) {
     if (!isMethodEnabled(resolution, nextMethod)) {
@@ -163,8 +140,7 @@
     if (nextMethod === "passkey") {
       clearSecrets();
     }
-    errorMessage = null;
-    requiredPermission = null;
+    submitError = null;
   }
 
   async function handleSubmit(event: SubmitEvent) {
@@ -177,8 +153,7 @@
       return;
     }
 
-    errorMessage = null;
-    requiredPermission = null;
+    submitError = null;
 
     const activeSecondFactor = secondFactorKind;
     if (active.method === "password") {
@@ -186,14 +161,15 @@
         throw new Error("Invariant violation: password step-up submitted while disabled");
       }
       if (!password) {
-        errorMessage = "Enter your current password to continue.";
+        reportSubmitError("Enter your current password to continue.");
         return;
       }
       if (activeSecondFactor !== "none" && !secondFactorCode.trim()) {
-        errorMessage =
+        reportSubmitError(
           activeSecondFactor === "totp"
             ? "Enter your 6-digit TOTP code to continue."
-            : "Enter a recovery code to continue.";
+            : "Enter a recovery code to continue.",
+        );
         return;
       }
     } else if (!active.passkeyEnabled) {
@@ -231,10 +207,13 @@
       }
     } catch (caught) {
       if (caught instanceof StepUpActionError) {
-        errorMessage = caught.message;
-        requiredPermission = caught.requiredPermission ?? null;
+        reportSubmitError(
+          caught.message.trim() || "Step-up verification failed.",
+          caught.requiredPermission ?? null,
+        );
       } else {
-        errorMessage = caught instanceof Error ? caught.message : String(caught);
+        const rawMessage = caught instanceof Error ? caught.message : String(caught);
+        reportSubmitError(rawMessage.trim() || "Step-up verification failed.");
       }
     } finally {
       submitting = false;
@@ -242,160 +221,139 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<OverlaySurface
+  {open}
+  variant="modal"
+  size="md"
+  {title}
+  {titleId}
+  {description}
+  {descriptionId}
+  {submitting}
+  bodyClass="overflow-y-auto px-6 py-4"
+  {onClose}
+>
+  <form id={formId} class="space-y-4" onsubmit={handleSubmit}>
+    {#if summaryItems.length > 0}
+      <dl
+        class="space-y-2 rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+               text-xs"
+      >
+        {#each summaryItems as item, index (`${index}:${item.label}`)}
+          <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <dt class="font-mono uppercase tracking-wider text-fg-muted">{item.label}</dt>
+            <dd
+              class={item.mono
+                ? "break-all font-mono text-fg-primary"
+                : "font-medium text-fg-primary"}
+            >
+              {#if item.timestamp !== undefined}
+                {#if item.value}{item.value}{" · "}{/if}<Timestamp iso={item.timestamp} />
+              {:else}
+                {item.value}
+              {/if}
+            </dd>
+          </div>
+        {/each}
+      </dl>
+    {/if}
 
-{#if open}
-  <div
-    class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4
-           backdrop-blur-xs"
-    role="presentation"
-    onclick={(event) => {
-      if (event.target === event.currentTarget && !submitting) {
-        onClose();
-      }
-    }}
-  >
-    <div
-      bind:this={dialogEl}
-      tabindex="-1"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      aria-describedby={description ? descriptionId : undefined}
-      class="surface-card w-full max-w-md rounded-card border border-border-default p-6 shadow-2xl"
-    >
-      <div class="flex items-start justify-between gap-4 border-b border-border-subtle pb-4">
-        <div>
-          <h2 id={titleId} class="text-base font-semibold text-fg-primary">
-            {title}
-          </h2>
-          {#if description}
-            <p id={descriptionId} class="mt-1 text-xs text-fg-secondary">{description}</p>
-          {/if}
-        </div>
-        <Button variant="secondary" size="sm" disabled={submitting} onclick={onClose}>Close</Button>
-      </div>
-
-      {#if summaryItems.length > 0}
-        <dl
-          class="mt-4 space-y-2 rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-                 text-xs"
-        >
-          {#each summaryItems as item, index (`${index}:${item.label}`)}
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <dt class="font-mono uppercase tracking-wider text-fg-muted">{item.label}</dt>
-              <dd
-                class={item.mono
-                  ? "break-all font-mono text-fg-primary"
-                  : "font-medium text-fg-primary"}
-              >
-                {#if item.timestamp !== undefined}
-                  {#if item.value}{item.value}{" · "}{/if}<Timestamp iso={item.timestamp} />
-                {:else}
-                  {item.value}
-                {/if}
-              </dd>
-            </div>
-          {/each}
-        </dl>
-      {/if}
-
-      {#if errorMessage}
-        <AlertBanner tone="error" class="mt-4 px-3.5 py-2.5 text-xs">
-          <p>{errorMessage}</p>
-          {#if requiredPermission}
+    {#if submitError}
+      <div bind:this={errorBannerEl}>
+        <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">
+          <p>{submitError.message}</p>
+          {#if submitError.requiredPermission}
             <p class="mt-1.5">
               Missing permission:
-              <span class="font-medium text-fg-primary">{permissionLabel(requiredPermission)}</span>
+              <span class="font-medium text-fg-primary">
+                {permissionLabel(submitError.requiredPermission)}
+              </span>
               (<code
-                class="rounded-control border border-status-error-border bg-canvas px-1.5 py-0.5
-                       font-mono text-[11px]"
+                class="rounded-control border border-status-error-border bg-canvas px-1.5
+                       py-0.5 font-mono text-[11px]"
               >
-                {shortRpcName(requiredPermission)}
+                {shortRpcName(submitError.requiredPermission)}
               </code>)
             </p>
           {/if}
         </AlertBanner>
-      {/if}
+      </div>
+    {/if}
 
-      <form class="mt-4 space-y-4" onsubmit={handleSubmit}>
-        <StepUpMethodToggle
-          id={stepUpGroupId}
-          {resolution}
+    <StepUpMethodToggle
+      id={stepUpGroupId}
+      {resolution}
+      disabled={submitting}
+      onchange={handleMethodChange}
+    />
+
+    {#if resolution.kind === "checking"}
+      <p class="text-xs text-fg-secondary">Checking browser passkey support...</p>
+    {:else if resolution.kind === "blocked"}
+      <p class="text-xs text-fg-secondary">
+        No step-up verification method is available in this browser.
+      </p>
+    {:else if resolution.method === "passkey"}
+      <p class="text-xs text-fg-secondary">
+        Your browser will prompt you to verify with a registered passkey or security key.
+      </p>
+    {:else}
+      <div class="space-y-3">
+        <TextInput
+          id={passwordId}
+          label="Current Password"
+          type="password"
+          autocomplete="current-password"
+          required
           disabled={submitting}
-          onchange={handleMethodChange}
+          bind:value={password}
         />
 
-        {#if resolution.kind === "checking"}
-          <p class="text-xs text-fg-secondary">Checking browser passkey support...</p>
-        {:else if resolution.kind === "blocked"}
-          <p class="text-xs text-fg-secondary">
-            No step-up verification method is available in this browser.
-          </p>
-        {:else if resolution.method === "passkey"}
-          <p class="text-xs text-fg-secondary">
-            Your browser will prompt you to verify with a registered passkey or security key.
-          </p>
-        {:else}
-          <div class="space-y-3">
-            <TextInput
-              id={passwordId}
-              label="Current Password"
-              type="password"
-              autocomplete="current-password"
-              required
-              disabled={submitting}
-              bind:value={password}
-            />
+        <SecondFactorFields
+          enabled={totpEnabled}
+          kindId={secondFactorKindId}
+          codeId={secondFactorCodeId}
+          layout="inline"
+          disabled={submitting}
+          totpOptionLabel="TOTP code"
+          recoveryOptionLabel="Recovery code"
+          totpLabel="6-Digit TOTP Code"
+          recoveryLabel="Recovery Code"
+          recoveryPlaceholder="Enter recovery code"
+          bind:kind={selectedSecondFactor}
+          bind:code={secondFactorCode}
+          onKindChange={() => {
+            secondFactorCode = "";
+          }}
+        />
+      </div>
+    {/if}
+  </form>
 
-            {#if totpEnabled}
-              <SelectInput
-                id={secondFactorKindId}
-                label="Second Factor"
-                disabled={submitting}
-                bind:value={selectedSecondFactor}
-                onchange={() => {
-                  secondFactorCode = "";
-                }}
-              >
-                <option value="totp">TOTP code</option>
-                <option value="recovery">Recovery code</option>
-              </SelectInput>
-
-              <TextInput
-                id={secondFactorCodeId}
-                label={selectedSecondFactor === "totp" ? "6-Digit TOTP Code" : "Recovery Code"}
-                type="text"
-                mono
-                inputmode={selectedSecondFactor === "totp" ? "numeric" : "text"}
-                autocomplete={selectedSecondFactor === "totp" ? "one-time-code" : "off"}
-                required
-                disabled={submitting}
-                bind:value={secondFactorCode}
-                placeholder={selectedSecondFactor === "totp" ? "123456" : "Enter recovery code"}
-              />
-            {/if}
-          </div>
-        {/if}
-
-        <div class="flex items-center justify-end gap-2.5 border-t border-border-subtle pt-4">
-          <Button variant="secondary" size="sm" disabled={submitting} onclick={onClose}>
-            Cancel
-          </Button>
-          <Button
-            type="submit"
-            variant={confirmTone === "danger" ? "danger" : "primary"}
-            size="sm"
-            disabled={submitting || resolution.kind !== "ready"}
-          >
-            {#if submitting}
-              Verifying...
-            {:else}
-              {confirmLabel}
-            {/if}
-          </Button>
-        </div>
-      </form>
-    </div>
-  </div>
-{/if}
+  {#snippet footer()}
+    <Button
+      type="button"
+      variant="secondary"
+      size="md"
+      class="min-h-11"
+      disabled={submitting}
+      onclick={onClose}
+    >
+      Cancel
+    </Button>
+    <Button
+      type="submit"
+      form={formId}
+      variant={confirmTone === "danger" ? "danger" : "primary"}
+      size="md"
+      class="min-h-11"
+      disabled={submitting || resolution.kind !== "ready"}
+    >
+      {#if submitting}
+        Verifying...
+      {:else}
+        {confirmLabel}
+      {/if}
+    </Button>
+  {/snippet}
+</OverlaySurface>

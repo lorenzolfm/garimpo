@@ -461,9 +461,21 @@ async fn spawn_local_child(
     })?;
 
     let mut command = tokio::process::Command::new(program);
+    command.args(cmd_args);
+    if let Some(merge) = crate::corpus_merge::parse_merge_spec_paths(spec) {
+        command.arg(crate::corpus_merge::MERGE_FLAG);
+        if let Some(control_rel) = merge.control_rel {
+            let mut flag =
+                std::ffi::OsString::from(crate::corpus_merge::MERGE_CONTROL_FILE_FLAG_PREFIX);
+            flag.push(data_dir.join(control_rel));
+            command.arg(flag);
+        }
+        command.arg(data_dir.join(merge.staging_rel));
+        command.arg(data_dir.join(merge.source_rel));
+    } else {
+        command.args(&spec.args);
+    }
     command
-        .args(cmd_args)
-        .args(&spec.args)
         .current_dir(work_dir)
         .env_clear()
         .stdin(std::process::Stdio::null())
@@ -835,6 +847,95 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline2, "run2 did not finish");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+
+        let removed = std::fs::remove_dir_all(&base_dir);
+        drop(removed);
+    }
+
+    #[tokio::test]
+    async fn merge_spec_remaps_data_mount_paths_to_shared_data_dir() {
+        use crate::spec::Runner as _;
+
+        let base_dir = std::env::temp_dir()
+            .join(format!("garimpo-local-merge-{}", uuid::Uuid::new_v4().simple()));
+        let shared_data_dir = base_dir.join("shared-data");
+        let run_id = uuid::Uuid::new_v4();
+        let source_rel = "projects/demo/corpus/parser";
+        let staging_rel = format!("projects/demo/corpus/.merge-{}-parser", run_id.simple());
+        let control_rel = format!("{staging_rel}.control");
+        std::fs::create_dir_all(shared_data_dir.join(source_rel)).unwrap();
+        std::fs::create_dir_all(shared_data_dir.join(&staging_rel)).unwrap();
+        std::fs::write(shared_data_dir.join(source_rel).join("a"), b"seed-a").unwrap();
+
+        let mut config = crate::local::LocalRunnerConfig::new(base_dir.clone());
+        config.shared_data_dir = Some(shared_data_dir.clone());
+        let local = crate::local::LocalRunner::new(config).unwrap();
+
+        #[expect(clippy::disallowed_methods, reason = "the sandbox provides coreutils on PATH")]
+        let path_env = std::env::var_os("PATH").unwrap();
+        let binary_path = std::env::split_paths(&path_env)
+            .filter(|dir| {
+                dir.is_absolute()
+                    && !dir.starts_with("/tmp")
+                    && dir.components().all(|component| {
+                        matches!(
+                            component,
+                            std::path::Component::RootDir | std::path::Component::Normal(_)
+                        )
+                    })
+            })
+            .map(|dir| dir.components().collect::<std::path::PathBuf>().join("echo"))
+            .find(|candidate| {
+                candidate.metadata().is_ok_and(|meta| {
+                    meta.is_file()
+                        && std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0
+                })
+            })
+            .expect("echo binary must be available on PATH")
+            .into_os_string()
+            .into_string()
+            .unwrap();
+
+        let spec =
+            crate::corpus_merge::build_merge_run_spec(&crate::corpus_merge::CorpusMergeRequest {
+                run_id,
+                project_slug: "demo".to_owned(),
+                target_name: "parser".to_owned(),
+                image: "ghcr.io/lorenzolfm/demo-fuzz:main".to_owned(),
+                binary_path,
+                commit_ref: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
+                memory_mib: std::num::NonZeroU32::new(512).unwrap(),
+                deadline_seconds: std::num::NonZeroU32::new(30).unwrap(),
+                data_mount_path: "/data".to_owned(),
+                source_corpus_path: format!("/data/{source_rel}"),
+                staging_corpus_path: format!("/data/{staging_rel}"),
+                merge_control_file: Some(format!("/data/{control_rel}")),
+                budget: crate::spec::ResourceBudget::default(),
+            })
+            .unwrap();
+
+        let handle = local.submit(&spec).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = local.poll(&handle).await.unwrap();
+            if state.is_terminal() {
+                assert_eq!(state, crate::spec::JobState::Succeeded);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "merge echo did not finish");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let log = local.read_logs(&handle, 0, 4_096).await.unwrap();
+        let text = String::from_utf8(log.bytes).unwrap();
+        let expected_control =
+            format!("-merge_control_file={}", shared_data_dir.join(&control_rel).display());
+        let expected_staging = shared_data_dir.join(&staging_rel).display().to_string();
+        let expected_source = shared_data_dir.join(source_rel).display().to_string();
+        assert!(text.contains("-merge=1"), "{text}");
+        assert!(text.contains(&expected_control), "{text}");
+        assert!(text.contains(&expected_staging), "{text}");
+        assert!(text.contains(&expected_source), "{text}");
 
         let removed = std::fs::remove_dir_all(&base_dir);
         drop(removed);

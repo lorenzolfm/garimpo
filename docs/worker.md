@@ -97,6 +97,9 @@ fails for a path that refers to an upstream one.
 
 Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
 
+If the connection drops partway through a download, Nix continues from where it stopped.
+Its `download-attempts` setting limits how many times it tries.
+
 ### Upstream caches
 
 Workers don't upload a path that an upstream cache already signs. By default, the only
@@ -774,7 +777,8 @@ garimpo admin worker update --machine desktop --accept-project elo --accept-proj
 
 - `--accept any-run`: every run that garimpo runs.
 - `--accept person-pushed`: only commits that a person pushed, never one that a bot pushed or
-  whose pusher garimpo did not see.
+  whose pusher garimpo did not see. The exception is a
+  [held run](gitops-runbook.md#hold-bot-pull-requests) that a person started: they vouch for it.
 - `--accept-project <slug>`: every run of the named projects, whoever pushed it.
 - `--accept nothing`: no job at all.
 
@@ -789,7 +793,8 @@ wait up to 15 seconds for a better one
 
 ## Budget-based build leasing
 
-By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots. An operator can
+By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots, as long as their
+[measured cores](#cores-reserved-on-each-worker) fit the worker. An operator can
 switch any non-deploy worker to budget-based leasing so small builds run alongside long builds
 within a CPU and memory budget bounded by fresh live headroom (see
 [008-placement.md](design/008-placement.md#step-2-530--implemented-budget-based-leasing-on-one-worker)):
@@ -816,6 +821,54 @@ fixed slots and budget leasing, changes the budget, and clears it. For freshly p
 server adjusts the worker's active build-lane concurrency via `HeartbeatResponse` and passes
 per-build `--cores` in each lease; deploy workers, older workers, and workers with stale or unknown
 headroom stay on fixed slots.
+
+### Cores reserved on each worker
+
+Each build reserves the cores that it used in its last runs on the default branch. When the next build
+in line needs more cores than are left, it waits until one ends. A worker with a budget reserves out of
+the budget. One with fixed slots reserves out of the cores that it reports, which with
+`--nix-daemon-observer` is the CPU limit of the Nix daemon's pod
+([the rules](design/008-placement.md#step-8-740--implemented-cores-reserved-on-fixed-slots)).
+
+This shows the average number of reserved cores in each hour of the last 3 days, next to the cores that
+the worker has now:
+
+```sql
+WITH hours AS (
+  SELECT h AS start, h + interval '1 hour' AS stop
+  FROM generate_series(
+    date_trunc('hour', now() - interval '3 days'),
+    date_trunc('hour', now()) - interval '1 hour',
+    interval '1 hour'
+  ) AS h
+)
+SELECT
+  hours.start AS hour,
+  w.name AS worker,
+  round(coalesce(sum(
+    j.reserved_cores_millicores / 1000.0 * extract(
+      epoch FROM least(coalesce(j.finished_at, now()), hours.stop)
+        - greatest(j.started_at, hours.start)
+    ) / 3600
+  ), 0), 1) AS reserved_cores,
+  CASE
+    WHEN w.budget_leasing_enabled THEN round(w.budget_cores_millicores / 1000.0, 1)
+    ELSE w.cpu_cores
+  END AS available_cores
+FROM hours
+CROSS JOIN workers AS w
+LEFT JOIN jobs AS j
+  ON j.worker_id = w.id
+  AND j.reserved_cores_millicores IS NOT NULL
+  AND j.started_at < hours.stop
+  AND coalesce(j.finished_at, now()) > hours.start
+WHERE w.revoked_at IS NULL AND NOT 'deploy' = ANY (w.labels)
+GROUP BY hours.start, w.id
+ORDER BY worker, hour;
+```
+
+A worker with fixed slots can go above its cores for a while: evaluations never wait, and a build that
+is larger than the worker runs when no other build does.
 
 ### Size a budget for a shared node
 
@@ -850,11 +903,28 @@ refuses a budget with more memory than the machine has.
 - **Measured use:** machine memory − p95 of what everything except builds uses − 4096 MiB. Requests
   can be lower than real use, and then the limit alone is too large.
 - **The daemon:** the memory limit of the Nix daemon − the budget's memory floor. All builds run
-  inside it, also those of other workers.
+  inside it, also those of other workers. garimpo keeps the builds of this worker within
+  [the daemon's limit](#the-memory-limit-of-the-nix-daemon) by itself.
 - **Unknown builds:** budget ÷ `--max-concurrency` is what a build without measurements counts as.
   It should be close to your largest build.
 
 Take the smallest. Watch the node for a day before you raise it.
+
+### The memory limit of the Nix daemon
+
+With `--nix-daemon-observer`, the worker reports the memory limit of the pod that runs its Nix daemon.
+garimpo keeps 1 GiB of it for the daemon, or a quarter of a limit below 4 GiB, and leases build jobs
+only while their expected memory fits in the rest. This also applies to fixed slots. A job that is
+larger than the rest goes to another worker or waits for one.
+
+The worker needs no setting for this, but the observer must know the limit: pass it to
+`observe-nix-daemon` with `--daemon-memory-limit-bytes`, for example from the Kubernetes Downward API,
+or point `--daemon-cgroup` at the daemon's cgroup. Without either, garimpo has no limit to keep to.
+`garimpo admin worker list` shows both numbers.
+
+If the kernel kills the daemon anyway, the job's summary says so with the worker and the limit.
+[The design](design/008-placement.md#step-7-723--implemented-the-memory-of-the-nix-daemon) has the
+details.
 
 ### The node's memory and pressure
 
@@ -872,7 +942,8 @@ The CPU signal counts the builds too; on a workstation it leaves them out.
 
 - For memory, the larger value counts, so new jobs always stop before the budget's memory floor.
 - The hold covers every lane, not only builds. `/machines` shows it as the worker's gate, with its
-  reason. Jobs start again after 1 minute in which every signal is clear.
+  reason and its current value. Each signal has a hold of its own, which ends after the signal was
+  clear for 1 minute. Jobs start again when no hold is left.
 - After two checks in a row at the second limit, the worker gives one job back, the cheapest to redo.
   It looks again after 20 seconds
   ([order and retries](design/008-placement.md#2-steps-under-pressure)).
@@ -890,8 +961,9 @@ edit them. More flags:
 
 - `--present-budget-max-jobs <n>`: defaults to `--budget-max-jobs`.
 - `--pressure <signal>=<hold>:<shed>`: as [above](#the-nodes-memory-and-pressure), plus
-  `disk-used-percent`. A workstation's limits always apply, also with fixed slots, and its memory
-  limits don't follow the floor.
+  `disk-used-percent`, for the fuller disk of `/nix/store` and the state directory. That hold ends at
+  the first check below its limit minus 2. A workstation's limits always apply, also with fixed slots,
+  and its memory limits don't follow the floor.
 - `--owner-active-cmd <path>`: exit `0` when the owner is there, `1` when away.
 - `--pause-file <path>`: while it exists, the worker stops every job and takes none. A Unix time in
   it ends the pause.
@@ -960,7 +1032,7 @@ Every file shipped by the image lives outside `/nix/store` (`includeStorePaths =
 
 The `nix` client binary itself is not baked into the image; it comes from the shared Nix daemon's `/nix/var/nix/profiles/default/bin` mounted alongside `/nix/store` (read-only), matching the daemon's Nix protocol version.
 
-`checks.<system>.workerImage` enforces an exact allowlist of image files and required directories (including `/tmp` mode `1777`), verifies that all shipped binaries are valid statically linked ELF executables (no `PT_INTERP` or `DT_NEEDED`), checks that zero `/nix/store/...` entries or absolute/escaping symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, smoke-tests relocated `git` fetch/checkout and `git-remote-https` dispatch, and negatively tests that injecting `/nix/store/...` paths, extra binaries, non-ELF scripts, or absolute/escaping symlinks fails verification.
+`checks.<system>.server.workerImage` enforces an exact allowlist of image files and required directories (including `/tmp` mode `1777`), verifies that all shipped binaries are valid statically linked ELF executables (no `PT_INTERP` or `DT_NEEDED`), checks that zero `/nix/store/...` entries or absolute/escaping symlinks exist, verifies that `garimpo-worker` probes `nix --version` with a UID-owned `HOME` even when `HOME` is unset, smoke-tests relocated `git` fetch/checkout and `git-remote-https` dispatch, and negatively tests that injecting `/nix/store/...` paths, extra binaries, non-ELF scripts, or absolute/escaping symlinks fails verification.
 
 ## Kubernetes pod shape (`homelab-2`)
 

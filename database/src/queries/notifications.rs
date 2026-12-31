@@ -4,11 +4,6 @@ use diesel::ExpressionMethods as _;
 use diesel::QueryDsl as _;
 use diesel::SelectableHelper as _;
 
-pair_not_equal!(
-    crate::schema::project_notification_channels::table,
-    crate::schema::projects::table
-);
-
 pub const CHANNELS_PER_PROJECT_MAX: u16 = 20;
 pub const NOTIFICATION_BATCH_RUNS_MAX: u16 = 512;
 pub const NOTIFICATION_BATCH_PROJECTS_MAX: u16 = NOTIFICATION_BATCH_RUNS_MAX;

@@ -149,14 +149,7 @@ pub async fn read(
     let mut readings = read_long_running_jobs(connection, now).await?;
     for lane in database::queries::delivery::QueueLane::ALL {
         let queued = database::queries::delivery::list_oldest_queued_jobs(connection, lane).await?;
-        readings.extend(queued.into_iter().map(|job| Reading {
-            metric: JOB_QUEUED_OLDEST,
-            labels: vec![
-                (crate::metrics::ATTR_PROJECT_SLUG, (*job.project_slug).to_owned()),
-                (ATTR_JOB_LANE, lane.as_str().to_owned()),
-            ],
-            value: seconds_between(job.queued_at, now),
-        }));
+        readings.extend(queued.into_iter().map(|job| queued_reading(&job, lane, now)));
     }
     let network_failures = database::queries::delivery::count_network_failures(connection).await?;
     readings.extend(network_failures.into_iter().map(|failures| {
@@ -178,6 +171,21 @@ pub async fn read(
     Ok(readings)
 }
 
+fn queued_reading(
+    job: &database::queries::delivery::OldestQueuedJob,
+    lane: database::queries::delivery::QueueLane,
+    now: time::OffsetDateTime,
+) -> Reading {
+    Reading {
+        metric: JOB_QUEUED_OLDEST,
+        labels: vec![
+            (crate::metrics::ATTR_PROJECT_SLUG, (*job.project_slug).to_owned()),
+            (ATTR_JOB_LANE, lane.as_str().to_owned()),
+        ],
+        value: seconds_between(job.queued_at, now),
+    }
+}
+
 fn seconds_between(from: time::OffsetDateTime, to: time::OffsetDateTime) -> f64 {
     (to - from).as_seconds_f64().max(0.0)
 }
@@ -189,22 +197,29 @@ async fn read_long_running_jobs(
     let started_before = now - LONG_RUNNING_AFTER;
     let jobs =
         database::queries::delivery::list_long_running_jobs(connection, started_before).await?;
+    assert!(
+        jobs.len() <= usize::from(database::queries::delivery::LONG_RUNNING_JOBS_MAX.get()),
+        "list_long_running_jobs exceeded LONG_RUNNING_JOBS_MAX: {}",
+        jobs.len()
+    );
     let mut seen = std::collections::BTreeSet::new();
-    let mut readings = Vec::new();
-    for job in jobs {
-        if !seen.insert((job.project_id, job.name.clone())) {
-            continue;
-        }
+    let unique_jobs: Vec<database::queries::delivery::LongRunningJob> =
+        jobs.into_iter().filter(|job| seen.insert((job.project_id, job.name.clone()))).collect();
+    assert_eq!(unique_jobs.len(), seen.len());
+    let durations_by_key =
+        database::queries::delivery::list_recent_durations(connection, &unique_jobs).await?;
+    assert_eq!(durations_by_key.len(), unique_jobs.len());
+    let mut readings = Vec::with_capacity(unique_jobs.len() * 2);
+    for job in unique_jobs {
         let labels = vec![
             (crate::metrics::ATTR_PROJECT_SLUG, (*job.project_slug).to_owned()),
             (crate::metrics::ATTR_CHECK_NAME, (*job.name).to_owned()),
         ];
-        let durations: Vec<f64> =
-            database::queries::delivery::list_recent_durations(connection, &job)
-                .await?
-                .iter()
-                .map(std::time::Duration::as_secs_f64)
-                .collect();
+        let key = job.duration_key();
+        let samples = durations_by_key.get(&key).unwrap_or_else(|| {
+            unreachable!("list_recent_durations must return every requested key")
+        });
+        let durations: Vec<f64> = samples.iter().map(std::time::Duration::as_secs_f64).collect();
         if durations.len() >= P95_SAMPLES_MIN
             && let Some(p95) = crate::performance::percentile(&durations, P95)
         {
@@ -216,6 +231,7 @@ async fn read_long_running_jobs(
             value: seconds_between(job.started_at, now),
         });
     }
+    assert!(readings.len() <= seen.len() * 2);
     Ok(readings)
 }
 
@@ -428,5 +444,66 @@ mod tests {
         let counted: Vec<(&str, f64)> =
             readings.iter().map(|reading| (reading.labels[1].1.as_str(), reading.value)).collect();
         assert_eq!(counted, [("fuzz", 0.0), ("mutation", 2.0)]);
+    }
+
+    #[test]
+    fn grafana_alerts_depend_on_these_names_units_and_labels() {
+        let deploy = database::queries::delivery::FinishedDeploy {
+            project_slug: "elo".parse().unwrap(),
+            name: "deploy".parse().unwrap(),
+            state: database::types::JobState::Failed,
+            started_at: Some(at(0)),
+            finished_at: at(5),
+        };
+        let queued = database::queries::delivery::OldestQueuedJob {
+            project_slug: deploy.project_slug.clone(),
+            queued_at: at(0),
+        };
+        let slot = database::queries::delivery::EndedSlot {
+            schedule_id: 1_i64.try_into().unwrap(),
+            project_slug: deploy.project_slug.clone(),
+            kind: database::types::BatchKind::Mutation,
+            result: database::queries::delivery::SlotResult::Missed,
+        };
+        let mut readings = super::deploy_readings(&deploy);
+        readings.extend(super::failing_slots(&[slot]));
+        readings.push(super::unavailable(&worker("desktop", OFFLINE, None), at(1)).unwrap());
+        readings.push(super::queued_reading(
+            &queued,
+            database::queries::delivery::QueueLane::Build,
+            at(1),
+        ));
+
+        let exported = readings
+            .iter()
+            .map(|reading| {
+                let instrument =
+                    super::INSTRUMENTS.iter().find(|i| i.name == reading.metric).unwrap();
+                let mut name = instrument.name.replace('.', "_");
+                if instrument.unit == "s" {
+                    name.push_str("_seconds");
+                }
+                let labels = reading
+                    .labels
+                    .iter()
+                    .map(|(key, value)| format!("{}={value}", key.replace('.', "_")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{name}{{{labels}}}")
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            exported,
+            [
+                "garimpo_deploy_last_failed{project_slug=elo,check_name=deploy}",
+                "garimpo_deploy_last_duration_seconds{project_slug=elo,check_name=deploy}",
+                "garimpo_schedule_failing_slots{project_slug=elo,job_kind=mutation}",
+                "garimpo_worker_unavailable_seconds{worker_name=desktop,worker_status=offline,\
+             worker_gate=none}",
+                "garimpo_job_queued_oldest_seconds{project_slug=elo,job_lane=build}",
+            ]
+            .map(str::to_owned)
+            .into()
+        );
     }
 }

@@ -3,25 +3,99 @@
   systems,
 }:
 let
+  strykerWrapperConfig = pkgs.writeText "garimpo-stryker.config.mjs" ''
+    import fs from "node:fs";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+
+    const baseDir = process.env.GARIMPO_STRYKER_BASE_DIR;
+    const reportPath = process.env.GARIMPO_STRYKER_REPORT_PATH;
+    const tempDir = process.env.GARIMPO_STRYKER_TEMP_DIR;
+    if (!baseDir || !reportPath || !tempDir) {
+      throw new Error("missing garimpo stryker wrapper environment variables");
+    }
+    const names = [
+      "stryker.conf.json",
+      "stryker.conf.js",
+      "stryker.conf.mjs",
+      "stryker.conf.cjs",
+      "stryker.config.json",
+      "stryker.config.js",
+      "stryker.config.mjs",
+      "stryker.config.cjs",
+      ".stryker.conf.json",
+      ".stryker.conf.js",
+      ".stryker.conf.mjs",
+      ".stryker.conf.cjs",
+      ".stryker.config.json",
+      ".stryker.config.js",
+      ".stryker.config.mjs",
+      ".stryker.config.cjs",
+    ];
+    let base = {};
+    for (const name of names) {
+      const candidate = path.join(baseDir, name);
+      if (!fs.existsSync(candidate)) {
+        continue;
+      }
+      if (name.endsWith(".json")) {
+        base = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      } else {
+        const loaded = await import(pathToFileURL(candidate).href);
+        const exported = loaded.default;
+        if (!exported || typeof exported !== "object" || Array.isArray(exported)) {
+          throw new Error("invalid stryker config default export in " + candidate);
+        }
+        base = { ...exported };
+      }
+      break;
+    }
+    const existingJsonReporter =
+      base.jsonReporter &&
+      typeof base.jsonReporter === "object" &&
+      !Array.isArray(base.jsonReporter)
+        ? base.jsonReporter
+        : {};
+    export default {
+      ...base,
+      reporters: ["json"],
+      jsonReporter: {
+        ...existingJsonReporter,
+        fileName: reportPath,
+      },
+      tempDirName: tempDir,
+      inPlace: false,
+      fileLogLevel: "off",
+    };
+  '';
+
   runnerEntrypoint = pkgs.writeShellApplication {
     name = "garimpo-job-run";
     runtimeInputs = [
       pkgs.coreutils
       pkgs.findutils
       pkgs.gnugrep
-    ];
+      pkgs.jq
+    ]
+    ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.acl;
+    passthru = { inherit mockFuzz mockMutants mockStryker; };
     excludeShellChecks = [ "SC2329" ];
     text = ''
       umask 077
 
       readonly SEGMENT_BYTES_MAX=255
+      readonly MUTATION_DIR_BYTES_MAX=256
       readonly PATH_BYTES_MAX=4096
       readonly CRASH_KIND_BYTES_MAX=9
       readonly SHA256_HEX_LEN=64
       readonly LOG_TAIL_BYTES_MAX=1048576
       readonly CRASH_ARTIFACTS_MAX=4096
       readonly CORPUS_FILES_MAX=100000
+      readonly CORPUS_MERGE_CHUNK_SIZE=256
+      readonly CORPUS_MERGE_COPY_PROCS=4
       readonly MUTATION_DIFFS_MAX=100000
+      readonly INVENTORY_BYTES_MAX=16777216
+      readonly MUTATION_DIFF_DEPTH_MAX=4
       readonly WAIT_INTERRUPTS_MAX=1024
       readonly FUZZ_MERGE_RESERVE_MAX_SECONDS=30
       readonly FUZZ_CHILD_GRACE_MIN_SECONDS=2
@@ -139,8 +213,45 @@ let
         printf '%s' "''${value,,}"
       }
 
+      normalize_rel_dir() {
+        local LC_ALL=C
+        local name="$1" value="$2" segment rest
+        [ -n "$name" ] || die 1 "internal invariant: empty relative directory variable name"
+        if [ -z "$value" ]; then
+          die 64 "$name must not be empty"
+        fi
+        if [ "''${#value}" -gt "$MUTATION_DIR_BYTES_MAX" ]; then
+          die 64 "$name exceeds $MUTATION_DIR_BYTES_MAX bytes"
+        fi
+        if [[ "$value" == /* ]]; then
+          die 64 "$name must be a relative path: $value"
+        fi
+        if [[ "$value" =~ [[:space:][:cntrl:]] ]] || [[ "$value" == *"\\"* ]]; then
+          die 64 "$name contains whitespace, control characters, or backslashes"
+        fi
+        if [[ "$value" == */ ]]; then
+          value="''${value%/}"
+        fi
+        if [ -z "$value" ] || [[ "$value" == */ ]]; then
+          die 64 "$name is not a valid relative directory: $value"
+        fi
+        rest="$value/"
+        while [ -n "$rest" ]; do
+          segment="''${rest%%/*}"
+          rest="''${rest#*/}"
+          if [ -z "$segment" ] || [ "$segment" = "." ] || [ "$segment" = ".." ]; then
+            die 64 "$name contains invalid path segment: $value"
+          fi
+        done
+        printf '%s' "$value"
+      }
+
       is_cargo_mutants_cmd() {
         [ "$#" -ge 2 ] && { [ "$1" = "cargo" ] || [[ "$1" == */cargo ]]; } && [ "$2" = "mutants" ]
+      }
+
+      is_stryker_run_cmd() {
+        [ "$#" -ge 2 ] && { [ "$1" = "stryker" ] || [[ "$1" == */stryker ]]; } && [ "$2" = "run" ]
       }
 
       reject_fuzzer_override() {
@@ -167,10 +278,55 @@ let
         done
       }
 
+      reject_stryker_override() {
+        local arg
+        if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
+          die 64 "do not pass positional config file $1; garimpo-job-run manages Stryker config"
+        fi
+        for arg in "$@"; do
+          case "$arg" in
+            -- | -b | -b* \
+              | --reporters | --reporters=* \
+              | --jsonReporter | --jsonReporter=* | --jsonReporter.* \
+              | --json-reporter | --json-reporter=* | --json-reporter.* \
+              | --reportFileName | --reportFileName=* \
+              | --report-file-name | --report-file-name=* \
+              | --inPlace | --inPlace=* | --in-place | --in-place=* \
+              | --tempDirName | --tempDirName=* | --temp-dir-name | --temp-dir-name=* \
+              | --cleanTempDir | --cleanTempDir=* | --clean-temp-dir | --clean-temp-dir=* \
+              | --configFile | --configFile=* | --config-file | --config-file=* \
+              | --buildCommand | --buildCommand=* | --build-command | --build-command=* \
+              | --commandRunner | --commandRunner=* | --commandRunner.* \
+              | --command-runner | --command-runner=* | --command-runner.* \
+              | --testRunner | --testRunner=* | --test-runner | --test-runner=* \
+              | --testRunnerNodeArgs | --testRunnerNodeArgs=* \
+              | --test-runner-node-args | --test-runner-node-args=* \
+              | --checkerNodeArgs | --checkerNodeArgs=* \
+              | --checker-node-args | --checker-node-args=* \
+              | --plugins | --plugins=* \
+              | --appendPlugins | --appendPlugins=* \
+              | --append-plugins | --append-plugins=* \
+              | --timeoutMS | --timeoutMS=* | --timeout-ms | --timeout-ms=* \
+              | --timeoutFactor | --timeoutFactor=* | --timeout-factor | --timeout-factor=* \
+              | --dryRunTimeoutMinutes | --dryRunTimeoutMinutes=* \
+              | --dry-run-timeout-minutes | --dry-run-timeout-minutes=* \
+              | --incremental | --incremental=* \
+              | --incrementalFile | --incrementalFile=* \
+              | --incremental-file | --incremental-file=* \
+              | --fileLogLevel | --fileLogLevel=* | --file-log-level | --file-log-level=* \
+              | --dashboard | --dashboard=* | --dashboard.*)
+              die 64 "do not pass $arg; garimpo-job-run manages Stryker execution and output"
+              ;;
+          esac
+        done
+      }
+
       verify_no_symlink_ancestors() {
-        local current="$1" rel="$2" segment
-        local IFS='/'
-        for segment in $rel; do
+        local current="$1" rel="$2" segment rest
+        rest="$rel/"
+        while [ -n "$rest" ]; do
+          segment="''${rest%%/*}"
+          rest="''${rest#*/}"
           [ -n "$segment" ] || continue
           current="$current/$segment"
           if [ -L "$current" ]; then
@@ -179,7 +335,29 @@ let
         done
       }
 
+      ensure_diff_dir() {
+        local dir="$1" relative="$2" depth
+        [ -d "$dir" ] && [ ! -L "$dir" ] || die 1 "invalid report directory: $dir"
+        [[ "$relative" == diff/* ]] || die 1 "invalid diff path: $relative"
+        for ((depth = 0; depth < MUTATION_DIFF_DEPTH_MAX; depth++)); do
+          dir="$dir/''${relative%%/*}"
+          relative="''${relative#*/}"
+          if [ -L "$dir" ]; then
+            die 1 "refusing symlink output directory: $dir"
+          fi
+          if [ ! -d "$dir" ]; then
+            mkdir -- "$dir"
+            if [ -n "$worker_uid" ]; then
+              setfacl -P --set "u::rwx,u:$worker_uid:--x,g::---,o::---" -- "$dir"
+            fi
+          fi
+          [[ "$relative" == */* ]] || return 0
+        done
+        die 1 "mutation diff path exceeds depth limit"
+      }
+
       ATOMIC_COPY_SEQ=0
+      active_stage_dir=""
 
       atomic_copy() {
         local src="$1" dst="$2" dst_dir tmp_dst
@@ -193,12 +371,14 @@ let
           die 1 "refusing to overwrite symlink or directory destination: $dst"
         fi
         dst_dir="''${dst%/*}"
-        if [ ! -d "$dst_dir" ]; then
-          mkdir --parents -- "$dst_dir"
-        fi
+        [ -d "$dst_dir" ] && [ ! -L "$dst_dir" ] || die 1 "invalid output directory: $dst_dir"
+        case "$3" in
+          worker | private) ;;
+          *) die 1 "invalid output access: $3" ;;
+        esac
         ATOMIC_COPY_SEQ=$((ATOMIC_COPY_SEQ + 1))
         tmp_dst="$dst_dir/.tmp.$$.$ATOMIC_COPY_SEQ"
-        if [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
+        if [ -n "$worker_uid" ] || [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
           tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
         fi
         if ! cp --no-dereference -- "$src" "$tmp_dst"; then
@@ -208,6 +388,12 @@ let
         if [ -L "$tmp_dst" ] || [ ! -f "$tmp_dst" ]; then
           rm --force -- "$tmp_dst"
           die 1 "refusing symlink or non-regular file after copy: $src"
+        fi
+        if [ -n "$worker_uid" ] && [ "$3" = worker ]; then
+          if ! setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" -- "$tmp_dst"; then
+            rm --force -- "$tmp_dst"
+            die 1 "cannot grant worker read access to $dst"
+          fi
         fi
         if ! mv --force --no-target-directory -- "$tmp_dst" "$dst"; then
           rm --force -- "$tmp_dst"
@@ -308,23 +494,78 @@ let
               die 1 "destination path is not a regular file: $dest_path"
             fi
             if [ ! -f "$dest_path" ]; then
-              atomic_copy "$artifact" "$dest_path"
+              atomic_copy "$artifact" "$dest_path" worker
             fi
           done < "$hashes_file"
         fi
         rm --force -- "$list_file" "$hashes_file"
       }
 
+      publish_corpus_chunk() {
+        local LC_ALL=C
+        local dest_dir="$1" chunk_file="$2" stage_dir i
+        local -n _publish_srcs="$3" _publish_shas="$4"
+        [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
+          die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
+        [ -n "$chunk_file" ] || die 1 "internal invariant: empty corpus chunk_file"
+        [ "''${#_publish_srcs[@]}" -gt 0 ] ||
+          die 1 "internal invariant: empty corpus chunk"
+        [ "''${#_publish_srcs[@]}" -le "$CORPUS_MERGE_CHUNK_SIZE" ] ||
+          die 1 "internal invariant: corpus chunk exceeds limit ($CORPUS_MERGE_CHUNK_SIZE)"
+        [ "''${#_publish_srcs[@]}" -eq "''${#_publish_shas[@]}" ] ||
+          die 1 "internal invariant: corpus chunk array length mismatch"
+        stage_dir="$(mktemp --directory "$dest_dir/.stage.XXXXXX")"
+        active_stage_dir="$stage_dir"
+        if [ -n "$worker_uid" ]; then
+          if ! setfacl -P --remove-default -- "$stage_dir"; then
+            rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
+            die 1 "cannot clear default ACL on corpus staging directory: $stage_dir"
+          fi
+        fi
+        for ((i = 0; i < ''${#_publish_srcs[@]}; i++)); do
+          printf '%s\0%s\0' "''${_publish_srcs[i]}" "$stage_dir/''${_publish_shas[i]}"
+        done > "$chunk_file"
+        if ! xargs --null --no-run-if-empty --max-args=2 --max-procs="$CORPUS_MERGE_COPY_PROCS" \
+          cp --no-dereference --no-preserve=mode,ownership -- < "$chunk_file"; then
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+          die 1 "failed to copy corpus chunk into staging directory: $stage_dir"
+        fi
+        if find -P "$stage_dir" -mindepth 1 \( -type l -o ! -type f \) \
+          -print -quit | grep --quiet .; then
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+          die 1 "refusing symlink or non-regular file after corpus copy: $stage_dir"
+        fi
+        if ! find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+          xargs --null --no-run-if-empty mv --force --target-directory="$dest_dir" --; then
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+          die 1 "failed to publish corpus chunk into $dest_dir"
+        fi
+        if ! rmdir -- "$stage_dir"; then
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+          die 1 "internal invariant: corpus staging directory not empty after move: $stage_dir"
+        fi
+        active_stage_dir=""
+      }
+
       merge_corpus() {
         local LC_ALL=C
         local work_dir="$1" dest_dir="$2" deadline="''${3:-}"
-        local entry input sha dest_path list_file hashes_file count=0 copied=0
+        local entry input sha dest_path list_file hashes_file chunk_file
+        local count=0 copied=0 chunk_count=0
+        local -A seen_sha=()
+        local chunk_srcs=() chunk_shas=()
         [ -d "$work_dir" ] && [ ! -L "$work_dir" ] ||
           die 1 "internal invariant: invalid work_dir: $work_dir"
         [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
           die 1 "internal invariant: invalid corpus dest_dir: $dest_dir"
         list_file="$(mktemp "$run_tmp/corpus-list.XXXXXX")"
         hashes_file="$(mktemp "$run_tmp/corpus-hashes.XXXXXX")"
+        chunk_file="$(mktemp "$run_tmp/corpus-chunk.XXXXXX")"
         find -P "$work_dir" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
           -o \( -type f -print0 \) |
           head --zero-terminated --lines="$((CORPUS_FILES_MAX + 1))" |
@@ -348,24 +589,50 @@ let
             if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
               die 1 "destination path is not a regular file: $dest_path"
             fi
+            if [ -n "''${seen_sha[$sha]:-}" ]; then
+              continue
+            fi
+            seen_sha["$sha"]=1
             if [ ! -f "$dest_path" ]; then
               if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
                 printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
                   "$copied" >&2
+                chunk_srcs=()
+                chunk_shas=()
+                chunk_count=0
                 break
               fi
-              atomic_copy "$input" "$dest_path"
-              copied=$((copied + 1))
+              chunk_srcs+=("$input")
+              chunk_shas+=("$sha")
+              chunk_count=$((chunk_count + 1))
+              if [ "$chunk_count" -ge "$CORPUS_MERGE_CHUNK_SIZE" ]; then
+                publish_corpus_chunk "$dest_dir" "$chunk_file" chunk_srcs chunk_shas
+                copied=$((copied + chunk_count))
+                chunk_srcs=()
+                chunk_shas=()
+                chunk_count=0
+              fi
             fi
           done < "$hashes_file"
+          if [ "$chunk_count" -gt 0 ]; then
+            if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+              printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
+                "$copied" >&2
+            else
+              publish_corpus_chunk "$dest_dir" "$chunk_file" chunk_srcs chunk_shas
+              copied=$((copied + chunk_count))
+            fi
+          fi
         fi
-        rm --force -- "$list_file" "$hashes_file"
+        rm --force -- "$list_file" "$hashes_file" "$chunk_file"
       }
 
       copy_mutation_outputs() {
         local LC_ALL=C
         local out_root="$1" report_dir="$2"
-        local src_dir="" diff_file rel_path list_file count=0
+        local src_dir="" diff_file rel_path rel_dir list_file validated_list stage_dir
+        local src_parent dst_parent count=0
+        local -A target_dirs=()
         [ -d "$out_root" ] && [ ! -L "$out_root" ] ||
           die 1 "internal invariant: invalid mutants out_root: $out_root"
         [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
@@ -387,14 +654,17 @@ let
           die 1 "refusing symlink mutation inventory: $src_dir/mutants.json"
         fi
         if [ -f "$src_dir/mutants.json" ]; then
-          atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json"
+          atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json" worker
         fi
         if [ -L "$src_dir/diff" ]; then
           die 1 "refusing symlink mutation diff directory: $src_dir/diff"
         fi
+
+        validated_list="$(mktemp "$run_tmp/validated-diffs.XXXXXX")"
         if [ -d "$src_dir/diff" ]; then
           list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
-          find -P "$src_dir/diff" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
+          find -P "$src_dir/diff" -mindepth 1 -maxdepth "$MUTATION_DIFF_DEPTH_MAX" \
+            \( -name '.*' -prune \) \
             -o \( -type f -print0 \) |
             head --zero-terminated --lines="$((MUTATION_DIFFS_MAX + 1))" |
             LC_ALL=C sort --zero-terminated > "$list_file"
@@ -403,13 +673,25 @@ let
             if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
               die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
             fi
+            if [ -L "$diff_file" ] || [ ! -f "$diff_file" ]; then
+              die 1 "refusing to copy symlink or non-regular source: $diff_file"
+            fi
             rel_path="''${diff_file#"$src_dir"/}"
             if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
               [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
               die 1 "internal invariant: unsafe diff relative path: $rel_path"
             fi
-            atomic_copy "$diff_file" "$report_dir/$rel_path"
-          done < "$list_file"
+            rel_dir="''${rel_path%/*}"
+            if [ -z "''${target_dirs[$rel_dir]:-}" ]; then
+              ensure_diff_dir "$report_dir" "$rel_path"
+              target_dirs["$rel_dir"]=1
+            fi
+            if [ -L "$report_dir/$rel_path" ] ||
+              { [ -e "$report_dir/$rel_path" ] && [ ! -f "$report_dir/$rel_path" ]; }; then
+              die 1 "destination path is not a regular file: $report_dir/$rel_path"
+            fi
+            printf '%s\0' "$rel_path"
+          done < "$list_file" >> "$validated_list"
           rm --force -- "$list_file"
         fi
 
@@ -422,26 +704,95 @@ let
           if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
             die 1 "mutation diff count exceeds limit ($MUTATION_DIFFS_MAX)"
           fi
+          if [ -L "$diff_file" ] || [ ! -f "$diff_file" ]; then
+            die 1 "refusing to copy symlink or non-regular source: $diff_file"
+          fi
           rel_path="''${diff_file#"$src_dir"/}"
           if [ -z "$rel_path" ] || [ "$rel_path" = "$diff_file" ] ||
             [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
             die 1 "internal invariant: unsafe top-level diff path: $rel_path"
           fi
-          atomic_copy "$diff_file" "$report_dir/$rel_path"
-        done < "$list_file"
+          if [ -L "$report_dir/$rel_path" ] ||
+            { [ -e "$report_dir/$rel_path" ] && [ ! -f "$report_dir/$rel_path" ]; }; then
+            die 1 "destination path is not a regular file: $report_dir/$rel_path"
+          fi
+          target_dirs["."]=1
+          printf '%s\0' "$rel_path"
+        done < "$list_file" >> "$validated_list"
         rm --force -- "$list_file"
+
+        if [ -s "$validated_list" ]; then
+          stage_dir="$(mktemp --directory "$report_dir/.stage.XXXXXX")"
+          active_stage_dir="$stage_dir"
+          if [ -n "$worker_uid" ]; then
+            if ! setfacl -P --remove-default -- "$stage_dir"; then
+              rm --recursive --force -- "$stage_dir"
+              active_stage_dir=""
+              die 1 "cannot clear default ACL on mutation staging directory: $stage_dir"
+            fi
+          fi
+          if ! (
+            cd -- "$src_dir"
+            xargs --null --no-run-if-empty \
+              cp --no-dereference --no-preserve=mode,ownership --parents \
+                --target-directory="$stage_dir" -- < "$validated_list"
+          ); then
+            rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
+            die 1 "failed to stage mutation diffs into $stage_dir"
+          fi
+          if find -P "$stage_dir" -mindepth 1 \
+            \( -type l -o \( ! -type f -a ! -type d \) \) \
+            -print -quit | grep --quiet .; then
+            rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
+            die 1 "refusing symlink or non-regular file after diff copy: $stage_dir"
+          fi
+          if [ -n "$worker_uid" ]; then
+            if ! find -P "$stage_dir" -type f -print0 |
+              xargs --null --no-run-if-empty \
+                setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" --; then
+              rm --recursive --force -- "$stage_dir"
+              active_stage_dir=""
+              die 1 "cannot grant worker read access to staged mutation diffs"
+            fi
+          fi
+          for rel_dir in "''${!target_dirs[@]}"; do
+            if [ "$rel_dir" = "." ]; then
+              src_parent="$stage_dir"
+              dst_parent="$report_dir"
+            else
+              src_parent="$stage_dir/$rel_dir"
+              dst_parent="$report_dir/$rel_dir"
+            fi
+            if ! find -P "$src_parent" -mindepth 1 -maxdepth 1 -type f -print0 |
+              xargs --null --no-run-if-empty mv --force --target-directory="$dst_parent" --; then
+              rm --recursive --force -- "$stage_dir"
+              active_stage_dir=""
+              die 1 "failed to publish mutation diffs into $dst_parent"
+            fi
+          done
+          if find -P "$stage_dir" -mindepth 1 ! -type d -print -quit | grep --quiet .; then
+            rm --recursive --force -- "$stage_dir"
+            active_stage_dir=""
+            die 1 "internal invariant: staged mutation diffs remained after move: $stage_dir"
+          fi
+          rm --recursive --force -- "$stage_dir"
+          active_stage_dir=""
+        fi
+        rm --force -- "$validated_list"
 
         if [ -L "$src_dir/missed.txt" ]; then
           die 1 "refusing symlink mutation output: $src_dir/missed.txt"
         fi
         if [ -f "$src_dir/missed.txt" ]; then
-          atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt"
+          atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt" private
         fi
         if [ -L "$src_dir/outcomes.json" ]; then
           die 1 "refusing symlink mutation output: $src_dir/outcomes.json"
         fi
         if [ -f "$src_dir/outcomes.json" ]; then
-          atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+          atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json" worker
         fi
       }
 
@@ -453,13 +804,17 @@ let
         cp --no-dereference -- "$src" "$staged"
         if tail --lines=1 -- "$staged" \
           | grep --text --quiet --extended-regexp '^([[{].*)?[]}]$'; then
-          atomic_copy "$staged" "$dst"
+          atomic_copy "$staged" "$dst" worker
         fi
         rm --force -- "$staged"
       }
 
       snapshot_mutation_outputs() {
-        local src_dir="$1/mutants.out" report_dir="$2" list_file diff_file count=0
+        local LC_ALL=C
+        local src_dir="$1/mutants.out" report_dir="$2"
+        local list_file unseen_file diff_file base dst_path stage_dir find_status count=0
+        [ -d "$report_dir" ] && [ ! -L "$report_dir" ] ||
+          die 1 "internal invariant: invalid snapshot report_dir: $report_dir"
         if [ -L "$src_dir" ] || [ ! -f "$src_dir/outcomes.json" ]; then
           return 0
         fi
@@ -467,21 +822,102 @@ let
           snapshot_json "$src_dir/mutants.json" "$report_dir/mutants.json"
         fi
         if [ -d "$src_dir/diff" ] && [ ! -L "$src_dir/diff" ]; then
+          if [ -L "$report_dir/diff" ]; then
+            die 1 "refusing symlink output directory: $report_dir/diff"
+          fi
           list_file="$(mktemp "$run_tmp/snapshot-list.XXXXXX")"
-          find -P "$src_dir/diff" -mindepth 1 -maxdepth 1 -type f -name '*.diff' -print0 \
-            > "$list_file"
+          unseen_file="$(mktemp "$run_tmp/snapshot-unseen.XXXXXX")"
+          {
+            find_status=0
+            find -P "$src_dir/diff" -mindepth 1 -maxdepth 1 -type f ! -name '.*' \
+              -name '*.diff' -print0 || find_status=$?
+            if [ "$find_status" -ne 0 ] && [ "$find_status" -ne 141 ]; then
+              exit "$find_status"
+            fi
+          } | head --zero-terminated --lines="$MUTATION_DIFFS_MAX" > "$list_file"
           while IFS= read -r -d "" diff_file; do
             count=$((count + 1))
             if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
               break
             fi
-            if [ ! -e "$report_dir/diff/''${diff_file##*/}" ]; then
-              atomic_copy "$diff_file" "$report_dir/diff/''${diff_file##*/}"
+            base="''${diff_file##*/}"
+            dst_path="$report_dir/diff/$base"
+            if [ -L "$dst_path" ] || { [ -e "$dst_path" ] && [ ! -f "$dst_path" ]; }; then
+              die 1 "destination path is not a regular file: $dst_path"
             fi
-          done < "$list_file"
-          rm --force -- "$list_file"
+            if [ ! -e "$dst_path" ] && [ ! -L "$diff_file" ] && [ -f "$diff_file" ]; then
+              printf '%s\0' "$diff_file"
+            fi
+          done < "$list_file" > "$unseen_file"
+          if [ -s "$unseen_file" ]; then
+            ensure_diff_dir "$report_dir" "diff/snapshot.diff"
+            stage_dir="$(mktemp --directory "$report_dir/.stage.XXXXXX")"
+            snapshot_stage_dir="$stage_dir"
+            if [ -n "$worker_uid" ]; then
+              if ! setfacl -P --remove-default -- "$stage_dir"; then
+                rm --recursive --force -- "$stage_dir"
+                snapshot_stage_dir=""
+                die 1 "cannot clear default ACL on snapshot staging directory: $stage_dir"
+              fi
+            fi
+            if ! xargs --null --no-run-if-empty \
+              cp --no-dereference --no-preserve=mode,ownership \
+                --target-directory="$stage_dir" -- < "$unseen_file"; then
+              rm --recursive --force -- "$stage_dir"
+              snapshot_stage_dir=""
+              die 1 "failed to stage snapshot diffs into $stage_dir"
+            fi
+            if find -P "$stage_dir" -mindepth 1 \
+              \( -type l -o ! -type f \) -print -quit | grep --quiet .; then
+              rm --recursive --force -- "$stage_dir"
+              snapshot_stage_dir=""
+              die 1 "refusing symlink or non-regular file in snapshot staging"
+            fi
+            if [ -n "$worker_uid" ]; then
+              if ! find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+                xargs --null --no-run-if-empty \
+                  setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" --; then
+                rm --recursive --force -- "$stage_dir"
+                snapshot_stage_dir=""
+                die 1 "cannot grant worker read access to staged snapshot diffs"
+              fi
+            fi
+            if ! find -P "$stage_dir" -mindepth 1 -maxdepth 1 -type f -print0 |
+              xargs --null --no-run-if-empty mv --force \
+                --target-directory="$report_dir/diff" --; then
+              rm --recursive --force -- "$stage_dir"
+              snapshot_stage_dir=""
+              die 1 "failed to publish snapshot diffs into $report_dir/diff"
+            fi
+            if ! rmdir -- "$stage_dir"; then
+              rm --recursive --force -- "$stage_dir"
+              snapshot_stage_dir=""
+              die 1 "internal invariant: snapshot staging directory not empty after move"
+            fi
+            snapshot_stage_dir=""
+          fi
+          rm --force -- "$list_file" "$unseen_file"
         fi
         snapshot_json "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+      }
+
+      copy_stryker_output() {
+        local report_src="$1" report_dir="$2"
+        if [ -L "$report_dir" ] || [ ! -d "$report_dir" ]; then
+          die 1 "refusing non-directory or symlink report directory: $report_dir"
+        fi
+        if [ -L "$report_dir/mutation-report.json" ]; then
+          die 1 "refusing symlink stryker report destination: $report_dir/mutation-report.json"
+        fi
+        if [ -L "$report_src" ]; then
+          die 1 "refusing symlink stryker report output: $report_src"
+        fi
+        if [ -e "$report_src" ]; then
+          if [ ! -f "$report_src" ]; then
+            die 1 "refusing non-regular stryker report output: $report_src"
+          fi
+          atomic_copy "$report_src" "$report_dir/mutation-report.json" worker
+        fi
       }
 
       if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
@@ -504,6 +940,19 @@ let
       commit_raw="''${GARIMPO_COMMIT_SHA:-''${GARIMPO_COMMIT_REF:-}}"
       budget="''${GARIMPO_TIME_BUDGET_SECONDS:-}"
       seed_corpus_raw="''${GARIMPO_SEED_CORPUS_DIR:-}"
+      mutation_tool="''${GARIMPO_MUTATION_TOOL:-cargo_mutants}"
+      mutation_dir_raw="''${GARIMPO_MUTATION_DIR:-}"
+      mutation_dir=""
+
+      worker_uid="''${GARIMPO_WORKER_UID:-}"
+      if [ -n "$worker_uid" ]; then
+        if [[ ! "$worker_uid" =~ ^[1-9][0-9]{0,9}$ ]] || ((worker_uid >= 4294967295)); then
+          die 64 "invalid GARIMPO_WORKER_UID"
+        fi
+        if [ "$worker_uid" = "$EUID" ]; then
+          worker_uid=""
+        fi
+      fi
 
       validate_segment "GARIMPO_RUN_ID" "$run_id"
       validate_segment "GARIMPO_PROJECT" "$project"
@@ -527,6 +976,9 @@ let
           if [ -z "$budget" ]; then
             die 64 "GARIMPO_TIME_BUDGET_SECONDS is required for fuzz runs"
           fi
+          if [ -n "$mutation_dir_raw" ]; then
+            die 64 "GARIMPO_MUTATION_DIR is only allowed for stryker mutation runs"
+          fi
           validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
           commit="$(validate_fuzz_commit "$target" "$commit_raw")"
           reject_fuzzer_override "''${@:2}"
@@ -535,11 +987,31 @@ let
           if [ -n "$budget" ]; then
             validate_positive_int "GARIMPO_TIME_BUDGET_SECONDS" "$budget"
           fi
-          if is_cargo_mutants_cmd "$@"; then
-            reject_output_override "''${@:3}"
-          else
-            reject_output_override "''${@:2}"
-          fi
+          case "$mutation_tool" in
+            cargo_mutants)
+              if [ -n "$mutation_dir_raw" ]; then
+                die 64 "GARIMPO_MUTATION_DIR is not allowed for cargo_mutants runs"
+              fi
+              if is_cargo_mutants_cmd "$@"; then
+                reject_output_override "''${@:3}"
+              else
+                reject_output_override "''${@:2}"
+              fi
+              ;;
+            stryker)
+              if [ -n "$mutation_dir_raw" ]; then
+                mutation_dir="$(normalize_rel_dir "GARIMPO_MUTATION_DIR" "$mutation_dir_raw")"
+              fi
+              if is_stryker_run_cmd "$@"; then
+                reject_stryker_override "''${@:3}"
+              else
+                reject_stryker_override "''${@:2}"
+              fi
+              ;;
+            *)
+              die 64 "GARIMPO_MUTATION_TOOL must be cargo_mutants or stryker (got '$mutation_tool')"
+              ;;
+          esac
           ;;
         *)
           die 64 "GARIMPO_KIND must be 'fuzz' or 'mutation' (got '$kind')"
@@ -594,13 +1066,20 @@ let
         (
           sleep_pid=""
           is_stopping=0
+          snapshot_stage_dir=""
+          cleanup_snapshots() {
+            if [ -n "$snapshot_stage_dir" ]; then
+              rm --recursive --force -- "$snapshot_stage_dir"
+              snapshot_stage_dir=""
+            fi
+          }
           on_snapshots_stop() {
             is_stopping=1
             if [ -n "$sleep_pid" ]; then
               kill -TERM "$sleep_pid" 2>/dev/null || true
             fi
           }
-          trap - EXIT
+          trap cleanup_snapshots EXIT
           trap on_snapshots_stop TERM INT
           pause="$SNAPSHOT_FIRST_SECONDS"
           while [ "$is_stopping" -eq 0 ] && kill -0 "$$" 2>/dev/null; do
@@ -644,6 +1123,10 @@ let
           kill -KILL "$diag_pid" 2>/dev/null || true
           wait "$diag_pid" 2>/dev/null || true
           diag_pid=""
+        fi
+        if [ -n "$active_stage_dir" ]; then
+          rm --recursive --force -- "$active_stage_dir"
+          active_stage_dir=""
         fi
         if [ "''${#cleanup_paths[@]}" -gt 0 ]; then
           rm --recursive --force -- "''${cleanup_paths[@]}"
@@ -872,10 +1355,72 @@ let
         cd "$staged_src"
       fi
 
-      if is_cargo_mutants_cmd "$@"; then
+      if [ "$mutation_tool" = "stryker" ]; then
+        stryker_report="$mutants_out/mutation-report.json"
+        stryker_tmp="$run_tmp/stryker-tmp"
+        stryker_config="$run_tmp/garimpo-stryker.config.mjs"
+        mkdir --parents -- "$stryker_tmp"
+        cp -- "${strykerWrapperConfig}" "$stryker_config"
+        if [ -n "$mutation_dir" ]; then
+          verify_no_symlink_ancestors "$PWD" "$mutation_dir"
+          if [ ! -d "$mutation_dir" ] || [ -L "$mutation_dir" ]; then
+            die 1 "mutation directory is missing or not a directory: $mutation_dir"
+          fi
+          cd -- "$mutation_dir"
+        fi
+        export GARIMPO_STRYKER_BASE_DIR="$PWD"
+        export GARIMPO_STRYKER_REPORT_PATH="$stryker_report"
+        export GARIMPO_STRYKER_TEMP_DIR="$stryker_tmp"
+        if is_stryker_run_cmd "$@"; then
+          stryker_bin="$1"
+          shift 2
+          mutation_cmd=(
+            "$stryker_bin" run "$stryker_config"
+            --reporters json
+            --tempDirName "$stryker_tmp"
+            --fileLogLevel off
+            "$@"
+          )
+        else
+          stryker_bin="$1"
+          shift
+          mutation_cmd=(
+            "$stryker_bin" "$stryker_config"
+            --reporters json
+            --tempDirName "$stryker_tmp"
+            --fileLogLevel off
+            "$@"
+          )
+        fi
+      elif is_cargo_mutants_cmd "$@"; then
         cargo_bin="$1"
         shift 2
         mutation_cmd=("$cargo_bin" mutants --output "$mutants_out" "$@")
+        if [ ! -f "$report_dir/changes.diff" ]; then
+          inventory_args=()
+          sharded=false
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              --) break ;;
+              --shard) sharded=true; shift ;;
+              --shard=*) sharded=true ;;
+              *) inventory_args+=("$1") ;;
+            esac
+            shift
+          done
+          if "$sharded"; then
+            inventory="$run_tmp/inventory.json"
+            if "$cargo_bin" mutants --list --json "''${inventory_args[@]}" |
+              jq -ce 'map({file, function: (.function.function_name? // .function),
+                           replacement, span})' |
+              head --bytes="$((INVENTORY_BYTES_MAX + 1))" > "$inventory" &&
+              [ "$(wc -c < "$inventory")" -le "$INVENTORY_BYTES_MAX" ]; then
+              atomic_copy "$inventory" "$report_dir/inventory.json" worker
+            else
+              printf 'garimpo-job-run: full mutation inventory unavailable or too large\n' >&2
+            fi
+          fi
+        fi
       else
         mutation_bin="$1"
         shift
@@ -896,12 +1441,18 @@ let
         kill "-$termination_signal" "$child_pid" 2>/dev/null || true
       fi
 
-      start_snapshots "$mutants_out" "$report_dir"
+      if [ "$mutation_tool" = "cargo_mutants" ]; then
+        start_snapshots "$mutants_out" "$report_dir"
+      fi
       wait_for_child "$child_pid"
       child_pid=""
       stop_watchdog
 
-      copy_mutation_outputs "$mutants_out" "$report_dir"
+      if [ "$mutation_tool" = "stryker" ]; then
+        copy_stryker_output "$stryker_report" "$report_dir"
+      else
+        copy_mutation_outputs "$mutants_out" "$report_dir"
+      fi
       if [ "$termination_signal" = "INT" ]; then
         exit 130
       fi
@@ -955,6 +1506,7 @@ let
         ;;
       crashes)
         printf 'pre-crash-seed' > "$work_corpus/before_crash"
+        chmod 0666 "$work_corpus/before_crash"
         printf 'crash-payload-generic' > "''${artifact_prefix}crash-deadbeef"
         printf 'crash-backslash-payload' > "''${artifact_prefix}crash\\weird"
         printf 'oom-payload' > "''${artifact_prefix}oom-1111"
@@ -1025,6 +1577,20 @@ let
         done
         exit 0
         ;;
+      corpus_batch)
+        i=0
+        while [ "$i" -lt 270 ]; do
+          printf 'unique-seed-%04d' "$i" > "$work_corpus/u_$i"
+          i=$((i + 1))
+        done
+        chmod 0666 "$work_corpus/u_0"
+        printf 'duplicate-seed' > "$work_corpus/dup_a"
+        printf 'duplicate-seed' > "$work_corpus/dup_b"
+        printf 'duplicate-seed' > "$work_corpus/dup_c"
+        printf 'already-present' > "$work_corpus/existing"
+        printf '%s\n' '#274 DONE cov: 50 ft: 80 corp: 274/4096b exec/s: 512 rss: 32Mb'
+        exit 0
+        ;;
       sigterm_stubborn)
         trap "" TERM
         mkdir --parents "$out_dir/mutants.out"
@@ -1041,6 +1607,13 @@ let
 
   mockMutants = pkgs.writeShellScript "mock-mutants" ''
     set -euo pipefail
+    if [ "$*" = "--list --json --package elo" ]; then
+      printf '[{"file":"src/lib.rs","diff":"omit"}]\n'
+      exit 0
+    fi
+    if [ "$*" = "--list --json --package unavailable" ]; then
+      exit 1
+    fi
     out_dir=""
     expect_output=0
     args_seen=""
@@ -1075,6 +1648,9 @@ let
         printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n' \
           > "$out_dir/mutants.out/diff/0001.diff"
         printf 'src/lib.rs:10: missed\n' > "$out_dir/mutants.out/missed.txt"
+        chmod 0666 "$out_dir/mutants.out/missed.txt"
+        mkdir --parents "$out_dir/mutants.out/diff/a/b/c"
+        printf 'deep diff\n' > "$out_dir/mutants.out/diff/a/b/c/deep.diff"
         exit 2
         ;;
       flat)
@@ -1083,6 +1659,27 @@ let
         printf -- '--- flat\n' > "$out_dir/diff/0002.diff"
         printf -- '--- hidden\n' > "$out_dir/.hidden.diff"
         exit 0
+        ;;
+      batch)
+        mkdir --parents "$out_dir/mutants.out/diff/sub" "$out_dir/mutants.out/diff/a/b/c"
+        printf '[{}]\n' > "$out_dir/mutants.out/mutants.json"
+        printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
+          > "$out_dir/mutants.out/outcomes.json"
+        i=0
+        while [ "$i" -lt 12 ]; do
+          printf -- '--- a/f%d\n+++ b/f%d\n' "$i" "$i" \
+            > "$out_dir/mutants.out/diff/$(printf '%04d.diff' "$i")"
+          i=$((i + 1))
+        done
+        chmod 0666 "$out_dir/mutants.out/diff/0000.diff"
+        printf 'nested diff\n' > "$out_dir/mutants.out/diff/sub/nested.diff"
+        printf 'deep diff\n' > "$out_dir/mutants.out/diff/a/b/c/deep.diff"
+        printf 'top diff 1\n' > "$out_dir/mutants.out/top-1.diff"
+        printf 'top diff 2\n' > "$out_dir/mutants.out/top-2.diff"
+        chmod 0666 "$out_dir/mutants.out/top-1.diff"
+        printf 'src/lib.rs:10: missed\n' > "$out_dir/mutants.out/missed.txt"
+        chmod 0666 "$out_dir/mutants.out/missed.txt"
+        exit 2
         ;;
       symlink)
         mkdir --parents "$out_dir/mutants.out"
@@ -1144,6 +1741,82 @@ let
     fi
     shift
     exec ${mockMutants} "$@"
+  '';
+
+  mockStryker = pkgs.writeShellScript "stryker" ''
+    set -euo pipefail
+    if [ "''${1:-}" = "run" ]; then
+      shift
+    fi
+    config_file=""
+    if [ "$#" -gt 0 ] && [[ "$1" != -* ]]; then
+      config_file="$1"
+      shift
+    fi
+    reporters=""
+    temp_dir=""
+    file_log_level=""
+    saw_extra=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --reporters)
+          reporters="$2"
+          shift 2
+          ;;
+        --tempDirName)
+          temp_dir="$2"
+          shift 2
+          ;;
+        --fileLogLevel)
+          file_log_level="$2"
+          shift 2
+          ;;
+        --concurrency)
+          saw_extra=1
+          shift 2
+          ;;
+        *)
+          exit 96
+          ;;
+      esac
+    done
+    [ -n "$config_file" ] && [ -f "$config_file" ] || exit 97
+    [ -n "$temp_dir" ] && [ -d "$temp_dir" ] || exit 95
+    [ "$file_log_level" = "off" ] || exit 94
+    report_file="''${GARIMPO_STRYKER_REPORT_PATH:-}"
+    [ -n "$report_file" ] || exit 93
+    if [ -n "''${MOCK_ARGS_LOG:-}" ]; then
+      printf 'cwd=%s\nconfig=%s\nreporters=%s\ntemp=%s\nfile_log=%s\nfile=%s\nextra=%s\n' \
+        "$PWD" "$config_file" "$reporters" "$temp_dir" "$file_log_level" "$report_file" \
+        "$saw_extra" > "$MOCK_ARGS_LOG"
+    fi
+    case "''${MOCK_MODE:-normal}" in
+      normal)
+        printf '%s\n' '{"schemaVersion":"1","files":{}}' > "$report_file"
+        chmod 0666 "$report_file"
+        exit 0
+        ;;
+      symlink)
+        ln -s /etc/hosts "$report_file"
+        exit 0
+        ;;
+      sigterm)
+        on_term() {
+          printf '%s\n' '{"schemaVersion":"1","files":{}}' > "$report_file"
+          exit 143
+        }
+        trap on_term TERM
+        if [ -n "''${MOCK_READY_FILE:-}" ]; then
+          printf 'ready\n' > "$MOCK_READY_FILE"
+        fi
+        while true; do
+          sleep 0.1
+        done
+        ;;
+      *)
+        exit 99
+        ;;
+    esac
   '';
 
   runnerEntrypointCheck =
@@ -1472,13 +2145,18 @@ let
           GARIMPO_DATA_DIR="$data" \
           MOCK_MODE="nested" \
           MOCK_ARGS_LOG="$args_log" \
-            garimpo-job-run cargo mutants --package elo -- --nocapture || status=$?
+            garimpo-job-run cargo mutants --package elo --shard 1/7 -- --nocapture || status=$?
 
           assert_eq "$status" "2" "mutation missed-mutants exit code"
           grep --quiet --extended-regexp "^out=$tmp/garimpo-run\.[^/]+/mutants-out$" "$args_log" ||
             fail "missing isolated --output arg"
-          grep --quiet --fixed-strings "args= --package elo -- --nocapture" "$args_log" ||
+          grep -qF "args= --package elo --shard 1/7 -- --nocapture" "$args_log" ||
             fail "extra mutation args not preserved"
+          inventory="$data/projects/elo/reports/mut-001/inventory.json"
+          grep --quiet 'src/lib.rs' "$inventory" || fail "missing full mutation inventory"
+          if grep --quiet omit "$inventory"; then
+            fail "inventory contains diffs"
+          fi
           [ -f "$data/projects/elo/reports/mut-001/mutants.json" ] ||
             fail "missing mutants.json"
           [ -f "$data/projects/elo/reports/mut-001/outcomes.json" ] ||
@@ -1487,6 +2165,21 @@ let
             fail "missing missed diff"
           [ -f "$data/projects/elo/reports/mut-001/missed.txt" ] ||
             fail "missing missed.txt"
+
+          status=0
+          PATH="$bin_dir:$PATH" \
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-no-list" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="nested" \
+            garimpo-job-run cargo mutants --package unavailable --shard=1/7 || status=$?
+          assert_eq "$status" "2" "listing failure must preserve the mutation exit code"
+          [ ! -e "$data/projects/elo/reports/mut-no-list/inventory.json" ] ||
+            fail "failed listing published an inventory"
 
           status=0
           TMPDIR="$tmp" \
@@ -1521,6 +2214,16 @@ let
           assert_eq "$status" "2" "absolute cargo path mutation exit code"
           [ -f "$data/projects/elo/reports/mut-003/outcomes.json" ] ||
             fail "missing outcomes.json for absolute cargo path"
+
+          mkdir --parents "$root/outside/b/c" "$data/projects/elo/reports/mut-link/diff"
+          ln -s "$root/outside" "$data/projects/elo/reports/mut-link/diff/a"
+          status=0
+          TMPDIR="$tmp" GARIMPO_DATA_DIR="$data" GARIMPO_RUN_ID="mut-link" \
+          GARIMPO_PROJECT="elo" GARIMPO_TARGET="elo-mutants" GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" MOCK_MODE="nested" \
+            garimpo-job-run ${mockMutants} > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "1" "refuse a symlink above an existing diff directory"
+          [ ! -e "$root/outside/b/c/deep.diff" ] || fail "diff escaped the report directory"
 
           status=0
           TMPDIR="$tmp" \
@@ -1635,6 +2338,9 @@ let
           assert_eq "$(tail --lines=1 "$report/outcomes.json")" "}" "snapshot of whole outcomes"
           [ -f "$report/mutants.json" ] || fail "snapshot has no mutants.json"
           [ -f "$report/diff/0001.diff" ] || fail "snapshot has no diff"
+
+          assert_eq "$(find "$report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover snapshot stage dirs"
 
           for ((step = 0; step < 800; step++)); do
             kill -0 "$reader" 2>/dev/null || break
@@ -1757,6 +2463,11 @@ let
             "GARIMPO_TIME_BUDGET_SECONDS=30"
           )
 
+          local invalid_uid
+          for invalid_uid in 0 01 1:rwx 4294967295 10000000000; do
+            expect_rejected "worker-uid-$invalid_uid" "''${base[@]}" \
+              "GARIMPO_WORKER_UID=$invalid_uid" garimpo-job-run ${mockFuzz}
+          done
           expect_rejected "dotdot-project" "''${base[@]}" "GARIMPO_PROJECT=../etc" \
             garimpo-job-run ${mockFuzz}
           expect_rejected "slash-project" "''${base[@]}" "GARIMPO_PROJECT=a/b" \
@@ -1798,15 +2509,374 @@ let
             garimpo-job-run ${mockMutants} --output /tmp/other
         }
 
+        test_fuzz_corpus_batch_dedup_modes_and_deadline() {
+          local root data tmp status=0 corpus_dir sha_dup sha_existing sha_u0 mode
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-batch.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          corpus_dir="$data/projects/elo/corpus/batch_target"
+          mkdir --parents "$corpus_dir" "$tmp"
+          sha_existing="$(printf 'already-present' | sha256sum | cut --delimiter=' ' --fields=1)"
+          printf 'already-present' > "$corpus_dir/$sha_existing"
+
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-batch-1" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="batch_target" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="a1b2c3d4" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="45" \
+          MOCK_MODE="corpus_batch" \
+            garimpo-job-run ${mockFuzz} || status=$?
+
+          assert_eq "$status" "0" "corpus batch exit code"
+          assert_eq "$(find "$corpus_dir" -maxdepth 1 -type f | wc -l)" "272" \
+            "deduped multi-chunk corpus count"
+          sha_dup="$(printf 'duplicate-seed' | sha256sum | cut --delimiter=' ' --fields=1)"
+          sha_u0="$(printf 'unique-seed-0000' | sha256sum | cut --delimiter=' ' --fields=1)"
+          [ -f "$corpus_dir/$sha_dup" ] || fail "missing deduplicated corpus file"
+          mode="$(stat --format='%a' "$corpus_dir/$sha_u0")"
+          assert_eq "$mode" "600" "corpus file mode stripped from 0666 to 0600"
+          assert_eq "$(find "$corpus_dir" -name '.stage.*' | wc -l)" "0" \
+            "no leftover corpus stage dirs"
+
+          local symlink_corpus="$data/projects/elo/corpus/symlink_target"
+          local secret="$root/secret.txt"
+          mkdir --parents "$symlink_corpus"
+          printf 'secret' > "$secret"
+          ln -s "$secret" "$symlink_corpus/$sha_u0"
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-batch-symlink" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="symlink_target" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="a1b2c3d4" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="45" \
+          MOCK_MODE="corpus_batch" \
+            garimpo-job-run ${mockFuzz} > /dev/null 2>&1 || status=$?
+
+          assert_eq "$status" "1" "symlink corpus destination should fail with exit 1"
+          assert_eq "$(cat "$secret")" "secret" "symlink corpus target untouched"
+          assert_eq "$(find "$symlink_corpus" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after symlink corpus failure"
+
+          local work_dl="$root/work-dl" dest_dl="$root/dest-dl" dl_err="$root/dl.err"
+          mkdir --parents "$work_dl" "$dest_dl"
+          printf 'dl-seed-1' > "$work_dl/s1"
+          printf 'dl-seed-2' > "$work_dl/s2"
+          (
+            fn_src=""
+            while IFS= read -r line; do
+              if [ "$line" = 'if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then' ]; then
+                break
+              fi
+              fn_src+="$line"$'\n'
+            done < "$(command -v garimpo-job-run)"
+            eval "$fn_src"
+            run_tmp="$tmp"
+            worker_uid=""
+            cleanup_paths=()
+            merge_corpus "$work_dl" "$dest_dl" "$SECONDS" 2> "$dl_err"
+          )
+          assert_eq "$(find "$dest_dl" -maxdepth 1 -type f | wc -l)" "0" \
+            "expired deadline copies zero corpus files"
+          grep --quiet --fixed-strings "corpus merge stopped at deadline after 0 new files" \
+            "$dl_err" || fail "missing deadline stop diagnostic"
+          assert_eq "$(find "$dest_dl" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after deadline stop"
+
+          local dest_fail="$root/dest-fail" fail_err="$root/fail.err"
+          mkdir --parents "$dest_fail"
+          status=0
+          (
+            fn_src=""
+            while IFS= read -r line; do
+              if [ "$line" = 'if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then' ]; then
+                break
+              fi
+              fn_src+="$line"$'\n'
+            done < "$(command -v garimpo-job-run)"
+            eval "$fn_src"
+            run_tmp="$tmp"
+            worker_uid=""
+            bad_srcs=("$root/missing-source")
+            bad_shas=("$sha_u0")
+            publish_corpus_chunk "$dest_fail" "$tmp/fail-chunk" bad_srcs bad_shas
+          ) 2> "$fail_err" || status=$?
+          assert_eq "$status" "1" "publish_corpus_chunk copy failure exits 1, not xargs 123"
+          grep --quiet --fixed-strings "failed to copy corpus chunk" "$fail_err" ||
+            fail "missing corpus chunk failure diagnostic"
+          assert_eq "$(find "$dest_fail" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after publish_corpus_chunk copy failure"
+        }
+
+        test_mutation_diff_batch_modes_and_symlinks() {
+          local root data tmp report secret status=0 mode
+          root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-batch.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          report="$data/projects/elo/reports/mut-batch-1"
+          secret="$root/secret.txt"
+          mkdir --parents "$data" "$tmp"
+          printf 'keep-secret\n' > "$secret"
+
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-batch-1" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="batch" \
+            garimpo-job-run ${mockMutants} || status=$?
+
+          assert_eq "$status" "2" "batched mutation exit code"
+          assert_eq "$(find "$report/diff" -type f | wc -l)" "14" \
+            "nested and flat diff count under diff/"
+          [ -f "$report/diff/sub/nested.diff" ] || fail "missing nested diff"
+          [ -f "$report/diff/a/b/c/deep.diff" ] || fail "missing deep diff"
+          [ -f "$report/top-1.diff" ] || fail "missing top-level diff 1"
+          [ -f "$report/top-2.diff" ] || fail "missing top-level diff 2"
+          mode="$(stat --format='%a' "$report/diff/0000.diff")"
+          assert_eq "$mode" "600" "batched diff mode stripped from 0666 to 0600"
+          mode="$(stat --format='%a' "$report/top-1.diff")"
+          assert_eq "$mode" "600" "top-level diff mode stripped from 0666 to 0600"
+          mode="$(stat --format='%a' "$report/missed.txt")"
+          assert_eq "$mode" "600" "missed.txt mode stripped from 0666 to 0600"
+          assert_eq "$(find "$report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover mutation stage dirs"
+
+          local link_report="$data/projects/elo/reports/mut-batch-link"
+          mkdir --parents "$link_report/diff"
+          ln -s "$secret" "$link_report/diff/0000.diff"
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-batch-link" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="batch" \
+            garimpo-job-run ${mockMutants} > /dev/null 2>&1 || status=$?
+
+          assert_eq "$status" "1" "symlink diff destination should fail with exit 1"
+          assert_eq "$(cat "$secret")" "keep-secret" "symlink diff target untouched"
+          assert_eq "$(find "$link_report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after symlink diff failure"
+
+          local fifo_report="$data/projects/elo/reports/mut-batch-fifo"
+          mkdir --parents "$fifo_report/diff"
+          mkfifo "$fifo_report/diff/0000.diff"
+          status=0
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-batch-fifo" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="batch" \
+            garimpo-job-run ${mockMutants} > /dev/null 2>&1 || status=$?
+
+          assert_eq "$status" "1" "fifo diff destination should fail with exit 1"
+          assert_eq "$(find "$fifo_report" -name '.stage.*' | wc -l)" "0" \
+            "no leftover stage dirs after fifo diff failure"
+
+          local snap_out="$root/snap-out" snap_report="$root/snap-report"
+          local snap_outside="$root/snap-out-dir"
+          mkdir --parents "$snap_out/mutants.out/diff" "$snap_report" "$snap_outside"
+          printf '{"outcomes":[]}\n' > "$snap_out/mutants.out/outcomes.json"
+          printf -- '--- a\n' > "$snap_out/mutants.out/diff/0001.diff"
+          ln -s "$snap_outside" "$snap_report/diff"
+          status=0
+          (
+            fn_src=""
+            while IFS= read -r line; do
+              if [ "$line" = 'if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then' ]; then
+                break
+              fi
+              fn_src+="$line"$'\n'
+            done < "$(command -v garimpo-job-run)"
+            eval "$fn_src"
+            run_tmp="$tmp"
+            worker_uid=""
+            snapshot_stage_dir=""
+            snapshot_mutation_outputs "$snap_out" "$snap_report"
+          ) > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "1" "snapshot rejects symlinked report diff directory"
+          assert_eq "$(find "$snap_outside" -mindepth 1 | wc -l)" "0" \
+            "snapshot did not write through symlinked diff directory"
+        }
+
+        test_mutation_stryker_outputs_dir_symlinks_and_sigterm() {
+          local root data tmp work bin_dir report args_log status=0 mode ready pid
+          root="$(mktemp --directory "$NIX_BUILD_TOP/stryker.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          work="$root/repo"
+          bin_dir="$root/bin"
+          args_log="$root/args.log"
+          report="$data/projects/web/reports/stryker-1"
+          mkdir --parents "$data" "$tmp" "$work/frontend" "$bin_dir"
+          ln -s ${mockStryker} "$bin_dir/stryker"
+
+          (
+            cd "$work"
+            PATH="$bin_dir:$PATH" \
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-1" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_MUTATION_DIR="frontend/" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+            MOCK_ARGS_LOG="$args_log" \
+              garimpo-job-run stryker run --concurrency 2
+          ) || status=$?
+
+          assert_eq "$status" "0" "stryker exit code"
+          grep --quiet --fixed-strings "cwd=$work/frontend" "$args_log" \
+            || fail "stryker did not enter GARIMPO_MUTATION_DIR"
+          grep --quiet --extended-regexp \
+            "^config=$tmp/garimpo-run\.[^/]+/garimpo-stryker\.config\.mjs$" "$args_log" \
+            || fail "stryker missing generated wrapper config"
+          grep --quiet --fixed-strings "reporters=json" "$args_log" \
+            || fail "stryker missing --reporters json"
+          grep --quiet --extended-regexp "^temp=$tmp/garimpo-run\.[^/]+/stryker-tmp$" \
+            "$args_log" || fail "stryker missing isolated --tempDirName"
+          grep --quiet --fixed-strings "file_log=off" "$args_log" \
+            || fail "stryker missing --fileLogLevel off"
+          grep --quiet --fixed-strings "extra=1" "$args_log" \
+            || fail "stryker missing forwarded scope args"
+          [ -f "$report/mutation-report.json" ] || fail "missing copied mutation-report.json"
+          mode="$(stat --format='%a' "$report/mutation-report.json")"
+          assert_eq "$mode" "600" "stryker report mode stripped to 0600"
+
+          status=0
+          (
+            cd "$work"
+            PATH="$bin_dir:$PATH" \
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-link" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+            MOCK_MODE="symlink" \
+              garimpo-job-run stryker run > /dev/null 2>&1
+          ) || status=$?
+          assert_eq "$status" "1" "symlinked stryker report rejected"
+
+          local bad_flag
+          for bad_flag in "--reporters" "--buildCommand=id" "-bid" "--plugins=evil" \
+            "--testRunner=command" "--configFile=evil.mjs" "--" "evil.config.mjs"; do
+            status=0
+            PATH="$bin_dir:$PATH" \
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-bad-flag" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+              garimpo-job-run stryker run "$bad_flag" > /dev/null 2>&1 || status=$?
+            assert_eq "$status" "64" "stryker forbidden arg rejected: $bad_flag"
+          done
+
+          local overlong_dir
+          overlong_dir="$(printf 'a%.0s' {1..257})"
+          status=0
+          PATH="$bin_dir:$PATH" \
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="stryker-long-dir" \
+          GARIMPO_PROJECT="web" \
+          GARIMPO_TARGET="frontend-stryker" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_MUTATION_TOOL="stryker" \
+          GARIMPO_MUTATION_DIR="$overlong_dir" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+            garimpo-job-run stryker run > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "64" "overlong GARIMPO_MUTATION_DIR rejected"
+
+          status=0
+          (
+            cd "$work"
+            PATH="$bin_dir:$PATH" \
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="stryker-glob-dir" \
+            GARIMPO_PROJECT="web" \
+            GARIMPO_TARGET="frontend-stryker" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_MUTATION_TOOL="stryker" \
+            GARIMPO_MUTATION_DIR="front*" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+              garimpo-job-run stryker run > /dev/null 2>&1
+          ) || status=$?
+          assert_eq "$status" "1" "glob in GARIMPO_MUTATION_DIR must not expand to frontend"
+
+          status=0
+          PATH="$bin_dir:$PATH" \
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="stryker-bad-tool" \
+          GARIMPO_PROJECT="web" \
+          GARIMPO_TARGET="frontend-stryker" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_MUTATION_TOOL="unknown" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+            garimpo-job-run stryker run > /dev/null 2>&1 || status=$?
+          assert_eq "$status" "64" "unknown GARIMPO_MUTATION_TOOL rejected"
+
+          ready="$root/stryker-ready"
+          PATH="$bin_dir:$PATH" \
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="stryker-term" \
+          GARIMPO_PROJECT="web" \
+          GARIMPO_TARGET="frontend-stryker" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_MUTATION_TOOL="stryker" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="sigterm" \
+          MOCK_READY_FILE="$ready" \
+            garimpo-job-run stryker run &
+          pid=$!
+          for _ in $(seq 1 50); do
+            [ -f "$ready" ] && break
+            sleep 0.1
+          done
+          [ -f "$ready" ] || fail "stryker sigterm child did not start"
+          kill -TERM "$pid"
+          status=0
+          wait "$pid" || status=$?
+          assert_eq "$status" "143" "stryker SIGTERM exit code"
+          [ -f "$data/projects/web/reports/stryker-term/mutation-report.json" ] \
+            || fail "stryker SIGTERM did not persist report"
+        }
+
         test_fuzz_normal_and_corpus_merge
         test_fuzz_crashes_hashing_and_classification
         test_fuzz_sigterm_forwarding
         test_fuzz_budget_watchdog_and_merge_reserve
+        test_fuzz_corpus_batch_dedup_modes_and_deadline
         test_mutation_outputs_and_cargo_subcommand
+        test_mutation_diff_batch_modes_and_symlinks
         test_mutation_sigterm_forwarding
         test_mutation_sigterm_stubborn_child
         test_mutation_keeps_results_when_killed
         test_mutation_staged_source_and_cargo_home
+        test_mutation_stryker_outputs_dir_symlinks_and_sigterm
         test_invalid_inputs_never_touch_data
 
         touch "$out"

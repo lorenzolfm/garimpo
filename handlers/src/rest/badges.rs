@@ -284,6 +284,7 @@ async fn branch_status(
     let filters = database::queries::ci_runs::RunListFilters {
         project_id: Some(project_id),
         ref_name: Some(ref_name),
+        trigger_event: Some(database::types::RunTriggerEvent::Push),
         ..database::queries::ci_runs::RunListFilters::default()
     };
     let page = database::queries::ci_runs::list_runs(

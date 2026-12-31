@@ -106,13 +106,7 @@ impl Scheduler {
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(
                 schedule,
-                garimpo::cron::Context {
-                    database,
-                    github: None,
-                    sentinel: None,
-                    signals: None,
-                    integrations: None,
-                },
+                garimpo::cron::Context { database, github: None },
                 draining,
                 stop,
             )
@@ -528,7 +522,7 @@ impl Drop for PanicsAsDropped {
     }
 }
 
-const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+const BESIDE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 static BESIDE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static BESIDE: [garimpo::cron::Cron; 1] = [garimpo::cron::Cron::new(
@@ -567,7 +561,7 @@ async fn a_job_that_panics_beside_its_poll_is_a_failure_and_the_scheduler_runs_o
         [
             (Some("failure"), Some("panicked: a bug in the job's call")),
             (Some("failure"), Some("panicked: a bug in the error's words")),
-            (Some("failure"), Some("timed out after 300ms")),
+            (Some("failure"), Some("timed out after 5s")),
             (Some("success"), None),
         ],
     );

@@ -1,0 +1,10 @@
+[project]
+slug = "demo"
+repo_url = "https://github.com/lo/renzo.git.git"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "nightly"
+cron = "0 1 * * *"
+branch = "release/1.0"
+time_zone = "America/Sao_Paulo"

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SESSION_OFF = "session-totp-off";
 const SESSION_ON = "session-totp-on";
@@ -38,8 +38,20 @@ let totpPage;
 let passwordPage;
 /** @type {import("svelte").Component<any>} */
 let passkeysPage;
+/** @type {import("svelte").Component<any>} */
+let loginPage;
 /** @type {typeof import("../src/lib/qr").encodeQrSvg} */
 let encodeQrSvg;
+/** @type {typeof import("../src/lib/auth-ui").canDismissPasskeyRemove} */
+let canDismissPasskeyRemove;
+/** @type {typeof import("../src/lib/auth-ui").resolveLoginError} */
+let resolveLoginError;
+/** @type {typeof import("../src/lib/auth-ui").resolveLoginPasskeyCard} */
+let resolveLoginPasskeyCard;
+/** @type {typeof import("../src/lib/auth-ui").resolvePasskeyRemoveState} */
+let resolvePasskeyRemoveState;
+/** @type {typeof import("../src/lib/form-submit").createGuardedEnhance} */
+let createGuardedEnhance;
 
 /** @param {string} path */
 function rawMethod(path) {
@@ -106,16 +118,21 @@ before(async () => {
   );
   process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
 
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
   passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
   passkeysPage = (await vite.ssrLoadModule("/src/routes/admin/passkeys/+page.svelte")).default;
+  loginPage = (await vite.ssrLoadModule("/src/routes/login/+page.svelte")).default;
   ({ encodeQrSvg } = await vite.ssrLoadModule("/src/lib/qr.ts"));
+  ({
+    canDismissPasskeyRemove,
+    resolveLoginError,
+    resolveLoginPasskeyCard,
+    resolvePasskeyRemoveState,
+  } = await vite.ssrLoadModule("/src/lib/auth-ui.ts"));
+  ({ createGuardedEnhance } = await vite.ssrLoadModule("/src/lib/form-submit.ts"));
 
   http = createHttpServer(vite.middlewares);
   http.listen(0, "127.0.0.1");
@@ -257,6 +274,224 @@ describe("TOTP status and QR rendering", () => {
     assert.match(body, /<svg[^>]*viewBox="0 0 \d+ \d+"/);
     assert.match(body, /JBSWY3DPEHPK3PXP/);
   });
+
+  it("switches enrollment CTA from primary to secondary when enrollment is active", () => {
+    const initial = render(totpPage, {
+      props: { data: { totpEnabled: false }, form: null },
+    });
+    const startBtn = initial.body.match(
+      /<button\b[^>]*>[\s\S]*?Start TOTP enrollment[\s\S]*?<\/button>/,
+    );
+    assert.ok(startBtn, "expected Start TOTP enrollment button");
+    assert.match(startBtn[0], /\bbg-accent\b/);
+    assert.doesNotMatch(startBtn[0], /\bbg-surface-subtle\b/);
+
+    const active = render(totpPage, {
+      props: {
+        data: { totpEnabled: false },
+        form: {
+          enrollment: {
+            otpauthUri:
+              "otpauth://totp/garimpo:admin%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=garimpo",
+            secret: "JBSWY3DPEHPK3PXP",
+            issuer: "garimpo",
+            account: "admin@example.com",
+          },
+        },
+      },
+    });
+    const regenBtn = active.body.match(
+      /<button\b[^>]*>[\s\S]*?Generate a new secret[\s\S]*?<\/button>/,
+    );
+    assert.ok(regenBtn, "expected Generate a new secret button");
+    assert.match(regenBtn[0], /\bbg-surface-subtle\b/);
+    assert.doesNotMatch(regenBtn[0], /\bbg-accent\b/);
+
+    const confirmBtn = active.body.match(
+      /<button\b[^>]*>[\s\S]*?Confirm &amp; Enable TOTP[\s\S]*?<\/button>/,
+    );
+    assert.ok(confirmBtn, "expected Confirm & Enable TOTP button");
+    assert.match(confirmBtn[0], /\bbg-accent\b/);
+  });
+});
+
+describe("guarded enhance and passkey dismissal helpers", () => {
+  it("guards concurrent submits and clears pending state only after update settles", async () => {
+    let pending = false;
+    let starts = 0;
+    let finishes = 0;
+    /** @type {unknown[][]} */
+    const updateCalls = [];
+    /** @type {(() => void) | undefined} */
+    let resolveUpdate;
+
+    const enhanceFn = createGuardedEnhance({
+      isPending: () => pending,
+      onStart: () => {
+        starts += 1;
+        pending = true;
+      },
+      onFinish: () => {
+        finishes += 1;
+        pending = false;
+      },
+      updateOptions: { refreshAll: true },
+    });
+
+    let cancelCount = 0;
+    const cancel = () => {
+      cancelCount += 1;
+    };
+
+    const callback = await enhanceFn(/** @type {any} */ ({ cancel }));
+    assert.equal(typeof callback, "function");
+    assert.equal(pending, true);
+    assert.equal(starts, 1);
+    assert.equal(cancelCount, 0);
+
+    const duplicate = await enhanceFn(/** @type {any} */ ({ cancel }));
+    assert.equal(duplicate, undefined);
+    assert.equal(cancelCount, 1);
+    assert.equal(starts, 1);
+
+    const updatePromise = /** @type {Function} */ (callback)({
+      update: (/** @type {unknown[]} */ ...args) => {
+        updateCalls.push(args);
+        return new Promise((resolve) => {
+          resolveUpdate = () => resolve(undefined);
+        });
+      },
+    });
+
+    await Promise.resolve();
+    assert.equal(pending, true, "pending must remain true while update() is in flight");
+    assert.equal(finishes, 0);
+
+    /** @type {() => void} */ (resolveUpdate)();
+    await updatePromise;
+    assert.equal(pending, false);
+    assert.equal(finishes, 1);
+    assert.deepEqual(updateCalls, [[{ refreshAll: true }]]);
+  });
+
+  it("resets pending state when update rejects and omits undefined options", async () => {
+    let pending = false;
+    /** @type {unknown[][]} */
+    const updateCalls = [];
+
+    const enhanceFn = createGuardedEnhance({
+      isPending: () => pending,
+      onStart: () => {
+        pending = true;
+      },
+      onFinish: () => {
+        pending = false;
+      },
+    });
+
+    const callback = await enhanceFn(/** @type {any} */ ({ cancel: () => {} }));
+    assert.equal(pending, true);
+    await assert.rejects(
+      /** @type {Function} */ (callback)({
+        update: async (/** @type {unknown[]} */ ...args) => {
+          updateCalls.push(args);
+          throw new Error("refresh failed");
+        },
+      }),
+      /refresh failed/,
+    );
+    assert.equal(pending, false);
+    assert.deepEqual(updateCalls, [[]]);
+
+    assert.throws(
+      () => createGuardedEnhance(/** @type {any} */ ({ isPending: null })),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        createGuardedEnhance({
+          isPending: () => false,
+          onStart: () => {},
+          onFinish: () => {},
+          updateOptions: /** @type {any} */ (null),
+        }),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        createGuardedEnhance({
+          isPending: () => false,
+          onStart: () => {},
+          onFinish: () => {},
+          updateOptions: /** @type {any} */ ({ refreshAll: "yes" }),
+        }),
+      /Invariant violation/,
+    );
+  });
+
+  it("snapshots updateOptions and enforces onStart pending postcondition", async () => {
+    let pending = false;
+    /** @type {unknown[][]} */
+    const updateCalls = [];
+    const mutableOptions = { refreshAll: true };
+
+    const enhanceFn = createGuardedEnhance({
+      isPending: () => pending,
+      onStart: () => {
+        pending = true;
+      },
+      onFinish: () => {
+        pending = false;
+      },
+      updateOptions: mutableOptions,
+    });
+
+    mutableOptions.refreshAll = false;
+    const callback = await enhanceFn(/** @type {any} */ ({ cancel: () => {} }));
+    await /** @type {Function} */ (callback)({
+      update: async (/** @type {unknown[]} */ ...args) => {
+        updateCalls.push(args);
+      },
+    });
+    assert.deepEqual(updateCalls, [[{ refreshAll: true }]]);
+
+    const brokenGuard = createGuardedEnhance({
+      isPending: () => false,
+      onStart: () => {},
+      onFinish: () => {},
+    });
+    assert.throws(
+      () => brokenGuard(/** @type {any} */ ({ cancel: () => {} })),
+      /onStart must mark submission as pending/,
+    );
+
+    const nonBooleanGuard = createGuardedEnhance({
+      isPending: /** @type {any} */ (() => "yes"),
+      onStart: () => {},
+      onFinish: () => {},
+    });
+    assert.throws(
+      () => nonBooleanGuard(/** @type {any} */ ({ cancel: () => {} })),
+      /isPending must return a boolean/,
+    );
+  });
+
+  it("locks passkey removal dismissal while removing is true", () => {
+    assert.equal(canDismissPasskeyRemove("cred-1", false), true);
+    assert.equal(canDismissPasskeyRemove("cred-1", true), false);
+    assert.equal(canDismissPasskeyRemove(null, false), false);
+    assert.equal(canDismissPasskeyRemove(null, true), false);
+
+    assert.throws(() => canDismissPasskeyRemove("", false), /activeRemoveId must be non-empty/);
+    assert.throws(
+      () => canDismissPasskeyRemove(/** @type {any} */ (123), false),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => canDismissPasskeyRemove("cred-1", /** @type {any} */ ("yes")),
+      /Invariant violation/,
+    );
+  });
 });
 
 describe("TOTP state propagation across admin security routes", () => {
@@ -364,6 +599,178 @@ describe("TOTP state propagation across admin security routes", () => {
       },
     });
     assert.match(recovery.body, /Recovery code/);
+  });
+
+  it("uses three-state WebAuthn checking and inline removal errors on /admin/passkeys", () => {
+    const passkeys = {
+      ok: true,
+      items: [
+        { credentialId: "cred-1", name: "YubiKey 5C", addedAt: "2026-01-01T00:00:00Z" },
+        { credentialId: "cred-2", name: "MacBook Pro", addedAt: "2026-01-02T00:00:00Z" },
+      ],
+    };
+
+    const initial = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: null,
+      },
+    });
+    assert.match(initial.body, /Checking browser passkey support\.\.\./);
+    assert.doesNotMatch(
+      initial.body,
+      /WebAuthn passkeys are not supported in this browser context\./,
+    );
+
+    const inlineErr = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: { removeCredentialId: "cred-1", removeError: "Invalid TOTP code." },
+      },
+    });
+    const formMatch = inlineErr.body.match(/<form\b[^>]*id="rm-form-cred-1"[^>]*>[\s\S]*?<\/form>/);
+    assert.ok(formMatch, "expected #rm-form-cred-1 to be rendered");
+    assert.match(formMatch[0], /role="alert"[^>]*>[\s\S]*Invalid TOTP code\./);
+    assert.equal(
+      inlineErr.body.match(/Invalid TOTP code\./g)?.length,
+      1,
+      "removal error should appear only once inside the open row form",
+    );
+
+    const missingRowErr = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: { removeCredentialId: "deleted-elsewhere", removeError: "Passkey not found." },
+      },
+    });
+    assert.match(missingRowErr.body, /role="alert"[^>]*>[\s\S]*Passkey not found\./);
+    assert.doesNotMatch(missingRowErr.body, /id="rm-form-/);
+
+    const failedListErr = render(passkeysPage, {
+      props: {
+        data: {
+          pageTitle: "Passkeys",
+          totpEnabled: true,
+          passkeys: { ok: false, message: "Backend unavailable." },
+        },
+        form: { removeCredentialId: "cred-1", removeError: "Could not remove passkey." },
+      },
+    });
+    assert.match(failedListErr.body, /role="alert"[^>]*>[\s\S]*Could not remove passkey\./);
+    assert.doesNotMatch(failedListErr.body, /id="rm-form-/);
+  });
+
+  it("keeps passkey removal state invariants across dismiss, reopen, and missing rows", () => {
+    const ids = new Set(["cred-1", "cred-2"]);
+    const failedForm = { removeCredentialId: "cred-1", removeError: "Invalid TOTP code." };
+
+    assert.deepEqual(resolvePasskeyRemoveState(failedForm, null, ids), {
+      activeRemoveId: "cred-1",
+      errorPlacement: { kind: "inline", credentialId: "cred-1", message: "Invalid TOTP code." },
+    });
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(failedForm, { forForm: failedForm, state: "closed" }, ids),
+      { activeRemoveId: null, errorPlacement: { kind: "none" } },
+    );
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(
+        failedForm,
+        { forForm: failedForm, state: "open", credentialId: "cred-1" },
+        ids,
+      ),
+      { activeRemoveId: "cred-1", errorPlacement: { kind: "none" } },
+    );
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(
+        failedForm,
+        { forForm: failedForm, state: "closed" },
+        new Set(["cred-2"]),
+      ),
+      { activeRemoveId: null, errorPlacement: { kind: "none" } },
+    );
+
+    assert.deepEqual(
+      resolvePasskeyRemoveState(
+        { removeCredentialId: "deleted-elsewhere", removeError: "Passkey not found." },
+        null,
+        ids,
+      ),
+      { activeRemoveId: null, errorPlacement: { kind: "banner", message: "Passkey not found." } },
+    );
+
+    const newerFailedForm = { removeCredentialId: "cred-1", removeError: "Wrong password." };
+    assert.deepEqual(
+      resolvePasskeyRemoveState(newerFailedForm, { forForm: failedForm, state: "closed" }, ids),
+      {
+        activeRemoveId: "cred-1",
+        errorPlacement: { kind: "inline", credentialId: "cred-1", message: "Wrong password." },
+      },
+    );
+  });
+
+  it("renders passkey checking state and resolves login card and errors without overlap", () => {
+    const { body } = render(loginPage, {
+      props: {
+        data: { pageTitle: "Sign In", next: "/" },
+        form: null,
+      },
+    });
+    const passkeySection = body.match(/<section\b[^>]*>[\s\S]*?Passkey[\s\S]*?<\/section>/);
+    assert.ok(passkeySection, "expected Passkey section to render during SSR checking");
+    assert.match(passkeySection[0], /Checking browser passkey support\.\.\./);
+    assert.match(passkeySection[0], /class="[^"]*\bflex-wrap\b[^"]*"/);
+    assert.match(
+      passkeySection[0],
+      /<button\b[^>]*disabled[^>]*>[\s\S]*Checking\.\.\.[\s\S]*<\/button>/,
+    );
+
+    assert.deepEqual(resolveLoginPasskeyCard("unsupported", "idle"), { visible: false });
+    assert.deepEqual(resolveLoginPasskeyCard("checking", "idle"), {
+      visible: true,
+      description: "Checking browser passkey support...",
+      buttonLabel: "Checking...",
+      buttonDisabled: true,
+    });
+    assert.deepEqual(resolveLoginPasskeyCard("supported", "idle"), {
+      visible: true,
+      description: "Authenticate directly with a registered security key.",
+      buttonLabel: "Sign in with passkey",
+      buttonDisabled: false,
+    });
+    assert.deepEqual(resolveLoginPasskeyCard("supported", "passkey"), {
+      visible: true,
+      description: "Authenticate directly with a registered security key.",
+      buttonLabel: "Waiting...",
+      buttonDisabled: true,
+    });
+    assert.deepEqual(resolveLoginPasskeyCard("supported", "password"), {
+      visible: true,
+      description: "Authenticate directly with a registered security key.",
+      buttonLabel: "Sign in with passkey",
+      buttonDisabled: true,
+    });
+    assert.throws(() => resolveLoginPasskeyCard("checking", "passkey"), /Invariant violation/);
+
+    const failedPasswordForm = { error: "Invalid email or password." };
+    assert.deepEqual(resolveLoginError(failedPasswordForm, null, null), {
+      kind: "password",
+      message: "Invalid email or password.",
+    });
+    assert.deepEqual(resolveLoginError(failedPasswordForm, failedPasswordForm, null), {
+      kind: "none",
+    });
+    assert.deepEqual(
+      resolveLoginError(failedPasswordForm, failedPasswordForm, "Passkey verification cancelled."),
+      { kind: "passkey", message: "Passkey verification cancelled." },
+    );
+    const nextFailedPasswordForm = { error: "Invalid TOTP code." };
+    assert.deepEqual(resolveLoginError(nextFailedPasswordForm, failedPasswordForm, null), {
+      kind: "password",
+      message: "Invalid TOTP code.",
+    });
   });
 });
 

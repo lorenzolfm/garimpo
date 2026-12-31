@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -24,11 +24,7 @@ let createRawSnippet;
 let serverDispatch;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   runsLib = /** @type {typeof import("../src/lib/runs")} */ (
@@ -178,7 +174,7 @@ describe("dispatch inputs helpers and modal", () => {
     assert.match(body, /\*<\/span>\s*Required/);
     assert.match(
       body,
-      /Branch(?:<!--[^>]*-->|\s)*<span aria-hidden="true" class="text-accent">\*<\/span>/,
+      /Branch(?:<!--[^>]*-->|\s)*<span aria-hidden="true" class="text-fg-primary">\*<\/span>/,
     );
     assert.doesNotMatch(body, /\bw-28\b/);
     assert.doesNotMatch(body, /<button[^>]*type="submit"[^>]*\sdisabled=""/);
@@ -489,6 +485,189 @@ describe("dispatch inputs helpers and modal", () => {
     const submit = /<button\b[^>]*type="submit"[^>]*>/.exec(body);
     assert.ok(submit, "expected submit button");
     assert.match(submit[0], /\sdisabled(?:=|\s|>)/);
+  });
+
+  it("renders SHA format guidance, 44px action buttons, and error banner markup", () => {
+    /** @param {string} value */
+    const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    /**
+     * @param {string} openingTag
+     * @param {string} label
+     * @returns {Set<string>}
+     */
+    const extractTagClasses = (openingTag, label) => {
+      assert.ok(
+        openingTag.startsWith("<") && openingTag.endsWith(">"),
+        `${label}: expected a single HTML opening tag`,
+      );
+      const classMatch = openingTag.match(/\bclass="([^"]*)"/);
+      assert.ok(classMatch !== null, `${label}: missing class attribute`);
+      const tokens = new Set(classMatch[1].trim().split(/\s+/).filter(Boolean));
+      assert.ok(tokens.size > 0, `${label}: expected at least one CSS class token`);
+      return tokens;
+    };
+
+    /**
+     * @param {Set<string>} tokens
+     * @param {readonly string[]} expectedClasses
+     * @param {string} label
+     */
+    const assertHasClasses = (tokens, expectedClasses, label) => {
+      for (const className of expectedClasses) {
+        assert.ok(
+          tokens.has(className),
+          `${label}: missing exact class "${className}" in [${[...tokens].join(" ")}]`,
+        );
+      }
+    };
+
+    /**
+     * @param {Set<string>} tokens
+     * @param {readonly string[]} forbiddenClasses
+     * @param {string} label
+     */
+    const assertLacksClasses = (tokens, forbiddenClasses, label) => {
+      for (const className of forbiddenClasses) {
+        assert.ok(
+          !tokens.has(className),
+          `${label}: unexpected class "${className}" in [${[...tokens].join(" ")}]`,
+        );
+      }
+    };
+
+    const project = {
+      id: "7",
+      slug: "garimpo",
+      repository: "lorenzolfm/garimpo",
+      defaultBranch: "main",
+      dispatchInputs: [],
+    };
+    const { body } = render(DispatchRunModal, {
+      props: {
+        open: true,
+        project,
+        initialBranch: "main",
+        initialSha: "22aa6a2",
+        initialProblem: "Dispatch failed: invalid commit SHA.",
+        onSubmitStart: () => true,
+        onSubmitEnd: () => {},
+        onClose: () => {},
+      },
+    });
+
+    const shaInput = /<input\b[^>]*name="sha"[^>]*>/.exec(body);
+    assert.ok(shaInput, "expected Commit SHA input");
+    assert.match(shaInput[0], /pattern="\[0-9a-fA-F\]\{40\}"/);
+    assert.match(shaInput[0], /title="[^"]*40-character hexadecimal[^"]*"/);
+    const shaDescribedBy = /aria-describedby="([^"]+)"/.exec(shaInput[0]);
+    assert.ok(shaDescribedBy, "expected aria-describedby on Commit SHA input");
+    const shaHintPattern = new RegExp(
+      `<p\\b[^>]*id="${escapeRegExp(shaDescribedBy[1])}"[^>]*>` +
+        `\\s*Full 40-char hex SHA, or leave blank\\.\\s*</p>`,
+    );
+    assert.match(body, shaHintPattern);
+
+    const closeBtn = /<button\b[^>]*aria-label="Close modal"[^>]*>/.exec(body);
+    assert.ok(closeBtn, "expected Close modal button");
+    assert.match(closeBtn[0], /\btype="button"/);
+    assertHasClasses(
+      extractTagClasses(closeBtn[0], "Close modal button"),
+      ["min-h-11", "min-w-11", "px-4", "py-2.5", "text-sm"],
+      "Close modal button",
+    );
+
+    const cancelPattern = new RegExp(
+      `(<button\\b[^>]*type="button"[^>]*>)(?:<!--[\\s\\S]*?-->|\\s)*Cancel` +
+        `(?:<!--[\\s\\S]*?-->|\\s)*</button>`,
+    );
+    const cancelBtn = cancelPattern.exec(body);
+    assert.ok(cancelBtn, "expected Cancel button");
+    const cancelClasses = extractTagClasses(cancelBtn[1], "Cancel button");
+    assertHasClasses(cancelClasses, ["min-h-11", "px-4", "py-2.5", "text-sm"], "Cancel button");
+    assertLacksClasses(cancelClasses, ["py-1.5", "text-xs"], "Cancel button");
+
+    const submitBtn = /<button\b[^>]*type="submit"[^>]*>/.exec(body);
+    assert.ok(submitBtn, "expected Run now submit button");
+    const submitClasses = extractTagClasses(submitBtn[0], "Run now submit button");
+    assertHasClasses(
+      submitClasses,
+      ["min-h-11", "px-4", "py-2.5", "text-sm"],
+      "Run now submit button",
+    );
+    assertLacksClasses(submitClasses, ["py-1.5", "text-xs"], "Run now submit button");
+
+    const alertPattern = new RegExp(
+      `<div\\b[^>]*role="alert"[^>]*>(?:<!--[\\s\\S]*?-->|\\s)*` +
+        `Dispatch failed: invalid commit SHA\\.` +
+        `(?:<!--[\\s\\S]*?-->|\\s)*</div>`,
+    );
+    assert.match(body, alertPattern);
+
+    for (const emptyProblem of [null, "", "   "]) {
+      const { body: cleanBody } = render(DispatchRunModal, {
+        props: {
+          open: true,
+          project,
+          initialBranch: "main",
+          initialSha: "",
+          initialProblem: emptyProblem,
+          onSubmitStart: () => true,
+          onSubmitEnd: () => {},
+          onClose: () => {},
+        },
+      });
+      assert.doesNotMatch(cleanBody, /role="alert"/);
+    }
+  });
+
+  it("parses dispatch inputs fetch responses and normalizes load error messages", () => {
+    const fallback = runsLib.DISPATCH_INPUTS_LOAD_FALLBACK;
+    assert.equal(
+      runsLib.dispatchInputsLoadErrorMessage({ problem: "  Branch not found.  " }),
+      "Branch not found.",
+    );
+    assert.equal(
+      runsLib.dispatchInputsLoadErrorMessage({ problem: "   ", error: "Upstream unavailable" }),
+      "Upstream unavailable",
+    );
+    assert.equal(runsLib.dispatchInputsLoadErrorMessage({ problem: "", error: " " }), fallback);
+    assert.equal(runsLib.dispatchInputsLoadErrorMessage({ problem: 42 }), fallback);
+    assert.equal(runsLib.dispatchInputsLoadErrorMessage(null), fallback);
+    assert.equal(runsLib.dispatchInputsLoadErrorMessage("oops"), fallback);
+
+    const sampleInput = {
+      name: "environment",
+      inputType: /** @type {const} */ ("string"),
+      description: null,
+      defaultValue: null,
+      required: false,
+      options: [],
+    };
+    assert.deepEqual(runsLib.parseDispatchInputsResponse(true, { inputs: [sampleInput] }), {
+      ok: true,
+      inputs: [sampleInput],
+    });
+    assert.deepEqual(runsLib.parseDispatchInputsResponse(true, { inputs: [] }), {
+      ok: true,
+      inputs: [],
+    });
+    assert.deepEqual(runsLib.parseDispatchInputsResponse(true, { inputs: "invalid" }), {
+      ok: false,
+      message: fallback,
+    });
+    assert.deepEqual(runsLib.parseDispatchInputsResponse(true, null), {
+      ok: false,
+      message: fallback,
+    });
+    assert.deepEqual(runsLib.parseDispatchInputsResponse(false, { problem: "Bad branch" }), {
+      ok: false,
+      message: "Bad branch",
+    });
+    assert.deepEqual(runsLib.parseDispatchInputsResponse(false, { problem: "" }), {
+      ok: false,
+      message: fallback,
+    });
   });
 
   it("wires dispatch controls into project and run routes with shared server actions", async () => {

@@ -179,6 +179,7 @@ fn infra_failed(summary: String) -> Ending {
         crate::proto::JobInfraFailedInput {
             summary_markdown: Some(summary),
             network_failure: false,
+            out_of_memory: false,
         },
     ))
 }
@@ -189,8 +190,48 @@ fn network_failed(summary: String) -> Ending {
         crate::proto::JobInfraFailedInput {
             summary_markdown: Some(summary),
             network_failure: true,
+            out_of_memory: false,
         },
     ))
+}
+
+fn nix_daemon_failed(
+    failure: &crate::nix_daemon::NixDaemonFailure,
+    command: &str,
+    elapsed: &str,
+) -> Ending {
+    Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(
+        crate::proto::JobInfraFailedInput {
+            summary_markdown: Some(failure.summary(command, elapsed)),
+            network_failure: false,
+            out_of_memory: matches!(
+                failure,
+                crate::nix_daemon::NixDaemonFailure::OutOfMemory { .. }
+            ),
+        },
+    ))
+}
+
+fn watch_oom_kills() -> crate::nix_daemon::OomKills {
+    crate::nix_daemon::OomKills::watch(std::path::Path::new("/proc"))
+}
+
+async fn find_nix_daemon_failure(
+    context: &crate::agent::Context,
+    oom_kills: crate::nix_daemon::OomKills,
+    stderr_tail: &[u8],
+) -> Option<crate::nix_daemon::NixDaemonFailure> {
+    let failure =
+        detect_nix_daemon_failure(context.nix_daemon.as_ref(), &context.shutdown, stderr_tail)
+            .await?;
+    Some(if oom_kills.happened(std::path::Path::new("/proc")) {
+        crate::nix_daemon::NixDaemonFailure::OutOfMemory {
+            worker: context.options.name.clone(),
+            limit_mib: context.headroom.nix_daemon_limit_mib(),
+        }
+    } else {
+        failure
+    })
 }
 
 async fn detect_nix_daemon_failure(
@@ -1553,7 +1594,11 @@ struct RawBatchJobSpec {
     image: Option<String>,
     #[serde(default)]
     binary: Option<String>,
+    #[serde(default)]
+    tool: Option<project_config::MutationTool>,
     package: Option<String>,
+    #[serde(default)]
+    directory: Option<String>,
     #[serde(default)]
     scope: Vec<String>,
     #[serde(default)]
@@ -1592,6 +1637,7 @@ struct RawBatchJobSpec {
 
 struct ParsedBatchSpec {
     spec: runner::RunSpec,
+    fuzz_binary: Option<String>,
     diff_request: Option<MutationDiffRequest>,
     allows_overrun: bool,
     window_deadline_seconds: std::num::NonZeroU32,
@@ -1764,10 +1810,41 @@ fn parse_batch_job_spec(
     };
     let mut raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
         .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
-    if kind != runner::RunKind::Mutation && raw.mode.is_some() {
-        return Err("mode is only supported for mutation jobs".to_owned());
+    if raw.env.contains_key("GARIMPO_MUTATION_TOOL") || raw.env.contains_key("GARIMPO_MUTATION_DIR")
+    {
+        return Err(
+            "GARIMPO_MUTATION_TOOL and GARIMPO_MUTATION_DIR are managed by the worker".to_owned()
+        );
     }
+    if kind != runner::RunKind::Mutation
+        && (raw.mode.is_some() || raw.tool.is_some() || raw.directory.is_some())
+    {
+        return Err("mode, tool, and directory are only supported for mutation jobs".to_owned());
+    }
+    let mutation_tool = raw.tool.unwrap_or(project_config::MutationTool::CargoMutants);
     let is_mutation_diff = raw.mode == Some(MutationJobMode::Diff);
+    if kind == runner::RunKind::Mutation {
+        if is_mutation_diff && mutation_tool != project_config::MutationTool::CargoMutants {
+            return Err("mutation-diff is only supported for cargo_mutants targets".to_owned());
+        }
+        match mutation_tool {
+            project_config::MutationTool::CargoMutants => {
+                if raw.directory.is_some() {
+                    return Err(
+                        "directory is not supported for cargo_mutants mutation jobs".to_owned()
+                    );
+                }
+            },
+            project_config::MutationTool::Stryker => {
+                if raw.package.is_some() {
+                    return Err("package is not supported for stryker mutation jobs".to_owned());
+                }
+                if raw.shard_index.is_some() || raw.shard_count.is_some() {
+                    return Err("sharding is not supported for stryker mutation jobs".to_owned());
+                }
+            },
+        }
+    }
     let diff_request = if is_mutation_diff {
         if !crate::mutation_diff::is_nonzero_commit(&run.head_sha) {
             return Err(format!("`{}` is not a full commit SHA.", run.head_sha));
@@ -1800,22 +1877,68 @@ fn parse_batch_job_spec(
         job.name.strip_prefix(&format!("{kind}:")).unwrap_or(&job.name).to_owned()
     });
     if kind == runner::RunKind::Mutation {
-        raw.env.insert("CARGO_NET_OFFLINE".to_owned(), "true".to_owned());
+        match mutation_tool {
+            project_config::MutationTool::CargoMutants => {
+                raw.env.insert("CARGO_NET_OFFLINE".to_owned(), "true".to_owned());
+            },
+            project_config::MutationTool::Stryker => {
+                raw.env.insert("GARIMPO_MUTATION_TOOL".to_owned(), "stryker".to_owned());
+                if let Some(directory) = raw.directory.as_deref() {
+                    let normalized = project_config::normalize_priority_path_prefix(directory)
+                        .ok_or_else(|| {
+                            format!("invalid stryker mutation directory `{directory}`")
+                        })?;
+                    raw.env.insert("GARIMPO_MUTATION_DIR".to_owned(), normalized);
+                }
+            },
+        }
     }
+    let mut fuzz_binary = None;
     let (command, args) = if let Some(command) = raw.command.filter(|cmd| !cmd.is_empty()) {
         (command, raw.args)
     } else if kind == runner::RunKind::Mutation {
-        let mut args = Vec::new();
-        if let Some(package) = raw.package {
-            args.extend(["--package".to_owned(), package]);
+        match mutation_tool {
+            project_config::MutationTool::CargoMutants => {
+                let mut args = Vec::new();
+                if let Some(package) = raw.package {
+                    args.extend(["--package".to_owned(), package]);
+                }
+                if let Some(shard) = parse_mutation_shard(raw.shard_index, raw.shard_count)?
+                    && !scope_has_shard_flag(&raw.scope)
+                {
+                    args.extend(["--shard".to_owned(), format!("{}/{}", shard.index, shard.count)]);
+                }
+                args.extend(raw.scope);
+                (vec!["garimpo-job-run".to_owned(), "cargo".to_owned(), "mutants".to_owned()], args)
+            },
+            project_config::MutationTool::Stryker => {
+                if raw.scope.len() > project_config::SCOPE_ARGS_MAX {
+                    return Err(format!(
+                        "stryker scope has {} args, exceeding maximum {}",
+                        raw.scope.len(),
+                        project_config::SCOPE_ARGS_MAX,
+                    ));
+                }
+                for (index, arg) in raw.scope.iter().enumerate() {
+                    let leading_positional = index == 0 && !arg.starts_with('-');
+                    if arg.len() > project_config::SCOPE_ARG_MAX_LEN
+                        || arg.trim().is_empty()
+                        || arg.chars().any(char::is_control)
+                        || leading_positional
+                        || project_config::is_forbidden_mutation_scope_arg(
+                            project_config::MutationTool::Stryker,
+                            arg,
+                        )
+                    {
+                        return Err(format!("invalid stryker scope argument `{arg}`"));
+                    }
+                }
+                (
+                    vec!["garimpo-job-run".to_owned(), "stryker".to_owned(), "run".to_owned()],
+                    raw.scope,
+                )
+            },
         }
-        if let Some(shard) = parse_mutation_shard(raw.shard_index, raw.shard_count)?
-            && !scope_has_shard_flag(&raw.scope)
-        {
-            args.extend(["--shard".to_owned(), format!("{}/{}", shard.index, shard.count)]);
-        }
-        args.extend(raw.scope);
-        (vec!["garimpo-job-run".to_owned(), "cargo".to_owned(), "mutants".to_owned()], args)
     } else if let Some(binary) = raw.binary.filter(|bin| !bin.is_empty()) {
         let mut args = Vec::new();
         if let Some(max_len) = raw.max_len {
@@ -1831,6 +1954,7 @@ fn parse_batch_job_spec(
             args.push(format!("-timeout={timeout_seconds}"));
         }
         args.extend(raw.args);
+        fuzz_binary = Some(binary.clone());
         (vec!["garimpo-job-run".to_owned(), binary], args)
     } else {
         return Err("fuzz job spec must set binary or command".to_owned());
@@ -1895,6 +2019,7 @@ fn parse_batch_job_spec(
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: raw.seed_corpus_dir,
         },
+        fuzz_binary,
         diff_request,
         allows_overrun,
         window_deadline_seconds,
@@ -2068,6 +2193,9 @@ async fn upload_fuzz_artifacts(
     corpus_meta.insert("files".to_owned(), serde_json::json!(report.corpus_files));
     corpus_meta.insert("total_bytes".to_owned(), serde_json::json!(report.corpus_total_bytes));
     corpus_meta.insert("corpus_dir".to_owned(), serde_json::json!(report.corpus_dir));
+    if report.corpus_scan_truncated {
+        corpus_meta.insert("corpus_scan_truncated".to_owned(), serde_json::json!(true));
+    }
     if let Some(stats) = report.libfuzzer_report.as_ref().and_then(|parsed| parsed.stats) {
         corpus_meta.insert("executions".to_owned(), serde_json::json!(stats.executions));
         corpus_meta.insert("execs_per_sec".to_owned(), serde_json::json!(stats.execs_per_sec));
@@ -2109,6 +2237,9 @@ fn build_fuzz_summary_json(
     summary.insert("corpus_dir".to_owned(), serde_json::json!(report.corpus_dir));
     summary.insert("corpus_files".to_owned(), serde_json::json!(report.corpus_files));
     summary.insert("corpus_total_bytes".to_owned(), serde_json::json!(report.corpus_total_bytes));
+    if report.corpus_scan_truncated {
+        summary.insert("corpus_scan_truncated".to_owned(), serde_json::json!(true));
+    }
     summary.insert("crash_count".to_owned(), serde_json::json!(report.crashes.len()));
     summary.insert("crashes".to_owned(), serde_json::Value::Array(Vec::new()));
     if let Some(stats) = report.libfuzzer_report.as_ref().and_then(|parsed| parsed.stats) {
@@ -2373,14 +2504,66 @@ fn mutation_stop_reason(
     }
 }
 
-fn out_of_memory_ending(spec: &runner::RunSpec, summary: &str) -> Ending {
-    failed(
-        None,
-        format!(
-            "The kernel stopped the run: it needed more than its {} MiB of memory. {summary}",
-            spec.memory_mib,
+fn fuzz_terminal_ending(
+    spec: &runner::RunSpec,
+    state: &runner::JobState,
+    elapsed: &str,
+    corpus_summary_text: &str,
+) -> Ending {
+    let target = sanitize_single_line(&spec.target_name, runner::spec::METADATA_VALUE_BYTES_MAX);
+    match state {
+        runner::JobState::Succeeded => {
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+                crate::proto::JobSucceededInput {
+                    summary_markdown: Some(format!(
+                        "Fuzz target `{target}` finished clean in {elapsed} \
+                         (corpus: {corpus_summary_text}).",
+                    )),
+                },
+            ))
+        },
+        runner::JobState::TimedOut => Ending::Complete(
+            crate::proto::complete_job_request::Outcome::TimedOut(crate::proto::JobTimedOutInput {
+                summary_markdown: Some(format!(
+                    "Fuzz target `{target}` reached its time budget after {elapsed}.",
+                )),
+            }),
         ),
-    )
+        runner::JobState::Cancelled => {
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Cancelled(
+                crate::proto::JobCancelledInput {
+                    summary_markdown: Some(format!(
+                        "Fuzz target `{target}` was cancelled after {elapsed}.",
+                    )),
+                },
+            ))
+        },
+        runner::JobState::Failed { .. } if crate::batch::ran_out_of_memory(state) => {
+            out_of_memory_ending(
+                spec,
+                &format!(
+                    "Fuzz target `{target}` ran for {elapsed} (corpus: {corpus_summary_text}).",
+                ),
+            )
+        },
+        runner::JobState::Failed { exit_code, reason } => failed(
+            exit_code.filter(|&code| code != 0),
+            format!("Fuzz target `{target}` failed after {elapsed}: {reason}."),
+        ),
+        runner::JobState::Pending | runner::JobState::Blocked(_) | runner::JobState::Running => {
+            unreachable!("execute_leased always returns a terminal state")
+        },
+    }
+}
+
+fn out_of_memory_ending(spec: &runner::RunSpec, summary: &str) -> Ending {
+    let text = format!(
+        "The kernel stopped the run: it needed more than its {} MiB of memory. {summary}",
+        spec.memory_mib,
+    );
+    assert!(!text.contains('\0'));
+    assert!(text.len() <= crate::secrets::CHECK_RUN_MAX_BYTES);
+    failed(None, text)
 }
 
 async fn finish_mutation(
@@ -2419,15 +2602,27 @@ async fn finish_mutation(
                 | runner::JobState::Cancelled
                 | runner::JobState::Failed { exit_code: Some(130 | 143), .. }
         );
-    let is_partial = interrupted || crate::batch::died_early(&batch.state);
+    let mutation_tool = match crate::batch::mutation_tool_for_spec(spec) {
+        Ok(tool) => tool,
+        Err(error) => {
+            return (failed(None, format!("Mutation spec: {error}")), ExecutionStats::default());
+        },
+    };
+    let is_partial = interrupted || crate::batch::died_early_for_tool(mutation_tool, &batch.state);
     let allow_missing_outcomes =
         diff_policy.is_some() && !interrupted && matches!(batch.state, runner::JobState::Succeeded);
+    let raw_report_file = match mutation_tool {
+        project_config::MutationTool::CargoMutants => "outcomes.json",
+        project_config::MutationTool::Stryker => "mutation-report.json",
+    };
     let runtime = context.batch.as_ref().unwrap_or_else(|| unreachable!("batch runtime started"));
     let root = runtime.data_dir.clone();
     let owned = spec.clone();
     if interrupted && matches!(runtime.runner, crate::batch::BatchRunner::Kubernetes(_)) {
-        let path = root
-            .join(format!("projects/{}/reports/{}/outcomes.json", spec.project_slug, spec.run_id));
+        let path = root.join(format!(
+            "projects/{}/reports/{}/{raw_report_file}",
+            spec.project_slug, spec.run_id
+        ));
         let grace_seconds = runner::k8s_manifest::DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS;
         for _ in 0..grace_seconds * 10 {
             match tokio::fs::try_exists(&path).await {
@@ -2447,6 +2642,16 @@ async fn finish_mutation(
             if let Some(cause) = released {
                 tracing::warn!(%error, "a stopped mutation run left no readable report");
                 return (Ending::Abandon(cause), ExecutionStats::default());
+            }
+            if crate::batch::ran_out_of_memory(&batch.state) {
+                let detail =
+                    sanitize_single_line(&error.to_string(), BATCH_REFUSAL_SUMMARY_BYTES_MAX);
+                let summary = if detail.is_empty() {
+                    "Mutation report unavailable.".to_owned()
+                } else {
+                    format!("Mutation report unavailable: {detail}.")
+                };
+                return (out_of_memory_ending(spec, &summary), ExecutionStats::default());
             }
             return (failed(None, format!("Mutation report: {error}")), ExecutionStats::default());
         },
@@ -2471,6 +2676,7 @@ async fn finish_mutation(
     }
     let mut meta = serde_json::Map::new();
     meta.insert("target".to_owned(), serde_json::json!(spec.target_name));
+    meta.insert("tool".to_owned(), serde_json::json!(mutation_tool.as_str()));
     meta.insert("tested".to_owned(), serde_json::json!(tested));
     meta.insert("total".to_owned(), serde_json::json!(artifacts.total));
     meta.insert(
@@ -2491,7 +2697,8 @@ async fn finish_mutation(
         Err(error) => return (failed(None, error.to_string()), ExecutionStats::default()),
     };
     for (name, payload) in [
-        ("outcomes.json", artifacts.outcomes.as_deref()),
+        (raw_report_file, artifacts.outcomes.as_deref()),
+        ("inventory.json", artifacts.inventory.as_deref()),
         ("report.json", Some(serialized.as_slice())),
     ] {
         let Some(payload) = payload else {
@@ -2522,7 +2729,8 @@ async fn finish_mutation(
     let ending = if crate::batch::ran_out_of_memory(&batch.state) {
         out_of_memory_ending(spec, &summary)
     } else {
-        crate::mutation_diff::classify_mutation_outcome(
+        crate::mutation_diff::classify_mutation_outcome_for_tool(
+            mutation_tool,
             report,
             artifacts.total,
             &batch.state,
@@ -2566,11 +2774,16 @@ async fn execute_batch(
             ExecutionStats::default(),
         );
     };
-    let ParsedBatchSpec { mut spec, diff_request, allows_overrun, window_deadline_seconds } =
-        match parse_batch_job_spec(job, run, project, lease_id) {
-            Ok(parsed) => parsed,
-            Err(reason) => return (failed(None, reason), ExecutionStats::default()),
-        };
+    let ParsedBatchSpec {
+        mut spec,
+        fuzz_binary,
+        diff_request,
+        allows_overrun,
+        window_deadline_seconds,
+    } = match parse_batch_job_spec(job, run, project, lease_id) {
+        Ok(parsed) => parsed,
+        Err(reason) => return (failed(None, reason), ExecutionStats::default()),
+    };
 
     let mut checkout_duration = None;
     let mut staged_src_to_clean: Option<std::path::PathBuf> = None;
@@ -2773,6 +2986,120 @@ async fn execute_batch(
     if matches!(batch.runner, crate::batch::BatchRunner::Kubernetes(_)) {
         turn.leave();
     }
+    let corpus_lock = (spec.kind == runner::RunKind::Fuzz)
+        .then(|| batch.corpus_locks.for_target(&spec.project_slug, &spec.target_name));
+    let corpus_guard = match &corpus_lock {
+        Some(lock) => {
+            tokio::select! {
+                biased;
+                cause = stopper.wait() => {
+                    return (stopped(cause, stopper.limit()), ExecutionStats::default());
+                },
+                guard = lock.lock() => Some(guard),
+            }
+        },
+        None => None,
+    };
+    if spec.kind == runner::RunKind::Fuzz {
+        if let Some(binary_path) = fuzz_binary.as_deref() {
+            let params = crate::corpus_merge::MinimizationParams {
+                spec: &spec,
+                binary_path,
+                data_root: &batch.data_dir,
+                schedule: batch.schedule,
+                budget: batch.budget,
+                policy: batch.minimization_policy,
+                now: crate::corpus_merge::current_utc_time(),
+            };
+            match crate::corpus_merge::maybe_minimize_corpus_on_runner(
+                &batch.runner,
+                &params,
+                logs,
+                stopper,
+            )
+            .await
+            {
+                Ok(crate::corpus_merge::MinimizationOutcome::Stopped(cause)) => {
+                    drop(corpus_guard);
+                    return (stopped(cause, stopper.limit()), ExecutionStats::default());
+                },
+                Ok(
+                    crate::corpus_merge::MinimizationOutcome::Minimized { elapsed, .. }
+                    | crate::corpus_merge::MinimizationOutcome::Failed { elapsed, .. },
+                ) => {
+                    spec.deadline_seconds = crate::corpus_merge::remaining_fuzz_deadline(
+                        spec.deadline_seconds,
+                        elapsed,
+                    );
+                },
+                Ok(
+                    crate::corpus_merge::MinimizationOutcome::Skipped(_)
+                    | crate::corpus_merge::MinimizationOutcome::SkippedSlotTooShort,
+                ) => {},
+                Err(error) => {
+                    if stopper.is_shutdown() {
+                        drop(corpus_guard);
+                        return (
+                            Ending::Abandon(crate::process::StopCause::Shutdown),
+                            ExecutionStats::default(),
+                        );
+                    }
+                    if stopper.is_gate_vetoed() {
+                        drop(corpus_guard);
+                        return (
+                            Ending::Abandon(crate::process::StopCause::GateVetoed),
+                            ExecutionStats::default(),
+                        );
+                    }
+                    logs.system(&format!(
+                        "corpus minimization check for `{}` failed ({error}); continuing with \
+                         existing corpus",
+                        spec.target_name,
+                    ))
+                    .await;
+                },
+            }
+        } else {
+            let recover_root = batch.data_dir.clone();
+            let recover_project = spec.project_slug.clone();
+            let recover_target = spec.target_name.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::corpus_merge::recover_target_corpus(
+                    &recover_root,
+                    &recover_project,
+                    &recover_target,
+                )
+            })
+            .await
+            {
+                Ok(Ok(recovered)) if recovered.any_action() => {
+                    logs.system(&format!(
+                        "recovered corpus state for `{}` (restored_backup={}, \
+                         removed_staging={}, removed_control={}, removed_backup={}, \
+                         removed_temp={})",
+                        spec.target_name,
+                        recovered.restored_from_backup,
+                        recovered.removed_staging_dirs,
+                        recovered.removed_control_files,
+                        recovered.removed_backup_dirs,
+                        recovered.removed_temp_files,
+                    ))
+                    .await;
+                },
+                Ok(Ok(_)) => {},
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, target = %spec.target_name, "corpus recovery failed");
+                },
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        target = %spec.target_name,
+                        "corpus recovery task failed",
+                    );
+                },
+            }
+        }
+    }
     let report =
         batch.runner.execute_leased(&spec, &batch.data_dir, batch.schedule, logs, stopper).await;
     if let Some(staged_src) = staged_src_to_clean
@@ -2784,6 +3111,7 @@ async fn execute_batch(
     let report = match report {
         Ok(report) => report,
         Err(error) => {
+            drop(corpus_guard);
             let stats = ExecutionStats { checkout_duration, ..ExecutionStats::default() };
             if stopper.is_shutdown() {
                 return (Ending::Abandon(crate::process::StopCause::Shutdown), stats);
@@ -2796,6 +3124,7 @@ async fn execute_batch(
     };
     let elapsed = elapsed_text(started.elapsed());
     if spec.kind == runner::RunKind::Mutation {
+        drop(corpus_guard);
         return finish_mutation(
             context,
             job.id,
@@ -2808,6 +3137,68 @@ async fn execute_batch(
         )
         .await;
     }
+    let fuzz_completed = report.stopped_by.is_none()
+        || report.stopped_by == Some(crate::process::StopCause::TimedOut);
+    if fuzz_completed {
+        let record_root = batch.data_dir.clone();
+        let record_project = spec.project_slug.clone();
+        let record_target = spec.target_name.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::corpus_merge::record_completed_fuzz_run(
+                &record_root,
+                &record_project,
+                &record_target,
+            )
+        })
+        .await
+        {
+            Ok(Ok(_)) => {},
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    target = %spec.target_name,
+                    "failed to record completed fuzz run for corpus minimization",
+                );
+            },
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    target = %spec.target_name,
+                    "record completed fuzz run task failed",
+                );
+            },
+        }
+    }
+    drop(corpus_guard);
+    if report.corpus_scan_truncated {
+        tracing::warn!(
+            project = %spec.project_slug,
+            target = %spec.target_name,
+            limit = crate::batch::DIR_ENTRIES_MAX,
+            counted_files = report.corpus_files,
+            counted_bytes = report.corpus_total_bytes,
+            "fuzz corpus directory exceeded scan limit; reporting bounded counts",
+        );
+        logs.system(&format!(
+            "warning: corpus for `{}` exceeded the {} entry scan limit (counted >= {} files, >= \
+             {} bytes); run results preserved and minimization will shrink it",
+            spec.target_name,
+            crate::batch::DIR_ENTRIES_MAX,
+            report.corpus_files,
+            report.corpus_total_bytes,
+        ))
+        .await;
+    }
+    let corpus_summary_text = if report.corpus_scan_truncated {
+        format!(
+            ">={} files, >={} bytes; scan limit of {} entries reached",
+            report.corpus_files,
+            report.corpus_total_bytes,
+            crate::batch::DIR_ENTRIES_MAX,
+        )
+    } else {
+        format!("{} files, {} bytes", report.corpus_files, report.corpus_total_bytes)
+    };
     let summary_json = Some(build_fuzz_summary_json(&spec.target_name, &report));
     let mut stats = ExecutionStats {
         build_duration: Some(started.elapsed()),
@@ -2826,11 +3217,9 @@ async fn execute_batch(
             if !report.crashes.is_empty() {
                 let summary = format!(
                     "Fuzz target `{}` found {} crash(es) before timing out after {elapsed} \
-                     (corpus: {} files, {} bytes).",
+                     (corpus: {corpus_summary_text}).",
                     spec.target_name,
                     report.crashes.len(),
-                    report.corpus_files,
-                    report.corpus_total_bytes,
                 );
                 return (
                     Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
@@ -2860,11 +3249,9 @@ async fn execute_batch(
             _ => None,
         };
         let summary = format!(
-            "Fuzz target `{}` found {} crash(es) in {elapsed} (corpus: {} files, {} bytes).",
+            "Fuzz target `{}` found {} crash(es) in {elapsed} (corpus: {corpus_summary_text}).",
             spec.target_name,
             report.crashes.len(),
-            report.corpus_files,
-            report.corpus_total_bytes,
         );
         return (
             Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
@@ -2874,44 +3261,7 @@ async fn execute_batch(
         );
     }
 
-    let ending = match report.state {
-        runner::JobState::Succeeded => {
-            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
-                crate::proto::JobSucceededInput {
-                    summary_markdown: Some(format!(
-                        "Fuzz target `{}` finished clean in {elapsed} \
-                         (corpus: {} files, {} bytes).",
-                        spec.target_name, report.corpus_files, report.corpus_total_bytes,
-                    )),
-                },
-            ))
-        },
-        runner::JobState::TimedOut => Ending::Complete(
-            crate::proto::complete_job_request::Outcome::TimedOut(crate::proto::JobTimedOutInput {
-                summary_markdown: Some(format!(
-                    "Fuzz target `{}` reached its time budget after {elapsed}.",
-                    spec.target_name
-                )),
-            }),
-        ),
-        runner::JobState::Cancelled => {
-            Ending::Complete(crate::proto::complete_job_request::Outcome::Cancelled(
-                crate::proto::JobCancelledInput {
-                    summary_markdown: Some(format!(
-                        "Fuzz target `{}` was cancelled after {elapsed}.",
-                        spec.target_name
-                    )),
-                },
-            ))
-        },
-        runner::JobState::Failed { exit_code, reason } => failed(
-            exit_code.filter(|&code| code != 0),
-            format!("Fuzz target `{}` failed after {elapsed}: {reason}.", spec.target_name),
-        ),
-        runner::JobState::Pending | runner::JobState::Blocked(_) | runner::JobState::Running => {
-            unreachable!("execute_leased always returns a terminal state")
-        },
-    };
+    let ending = fuzz_terminal_ending(&spec, &report.state, &elapsed, &corpus_summary_text);
     (ending, stats)
 }
 
@@ -3007,24 +3357,80 @@ fn select_nix_build_plan(
     }
 }
 
-fn append_nix_config_cores(
+fn append_nix_config_limits(
     existing: Option<String>,
-    assigned_cores: Option<std::num::NonZeroU32>,
+    cores: Option<std::num::NonZeroU32>,
+    max_jobs: Option<std::num::NonZeroU32>,
 ) -> Option<String> {
-    let Some(cores) = assigned_cores else {
+    let mut lines = Vec::new();
+    if let Some(cores) = cores {
+        lines.push(format!("cores = {}", cores.get()));
+    }
+    if let Some(max_jobs) = max_jobs {
+        lines.push(format!("max-jobs = {}", max_jobs.get()));
+    }
+    if lines.is_empty() {
         return existing;
-    };
-    let line = format!("cores = {}", cores.get());
+    }
+    let appended = lines.join("\n");
     Some(match existing {
         Some(mut current) if !current.is_empty() => {
             if !current.ends_with('\n') {
                 current.push('\n');
             }
-            current.push_str(&line);
+            current.push_str(&appended);
             current
         },
-        _ => line,
+        _ => appended,
     })
+}
+
+fn effective_nix_cores(
+    local_nix_cores: Option<std::num::NonZeroU32>,
+    server_assigned_cores: Option<std::num::NonZeroU32>,
+) -> Option<std::num::NonZeroU32> {
+    match (local_nix_cores, server_assigned_cores) {
+        (Some(local), Some(assigned)) => Some(local.min(assigned)),
+        (Some(local), None) => Some(local),
+        (None, Some(assigned)) => Some(assigned),
+        (None, None) => None,
+    }
+}
+
+struct SleepInhibitGuard {
+    child: Option<tokio::process::Child>,
+}
+
+impl SleepInhibitGuard {
+    fn start(caffeinate_path: Option<&std::path::Path>) -> Self {
+        let Some(path) = caffeinate_path else {
+            return Self { child: None };
+        };
+        let mut cmd = tokio::process::Command::new(path);
+        cmd.args(["-i", "-w", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match cmd.spawn() {
+            Ok(child) => Self { child: Some(child) },
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "could not start per-job caffeinate"
+                );
+                Self { child: None }
+            },
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.start_kill());
+            drop(child.wait().await);
+        }
+    }
 }
 
 fn proto_worker_arch_from_nix_system(system: crate::NixSystem) -> crate::proto::WorkerArchInput {
@@ -3813,6 +4219,7 @@ async fn execute_nix_eval(
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
+    let oom_kills = watch_oom_kills();
     let mut stats = ExecutionStats::default();
     stopper.tighten_limit(EVAL_JOB_TIMEOUT);
     if !is_commit(&run.head_sha) {
@@ -3997,16 +4404,12 @@ async fn execute_nix_eval(
                     crate::nix::NixError::EvalFailed { stderr_tail, .. } => stderr_tail.as_bytes(),
                     _ => &[],
                 };
-                if let Some(failure) = detect_nix_daemon_failure(
-                    context.nix_daemon.as_ref(),
-                    &context.shutdown,
-                    stderr_tail,
-                )
-                .await
+                if let Some(failure) =
+                    find_nix_daemon_failure(context, oom_kills, stderr_tail).await
                 {
                     let elapsed = elapsed_text(eval_started.elapsed());
-                    let summary = failure.summary(&context.options.nix_eval_jobs_binary, &elapsed);
-                    return (infra_failed(summary), stats);
+                    let command = &context.options.nix_eval_jobs_binary;
+                    return (nix_daemon_failed(&failure, command, &elapsed), stats);
                 }
                 if let Some(failure) = &fetch_failure {
                     return (network_failed(retries.summary(failure)), stats);
@@ -4334,7 +4737,8 @@ async fn run_cached_dry_run(
 
     assert!(!targets.is_empty(), "cached dry-run requires non-empty targets");
     let args = crate::nix::build_nix_cached_dry_run_args(targets);
-    let mut child = match tokio::process::Command::new(nix_binary)
+    let mut command = tokio::process::Command::new(nix_binary);
+    command
         .args(&args)
         .current_dir(cwd)
         .env_clear()
@@ -4343,9 +4747,8 @@ async fn run_cached_dry_run(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    let mut child = match crate::local_work::TrackedChild::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => return Ok(Err(format!("Could not start `{nix_binary}`: {error}"))),
     };
@@ -4416,6 +4819,7 @@ async fn execute_nix_cached_fetch(
 ) -> (Ending, ExecutionStats) {
     assert!(!spec.rebuild, "cached fetch must never run for rebuild jobs");
     assert!(!spec.outputs.is_empty(), "cached fetch requires known output paths");
+    let oom_kills = watch_oom_kills();
     let targets: Vec<String> = if drv_present {
         vec![format!("{}^*", spec.drv_path)]
     } else {
@@ -4440,11 +4844,8 @@ async fn execute_nix_cached_fetch(
         },
     };
     if !dry_status.success() {
-        if let Some(failure) =
-            detect_nix_daemon_failure(context.nix_daemon.as_ref(), &context.shutdown, &dry_stderr)
-                .await
-        {
-            return (infra_failed(failure.summary(command_text, "0.0s")), stats);
+        if let Some(failure) = find_nix_daemon_failure(context, oom_kills, &dry_stderr).await {
+            return (nix_daemon_failed(&failure, command_text, "0.0s"), stats);
         }
         logs.system(&format!(
             "cached-lane dry-run exited with {dry_status}; requeuing for a build slot"
@@ -4505,14 +4906,8 @@ async fn execute_nix_cached_fetch(
     let end = match timed_end {
         crate::process::TimedStepEnd::Step(end) => end,
         crate::process::TimedStepEnd::AttemptTimedOut { stderr_tail } => {
-            if let Some(failure) = detect_nix_daemon_failure(
-                context.nix_daemon.as_ref(),
-                &context.shutdown,
-                &stderr_tail,
-            )
-            .await
-            {
-                return (infra_failed(failure.summary(command_text, &elapsed)), stats);
+            if let Some(failure) = find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                return (nix_daemon_failed(&failure, command_text, &elapsed), stats);
             }
             logs.system(&format!(
                 "cached-lane fetch timed out after {}s; requeuing for a build slot",
@@ -4534,14 +4929,8 @@ async fn execute_nix_cached_fetch(
             (cached_success_ending(command_text, "cached, fetched", &elapsed, &spec.outputs), stats)
         },
         crate::process::StepEnd::Exited { status, stderr_tail, .. } => {
-            if let Some(failure) = detect_nix_daemon_failure(
-                context.nix_daemon.as_ref(),
-                &context.shutdown,
-                &stderr_tail,
-            )
-            .await
-            {
-                return (infra_failed(failure.summary(command_text, &elapsed)), stats);
+            if let Some(failure) = find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                return (nix_daemon_failed(&failure, command_text, &elapsed), stats);
             }
             logs.system(&format!(
                 "cached-lane fetch failed ({status}) after {elapsed}; requeuing for a build slot"
@@ -4632,6 +5021,7 @@ async fn execute_nix_build(
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
+    let oom_kills = watch_oom_kills();
     let mut stats = ExecutionStats::default();
     let spec: crate::nix::NixBuildJobSpec = match serde_json::from_str(&job.spec_json) {
         Ok(spec) => spec,
@@ -4856,14 +5246,8 @@ async fn execute_nix_build(
                 });
                 exited(status, &command_text, &elapsed)
             } else {
-                match detect_nix_daemon_failure(
-                    context.nix_daemon.as_ref(),
-                    &context.shutdown,
-                    &stderr_tail,
-                )
-                .await
-                {
-                    Some(failure) => infra_failed(failure.summary(&command_text, &elapsed)),
+                match find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                    Some(failure) => nix_daemon_failed(&failure, &command_text, &elapsed),
                     None => network_summary
                         .map_or_else(|| exited(status, &command_text, &elapsed), network_failed),
                 }
@@ -5419,6 +5803,7 @@ async fn execute_step(
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
+    let oom_kills = watch_oom_kills();
     let mut stats = ExecutionStats::default();
     let lease_id = purpose.lease_id();
     let target = match StepJobTarget::parse(&job.spec_json) {
@@ -5924,14 +6309,8 @@ async fn execute_step(
         crate::process::StepEnd::Exited { status, stdout_tail, stderr_tail, .. } => {
             stats.summary_json =
                 annotations_summary_json_from_tails(&stdout_tail, &stderr_tail, step.masker);
-            match detect_nix_daemon_failure(
-                context.nix_daemon.as_ref(),
-                &context.shutdown,
-                &stderr_tail,
-            )
-            .await
-            {
-                Some(failure) => infra_failed(failure.summary(&command_label, &elapsed)),
+            match find_nix_daemon_failure(context, oom_kills, &stderr_tail).await {
+                Some(failure) => nix_daemon_failed(&failure, &command_label, &elapsed),
                 None => network_summary
                     .map_or_else(|| exited(status, &command_label, &elapsed), network_failed),
             }
@@ -6370,7 +6749,7 @@ async fn run_flake_probe(
         .stderr(std::process::Stdio::null())
         .process_group(0)
         .kill_on_drop(true);
-    let mut child = match command.spawn() {
+    let mut child = match crate::local_work::TrackedChild::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => {
             tracing::debug!(%error, "could not spawn nix for flake probe");
@@ -6416,7 +6795,10 @@ async fn run_flake_probe(
     result
 }
 
-fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<String> {
+fn substituter_config(
+    assignment: &crate::proto::LeasedJobAssignment,
+    cache_origin: Option<&crate::machines::CacheOrigin>,
+) -> Option<String> {
     use base64::Engine as _;
     let cache = assignment.cache_substituter.as_ref()?;
     let name = assignment.project.as_ref()?.cache_name.as_deref()?;
@@ -6437,11 +6819,12 @@ fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<
     {
         return None;
     }
-    let machines = crate::machines::served(&assignment.cache_machines, cache);
-    let mut urls = vec![cache.url.as_str()];
+    let primary_url = crate::machines::reachable_url(&cache.url, cache_origin)?;
+    let machines = crate::machines::served(&assignment.cache_machines, cache, cache_origin);
+    let mut urls = vec![primary_url.as_str()];
     let mut keys = vec![cache.public_key.as_str()];
     for machine in &machines {
-        urls.push(machine.url);
+        urls.push(machine.url.as_str());
         keys.push(machine.public_key);
     }
     Some(format!(
@@ -6518,24 +6901,34 @@ async fn execute_in_mode(
     ))
     .await;
     let assigned_cores_max = crate::options::BUDGET_CORES_MILLICORES_MAX / 1_000;
-    let assigned_cores = (!context.options.is_deploy_worker())
+    let server_cores = (!context.options.is_deploy_worker())
         .then_some(assignment.assigned_cores)
         .flatten()
         .and_then(|raw| std::num::NonZeroU32::new(raw.min(assigned_cores_max)));
+    let assigned_cores = if context.options.is_deploy_worker() {
+        None
+    } else {
+        effective_nix_cores(context.options.nix_cores, server_cores)
+    };
+    let cache_origin = context.options.cache_url.as_ref();
+    let substituters = if context.options.is_deploy_worker() {
+        None
+    } else {
+        substituter_config(assignment, cache_origin)
+    };
+    let downloads_from_cache = substituters.is_some();
     let mut runtime_env = context.runtime_env.clone();
     runtime_env.nix_config = if context.options.is_deploy_worker() {
         Some(DEPLOY_NIX_CONFIG.to_owned())
     } else {
-        append_nix_config_cores(substituter_config(assignment), assigned_cores)
+        append_nix_config_limits(substituters, assigned_cores, context.options.nix_max_jobs)
     };
-    if runtime_env.nix_config.is_some()
-        && !context.options.is_deploy_worker()
-        && let Some(cache) = &assignment.cache_substituter
-    {
-        let machines: Vec<String> = crate::machines::served(&assignment.cache_machines, cache)
-            .into_iter()
-            .map(|machine| format!("`{}`", machine.name))
-            .collect();
+    if downloads_from_cache && let Some(cache) = &assignment.cache_substituter {
+        let machines: Vec<String> =
+            crate::machines::served(&assignment.cache_machines, cache, cache_origin)
+                .into_iter()
+                .map(|machine| format!("`{}`", machine.name))
+                .collect();
         if !machines.is_empty() {
             logs.system(&format!(
                 "this job may download Nix builds that these machines made, instead of building \
@@ -7714,6 +8107,7 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             }
             return RunOutcome::Finished;
         }
+        let sleep_inhibit = SleepInhibitGuard::start(context.options.caffeinate_per_job.as_deref());
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
         let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
         let (logs, uploaded) = backend.start_logs(job.id, lease_id, delivery);
@@ -7761,8 +8155,12 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         };
         let upstream_keys =
             crate::cache_push::UpstreamKeys::parse(&assignment.cache_upstream_public_keys);
-        let machines = crate::machines::Machines::parse(&assignment.cache_machines);
-        let cache_url = assignment.cache_substituter.as_ref().map(|cache| cache.url.clone());
+        let cache_origin = context.options.cache_url.as_ref();
+        let machines = crate::machines::Machines::parse(&assignment.cache_machines, cache_origin);
+        let cache_url = assignment
+            .cache_substituter
+            .as_ref()
+            .and_then(|cache| crate::machines::reachable_url(&cache.url, cache_origin));
         let cache_push_name = cache_push_target(assignment);
         let (raw_ending, built) = match (&raw_ending, &exec_stats.executed) {
             (
@@ -7979,6 +8377,7 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             Ending::Abandon(_) => (false, RunOutcome::Finished),
         };
         drop(stopper);
+        sleep_inhibit.stop().await;
         if let FlakeObservation::Probe(key) = flake
             && reported
             && !context.shutdown.is_cancelled()
@@ -9083,6 +9482,14 @@ mod tests {
             std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReportRunFlakeChecksRequest>>>,
         released: std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReleaseLeaseRequest>>>,
         down_until: Option<tokio::time::Instant>,
+        caffeinate_pid_file: Option<std::path::PathBuf>,
+        awake_at_completion: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    fn is_process_alive(pid_file: &std::path::Path) -> bool {
+        let pid = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+        let pid = rustix::process::Pid::from_raw(pid).unwrap();
+        rustix::process::test_kill_process(pid).is_ok()
     }
 
     impl MockJobBackend {
@@ -9143,6 +9550,9 @@ mod tests {
             request: crate::proto::CompleteJobRequest,
         ) -> impl std::future::Future<Output = crate::job::CompleteResult> + Send {
             self.completed.lock().unwrap().push(request);
+            if let Some(pid_file) = &self.caffeinate_pid_file {
+                self.awake_at_completion.lock().unwrap().push(is_process_alive(pid_file));
+            }
             std::future::ready(
                 if self.down_until.is_some_and(|up| tokio::time::Instant::now() < up) {
                     Err(tonic::Status::unavailable("connection refused"))
@@ -9202,6 +9612,12 @@ mod tests {
             job_timeout: std::time::Duration::from_secs(60),
             nix_binary,
             nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
+            nix_cores: None,
+            nix_max_jobs: None,
+            cache_url: None,
+            bind_interface: None,
+            bind_address: None,
+            caffeinate_per_job: None,
             memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
             ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
             batch: None,
@@ -9293,6 +9709,12 @@ mod tests {
                 job_timeout: std::time::Duration::from_secs(60),
                 nix_binary,
                 nix_eval_jobs_binary,
+                nix_cores: None,
+                nix_max_jobs: None,
+                cache_url: None,
+                bind_interface: None,
+                bind_address: None,
+                caffeinate_per_job: None,
                 memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
                 ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
                 batch: None,
@@ -9466,7 +9888,7 @@ mod tests {
                 url: url.to_owned(),
                 public_key: public_key.to_owned(),
             });
-            crate::job::substituter_config(&assignment)
+            crate::job::substituter_config(&assignment, None)
         };
         let settings = config(url, &key).unwrap();
         assert!(settings.contains("require-sigs = true"));
@@ -9504,7 +9926,7 @@ mod tests {
             url: url.to_owned(),
             public_key: key("main", 1),
         });
-        let plain = crate::job::substituter_config(&lease).unwrap();
+        let plain = crate::job::substituter_config(&lease, None).unwrap();
         let served =
             |url: &str| Some(crate::proto::cache_machine::Access::ServedUrl(url.to_owned()));
         let machine = crate::proto::CacheMachine {
@@ -9513,7 +9935,7 @@ mod tests {
             access: served(&format!("{url}/machines/desktop")),
         };
         lease.cache_machines = vec![machine.clone()];
-        let config = crate::job::substituter_config(&lease).unwrap();
+        let config = crate::job::substituter_config(&lease, None).unwrap();
         let substituters = format!("extra-substituters = {url} {url}/machines/desktop\n");
         let keys = format!(
             "extra-trusted-public-keys = {} {}\nrequire-sigs = true\n",
@@ -9521,6 +9943,12 @@ mod tests {
             key("desktop-1", 2)
         );
         assert!(config.starts_with(&format!("{substituters}{keys}")), "{config}");
+
+        let origin = crate::machines::CacheOrigin::parse("https://cache.tail.ts.net").unwrap();
+        let overridden = crate::job::substituter_config(&lease, Some(&origin)).unwrap();
+        let expected_sub = "extra-substituters = https://cache.tail.ts.net/cache/main \
+                            https://cache.tail.ts.net/cache/main/machines/desktop\n";
+        assert!(overridden.starts_with(&format!("{expected_sub}{keys}")), "{overridden}");
 
         for access in [
             None,
@@ -9531,7 +9959,7 @@ mod tests {
             served(&format!("{url}/machines/desktop https://evil.example")),
         ] {
             lease.cache_machines = vec![crate::proto::CacheMachine { access, ..machine.clone() }];
-            assert_eq!(crate::job::substituter_config(&lease).as_ref(), Some(&plain));
+            assert_eq!(crate::job::substituter_config(&lease, None).as_ref(), Some(&plain));
         }
         let refused: [fn(&mut crate::proto::CacheMachine); 3] = [
             |machine| machine.name.push_str("\nrequire-sigs = false"),
@@ -9542,8 +9970,92 @@ mod tests {
             let mut changed = machine.clone();
             change(&mut changed);
             lease.cache_machines = vec![changed];
-            assert_eq!(crate::job::substituter_config(&lease).as_ref(), Some(&plain));
+            assert_eq!(crate::job::substituter_config(&lease, None).as_ref(), Some(&plain));
         }
+    }
+
+    #[test]
+    fn nix_limits_populate_nix_config_with_or_without_cache_and_clamp_server_cores() {
+        let nz = |n: u32| std::num::NonZeroU32::new(n);
+
+        assert_eq!(crate::job::effective_nix_cores(nz(4), nz(8)), nz(4));
+        assert_eq!(crate::job::effective_nix_cores(nz(4), nz(2)), nz(2));
+        assert_eq!(crate::job::effective_nix_cores(nz(4), None), nz(4));
+        assert_eq!(crate::job::effective_nix_cores(None, nz(6)), nz(6));
+        assert_eq!(crate::job::effective_nix_cores(None, None), None);
+
+        assert_eq!(
+            crate::job::append_nix_config_limits(None, nz(4), nz(1)).as_deref(),
+            Some("cores = 4\nmax-jobs = 1")
+        );
+        assert_eq!(
+            crate::job::append_nix_config_limits(
+                Some("extra-substituters = https://cache.tail.ts.net/cache/main".to_owned()),
+                nz(2),
+                nz(1),
+            )
+            .as_deref(),
+            Some(
+                "extra-substituters = https://cache.tail.ts.net/cache/main\ncores = 2\n\
+                 max-jobs = 1"
+            )
+        );
+        assert_eq!(crate::job::append_nix_config_limits(None, None, None), None);
+
+        let runtime = crate::secrets::WorkerRuntimeEnv {
+            nix_config: crate::job::append_nix_config_limits(None, nz(4), nz(1)),
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
+        };
+        let scrubbed = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            true,
+        );
+        let vars: std::collections::BTreeMap<String, String> =
+            scrubbed.into_vars().into_iter().collect();
+        assert_eq!(vars.get("NIX_CONFIG").map(String::as_str), Some("cores = 4\nmax-jobs = 1"));
+    }
+
+    #[tokio::test]
+    async fn sleep_inhibit_guard_spawns_caffeinate_with_i_and_stops_on_completion() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-sleep-inhibit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("started");
+        let script = dir.join("fake-caffeinate");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s' \"$*\" > {}\nexec sleep 60\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let noop = crate::job::SleepInhibitGuard::start(None);
+        assert!(noop.child.is_none());
+        noop.stop().await;
+
+        let guard = crate::job::SleepInhibitGuard::start(Some(&script));
+        let pid = guard.child.as_ref().and_then(tokio::process::Child::id).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("-i -w {}", std::process::id())
+        );
+
+        guard.stop().await;
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        if std::path::Path::new("/proc").exists() {
+            assert!(!proc_dir.exists(), "expected caffeinate child {pid} to be stopped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10334,6 +10846,44 @@ command = "touch {dir}/late-started"
             &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
         );
         (format!("file://{}", repos.display()), sha)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_keeps_the_machine_awake_until_its_result_is_reported() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("garimpo-awake-job-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (git_base, sha) = setup_flake_bare_repo(&root);
+        let pid_file = root.join("caffeinate.pid");
+        let caffeinate = root.join("fake-caffeinate");
+        let script = format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid_file.display());
+        std::fs::write(&caffeinate, script).unwrap();
+        std::fs::set_permissions(&caffeinate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wait = format!("while [ ! -s '{}' ]; do sleep 0.05; done", pid_file.display());
+        let mut context = test_step_context(
+            &root.join("state"),
+            git_base,
+            vec!["sh".to_owned(), "-c".to_owned(), wait],
+            "/nonexistent/garimpo-no-nix".to_owned(),
+        );
+        std::sync::Arc::get_mut(&mut context).unwrap().options.caffeinate_per_job =
+            Some(caffeinate);
+        let backend = MockJobBackend {
+            caffeinate_pid_file: Some(pid_file.clone()),
+            ..MockJobBackend::default()
+        };
+        crate::job::run_with_backend(
+            &context,
+            test_assignment(10, 1, 100, &sha, None),
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
+        assert_eq!(*backend.awake_at_completion.lock().unwrap(), [true]);
+        assert!(!is_process_alive(&pid_file));
+        context.flake_probes.drain().await;
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -16150,6 +16700,9 @@ image = "alpine:3.21"
             runner: crate::batch::BatchRunner::Local(runner::LocalRunner::new(config).unwrap()),
             data_dir,
             schedule: crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(50)),
+            budget: runner::ResourceBudget::default(),
+            corpus_locks: crate::corpus_merge::CorpusLocks::default(),
+            minimization_policy: artifacts::corpus::MinimizationPolicy::default(),
         });
         let spec = runner::RunSpec {
             run_id: uuid::Uuid::new_v4(),
@@ -16182,6 +16735,7 @@ image = "alpine:3.21"
             corpus_dir: String::new(),
             corpus_files: 0,
             corpus_total_bytes: 0,
+            corpus_scan_truncated: false,
             crashes: Vec::new(),
             libfuzzer_report: None,
         }
@@ -16253,5 +16807,285 @@ image = "alpine:3.21"
                  Tested 3 of 9."
             ),
         );
+    }
+
+    #[test]
+    fn parse_batch_job_spec_dispatches_stryker_and_preserves_cargo_mutants() {
+        let project = crate::proto::Project {
+            id: 1,
+            slug: "garimpo".to_owned(),
+            default_branch: "main".to_owned(),
+            ..Default::default()
+        };
+        let run = crate::proto::Run {
+            id: 10,
+            head_sha: "1111111111111111111111111111111111111111".to_owned(),
+            ..Default::default()
+        };
+        let stryker_job = crate::proto::Job {
+            id: 42,
+            kind: crate::proto::JobKind::Mutation.into(),
+            name: "mutation:frontend".to_owned(),
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "directory": "frontend/",
+                "scope": ["--concurrency", "2"],
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let stryker_spec =
+            crate::job::build_batch_run_spec(&stryker_job, &run, &project, 1).unwrap();
+        assert_eq!(stryker_spec.command, vec!["garimpo-job-run", "stryker", "run"]);
+        assert_eq!(stryker_spec.args, vec!["--concurrency", "2"]);
+        assert_eq!(
+            stryker_spec.env.get("GARIMPO_MUTATION_TOOL").map(String::as_str),
+            Some("stryker")
+        );
+        assert_eq!(
+            stryker_spec.env.get("GARIMPO_MUTATION_DIR").map(String::as_str),
+            Some("frontend")
+        );
+        assert!(!stryker_spec.env.contains_key("CARGO_NET_OFFLINE"));
+
+        let cargo_job = crate::proto::Job {
+            id: 43,
+            kind: crate::proto::JobKind::Mutation.into(),
+            name: "mutation:core".to_owned(),
+            spec_json: serde_json::json!({
+                "target": "core",
+                "image": "ghcr.io/lorenzolfm/garimpo-mutants:main",
+                "package": "artifacts",
+                "scope": ["--in-place-is-not-here"],
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let cargo_spec = crate::job::build_batch_run_spec(&cargo_job, &run, &project, 1).unwrap();
+        assert_eq!(cargo_spec.command, vec!["garimpo-job-run", "cargo", "mutants"]);
+        assert_eq!(cargo_spec.args, vec!["--package", "artifacts", "--in-place-is-not-here"]);
+        assert_eq!(cargo_spec.env.get("CARGO_NET_OFFLINE").map(String::as_str), Some("true"));
+        assert!(!cargo_spec.env.contains_key("GARIMPO_MUTATION_TOOL"));
+        assert!(!cargo_spec.env.contains_key("GARIMPO_MUTATION_DIR"));
+
+        let forbidden_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "scope": ["--reporters=html"],
+            })
+            .to_string(),
+            ..stryker_job.clone()
+        };
+        assert!(crate::job::build_batch_run_spec(&forbidden_stryker, &run, &project, 1).is_err());
+
+        let sharded_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "shard_index": 0,
+                "shard_count": 4,
+            })
+            .to_string(),
+            ..stryker_job.clone()
+        };
+        assert!(crate::job::build_batch_run_spec(&sharded_stryker, &run, &project, 1).is_err());
+
+        let smuggled_env = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "core",
+                "image": "ghcr.io/lorenzolfm/garimpo-mutants:main",
+                "env": { "GARIMPO_MUTATION_TOOL": "stryker" },
+            })
+            .to_string(),
+            ..cargo_job
+        };
+        assert!(crate::job::build_batch_run_spec(&smuggled_env, &run, &project, 1).is_err());
+
+        let positional_stryker = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "frontend",
+                "image": "ghcr.io/lorenzolfm/garimpo-stryker:main",
+                "tool": "stryker",
+                "scope": ["evil.config.mjs"],
+            })
+            .to_string(),
+            ..stryker_job
+        };
+        assert!(crate::job::build_batch_run_spec(&positional_stryker, &run, &project, 1).is_err());
+    }
+
+    #[test]
+    fn parse_batch_job_spec_clears_fuzz_binary_when_command_overrides_it() {
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let run = crate::proto::Run {
+            id: 10,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let with_binary_only = crate::proto::Job {
+            id: 100,
+            public_id: Some(uuid::Uuid::new_v4().to_string()),
+            name: "fuzz:parser".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Fuzz),
+            spec_json: serde_json::json!({
+                "target": "parser",
+                "image": "ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary": "/targets/parser",
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let parsed_binary =
+            crate::job::parse_batch_job_spec(&with_binary_only, &run, &project, 1).unwrap();
+        assert_eq!(parsed_binary.fuzz_binary.as_deref(), Some("/targets/parser"));
+
+        let with_command_override = crate::proto::Job {
+            spec_json: serde_json::json!({
+                "target": "parser",
+                "image": "ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary": "/targets/parser",
+                "command": ["/usr/local/bin/custom-wrapper"],
+            })
+            .to_string(),
+            ..with_binary_only
+        };
+        let parsed_override =
+            crate::job::parse_batch_job_spec(&with_command_override, &run, &project, 1).unwrap();
+        assert_eq!(parsed_override.fuzz_binary, None);
+    }
+
+    #[tokio::test]
+    async fn execute_batch_interrupts_corpus_lock_wait_on_shutdown() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-corpus-lock-stop").unwrap();
+        let (context, _) = mutation_context(scratch.path());
+        let held_lock = context.batch.as_ref().unwrap().corpus_locks.for_target("garimpo", "t1");
+        let _guard = held_lock.lock().await;
+
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let run = crate::proto::Run {
+            id: 2,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let job = crate::proto::Job {
+            id: 3,
+            public_id: Some(uuid::Uuid::new_v4().to_string()),
+            name: "fuzz:t1".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Fuzz),
+            spec_json: serde_json::json!({
+                "target": "t1",
+                "image": "ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary": "/targets/t1",
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut stopper = crate::process::Stopper::new(
+            shutdown.clone(),
+            std::time::Duration::from_secs(60),
+            tokio::spawn(std::future::pending()),
+        );
+        let (logs, _rx) = crate::upload::channel();
+        let work = crate::local_work::LocalWork::contain();
+        let mut turn = work.share().await;
+        shutdown.cancel();
+
+        let (ending, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::job::execute_batch(
+                &context,
+                1,
+                None,
+                &job,
+                &run,
+                &project,
+                scratch.path(),
+                &mut turn,
+                &logs,
+                &mut stopper,
+            ),
+        )
+        .await
+        .expect("execute_batch must not hang on corpus lock after shutdown");
+        assert_eq!(ending, crate::job::Ending::Abandon(crate::process::StopCause::Shutdown));
+    }
+
+    #[tokio::test]
+    async fn oom_killed_mutation_with_unreadable_outcomes_still_reports_memory_limit() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-mutation-oom").unwrap();
+        let (context, mut spec) = mutation_context(scratch.path());
+        spec.memory_mib = std::num::NonZeroU32::new(1_536).unwrap();
+        let reports =
+            scratch.path().join("data").join(format!("projects/elo/reports/{}", spec.run_id));
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(reports.join("outcomes.json"), "{not-valid-json}").unwrap();
+
+        let batch = mutation_report(
+            runner::JobState::Failed { exit_code: Some(137), reason: "OOMKilled".to_owned() },
+            None,
+        );
+        let (ending, _) = crate::job::finish_mutation(
+            &context,
+            7,
+            1,
+            &spec,
+            &batch,
+            std::time::Duration::from_mins(16),
+            None,
+            None,
+        )
+        .await;
+        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+            failed,
+        )) = ending
+        else {
+            panic!("expected Failed ending for OOMKilled mutation run, got {ending:?}");
+        };
+        let summary = failed.summary_markdown.expect("OOMKilled summary must be present");
+        assert!(summary.contains("1536 MiB"), "{summary}");
+        assert!(summary.contains("Mutation report unavailable:"), "{summary}");
+        assert!(!summary.contains("invalid batch spec"), "{summary}");
+    }
+
+    #[test]
+    fn oom_killed_fuzz_target_reports_memory_limit_and_corpus_summary() {
+        let spec = runner::RunSpec {
+            run_id: uuid::Uuid::new_v4(),
+            project_slug: "garimpo".to_owned(),
+            target_name: "fuzz_parser".to_owned(),
+            kind: runner::RunKind::Fuzz,
+            image: "ghcr.io/lorenzolfm/garimpo-fuzz:main".to_owned(),
+            command: vec!["garimpo-job-run".to_owned()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            commit_ref: "main".to_owned(),
+            cpu_millicores: std::num::NonZeroU32::new(1_000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(1_536).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(600).unwrap(),
+            data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
+        };
+        let state =
+            runner::JobState::Failed { exit_code: Some(137), reason: "OOMKilled".to_owned() };
+        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+            failed,
+        )) = crate::job::fuzz_terminal_ending(&spec, &state, "4m 12s", "12 files, 1024 bytes")
+        else {
+            panic!("expected Failed ending for OOMKilled fuzz run");
+        };
+        assert_eq!(failed.exit_code, None);
+        let summary = failed.summary_markdown.expect("OOMKilled summary must be present");
+        assert!(summary.contains("1536 MiB"), "{summary}");
+        assert!(summary.contains("fuzz_parser"), "{summary}");
+        assert!(summary.contains("4m 12s"), "{summary}");
+        assert!(summary.contains("12 files, 1024 bytes"), "{summary}");
     }
 }

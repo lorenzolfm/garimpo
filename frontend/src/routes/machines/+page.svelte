@@ -4,25 +4,24 @@
   import { untrack, tick } from "svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    CopyButton,
-    DataTable,
-    HiddenInput,
-    LiveRefreshControl,
-    PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TabList,
-    TextInput,
-    type DataTableColumns,
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle, {
     type SegmentedToggleOption,
-  } from "$lib/components/ui";
+  } from "$lib/components/ui/SegmentedToggle.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TabList from "$lib/components/ui/TabList.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { rowFailureFocusTargetId } from "$lib/machine-focus";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
     CODE_PROJECTS_INPUT_MAX,
@@ -38,6 +37,7 @@
     PUBLISHER_EXAMPLE_KEY_NAME,
     PUBLISHER_EXAMPLE_MACHINE_NAME,
     WORKER_NAME_SIZE_MAX,
+    WORKER_OWNER_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
     applyDeployLabel,
     buildPublisherDaemonConfig,
@@ -45,8 +45,10 @@
     buildPublisherPublishCommand,
     buildPublisherRegisterCommand,
     buildPublisherRevokeCommand,
+    buildPairingRecoveryDraft,
     buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
+    buildWorkerCliSnippet,
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
     formatBlockedCiSlots,
@@ -59,6 +61,7 @@
     formatWorkerBatchLane,
     formatWorkerBudget,
     formatWorkerBudgetBadges,
+    formatNixDaemonMemory,
     formatWorkerBudgetLimit,
     formatWorkerGateLabel,
     formatWorkerHeadroom,
@@ -68,18 +71,26 @@
     isRefuseAllCodeRule,
     nextRevokeFocusTargetId,
     pairingWorkerMode,
+    parseCodeRuleKind,
+    parsePairingTtlOption,
+    parseWorkerOwner,
     parseWorkerServerUrl,
     summarizeCacheMachines,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
+    type CodeRuleKind,
+    type NixWorkstationBudgetMode,
+    type NixWorkstationOptions,
     type OnboardingPreset,
     type PairingTokenView,
+    type PairingTtlOption,
     type PairingWorkerMode,
     type SchedulingMode,
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -107,9 +118,6 @@
   ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
-
-  let paused = $state(false);
-  let refreshing = false;
 
   type Failure = Extract<NonNullable<ActionData>, { ok: false }>;
   type Row =
@@ -260,17 +268,28 @@
     }),
   );
   const pairingMode = $derived(pairingWorkerMode(pairLabels));
-  let pairCodeRule = $state<string>(
-    untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
+  let pairCodeRule = $state<CodeRuleKind>(
+    untrack(() =>
+      failure?.action === "pair"
+        ? (parseCodeRuleKind(failure.values.codeRule) ?? CODE_RULE_DEFAULT.kind)
+        : CODE_RULE_DEFAULT.kind,
+    ),
   );
   let pairCodeProjects = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.codeProjects : "")),
   );
-  let pairTtl = $state(
-    untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
+  let pairTtl = $state<PairingTtlOption>(
+    untrack(() =>
+      failure?.action === "pair"
+        ? (parsePairingTtlOption(failure.values.ttl) ?? PAIRING_TTL_DEFAULT)
+        : PAIRING_TTL_DEFAULT,
+    ),
   );
   let setupPlatform = $state<WorkerSetupPlatform>("cli");
   let onboardingPreset = $state<OnboardingPreset>("dedicated");
+  let onboardingOwner = $state("");
+  let onboardingBudgetMode = $state<NixWorkstationBudgetMode>("none");
+  const parsedOnboardingOwner = $derived(parseWorkerOwner(onboardingOwner));
   let serverUrl = $state<string>(
     untrack(() => {
       const parsed =
@@ -321,8 +340,8 @@
       ? failure
       : null,
   );
-  const rowError = $derived(
-    failure && failure.action !== "pair" && !activeEditErrors ? failure.problem : null,
+  const rowFailure = $derived(
+    failure && failure.action !== "pair" && !activeEditErrors ? failure : null,
   );
   const controlsActive = $derived(activeRow !== null || pending !== null);
 
@@ -369,8 +388,12 @@
   }
 
   function mintFreshToken(issued: PairingTokenView) {
-    pairMachineName = issued.machineName;
-    pairLabels = issued.labels.join(", ");
+    const draft = buildPairingRecoveryDraft(issued);
+    pairMachineName = draft.machineName;
+    pairLabels = draft.labels;
+    pairCodeRule = draft.codeRule;
+    pairCodeProjects = draft.codeProjects;
+    pairTtl = draft.ttl;
     if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
@@ -427,7 +450,9 @@
   async function invalidateMachines() {
     try {
       await invalidate("garimpo:machines");
+      poll.setRefreshFailed(false);
     } catch (caught) {
+      poll.setRefreshFailed(true);
       console.error("Refreshing machines failed:", caught);
     }
   }
@@ -441,15 +466,20 @@
       }
       pending = operation;
       failure = null;
-      if (action === "pair") pairingToken = null;
+      if (action === "pair") {
+        pairingToken = null;
+      }
       return async ({ result, update }) => {
         let nextFocusId: string | null = null;
         try {
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
-              if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
-                setupPlatform = "cli";
+              if (hasDeployLabel(result.data.pairing.labels)) {
+                onboardingBudgetMode = "none";
+                if (setupPlatform === "darwin") {
+                  setupPlatform = "cli";
+                }
               }
               pairMachineName = "";
               pairLabels = nextPairLabels(result.data.pairing);
@@ -473,6 +503,8 @@
                 row = null;
               } else if (action === "undrain") {
                 nextFocusId = `drain-btn-${operation.id}`;
+              } else if (action === "togglePause") {
+                nextFocusId = `pause-btn-${operation.id}`;
               }
               await invalidateMachines();
             }
@@ -495,33 +527,13 @@
     };
   }
 
-  async function refresh() {
-    if (refreshing) {
-      return;
-    }
-    refreshing = true;
-    try {
-      await invalidateMachines();
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function togglePause() {
-    paused = !paused;
-    if (!paused) {
-      void refresh();
-    }
-  }
-
-  $effect(() => {
-    if (paused || controlsActive) {
-      return;
-    }
-    const timer = setInterval(() => {
-      void refresh();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
+      await invalidate("garimpo:machines");
+    },
+    errorMessage: "Refreshing machines failed:",
+    enabled: () => !controlsActive,
   });
 
   $effect(() => {
@@ -539,7 +551,7 @@
 
 {#snippet codeRuleOptions()}
   <option value="named-projects">only projects</option>
-  <option value="person-pushed">person-pushed commits</option>
+  <option value="person-pushed">{formatCodeRule({ kind: "person-pushed", projects: [] })}</option>
   <option value="any-run">any run</option>
 {/snippet}
 
@@ -551,16 +563,123 @@
       Enter a valid <code class={inlineCodeClass}>http://</code> URL above to view {target}.
     </p>
   {/snippet}
+  {#snippet invalidOwnerNotice(target: string)}
+    <p class="rounded-control border border-border-default bg-canvas p-3 text-xs text-fg-secondary">
+      Enter a valid Unix user name for <code class={inlineCodeClass}>Owner</code> above (or leave it
+      blank) to view {target}.
+    </p>
+  {/snippet}
+  {#snippet serverUrlHint(hintId: string)}
+    {#if !parsedServerUrl.ok}
+      <AlertBanner id={hintId} tone="warning">
+        {#if serverUrlUsesHttps}
+          <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints. Use plain
+          <code>http://</code> over Tailscale or LAN (for example
+          <code>http://garimpo.tail174781.ts.net:50051</code>).
+        {:else}
+          {parsedServerUrl.problem}
+        {/if}
+      </AlertBanner>
+    {:else}
+      <p id={hintId} class="text-xs text-fg-secondary">
+        Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over Tailscale or
+        LAN (<code class={inlineCodeClass}>garimpo-worker</code> rejects
+        <code class={inlineCodeClass}>https://</code>).
+      </p>
+    {/if}
+  {/snippet}
+  {#snippet nixPresetControls(platform: "nixos" | "darwin", isDeploy: boolean)}
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-end gap-3">
+        <div class="w-44 space-y-1.5">
+          <label
+            for={`onboarding-preset-${platform}`}
+            class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+          >
+            Role preset
+          </label>
+          <SelectInput
+            id={`onboarding-preset-${platform}`}
+            name={`onboardingPreset-${platform}`}
+            size="sm"
+            bind:value={onboardingPreset}
+          >
+            <option value="dedicated">dedicated</option>
+            <option value="workstation">workstation</option>
+          </SelectInput>
+        </div>
+        {#if onboardingPreset === "workstation"}
+          <div class="w-44 space-y-1.5">
+            <label
+              for={`onboarding-owner-${platform}`}
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Owner
+            </label>
+            <TextInput
+              id={`onboarding-owner-${platform}`}
+              name={`onboardingOwner-${platform}`}
+              type="text"
+              size="sm"
+              mono
+              maxlength={WORKER_OWNER_SIZE_MAX}
+              bind:value={onboardingOwner}
+              aria-invalid={!parsedOnboardingOwner.ok ? "true" : undefined}
+              aria-describedby={!parsedOnboardingOwner.ok
+                ? `onboarding-owner-hint-${platform}`
+                : undefined}
+              placeholder={platform === "nixos" ? "your-linux-user" : "your-mac-user"}
+            />
+          </div>
+          <CheckboxInput
+            id={`onboarding-budgets-${platform}`}
+            label="Include ownerBudgets (away and present)"
+            disabled={isDeploy}
+            checked={!isDeploy && onboardingBudgetMode !== "none"}
+            onchange={(event) => {
+              onboardingBudgetMode = event.currentTarget.checked ? "budgets" : "none";
+            }}
+          />
+          {#if platform === "nixos"}
+            <CheckboxInput
+              id="onboarding-batch-nixos"
+              label="Enable batch lane (batch.enable)"
+              disabled={isDeploy || onboardingBudgetMode === "none"}
+              checked={!isDeploy && onboardingBudgetMode === "budgets-and-batch"}
+              onchange={(event) => {
+                onboardingBudgetMode = event.currentTarget.checked
+                  ? "budgets-and-batch"
+                  : "budgets";
+              }}
+            />
+          {/if}
+        {/if}
+      </div>
+      {#if onboardingPreset === "workstation" && !parsedOnboardingOwner.ok}
+        <AlertBanner id={`onboarding-owner-hint-${platform}`} tone="warning">
+          {parsedOnboardingOwner.problem}
+        </AlertBanner>
+      {/if}
+      {#if onboardingPreset === "workstation" && isDeploy}
+        <p class="text-xs text-fg-secondary">
+          Deploy workers cannot use <code class={inlineCodeClass}>ownerBudgets</code> or
+          <code class={inlineCodeClass}>batch.enable</code>.
+        </p>
+      {/if}
+    </div>
+  {/snippet}
   <form id="machine-controls" method="GET" onsubmit={selectControl} hidden></form>
   <PageHeader title="Machines">
     Manage enrolled build workers and mint one-time pairing tokens.
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
         <LiveRefreshControl
-          paused={paused || controlsActive}
+          paused={poll.effectivePaused}
           disabled={controlsActive}
-          onToggle={togglePause}
-          onRefresh={controlsActive ? undefined : () => void refresh()}
+          status={poll.status}
+          refreshing={poll.refreshing}
+          onToggle={poll.togglePause}
+          onRefresh={controlsActive ? undefined : () => void poll.refresh()}
         />
         <Button
           type="submit"
@@ -588,7 +707,7 @@
           <SegmentedToggle
             label="Worker mode"
             hideLabel
-            tone="accent"
+            tone="strong"
             options={pairingModeOptions}
             value={pairingMode}
             disabled={pending?.action === "pair"}
@@ -745,15 +864,31 @@
               )
             : WORKER_SETUP_PLATFORMS}
           {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
+          {@const issuedAcceptsSummary = issued.codeRule ? formatCodeRule(issued.codeRule) : null}
+          {@const effectiveBudgetMode: NixWorkstationBudgetMode = issuedHasDeploy
+            ? "none"
+            : onboardingBudgetMode}
+          {@const nixWorkstationOptions: NixWorkstationOptions | undefined =
+            onboardingPreset === "workstation" && parsedOnboardingOwner.ok
+              ? {
+                  owner: parsedOnboardingOwner.value,
+                  budgetMode: effectiveBudgetMode,
+                }
+              : undefined}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
-          {@const setupSnippets = parsedServerUrl.ok
-            ? buildWorkerSetupSnippets(
-                issued.machineName,
-                parsedServerUrl.value,
-                onboardingPreset,
-                issued.labels,
-              )
+          {@const cliSnippet = parsedServerUrl.ok
+            ? buildWorkerCliSnippet(issued.machineName, parsedServerUrl.value, issued.labels)
             : null}
+          {@const setupSnippets =
+            parsedServerUrl.ok && (onboardingPreset !== "workstation" || parsedOnboardingOwner.ok)
+              ? buildWorkerSetupSnippets(
+                  issued.machineName,
+                  parsedServerUrl.value,
+                  onboardingPreset,
+                  issued.labels,
+                  nixWorkstationOptions,
+                )
+              : null}
           <div
             role="group"
             aria-label="Issued pairing token"
@@ -794,6 +929,14 @@
                   <span class="font-mono text-[11px] text-fg-secondary">
                     {#if now}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
                     {/if}<Timestamp iso={issued.expiresAt} />
+                  </span>
+                {/if}
+                {#if issuedAcceptsSummary}
+                  <span
+                    class="inline-flex items-center rounded border border-border-default bg-surface
+                           px-2 py-0.5 font-mono text-[11px] text-fg-secondary"
+                  >
+                    Accepts: {issuedAcceptsSummary}
                   </span>
                 {/if}
               </div>
@@ -840,63 +983,6 @@
             </div>
 
             <div class="space-y-3 rounded-lg border border-border-default bg-surface p-3.5">
-              <div class="grid grid-cols-1 items-end gap-3 md:grid-cols-12">
-                <div class="space-y-1.5 md:col-span-8">
-                  <label
-                    for="onboarding-server-url"
-                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                  >
-                    Server URL (plain http:// gRPC)
-                  </label>
-                  <TextInput
-                    id="onboarding-server-url"
-                    name="onboardingServerUrl"
-                    type="text"
-                    size="sm"
-                    mono
-                    bind:value={serverUrl}
-                    aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
-                    aria-describedby="onboarding-server-url-hint"
-                    placeholder={DEFAULT_WORKER_SERVER_URL}
-                  />
-                </div>
-                <div class="space-y-1.5 md:col-span-4">
-                  <label
-                    for="onboarding-preset"
-                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-                  >
-                    Role preset
-                  </label>
-                  <SelectInput
-                    id="onboarding-preset"
-                    name="onboardingPreset"
-                    size="sm"
-                    bind:value={onboardingPreset}
-                  >
-                    <option value="dedicated">dedicated</option>
-                    <option value="workstation">workstation</option>
-                  </SelectInput>
-                </div>
-              </div>
-
-              {#if !parsedServerUrl.ok}
-                <AlertBanner id="onboarding-server-url-hint" tone="warning">
-                  {#if serverUrlUsesHttps}
-                    <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints.
-                    Use plain <code>http://</code> over Tailscale or LAN (for example
-                    <code>http://garimpo.tail174781.ts.net:50051</code>).
-                  {:else}
-                    {parsedServerUrl.problem}
-                  {/if}
-                </AlertBanner>
-              {:else}
-                <p id="onboarding-server-url-hint" class="text-xs text-fg-secondary">
-                  Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over
-                  Tailscale or LAN (<code class={inlineCodeClass}>garimpo-worker</code>
-                  rejects <code class={inlineCodeClass}>https://</code>).
-                </p>
-              {/if}
-
               <TabList
                 label="Worker setup platform"
                 items={setupPlatformItems}
@@ -904,6 +990,28 @@
                 tabIdPrefix="setup-tab"
                 panelIdPrefix="setup-panel"
               />
+
+              <div class="space-y-1.5">
+                <label
+                  for="onboarding-server-url"
+                  class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+                >
+                  Server URL (plain http:// gRPC)
+                </label>
+                <TextInput
+                  id="onboarding-server-url"
+                  name="onboardingServerUrl"
+                  type="text"
+                  size="sm"
+                  mono
+                  bind:value={serverUrl}
+                  aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+                  aria-describedby="onboarding-server-url-hint"
+                  placeholder={DEFAULT_WORKER_SERVER_URL}
+                />
+              </div>
+
+              {@render serverUrlHint("onboarding-server-url-hint")}
 
               <div
                 role="tabpanel"
@@ -924,9 +1032,9 @@
                     <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
                       Linux CLI command
                     </span>
-                    {#if setupSnippets}
+                    {#if cliSnippet}
                       <CopyButton
-                        value={setupSnippets.cli}
+                        value={cliSnippet}
                         label="Copy command"
                         statusMessage="CLI command copied"
                         errorMessage="Could not copy CLI command"
@@ -936,11 +1044,14 @@
                       />
                     {/if}
                   </div>
-                  {#if setupSnippets}
+                  {#if cliSnippet}
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                     <pre
+                      tabindex="0"
+                      role="region"
+                      aria-label="Linux CLI command"
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
-                             p-3 font-mono text-xs text-fg-primary"><code>{setupSnippets.cli}</code
-                      ></pre>
+                             p-3 font-mono text-xs text-fg-primary"><code>{cliSnippet}</code></pre>
                   {:else}
                     {@render invalidUrlNotice("the CLI command")}
                   {/if}
@@ -955,6 +1066,8 @@
                 hidden={setupPlatform !== "nixos"}
                 class="space-y-3"
               >
+                {@render nixPresetControls("nixos", issuedHasDeploy)}
+
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.nixosModules.garimpo-worker</code
@@ -979,7 +1092,11 @@
                       class="font-mono"
                     />
                   </div>
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                   <pre
+                    tabindex="0"
+                    role="region"
+                    aria-label="Store pairing token with sops command"
                     class="overflow-x-auto rounded-control border border-border-default bg-canvas
                            p-3 font-mono text-xs text-fg-primary"><code>{sopsCommand}</code></pre>
                 </div>
@@ -1002,21 +1119,36 @@
                     {/if}
                   </div>
                   {#if setupSnippets}
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                     <pre
+                      tabindex="0"
+                      role="region"
+                      aria-label={`NixOS host configuration (${onboardingPreset})`}
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.nixos}</code
                       ></pre>
-                  {:else}
+                  {:else if !parsedServerUrl.ok}
                     {@render invalidUrlNotice("the NixOS configuration")}
+                  {:else}
+                    {@render invalidOwnerNotice("the NixOS configuration")}
                   {/if}
                 </div>
 
                 <p class="text-xs text-fg-secondary">
-                  <code class="font-mono text-fg-primary">preset = "workstation"</code> enables
-                  <code class="font-mono text-fg-primary">availabilityGate.enable</code>
-                  (passing <code class="font-mono text-fg-primary">--gate-cmd</code>) with 80% lease
-                  / 85% stop disk limits and automatic Nix store GC.
+                  {#if onboardingPreset === "workstation"}
+                    <code class={inlineCodeClass}>ownerBudgets</code> throttles worker capacity
+                    while the owner is active at the console and expands capacity when away; set
+                    <code class={inlineCodeClass}>owner</code> so that user can pause or inspect
+                    state without root via <code class={inlineCodeClass}>garimpo-worker-ctl</code>.
+                  {:else}
+                    <code class={inlineCodeClass}>preset = "workstation"</code> enables
+                    <code class={inlineCodeClass}>availabilityGate.enable</code>
+                    (passing <code class={inlineCodeClass}>--gate-cmd</code>) with 80% lease / 85%
+                    stop disk limits, automatic Nix store GC, optional
+                    <code class={inlineCodeClass}>ownerBudgets</code>, and non-root
+                    <code class={inlineCodeClass}>garimpo-worker-ctl</code> control.
+                  {/if}
                 </p>
               </div>
 
@@ -1036,6 +1168,7 @@
                     <code class={inlineCodeClass}>--label deploy</code> worker.
                   </AlertBanner>
                 {/if}
+                {@render nixPresetControls("darwin", issuedHasDeploy)}
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.darwinModules.garimpo-worker</code
@@ -1065,13 +1198,19 @@
                     {/if}
                   </div>
                   {#if setupSnippets}
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                     <pre
+                      tabindex="0"
+                      role="region"
+                      aria-label={`nix-darwin configuration (${onboardingPreset})`}
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.darwin}</code
                       ></pre>
-                  {:else}
+                  {:else if !parsedServerUrl.ok}
                     {@render invalidUrlNotice("the nix-darwin configuration")}
+                  {:else}
+                    {@render invalidOwnerNotice("the nix-darwin configuration")}
                   {/if}
                 </div>
 
@@ -1085,8 +1224,11 @@
                     <code class={inlineCodeClass}>user</code> on nix-darwin.
                   {:else}
                     <code class={inlineCodeClass}>preset = "workstation"</code> runs as a launchd
-                    agent with AC power, idle, and 80% / 85% disk gates plus Nix store GC (omit
-                    <code class={inlineCodeClass}>user</code> on nix-darwin).
+                    agent on AC power with 80% / 85% disk limits and Nix store GC (omit
+                    <code class={inlineCodeClass}>user</code> on nix-darwin). Add
+                    <code class={inlineCodeClass}>ownerBudgets</code> to throttle capacity while
+                    active and <code class={inlineCodeClass}>owner</code> for non-root
+                    <code class={inlineCodeClass}>garimpo-worker-ctl</code> control.
                   {/if}
                 </p>
 
@@ -1116,7 +1258,11 @@
                       <p class="font-medium text-fg-primary">
                         1. Keep on AC power and disable idle AC sleep:
                       </p>
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                       <pre
+                        tabindex="0"
+                        role="region"
+                        aria-label="macOS AC power and idle sleep commands"
                         class="overflow-x-auto rounded-control border border-border-default
                                bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
                           >{MACOS_ALWAYS_ON_AC_COMMANDS}</code
@@ -1126,7 +1272,11 @@
                       <p class="font-medium text-fg-primary">
                         2. Optional closed-lid (clamshell) operation without an external display:
                       </p>
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                       <pre
+                        tabindex="0"
+                        role="region"
+                        aria-label="macOS closed-lid clamshell command"
                         class="overflow-x-auto rounded-control border border-border-default
                                bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
                           >{MACOS_ALWAYS_ON_CLAMSHELL_COMMAND}</code
@@ -1140,7 +1290,11 @@
                       <p class="font-medium text-fg-primary">
                         3. Verify sleep assertions and launchd state:
                       </p>
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                       <pre
+                        tabindex="0"
+                        role="region"
+                        aria-label="macOS sleep assertions and launchd verification commands"
                         class="overflow-x-auto rounded-control border border-border-default
                                bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
                           >{MACOS_ALWAYS_ON_VERIFY_COMMANDS}</code
@@ -1162,16 +1316,18 @@
     </section>
   {/if}
 
-  {#if rowError}
+  {#if rowFailure}
     <AlertBanner tone="error">
-      {rowError}
+      {rowFailure.problem}
       {#snippet action()}
         <Button
           type="button"
           variant="secondary"
           size="sm"
           onclick={() => {
+            const targetId = rowFailureFocusTargetId(rowFailure, data.workers);
             failure = null;
+            void focusElementById(targetId);
           }}
           class="font-mono"
         >
@@ -1287,7 +1443,7 @@
       </SurfaceCard>
     </section>
 
-    <DataTable caption="Machines" columns={machineColumns} density="compact">
+    <DataTable caption="Machines" columns={machineColumns} density="compact" stickyLastColumn>
       {#each data.workers as worker (worker.id)}
         {@const isEditing = activeRow?.kind === "edit" && activeRow.id === worker.id}
         {@const isConfirmingDrain = activeRow?.kind === "drain" && activeRow.id === worker.id}
@@ -1302,6 +1458,7 @@
         {@const budgetSummary = formatWorkerBudget(worker)}
         {@const budgetBadges = formatWorkerBudgetBadges(worker)}
         {@const budgetLimitSummary = formatWorkerBudgetLimit(worker.budgetLimit)}
+        {@const nixDaemonSummary = formatNixDaemonMemory(worker.nixDaemonMemory)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1386,7 +1543,7 @@
                   aria-label={`${heldSlots}. View schedule for ${worker.name}`}
                   class="inline-block rounded-sm text-status-warning-text underline
                          decoration-status-warning-border underline-offset-2 transition-colors
-                         hover:text-accent hover:decoration-accent"
+                         hover:decoration-2"
                 >
                   {heldSlots} <span aria-hidden="true">→</span>
                 </a>
@@ -1449,6 +1606,7 @@
                   <HiddenInput name="workerId" value={worker.id} />
                   <HiddenInput name="paused" value={worker.paused ? "false" : "true"} />
                   <Button
+                    id={`pause-btn-${worker.id}`}
                     type="submit"
                     variant="secondary"
                     size="sm"
@@ -1518,10 +1676,10 @@
                   disabled={busy}
                   aria-expanded={isEditing}
                   aria-controls={`edit-row-${worker.id}`}
-                  aria-label={`Edit ${worker.name}`}
+                  aria-label={isEditing ? `Cancel edit for ${worker.name}` : `Edit ${worker.name}`}
                   class="font-mono"
                 >
-                  Edit
+                  {isEditing ? "Cancel edit" : "Edit"}
                 </Button>
 
                 <Button
@@ -1601,6 +1759,9 @@
                 {/if}
                 {#if budgetLimitSummary}
                   <div class="text-xs text-fg-secondary">{budgetLimitSummary}</div>
+                {/if}
+                {#if nixDaemonSummary}
+                  <div class="text-xs text-fg-secondary">{nixDaemonSummary}</div>
                 {/if}
                 {#if batchLaneSummary}
                   <div class="text-xs text-fg-secondary">{batchLaneSummary}</div>
@@ -1723,6 +1884,9 @@
         {:else if row?.kind === "edit" && isEditing}
           {@const isOwnerManaged = worker.ownerBudget != null}
           {@const isDeployWorker = pairingWorkerMode(row.labels) === "deploy"}
+          {@const effectiveSchedulingMode: SchedulingMode = isDeployWorker
+            ? "fixed"
+            : row.schedulingMode}
           {@const hasSavedBudget = worker.budget != null}
           {@const schedulingOptions: readonly SegmentedToggleOption<SchedulingMode>[] = [
             { value: "fixed", label: "Fixed slots" },
@@ -1756,7 +1920,7 @@
                 <HiddenInput name="originalLabels" value={row.originalLabels} />
                 <HiddenInput name="originalCodeRule" value={row.originalCodeRule} />
                 <HiddenInput name="originalCodeProjects" value={row.originalCodeProjects} />
-                <HiddenInput name="schedulingMode" value={row.schedulingMode} />
+                <HiddenInput name="schedulingMode" value={effectiveSchedulingMode} />
                 <HiddenInput name="originalSchedulingMode" value={row.originalSchedulingMode} />
                 <HiddenInput
                   name="originalBudgetCoresMillicores"
@@ -1779,10 +1943,15 @@
                     id={`edit-scheduling-mode-${worker.id}`}
                     label="Scheduling mode"
                     hideLabel
-                    tone="accent"
+                    tone="strong"
                     options={schedulingOptions}
                     disabled={busy}
-                    bind:value={row.schedulingMode}
+                    value={effectiveSchedulingMode}
+                    onchange={(mode) => {
+                      if (row?.kind === "edit") {
+                        row.schedulingMode = mode;
+                      }
+                    }}
                   />
                   <div class="flex flex-wrap items-center gap-4">
                     <div class="flex items-center gap-2">
@@ -1799,6 +1968,9 @@
                         bind:value={row.slots}
                         aria-invalid={activeEditErrors?.fieldErrors.maxConcurrency
                           ? "true"
+                          : undefined}
+                        aria-describedby={activeEditErrors?.fieldErrors.maxConcurrency
+                          ? `edit-slots-error-${worker.id}`
                           : undefined}
                         class="max-w-20"
                       />
@@ -1818,6 +1990,9 @@
                         maxlength={LABELS_INPUT_MAX}
                         bind:value={row.labels}
                         aria-invalid={activeEditErrors?.fieldErrors.labels ? "true" : undefined}
+                        aria-describedby={activeEditErrors?.fieldErrors.labels
+                          ? `edit-labels-error-${worker.id}`
+                          : undefined}
                         class="max-w-64"
                       />
                     </div>
@@ -1847,6 +2022,9 @@
                           maxlength={CODE_PROJECTS_INPUT_MAX}
                           bind:value={row.codeProjects}
                           aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
+                          aria-describedby={activeEditErrors?.fieldErrors.codeRule
+                            ? `edit-code-rule-error-${worker.id}`
+                            : undefined}
                           class="max-w-64"
                         />
                       {/if}
@@ -1869,8 +2047,13 @@
                            bg-surface-subtle px-3 py-2.5"
                   >
                     <p class="text-xs text-fg-secondary">
-                      Budget limits are managed in this workstation's own configuration. You can
-                      still switch between fixed slots and budget leasing above.
+                      Budget limits are managed in this workstation's own configuration.
+                      {#if isDeployWorker}
+                        Deploy workers cannot keep a budget. Remove the owner budgets there, then
+                        clear the saved budget here before saving.
+                      {:else}
+                        You can still switch between fixed slots and budget leasing above.
+                      {/if}
                     </p>
                     {#if worker.budget}
                       <dl class="grid grid-cols-2 gap-3 font-mono text-xs sm:grid-cols-4">
@@ -1909,6 +2092,9 @@
                       aria-invalid={activeEditErrors?.fieldErrors.budgetCoresMillicores
                         ? "true"
                         : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetCoresMillicores
+                        ? `edit-budget-cores-error-${worker.id}`
+                        : undefined}
                     />
                     <TextInput
                       id={`edit-budget-memory-${worker.id}`}
@@ -1923,6 +2109,9 @@
                       bind:value={row.budgetMemoryMib}
                       aria-invalid={activeEditErrors?.fieldErrors.budgetMemoryMib
                         ? "true"
+                        : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetMemoryMib
+                        ? `edit-budget-memory-error-${worker.id}`
                         : undefined}
                     />
                     <TextInput
@@ -1939,6 +2128,9 @@
                       aria-invalid={activeEditErrors?.fieldErrors.budgetMaxJobs
                         ? "true"
                         : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetMaxJobs
+                        ? `edit-budget-max-jobs-error-${worker.id}`
+                        : undefined}
                     />
                     <TextInput
                       id={`edit-budget-floor-${worker.id}`}
@@ -1954,10 +2146,19 @@
                       aria-invalid={activeEditErrors?.fieldErrors.budgetMemoryFloorMib
                         ? "true"
                         : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetMemoryFloorMib
+                        ? `edit-budget-floor-error-${worker.id}`
+                        : undefined}
                     />
                   </div>
                   {#if isDeployWorker}
-                    <p class="text-xs text-fg-muted">Deploy workers cannot use budget leasing.</p>
+                    <p class="text-xs text-fg-muted">
+                      {#if hasSavedBudget}
+                        Deploy workers use fixed slots. Clear the saved budget before saving.
+                      {:else}
+                        Deploy workers use fixed slots and cannot use budget leasing.
+                      {/if}
+                    </p>
                   {/if}
                 {/if}
 
@@ -2028,31 +2229,31 @@
                   )}
                   <div role="alert" class="space-y-1 text-xs text-status-error-text">
                     {#if maxConcurrency}
-                      <p>{maxConcurrency}</p>
+                      <p id={`edit-slots-error-${worker.id}`}>{maxConcurrency}</p>
                     {/if}
                     {#if labels}
-                      <p>{labels}</p>
+                      <p id={`edit-labels-error-${worker.id}`}>{labels}</p>
                     {/if}
                     {#if codeRule}
-                      <p>{codeRule}</p>
+                      <p id={`edit-code-rule-error-${worker.id}`}>{codeRule}</p>
                     {/if}
                     {#if schedulingMode}
-                      <p>{schedulingMode}</p>
+                      <p id={`edit-scheduling-mode-error-${worker.id}`}>{schedulingMode}</p>
                     {/if}
                     {#if budgetCoresMillicores}
-                      <p>{budgetCoresMillicores}</p>
+                      <p id={`edit-budget-cores-error-${worker.id}`}>{budgetCoresMillicores}</p>
                     {/if}
                     {#if budgetMemoryMib}
-                      <p>{budgetMemoryMib}</p>
+                      <p id={`edit-budget-memory-error-${worker.id}`}>{budgetMemoryMib}</p>
                     {/if}
                     {#if budgetMaxJobs}
-                      <p>{budgetMaxJobs}</p>
+                      <p id={`edit-budget-max-jobs-error-${worker.id}`}>{budgetMaxJobs}</p>
                     {/if}
                     {#if budgetMemoryFloorMib}
-                      <p>{budgetMemoryFloorMib}</p>
+                      <p id={`edit-budget-floor-error-${worker.id}`}>{budgetMemoryFloorMib}</p>
                     {/if}
                     {#if !hasFieldError}
-                      <p>{activeEditErrors.problem}</p>
+                      <p id={`edit-error-${worker.id}`}>{activeEditErrors.problem}</p>
                     {/if}
                   </div>
                 {/if}
@@ -2139,6 +2340,7 @@
           caption="Trusted Nix build publishers"
           columns={publisherColumns}
           density="compact"
+          stickyLastColumn
         >
           {#each inventory.machines as machine (machine.id)}
             {@const active = machine.revokedAt === null}
@@ -2293,9 +2495,12 @@
               mono
               bind:value={serverUrl}
               aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+              aria-describedby="publisher-server-url-hint"
               placeholder={DEFAULT_WORKER_SERVER_URL}
             />
           </div>
+
+          {@render serverUrlHint("publisher-server-url-hint")}
 
           <div class="space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2317,7 +2522,11 @@
                 class="font-mono"
               />
             </div>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre
+              tabindex="0"
+              role="region"
+              aria-label="Signing key generation commands"
               class="overflow-x-auto rounded-control border border-border-default bg-canvas
                      p-3 font-mono text-xs text-fg-primary"><code>{publisherKeygenCommand}</code
               ></pre>
@@ -2343,7 +2552,11 @@
                 class="font-mono"
               />
             </div>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre
+              tabindex="0"
+              role="region"
+              aria-label="Nix daemon signing settings"
               class="overflow-x-auto rounded-control border border-border-default bg-canvas
                      p-3 font-mono text-xs text-fg-primary"><code>{publisherDaemonConfig}</code
               ></pre>
@@ -2374,7 +2587,11 @@
                 class="font-mono"
               />
             </div>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre
+              tabindex="0"
+              role="region"
+              aria-label="Publisher registration command"
               class="overflow-x-auto rounded-control border border-border-default bg-canvas
                      p-3 font-mono text-xs text-fg-primary"><code>{publisherRegisterCommand}</code
               ></pre>
@@ -2403,7 +2620,11 @@
               {/if}
             </div>
             {#if publisherSetupPublishCommand}
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
               <pre
+                tabindex="0"
+                role="region"
+                aria-label="garimpo-worker publish command"
                 class="overflow-x-auto rounded-control border border-border-default bg-canvas
                        p-3 font-mono text-xs text-fg-primary"><code
                   >{publisherSetupPublishCommand}</code

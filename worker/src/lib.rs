@@ -3,6 +3,7 @@ pub mod batch;
 pub mod changed_files;
 pub mod check_conditions;
 pub mod config;
+pub mod corpus_merge;
 pub mod daemon_observer;
 pub mod deploy_gates;
 pub mod gate;
@@ -35,6 +36,7 @@ pub mod proto {
 }
 
 pub mod agent;
+mod bound_grpc;
 pub mod cache_push;
 mod flake_inputs;
 mod job;
@@ -122,6 +124,12 @@ options (run):
   --job-timeout-secs <n>      a job's time before it is killed as timed out (default: 10800)
   --nix-binary <bin>          path or name of nix binary (default: nix)
   --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary (default: nix-eval-jobs)
+  --nix-cores <n>             upper limit for Nix cores in job NIX_CONFIG and nix build (1..=256)
+  --nix-max-jobs <n>          Nix max-jobs injected into job NIX_CONFIG (1..=256)
+  --cache-url <origin>        override the leased binary cache origin (http(s)://host[:port])
+  --bind-interface <iface>    bind outbound gRPC sockets to this network interface (fail closed)
+  --bind-address <ip>         bind outbound gRPC sockets to this local IP address (fail closed)
+  --caffeinate-per-job <path> run <path> -i during each job, so macOS does not idle sleep
   --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB for eval (default: 8192)
   --ci-slot-memory-mib <mib>  memory per CI slot in MiB for batch slot weight (default: 2048)
   --batch-backend <backend>   batch runner backend: k8s, podman, or local (enables fuzz jobs)
@@ -2174,18 +2182,18 @@ default_branch = "main"
 [[triggers.schedules]]
 name = "weekly"
 cron = "0 6 * * 1"
-
-[[fuzz_targets]]
-name = "parser"
-image = "ghcr.io/example/demo-fuzz:main"
-binary = "/targets/parser"
-default_duration_seconds = 60
-cpu_millicores = 500
-memory_mib = 256
 "#,
         )
         .unwrap();
         assert!(validate().is_ok());
+
+        let mut out = Vec::new();
+        let command = crate::Command::ValidateConfig { path: temp.path().join("garimpo.toml") };
+        crate::run(&command, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "project.slug: demo\nfuzz_targets: 0\nmutation_targets: 0\n"
+        );
     }
 
     #[test]

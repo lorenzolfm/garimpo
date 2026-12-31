@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 
 export const GITHUB_APP_SETTINGS_URL = "https://github.com/settings/installations";
 export const DEFAULT_BRANCH_PROJECTS_MAX = 200;
@@ -147,6 +147,39 @@ const PROJECT_STATUSES = {
 
 export type ProjectStatus = (typeof PROJECT_STATUSES)[ProjectStatusKind];
 
+export type ProjectHeaderStatusKind = "disabled" | "app_access_needed" | "enabled";
+
+export type ProjectHeaderStatusInput = {
+  readonly enabled: boolean;
+  readonly appVisible: boolean;
+};
+
+const PROJECT_HEADER_STATUSES = {
+  disabled: {
+    ...PROJECT_STATUSES.disabled,
+    canDispatch: false,
+  },
+  app_access_needed: {
+    ...PROJECT_STATUSES.app_access_needed,
+    canDispatch: false,
+  },
+  enabled: {
+    kind: "enabled",
+    label: "Enabled",
+    tone: "ok",
+    canDispatch: true,
+  },
+} as const satisfies {
+  [Kind in ProjectHeaderStatusKind]: {
+    kind: Kind;
+    label: string;
+    tone: StatusTone;
+    canDispatch: boolean;
+  };
+};
+
+export type ProjectHeaderStatus = (typeof PROJECT_HEADER_STATUSES)[ProjectHeaderStatusKind];
+
 function assertBoolean(value: boolean, fieldName: string): void {
   if (typeof value !== "boolean") {
     throw new Error(`Invariant violation: ${fieldName} must be a boolean`);
@@ -174,6 +207,10 @@ export function hasConfigSyncError(configSyncError: string | null | undefined): 
   return configSyncError.trim().length > 0;
 }
 
+function singleLineConfigSyncError(configSyncError: string | null | undefined): string {
+  return configSyncError?.replace(/\s+/g, " ").trim() ?? "";
+}
+
 export function formatConfigSyncErrorPreview(
   configSyncError: string | null | undefined,
   maxChars = CONFIG_SYNC_ERROR_PREVIEW_MAX_CHARS,
@@ -181,8 +218,8 @@ export function formatConfigSyncErrorPreview(
   if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
     throw new RangeError("maxChars must be a positive integer");
   }
-  const singleLine = configSyncError?.replace(/\s+/g, " ").trim();
-  if (!singleLine) {
+  const singleLine = singleLineConfigSyncError(configSyncError);
+  if (singleLine.length === 0) {
     return null;
   }
   const characters = Array.from(singleLine);
@@ -194,6 +231,29 @@ export function formatConfigSyncErrorPreview(
     .join("")
     .trimEnd();
   return `${prefix}…`;
+}
+
+export function fullConfigSyncErrorIfTruncated(
+  configSyncError: string | null | undefined,
+): string | null {
+  const singleLine = singleLineConfigSyncError(configSyncError);
+  if (formatConfigSyncErrorPreview(configSyncError) === (singleLine || null)) {
+    return null;
+  }
+  return configSyncError?.trim() ?? null;
+}
+
+export function projectHeaderStatus(project: ProjectHeaderStatusInput): ProjectHeaderStatus {
+  assertBoolean(project.enabled, "project.enabled");
+  assertBoolean(project.appVisible, "project.appVisible");
+
+  if (project.enabled && project.appVisible) {
+    return PROJECT_HEADER_STATUSES.enabled;
+  }
+  if (project.enabled) {
+    return PROJECT_HEADER_STATUSES.app_access_needed;
+  }
+  return PROJECT_HEADER_STATUSES.disabled;
 }
 
 export function projectStatus(project: ProjectStatusInput): ProjectStatus {

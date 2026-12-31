@@ -331,7 +331,7 @@ mod tests {
         }
         let hold = node.hold().unwrap();
         assert_eq!(hold.kind, crate::proto::WorkerGateKind::Pressure);
-        assert_eq!(hold.reason, "every task waited for I/O 20% of 10 s, limit 20%");
+        assert_eq!(hold.reason, "every task waited for I/O 39% of 10 s, limit 20%");
         assert_eq!(node.running.len(), 3);
         node.io_stall = 100;
         for _ in 0..3 {

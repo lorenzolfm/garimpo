@@ -1,8 +1,8 @@
-import type { StatusTone } from "$lib/components/ui";
-import { itemHref, kindHref } from "$lib/inbox";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import { INBOX_GRADES, itemHref, kindHref, type InboxGradeName } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { rankInsights, type InsightSignalKindName, type ListedInsightView } from "$lib/insights";
-import type { WorkerView } from "$lib/machines";
+import { effectiveBlockedCiSlots, type WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
 import {
   runPriorityRank,
@@ -16,16 +16,13 @@ export const BRIEFING_WORKERS_MAX = 200;
 export const BRIEFING_PROJECTS_MAX = 200;
 export const BRIEFING_RUNS_LIMIT = 50;
 export const BRIEFING_INSIGHTS_LIMIT = 200;
-export const BRIEFING_FINDINGS_MAX_INPUT = 256;
 export const BRIEFING_SLOTS_MAX_INPUT = 500;
 export const BRIEFING_ACTIVE_RUNS_MAX = 5;
 export const BRIEFING_FAILURES_MAX = 5;
 export const BRIEFING_INSIGHTS_MAX = 3;
-export const BRIEFING_FINDINGS_MAX = 3;
 export const BRIEFING_SLOTS_MAX = 5;
 
 const HEADS_PREFIX = "refs/heads/";
-const SENTINEL_FINGERPRINT_PATTERN = /^[0-9a-f]{16}$/;
 
 assertInvariant(BRIEFING_WORKERS_MAX > 0, "BRIEFING_WORKERS_MAX must be positive");
 assertInvariant(BRIEFING_PROJECTS_MAX > 0, "BRIEFING_PROJECTS_MAX must be positive");
@@ -42,10 +39,6 @@ assertInvariant(
   "BRIEFING_INSIGHTS_MAX must be within BRIEFING_INSIGHTS_LIMIT",
 );
 assertInvariant(
-  BRIEFING_FINDINGS_MAX > 0 && BRIEFING_FINDINGS_MAX <= BRIEFING_FINDINGS_MAX_INPUT,
-  "BRIEFING_FINDINGS_MAX must be within BRIEFING_FINDINGS_MAX_INPUT",
-);
-assertInvariant(
   BRIEFING_SLOTS_MAX > 0 && BRIEFING_SLOTS_MAX <= BRIEFING_SLOTS_MAX_INPUT,
   "BRIEFING_SLOTS_MAX must be within BRIEFING_SLOTS_MAX_INPUT",
 );
@@ -54,43 +47,21 @@ export type BriefingSource<T> =
   | { readonly status: "ok"; readonly data: T }
   | { readonly status: "error"; readonly problem: string };
 
-export type BriefingFindingSeverity = "critical" | "warning" | "info" | "unknown";
-
-export type BriefingFindingState =
-  "held" | "open" | "quiet" | "closed completed" | "closed not planned" | "muted" | "unknown";
-
-export interface BriefingProject {
-  readonly id: string;
-  readonly slug: string;
-  readonly defaultBranch: string;
-  readonly enabled: boolean;
-  readonly configSyncError?: string | null;
-  readonly configSyncErrorAt?: string | null;
-}
-
-export interface BriefingFinding {
-  readonly fingerprint: string;
-  readonly title: string;
-  readonly subject: string;
-  readonly severity: BriefingFindingSeverity;
-  readonly state: BriefingFindingState;
-  readonly lastSeen: string | null;
-}
-
-export interface BriefingFindingsPayload {
-  readonly findings: readonly BriefingFinding[];
-  readonly hasMore: boolean;
-}
-
 export interface CapacityBriefing {
   readonly online: number;
   readonly gated: number;
   readonly offline: number;
   readonly draining: number;
+  readonly paused: number;
   readonly totalWorkers: number;
   readonly totalSlots: number;
   readonly onlineSlots: number;
+  readonly heldSlots: number;
 }
+
+export type CapacityStatusBadge =
+  | { readonly tone: "ok"; readonly label: `${number} ready` }
+  | { readonly tone: "warning"; readonly label: "0 ready" | "0 online" };
 
 export interface ActiveRunItem extends Readonly<RunPriorityContext> {
   readonly id: string;
@@ -155,21 +126,6 @@ export interface InsightsBriefing {
   readonly items: readonly BriefingInsightItem[];
 }
 
-export interface BriefingFindingItem {
-  readonly fingerprint: string;
-  readonly title: string;
-  readonly subject: string;
-  readonly severity: BriefingFindingSeverity;
-  readonly lastSeen: string | null;
-  readonly href: string;
-}
-
-export interface FindingsBriefing {
-  readonly openCount: number;
-  readonly hasMore: boolean;
-  readonly items: readonly BriefingFindingItem[];
-}
-
 export interface UpcomingSlotItem {
   readonly publicId: string;
   readonly projectSlug: string;
@@ -194,7 +150,6 @@ export interface MorningBriefing {
   readonly defaultBranchFailures: BriefingSource<DefaultBranchFailuresBriefing>;
   readonly alerts: {
     readonly insights: BriefingSource<InsightsBriefing>;
-    readonly findings: BriefingSource<FindingsBriefing>;
   };
   readonly schedule: BriefingSource<ScheduleBriefing>;
 }
@@ -216,7 +171,6 @@ export interface MorningBriefingSources {
   readonly runs: BriefingSource<readonly RunView[]>;
   readonly heldRuns: BriefingSource<BriefingHeldRuns>;
   readonly insights: BriefingSource<readonly ListedInsightView[]>;
-  readonly findings: BriefingSource<BriefingFindingsPayload>;
   readonly slots: BriefingSource<readonly SlotView[]>;
 }
 
@@ -234,49 +188,6 @@ export function deriveBriefingViewState(
     default:
       return assertNever(overviewKind);
   }
-}
-
-export function parseFindingSeverity(raw: string): BriefingFindingSeverity {
-  assertInvariant(typeof raw === "string", "finding severity must be a string");
-  switch (raw.trim().toLowerCase()) {
-    case "critical":
-      return "critical";
-    case "warning":
-      return "warning";
-    case "info":
-      return "info";
-    default:
-      return "unknown";
-  }
-}
-
-export function parseFindingState(raw: string): BriefingFindingState {
-  assertInvariant(typeof raw === "string", "finding state must be a string");
-  switch (raw.trim().toLowerCase()) {
-    case "held":
-      return "held";
-    case "open":
-      return "open";
-    case "quiet":
-      return "quiet";
-    case "closed completed":
-      return "closed completed";
-    case "closed not planned":
-      return "closed not planned";
-    case "muted":
-      return "muted";
-    default:
-      return "unknown";
-  }
-}
-
-export function findingHref(fingerprint: string): string {
-  assertInvariant(typeof fingerprint === "string", "finding fingerprint must be a string");
-  const normalized = fingerprint.trim();
-  if (SENTINEL_FINGERPRINT_PATTERN.test(normalized)) {
-    return itemHref({ kind: "finding", id: normalized });
-  }
-  return kindHref("finding");
 }
 
 export function normalizeBranchRef(refName: string): string {
@@ -305,19 +216,68 @@ export function matchesDefaultBranch(refName: string, defaultBranch: string): bo
   return normalizeBranchRef(trimmedRef) === normalizedBranch;
 }
 
-export function findingSeverityTone(severity: BriefingFindingSeverity): StatusTone {
-  switch (severity) {
-    case "critical":
-      return "error";
-    case "warning":
-      return "warning";
-    case "info":
-      return "info";
-    case "unknown":
-      return "neutral";
-    default:
-      return assertNever(severity);
+function assertNonNegativeSafeInteger(value: number, name: string): void {
+  assertInvariant(Number.isSafeInteger(value), `${name} must be a safe integer`);
+  assertInvariant(value >= 0, `${name} cannot be negative`);
+}
+
+function assertValidCapacityBriefing(capacity: CapacityBriefing): void {
+  assertNonNegativeSafeInteger(capacity.online, "online");
+  assertNonNegativeSafeInteger(capacity.gated, "gated");
+  assertNonNegativeSafeInteger(capacity.offline, "offline");
+  assertNonNegativeSafeInteger(capacity.draining, "draining");
+  assertNonNegativeSafeInteger(capacity.paused, "paused");
+  assertNonNegativeSafeInteger(capacity.totalWorkers, "totalWorkers");
+  assertNonNegativeSafeInteger(capacity.totalSlots, "totalSlots");
+  assertNonNegativeSafeInteger(capacity.onlineSlots, "onlineSlots");
+  assertNonNegativeSafeInteger(capacity.heldSlots, "heldSlots");
+  assertInvariant(
+    capacity.totalWorkers ===
+      capacity.online + capacity.gated + capacity.offline + capacity.draining,
+    "totalWorkers must equal online + gated + offline + draining",
+  );
+  assertInvariant(capacity.paused <= capacity.totalWorkers, "paused cannot exceed totalWorkers");
+  assertInvariant(
+    capacity.onlineSlots + capacity.heldSlots <= capacity.totalSlots,
+    "onlineSlots and heldSlots cannot exceed totalSlots",
+  );
+  if (capacity.totalWorkers === 0) {
+    assertInvariant(capacity.totalSlots === 0, "totalSlots must be 0 when totalWorkers is 0");
   }
+  if (capacity.online === 0) {
+    assertInvariant(capacity.onlineSlots === 0, "onlineSlots must be 0 when online is 0");
+    assertInvariant(capacity.heldSlots === 0, "heldSlots must be 0 when online is 0");
+  }
+  if (capacity.heldSlots > 0) {
+    assertInvariant(capacity.onlineSlots > 0, "heldSlots requires at least one ready slot");
+  }
+}
+
+export function capacityStatusBadge(capacity: CapacityBriefing): CapacityStatusBadge {
+  assertValidCapacityBriefing(capacity);
+  if (capacity.onlineSlots > 0) {
+    assertInvariant(capacity.online > 0, "ready slots require at least one online worker");
+    return { tone: "ok", label: `${capacity.onlineSlots} ready` };
+  }
+  if (capacity.online > 0) {
+    return { tone: "warning", label: "0 ready" };
+  }
+  return { tone: "warning", label: "0 online" };
+}
+
+export function capacityConstraintSummary(capacity: CapacityBriefing): string | null {
+  assertValidCapacityBriefing(capacity);
+  const parts: string[] = [];
+  if (capacity.heldSlots > 0) {
+    parts.push(
+      `${capacity.heldSlots} ${capacity.heldSlots === 1 ? "slot" : "slots"} held by batch`,
+    );
+  }
+  if (capacity.paused > 0) {
+    parts.push(`${capacity.paused} ${capacity.paused === 1 ? "worker" : "workers"} paused`);
+  }
+  assertInvariant(parts.length <= 2, "capacity constraint summary has at most two clauses");
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 export function slotStatusTone(status: SlotStatusName): StatusTone {
@@ -337,19 +297,9 @@ export function slotStatusTone(status: SlotStatusName): StatusTone {
   }
 }
 
-function severityRank(severity: BriefingFindingSeverity): number {
-  switch (severity) {
-    case "critical":
-      return 3;
-    case "warning":
-      return 2;
-    case "info":
-      return 1;
-    case "unknown":
-      return 0;
-    default:
-      return assertNever(severity);
-  }
+function urgency(grade: InboxGradeName | null): number {
+  const rank = INBOX_GRADES.findIndex((known) => known.id === grade);
+  return rank < 0 ? INBOX_GRADES.length : rank;
 }
 
 function parseIsoMs(iso: string | null): number {
@@ -382,54 +332,78 @@ function deriveCapacity(
   let gated = 0;
   let offline = 0;
   let draining = 0;
+  let paused = 0;
   let totalSlots = 0;
   let onlineSlots = 0;
+  let heldSlots = 0;
 
   for (const worker of source.data) {
     const slots = sanitizeSlots(worker.maxConcurrency);
     switch (worker.status) {
       case "revoked":
-        break;
+      case "unknown":
+        continue;
       case "online":
         online += 1;
-        totalSlots += slots;
         if (!worker.paused && worker.acceptingWork) {
-          onlineSlots += slots;
+          const blocked = effectiveBlockedCiSlots({
+            status: worker.status,
+            maxConcurrency: slots,
+            blockedCiSlots: worker.blockedCiSlots,
+          });
+          assertInvariant(
+            Number.isSafeInteger(blocked),
+            "effectiveBlockedCiSlots must return a safe integer",
+          );
+          assertInvariant(blocked >= 0, "effectiveBlockedCiSlots cannot be negative");
+          assertInvariant(blocked <= slots, "effectiveBlockedCiSlots cannot exceed worker slots");
+          if (blocked > 0) {
+            assertInvariant(
+              slots - blocked > 0,
+              "effectiveBlockedCiSlots must leave at least one ready slot",
+            );
+          }
+          onlineSlots += slots - blocked;
+          heldSlots += blocked;
         }
         break;
       case "gated":
         gated += 1;
-        totalSlots += slots;
         break;
       case "draining":
         draining += 1;
-        totalSlots += slots;
         break;
       case "offline":
-      case "unknown":
         offline += 1;
-        totalSlots += slots;
         break;
       default:
         assertNever(worker.status);
     }
+    if (worker.paused) {
+      paused += 1;
+    }
+    totalSlots += slots;
   }
 
   const totalWorkers = online + gated + offline + draining;
   assertInvariant(totalWorkers <= source.data.length, "totalWorkers cannot exceed input count");
-  assertInvariant(onlineSlots <= totalSlots, "onlineSlots cannot exceed totalSlots");
+
+  const capacity: CapacityBriefing = {
+    online,
+    gated,
+    offline,
+    draining,
+    paused,
+    totalWorkers,
+    totalSlots,
+    onlineSlots,
+    heldSlots,
+  };
+  assertValidCapacityBriefing(capacity);
 
   return {
     status: "ok",
-    data: {
-      online,
-      gated,
-      offline,
-      draining,
-      totalWorkers,
-      totalSlots,
-      onlineSlots,
-    },
+    data: capacity,
   };
 }
 
@@ -671,57 +645,6 @@ function deriveInsights(
   };
 }
 
-function deriveFindings(
-  findingsSource: BriefingSource<BriefingFindingsPayload>,
-): BriefingSource<FindingsBriefing> {
-  if (findingsSource.status === "error") {
-    return findingsSource;
-  }
-  assertInvariant(
-    findingsSource.data.findings.length <= BRIEFING_FINDINGS_MAX_INPUT,
-    `findings count ${findingsSource.data.findings.length} exceeded ` +
-      `BRIEFING_FINDINGS_MAX_INPUT (${BRIEFING_FINDINGS_MAX_INPUT})`,
-  );
-
-  const openFindings = findingsSource.data.findings
-    .filter((finding) => parseFindingState(finding.state) === "open")
-    .map((finding) => ({
-      ...finding,
-      severity: parseFindingSeverity(finding.severity),
-    }))
-    .sort((left, right) => {
-      const severityDiff = severityRank(right.severity) - severityRank(left.severity);
-      if (severityDiff !== 0) {
-        return severityDiff;
-      }
-      return parseIsoMs(right.lastSeen) - parseIsoMs(left.lastSeen);
-    });
-
-  const items = openFindings.slice(0, BRIEFING_FINDINGS_MAX).map((finding) => ({
-    fingerprint: finding.fingerprint,
-    title: finding.title,
-    subject: finding.subject,
-    severity: finding.severity,
-    lastSeen: finding.lastSeen,
-    href: findingHref(finding.fingerprint),
-  }));
-
-  assertInvariant(
-    items.length <= BRIEFING_FINDINGS_MAX,
-    "finding items exceeded BRIEFING_FINDINGS_MAX",
-  );
-  assertInvariant(items.length <= openFindings.length, "finding items cannot exceed openCount");
-
-  return {
-    status: "ok",
-    data: {
-      openCount: openFindings.length,
-      hasMore: findingsSource.data.hasMore,
-      items,
-    },
-  };
-}
-
 function deriveSchedule(
   slotsSource: BriefingSource<readonly SlotView[]>,
   nowMs: number,
@@ -821,7 +744,6 @@ export function deriveMorningBriefing(
     ),
     alerts: {
       insights: deriveInsights(sources.insights, projectsById),
-      findings: deriveFindings(sources.findings),
     },
     schedule: deriveSchedule(sources.slots, nowMs),
   };
@@ -841,8 +763,15 @@ export function makeBriefingErrorState(problem: string, nowIso: string): Morning
     defaultBranchFailures: err,
     alerts: {
       insights: err,
-      findings: err,
     },
     schedule: err,
   };
+}
+export interface BriefingProject {
+  readonly id: string;
+  readonly slug: string;
+  readonly defaultBranch: string;
+  readonly enabled: boolean;
+  readonly configSyncError?: string | null;
+  readonly configSyncErrorAt?: string | null;
 }

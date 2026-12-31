@@ -2,21 +2,21 @@
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    HiddenInput,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { formatDuration as formatRunDuration } from "$lib/runs";
   import {
     SLOT_STATE_VISUALS,
     allocateTargetSlices,
     batchKindLabel,
+    checkScheduleItemFitsBatchLane,
     enabledTargetsForKind,
+    formatCpuMemory,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
     formatShardLabel,
@@ -26,22 +26,27 @@
     isDifferentTimeZone,
     jobStateTone,
     missingTargetsNotice,
+    scheduleToggleControl,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
+    slotRunProblem,
     type ProjectScheduleOption,
     type ScheduleView,
     type SlotDetailView,
     type SlotView,
+    type WorkerOption,
   } from "$lib/schedule";
 
   interface Props {
     detail: SlotDetailView;
     projects: readonly ProjectScheduleOption[];
+    workers: readonly WorkerOption[];
     browserTimeZone: string;
     now: Date;
     closeHref: string;
+    surface?: "card" | "drawer";
+    panelElement?: HTMLElement | null;
     onClose?: () => void;
-    confirmingCancel?: boolean;
     onEditSchedule: (schedule: ScheduleView) => void;
     onEditSlot: (slot: SlotView) => void;
     onActionCompleted: () => void;
@@ -50,11 +55,13 @@
   let {
     detail,
     projects,
+    workers,
     browserTimeZone,
     now,
     closeHref,
+    surface = "card",
+    panelElement = $bindable<HTMLElement | null>(null),
     onClose,
-    confirmingCancel = $bindable(false),
     onEditSchedule,
     onEditSlot,
     onActionCompleted,
@@ -80,12 +87,31 @@
   const jobs = $derived(detail.jobs);
   const displayState = $derived(slotDisplayState(slot));
   const visual = $derived(SLOT_STATE_VISUALS[displayState]);
+  const problem = $derived(slotRunProblem(detail));
   const slotDurationSeconds = $derived(computeSlotDurationSeconds(slot.startsAt, slot.endsAt));
   const projectOption = $derived(
     projects.find((candidate) => candidate.publicId === slot.projectPublicId),
   );
   const plannedSlices = $derived(
     allocateTargetSlices(slotDurationSeconds, enabledTargetsForKind(projectOption, slot.kind)),
+  );
+  const batchLaneCheck = $derived(
+    slot.status === "scheduled" && jobs.length === 0
+      ? checkScheduleItemFitsBatchLane(slot, workers, projects)
+      : ({ ok: true } as const),
+  );
+  const scheduleBatchLaneCheck = $derived(
+    schedule
+      ? checkScheduleItemFitsBatchLane(schedule, workers, projects)
+      : ({ ok: true } as const),
+  );
+  const scheduleToggle = $derived(
+    schedule ? scheduleToggleControl(schedule, scheduleBatchLaneCheck) : null,
+  );
+  const showScheduleBatchLaneBanner = $derived(
+    schedule !== null &&
+      !scheduleBatchLaneCheck.ok &&
+      (batchLaneCheck.ok || scheduleBatchLaneCheck.message !== batchLaneCheck.message),
   );
   const showScheduleTz = $derived(
     isDifferentTimeZone(slot.scheduleTimeZone ?? schedule?.timeZone, browserTimeZone),
@@ -104,10 +130,15 @@
     slot.kind === "mutation" ? `${projectHref}/mutants` : `${projectHref}/fuzzing`,
   );
   const kindLinkLabel = $derived(slot.kind === "mutation" ? "Mutant queue" : "Fuzzing");
+  const logLinkLabel = $derived(slot.status === "active" ? "Live log" : "View log");
 
   let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
+  let confirmingCancel = $state(false);
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepSlotButton = $state<HTMLButtonElement | undefined>(undefined);
+
+  const drawerTitle = $derived(`${slot.projectSlug} · ${batchKindLabel(slot.kind)}`);
+  const isBusy = $derived(pendingAction !== null);
 
   $effect(() => {
     void slot.publicId;
@@ -120,7 +151,7 @@
     keepSlotButton?.focus();
   }
 
-  export async function dismissCancelConfirmation() {
+  async function dismissCancelConfirmation() {
     if (!confirmingCancel || pendingAction === "cancel") {
       return;
     }
@@ -129,8 +160,20 @@
     cancelTriggerButton?.focus();
   }
 
+  function handleDrawerEscape(): boolean {
+    if (confirmingCancel && pendingAction !== "cancel") {
+      void dismissCancelConfirmation();
+      return true;
+    }
+    return false;
+  }
+
+  function handleDrawerClose() {
+    onClose?.();
+  }
+
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (onClose !== undefined) {
+    if (surface === "drawer" || onClose !== undefined) {
       return;
     }
     if (event.key === "Escape" && confirmingCancel && pendingAction !== "cancel") {
@@ -143,17 +186,19 @@
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
-<SurfaceCard as="section" ariaLabelledby="slot-detail-heading" class="space-y-5">
+{#snippet panelContent()}
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="min-w-0 space-y-1.5">
       <div class="flex flex-wrap items-center gap-2.5">
-        <h2
-          id="slot-detail-heading"
-          tabindex="-1"
-          class="text-lg font-semibold tracking-tight text-fg-primary"
-        >
-          {slot.projectSlug} · {batchKindLabel(slot.kind)}
-        </h2>
+        {#if surface !== "drawer"}
+          <h2
+            id="slot-detail-heading"
+            tabindex="-1"
+            class="text-lg font-semibold tracking-tight text-fg-primary"
+          >
+            {drawerTitle}
+          </h2>
+        {/if}
         <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
         {#if slotShardLabel}
           <StatusBadge tone="neutral" label={slotShardLabel} size="sm" live={false} />
@@ -169,14 +214,14 @@
         <a
           href="/machines"
           class="text-fg-primary underline decoration-border-strong underline-offset-2
-                 hover:text-accent-hover"
+                 hover:decoration-2"
         >
           {slot.capacityUnit}
         </a>
       </p>
 
       {#if showScheduleTz && effectiveScheduleTz}
-        <p class="font-mono text-xs text-accent-hover">
+        <p class="font-mono text-xs text-fg-secondary">
           Schedule time zone: {formatSlotTimeRange(slot.startsAt, slot.endsAt, effectiveScheduleTz)}
           ({effectiveScheduleTz})
         </p>
@@ -201,30 +246,73 @@
       {/if}
     </div>
 
-    <a
-      href={closeHref}
-      data-sveltekit-reset="false"
-      aria-label="Close slot details"
-      onclick={(event) => {
-        if (
-          onClose &&
-          event.button === 0 &&
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.shiftKey &&
-          !event.altKey
-        ) {
-          event.preventDefault();
-          onClose();
-        }
-      }}
-      class="inline-flex min-h-9 items-center rounded-control border border-border-default
-             bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
-             hover:border-border-strong hover:text-fg-primary"
-    >
-      Close
-    </a>
+    {#if surface !== "drawer"}
+      <a
+        href={closeHref}
+        data-sveltekit-reset="false"
+        aria-label="Close slot details"
+        onclick={(event) => {
+          if (
+            onClose &&
+            event.button === 0 &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.shiftKey &&
+            !event.altKey
+          ) {
+            event.preventDefault();
+            onClose();
+          }
+        }}
+        class="inline-flex min-h-9 items-center rounded-control border border-border-control
+               bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
+               hover:border-fg-secondary hover:text-fg-primary"
+      >
+        Close
+      </a>
+    {/if}
   </div>
+
+  {#if problem}
+    <AlertBanner tone="error" title={problem.title}>
+      {#if problem.reason}
+        <p class="font-mono text-xs wrap-anywhere">{problem.reason}</p>
+      {:else}
+        <p class="text-xs">
+          No reason was recorded.
+          {#if runIdForLinks}
+            <a
+              href={`/runs/${runIdForLinks}`}
+              class="ml-1 font-mono font-medium text-fg-primary underline underline-offset-2
+                     hover:decoration-2"
+            >
+              Open run #{runIdForLinks}
+            </a>
+          {/if}
+        </p>
+      {/if}
+    </AlertBanner>
+  {/if}
+
+  {#if !batchLaneCheck.ok}
+    <AlertBanner tone="error">
+      {batchLaneCheck.message}
+      {schedule === null
+        ? "Edit the slot to pick a larger machine before starting it."
+        : schedule.enabled
+          ? "Edit the schedule to pick a larger machine to run this slot."
+          : "Edit the schedule to pick a larger machine before starting or resuming it."}
+    </AlertBanner>
+  {/if}
+
+  {#if showScheduleBatchLaneBanner && schedule !== null && !scheduleBatchLaneCheck.ok}
+    <AlertBanner tone={schedule.enabled ? "error" : "warning"}>
+      {scheduleBatchLaneCheck.message}
+      {schedule.enabled
+        ? "Edit the schedule to pick a larger machine for upcoming slots."
+        : "Edit the schedule to pick a larger machine before resuming it."}
+    </AlertBanner>
+  {/if}
 
   <nav aria-label="Related views" class="flex flex-wrap items-center gap-2">
     <Button href={projectHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
@@ -241,7 +329,7 @@
         href={`/runs/${runIdForLinks}`}
         variant="secondary"
         size="sm"
-        class="min-h-9 font-mono text-accent hover:text-accent-hover"
+        class="min-h-9 font-mono"
       >
         Open run #{runIdForLinks}
       </Button>
@@ -272,7 +360,17 @@
           type="submit"
           variant="primary"
           size="sm"
-          disabled={pendingAction !== null}
+          disabled={pendingAction !== null || !batchLaneCheck.ok}
+          title={!batchLaneCheck.ok
+            ? `${batchLaneCheck.message} ${
+                schedule !== null
+                  ? "Edit the schedule to pick a larger machine."
+                  : "Edit the slot to pick a larger machine."
+              }`
+            : undefined}
+          aria-label={!batchLaneCheck.ok
+            ? `Start now unavailable: ${batchLaneCheck.message}`
+            : undefined}
           class="min-h-10"
         >
           {pendingAction === "start" ? "Starting…" : "Start now"}
@@ -334,7 +432,7 @@
           size="sm"
           disabled={pendingAction !== null}
           onclick={() => void openCancelConfirmation()}
-          class="min-h-10 bg-surface-elevated hover:border-status-error-border
+          class="min-h-10 bg-surface-elevated hover:border-status-error-dot
                  hover:text-status-error-text"
         >
           {cancelLabel}
@@ -342,16 +440,18 @@
       {/if}
     {/if}
 
-    {#if schedule}
-      <Button
-        variant="secondary"
-        size="sm"
-        disabled={pendingAction !== null}
-        onclick={() => onEditSchedule(schedule)}
-        class="min-h-10 bg-surface-elevated"
-      >
-        Edit schedule
-      </Button>
+    {#if schedule && scheduleToggle}
+      {#if surface !== "drawer"}
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={isBusy}
+          onclick={() => onEditSchedule(schedule)}
+          class="min-h-10 bg-surface-elevated"
+        >
+          Edit schedule
+        </Button>
+      {/if}
 
       <form
         method="POST"
@@ -376,10 +476,9 @@
           type="submit"
           variant="secondary"
           size="sm"
-          disabled={pendingAction !== null}
-          aria-label={schedule.enabled
-            ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
-            : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
+          disabled={isBusy || scheduleToggle.blocked}
+          title={scheduleToggle.title}
+          aria-label={scheduleToggle.ariaLabel}
           class="min-h-10 bg-surface-elevated"
         >
           {#if pendingAction === "toggle"}
@@ -389,11 +488,11 @@
           {/if}
         </Button>
       </form>
-    {:else if canEditSlot}
+    {:else if canEditSlot && surface !== "drawer"}
       <Button
         variant="secondary"
         size="sm"
-        disabled={pendingAction !== null}
+        disabled={isBusy}
         onclick={() => onEditSlot(slot)}
         class="min-h-10 bg-surface-elevated"
       >
@@ -444,11 +543,11 @@
               {#if runIdForLinks}
                 <a
                   href={`/runs/${runIdForLinks}#job-${job.id}`}
-                  aria-label={`Live log for ${job.targetName}`}
-                  class="font-mono text-xs font-medium text-accent underline underline-offset-2
-                         hover:text-accent-hover"
+                  aria-label={`${logLinkLabel} for ${job.targetName}`}
+                  class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
+                         hover:decoration-2"
                 >
-                  {slot.status === "active" ? "Live log" : "View log"}
+                  {logLinkLabel}
                 </a>
               {:else}
                 <span class="font-mono text-xs text-fg-muted">—</span>
@@ -468,13 +567,39 @@
           density="compact"
         >
           {#each plannedSlices as slice (slice.target.publicId)}
-            <tr>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">{slice.target.name}</td>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            {@const exceedsLane =
+              !batchLaneCheck.ok && batchLaneCheck.exceedingTargetIds.has(slice.target.publicId)}
+            <tr class={exceedsLane ? "bg-status-error-bg text-status-error-text" : undefined}>
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "font-medium text-status-error-text" : "text-fg-primary",
+                ]}
+              >
+                {slice.target.name}
+              </td>
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "text-status-error-text" : "text-fg-secondary",
+                ]}
+              >
                 {formatSliceDuration(slice.seconds)}
               </td>
-              <td class="px-4 py-2.5 font-mono text-xs text-fg-muted">
-                {(slice.target.cpuMillicores / 1000).toFixed(1)} CPU · {slice.target.memoryMib} MiB
+              <td
+                class={[
+                  "px-4 py-2.5 font-mono text-xs",
+                  exceedsLane ? "text-status-error-text" : "text-fg-muted",
+                ]}
+              >
+                <span class="inline-flex flex-wrap items-center gap-2">
+                  <span>
+                    {formatCpuMemory(slice.target.cpuMillicores, slice.target.memoryMib)}
+                  </span>
+                  {#if exceedsLane}
+                    <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                  {/if}
+                </span>
               </td>
             </tr>
           {/each}
@@ -491,4 +616,65 @@
   {:else}
     <p class="text-sm text-fg-secondary">No jobs ran for this slot.</p>
   {/if}
-</SurfaceCard>
+{/snippet}
+
+{#if surface === "drawer"}
+  <OverlaySurface
+    open={true}
+    variant="drawer"
+    size="wide"
+    title={drawerTitle}
+    titleId="slot-detail-heading"
+    closeLabel="Close slot details"
+    submitting={isBusy}
+    restoreFocus={false}
+    bodyClass="overflow-y-auto p-5 sm:p-6"
+    bind:panelElement
+    onEscape={handleDrawerEscape}
+    onClose={handleDrawerClose}
+  >
+    <div class="space-y-5">
+      {@render panelContent()}
+    </div>
+
+    {#snippet footer()}
+      <Button
+        type="button"
+        variant="secondary"
+        size="md"
+        class="min-h-11"
+        disabled={isBusy}
+        onclick={handleDrawerClose}
+      >
+        Close
+      </Button>
+      {#if schedule && scheduleToggle}
+        <Button
+          type="button"
+          variant="secondary"
+          size="md"
+          class="min-h-11"
+          disabled={isBusy}
+          onclick={() => onEditSchedule(schedule)}
+        >
+          Edit schedule
+        </Button>
+      {:else if canEditSlot}
+        <Button
+          type="button"
+          variant="secondary"
+          size="md"
+          class="min-h-11"
+          disabled={isBusy}
+          onclick={() => onEditSlot(slot)}
+        >
+          Edit slot
+        </Button>
+      {/if}
+    {/snippet}
+  </OverlaySurface>
+{:else}
+  <SurfaceCard as="section" ariaLabelledby="slot-detail-heading" class="space-y-5">
+    {@render panelContent()}
+  </SurfaceCard>
+{/if}

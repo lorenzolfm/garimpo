@@ -1,3 +1,5 @@
+import { assertInvariant, assertNever } from "./invariant.ts";
+
 export const NOTIFICATION_CHANNELS_PER_PROJECT_MAX = 20;
 export const CHANNEL_NAME_MAX_LENGTH = 80;
 export const WEBHOOK_URL_MAX_BYTES = 2048;
@@ -5,6 +7,22 @@ export const TELEGRAM_BOT_TOKEN_MAX_BYTES = 256;
 export const SIGNING_SECRET_MAX_BYTES = 4096;
 
 export type NotificationChannelKindView = "telegram" | "webhook";
+export type NotificationEditorMode = "create" | "edit";
+export type NotificationPanelMode = "closed" | NotificationEditorMode | "delete";
+export type NotificationPanelBase =
+  | { readonly mode: "closed" }
+  | { readonly mode: "create" }
+  | { readonly mode: "edit"; readonly channelId: string }
+  | { readonly mode: "delete"; readonly channelId: string };
+export interface ScopedNotificationPanel<TPanel extends NotificationPanelBase> {
+  readonly projectId: string;
+  readonly panel: TPanel;
+}
+export type NotificationPendingAction =
+  | { kind: "create" }
+  | { kind: "edit" }
+  | { kind: "test"; channelId: string }
+  | { kind: "delete"; channelId: string };
 export type NotificationDeliveryStatusView = "succeeded" | "failed";
 export type TriggerEventFilterView = "push" | "pull_request" | "schedule" | "idle" | "manual";
 
@@ -176,6 +194,170 @@ export function parseTriggerEvents(entries: FormDataEntryValue[]): TriggerEventF
   return TRIGGER_EVENT_OPTIONS.map((option) => option.value).filter((value) =>
     entries.includes(value),
   );
+}
+
+export interface NotificationEscapeKeyEvent {
+  readonly key: string;
+  readonly altKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly shiftKey: boolean;
+  readonly isComposing: boolean;
+  readonly defaultPrevented: boolean;
+}
+
+export type NotificationEscapePanelContext =
+  | { readonly panelMode: "closed" | NotificationEditorMode }
+  | { readonly panelMode: "delete"; readonly focusInsideDeleteControls: boolean };
+
+export type NotificationEscapeDismissContext = NotificationEscapePanelContext & {
+  readonly hasPendingAction: boolean;
+  readonly hasExternalOpenDialog: boolean;
+};
+
+const NOTIFICATION_PANEL_CHANNEL_IDS_MAX = 1024;
+
+function assertNotificationPanelBase(panel: NotificationPanelBase, label: string): void {
+  assertInvariant(
+    panel.mode === "closed" ||
+      panel.mode === "create" ||
+      panel.mode === "edit" ||
+      panel.mode === "delete",
+    `unknown ${label} mode: ${String((panel as { mode?: unknown }).mode)}`,
+  );
+  if (panel.mode === "edit" || panel.mode === "delete") {
+    assertInvariant(
+      typeof panel.channelId === "string" && panel.channelId.trim().length > 0,
+      `${label}.channelId must be non-empty`,
+    );
+  }
+}
+
+export function resolveNotificationPanelState<
+  TLocal extends NotificationPanelBase,
+  TForm extends NotificationPanelBase,
+>(
+  localPanel: ScopedNotificationPanel<TLocal> | null,
+  formPanel: TForm,
+  projectId: string,
+  channelIds: readonly string[],
+): TLocal | TForm | { readonly mode: "closed" } {
+  assertInvariant(
+    typeof projectId === "string" && projectId.trim().length > 0,
+    "projectId must be non-empty",
+  );
+  assertInvariant(
+    channelIds.length <= NOTIFICATION_PANEL_CHANNEL_IDS_MAX,
+    `channelIds length ${channelIds.length} exceeds ${NOTIFICATION_PANEL_CHANNEL_IDS_MAX}`,
+  );
+  assertNotificationPanelBase(formPanel, "formPanel");
+  if (localPanel !== null) {
+    assertInvariant(
+      typeof localPanel.projectId === "string" && localPanel.projectId.trim().length > 0,
+      "localPanel.projectId must be non-empty",
+    );
+    assertNotificationPanelBase(localPanel.panel, "localPanel.panel");
+  }
+
+  const activePanel =
+    localPanel !== null && localPanel.projectId === projectId ? localPanel.panel : formPanel;
+
+  if (activePanel.mode !== "delete") {
+    return activePanel;
+  }
+
+  let channelExists = false;
+  for (let index = 0; index < channelIds.length; index += 1) {
+    const channelId = channelIds[index];
+    assertInvariant(
+      typeof channelId === "string" && channelId.trim().length > 0,
+      `channelIds[${index}] must be non-empty`,
+    );
+    if (channelId === activePanel.channelId) {
+      channelExists = true;
+    }
+  }
+
+  return channelExists ? activePanel : { mode: "closed" };
+}
+
+export function shouldDismissNotificationPanelOnKeydown(
+  event: NotificationEscapeKeyEvent,
+  context: NotificationEscapeDismissContext,
+): boolean {
+  assertInvariant(typeof event.key === "string", "keydown event.key must be a string");
+  assertInvariant(
+    context.panelMode === "closed" ||
+      context.panelMode === "create" ||
+      context.panelMode === "edit" ||
+      context.panelMode === "delete",
+    `unknown notification panel mode: ${String(context.panelMode)}`,
+  );
+  assertInvariant(
+    typeof context.hasPendingAction === "boolean",
+    "escape dismiss context.hasPendingAction must be a boolean",
+  );
+  assertInvariant(
+    typeof context.hasExternalOpenDialog === "boolean",
+    "escape dismiss context.hasExternalOpenDialog must be a boolean",
+  );
+  if (context.panelMode === "delete") {
+    assertInvariant(
+      typeof context.focusInsideDeleteControls === "boolean",
+      "escape dismiss context.focusInsideDeleteControls must be a boolean",
+    );
+  }
+
+  if (context.hasPendingAction || context.hasExternalOpenDialog) {
+    return false;
+  }
+  if (event.key !== "Escape") {
+    return false;
+  }
+  if (event.isComposing || event.defaultPrevented) {
+    return false;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return false;
+  }
+  switch (context.panelMode) {
+    case "closed":
+      return false;
+    case "create":
+    case "edit":
+      return true;
+    case "delete":
+      return context.focusInsideDeleteControls;
+    default:
+      return assertNever(context, "NotificationEscapeDismissContext");
+  }
+}
+
+export function editorSubmitLabel(
+  mode: NotificationEditorMode,
+  pending: NotificationPendingAction | null,
+): string {
+  assertInvariant(
+    mode === "create" || mode === "edit",
+    `unknown notification editor mode: ${String(mode)}`,
+  );
+  if (pending !== null) {
+    assertInvariant(
+      pending.kind === "create" ||
+        pending.kind === "edit" ||
+        pending.kind === "test" ||
+        pending.kind === "delete",
+      `unknown notification pending action: ${String((pending as { kind?: unknown }).kind)}`,
+    );
+  }
+  switch (mode) {
+    case "edit":
+      return pending?.kind === "edit" ? "Saving..." : "Save changes";
+    case "create":
+      return pending?.kind === "create" ? "Creating..." : "Create channel";
+    default:
+      return assertNever(mode, "NotificationEditorMode");
+  }
 }
 
 export function formatSubscribedEvents(channel: ProjectNotificationChannelView): string[] {

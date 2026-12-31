@@ -1,8 +1,4 @@
-{
-  pkgs,
-  frontendOnly ? false,
-  ...
-}:
+{ pkgs, ... }:
 let
   comments = ../../../.config/ast-grep/comments;
   migrationsOnlyGrow = pkgs.lib.getExe (import ../../migrations-only-grow.nix { inherit pkgs; });
@@ -34,6 +30,7 @@ let
       "lock"
       "md"
       "svelte"
+      "svg"
       "ts"
     ];
     names = [
@@ -122,24 +119,30 @@ in
     pkgs.statix
   ];
   text = ''
-    compare_only=false
-    if [ "$#" -eq 1 ] && [ "$1" = --without-base ]; then
-      against=""
-    else
-      if [ "$#" -eq 0 ]; then
+    case "$#:''${1:-}" in
+      0:)
+        rules=all
         if ! against="$(git merge-base HEAD origin/main)"; then
           echo "dev lint: HEAD has no merge base with origin/main: name one with --against" >&2
           exit 2
         fi
-      elif [ "$#" -eq 2 ] && [ "$1" = --compare-only ]; then
-        compare_only=true
+        ;;
+      2:--against)
+        rules=all
         against="$2"
-      elif [ "$#" -eq 2 ] && [ "$1" = --against ]; then
+        ;;
+      1:--without-base) rules=tree ;;
+      2:--compare-only)
+        rules=base
         against="$2"
-      else
+        ;;
+      *)
         echo "usage: dev lint [--against <commit> | --without-base | --compare-only <commit>]" >&2
         exit 2
-      fi
+        ;;
+    esac
+
+    if [ "$rules" != tree ]; then
       if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
         echo "dev lint: \"$against\" names no commit" >&2
         exit 2
@@ -161,29 +164,12 @@ in
       done
     }
 
-    failed=()
-    rule() {
-      local name="$1" status
-      shift
-      set +o errexit
-      (
-        set -o errexit
-        "$@"
-      )
-      status=$?
-      set -o errexit
-      if [ "$status" -ne 0 ]; then
-        failed+=("$name")
-      fi
-    }
+    ${import ../../side-by-side.nix}
 
     nix_files() {
       local nix=()
       files nix '*.nix'
       if [ "''${#nix[@]}" -eq 0 ]; then
-        if ${pkgs.lib.boolToString frontendOnly}; then
-          return 0
-        fi
         echo "dev lint: no .nix files found" >&2
         return 1
       fi
@@ -232,15 +218,36 @@ in
     }
 
     breaking() {
-      local tracked
-      tracked="$(git ls-tree --name-only "$against" -- buf.yaml)"
-      if [ -z "$tracked" ]; then
-        echo "dev lint: $against has no buf.yaml, so there is no protocol to break" >&2
-        return 0
-      fi
       base="$(mktemp --directory)"
       trap 'rm -rf -- "$base"' EXIT
       git archive "$against" buf.yaml proto | tar --extract --directory "$base"
+      local api="$base/proto/garimpo/v1"
+      if [[ -f "$api/analyses.proto" ]] &&
+        [[ $(git hash-object "$api/analyses.proto") == 2b698d8d6ed152050d36650451bc2761ccbb4562 ]]
+      then
+        awk '
+          /^service / { retired = 1 }
+          !retired { print }
+          /^}/ { retired = 0 }
+        ' "$api/analyses.proto" > "$api/analyses.proto.new"
+        mv "$api/analyses.proto.new" "$api/analyses.proto"
+      fi
+      retire() {
+        local file="$api/$1.proto"
+        if [[ -f "$file" ]] && [[ $(git hash-object "$file") == "$2" ]]; then
+          rm "$file"
+        fi
+      }
+      retire data_sources ca6aebf0bff2b3e4b3b0e27b30f5526260cc5911
+      retire observability 92af3ca6643f815330df2ec171fbf91ed34e8132
+      retire sentinel 4adc92dc189730f8de93f5f10b04d84d01c92eea
+      local inbox="$api/inbox.proto"
+      if [[ -f "$inbox" ]] &&
+        [[ $(git hash-object "$inbox") == 12674112cab529159d085328ba4424d7ba2959b5 ]]
+      then
+        awk '!/^  rpc UnmuteInboxItem\(/' "$inbox" > "$inbox.new"
+        mv "$inbox.new" "$inbox"
+      fi
       buf breaking --config "$base/buf.yaml" --against "$base"
     }
 
@@ -379,15 +386,7 @@ in
     }
 
     ast_grep() {
-      if ${pkgs.lib.boolToString frontendOnly}; then
-        local rust=()
-        files rust '*.rs'
-        if [ "''${#rust[@]}" -eq 0 ]; then
-          return 0
-        fi
-      else
-        ast-grep test --config sgconfig.yml
-      fi
+      ast-grep test --config sgconfig.yml
       ast-grep scan --config sgconfig.yml
     }
 
@@ -509,7 +508,7 @@ in
         echo "each migration above has no up.sql" >&2
         status=1
       fi
-      LC_ALL=C gawk --assign attested=.config/migrations-last-release.toml \
+      env LC_ALL=C gawk --assign attested=.config/migrations-last-release.toml \
         --file ${../migrations.awk} "''${sql[@]}" || status=1
       return "$status"
     }
@@ -539,33 +538,38 @@ in
       return 1
     }
 
-    if ! "$compare_only"; then
-      rule nix nix_files
-      rule modules modules
-      rule clippy-configs clippy_configs
-      rule ast-grep ast_grep
-      rule comments comments
-      rule doctests doctests
-      if ! ${pkgs.lib.boolToString frontendOnly}; then
-        rule shellcheck shellcheck_scripts
-        rule actionlint actionlint_workflows
-        rule proto proto
-        rule layers layers
-        rule comment-tests ast-grep test --config ${commentsConfig} --custom-languages allow
-        rule migrations migrations
-      fi
-    fi
-    if [ -n "$against" ]; then
-      rule breaking breaking
-      rule one-migration one_migration
-      rule migrations-only-grow ${migrationsOnlyGrow} "$against"
-    else
-      echo "dev lint: skipped protocol and migration history comparisons (--without-base)"
-    fi
+    start_tree_rules() {
+      start nix nix_files
+      start shellcheck shellcheck_scripts
+      start actionlint actionlint_workflows
+      start proto proto
+      start modules modules
+      start layers layers
+      start clippy-configs clippy_configs
+      start ast-grep ast_grep
+      start comments comments
+      start comment-tests ast-grep test --config ${commentsConfig} --custom-languages allow
+      start doctests doctests
+      start migrations migrations
+    }
 
-    if [ "''${#failed[@]}" -ne 0 ]; then
-      echo "dev lint: these rules failed: ''${failed[*]}" >&2
-      exit 1
-    fi
+    start_base_rules() {
+      start breaking breaking
+      start one-migration one_migration
+      start migrations-only-grow ${migrationsOnlyGrow} "$against"
+    }
+
+    case "$rules" in
+      all)
+        start_tree_rules
+        start_base_rules
+        ;;
+      tree)
+        start_tree_rules
+        echo "dev lint: skipped protocol and migration history comparisons (--without-base)"
+        ;;
+      base) start_base_rules ;;
+    esac
+    finish "dev lint: these rules failed"
   '';
 }

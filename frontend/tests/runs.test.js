@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -18,11 +18,7 @@ let runsPage;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   runsLib = /** @type {typeof runsLib} */ (await vite.ssrLoadModule("/src/lib/runs.ts"));
   markdownLib = /** @type {typeof markdownLib} */ (
@@ -113,6 +109,198 @@ describe("runs helpers", () => {
       ),
       { branch: true, actor: false, sha: false, any: true },
     );
+  });
+
+  it("merges valid pending text filter drafts into preset and table filter link URLs", () => {
+    const current = {
+      projectId: "42",
+      state: /** @type {import("../src/lib/runs").RunStateFilter | null} */ (null),
+      branch: null,
+      trigger: /** @type {import("../src/lib/runs").RunTriggerFilter | null} */ ("push"),
+      actor: null,
+      sha: null,
+    };
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: " main ", actor: " lorenzolfm ", sha: " A1B2C3D " },
+        { state: "failed" },
+      ),
+      "/runs?project=42&state=failed&branch=main&trigger=push&actor=lorenzolfm&sha=a1b2c3d",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        { ...current, branch: "release", actor: "alice", sha: "deadbeef" },
+        { branch: "bad ref", actor: "-bad", sha: "abc" },
+        { state: "running" },
+      ),
+      "/runs?project=42&state=running&branch=release&trigger=push&actor=alice&sha=deadbeef",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        { ...current, branch: "release", actor: "alice", sha: "deadbeef" },
+        { branch: "   ", actor: "", sha: "" },
+        { state: "succeeded" },
+      ),
+      "/runs?project=42&state=succeeded&trigger=push",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "feature/draft", actor: "bob", sha: "1234abcd" },
+        { branch: "main" },
+      ),
+      "/runs?project=42&branch=main&trigger=push&actor=bob&sha=1234abcd",
+    );
+
+    const partial = /** @type {import("../src/lib/runs").RunsFilters} */ (
+      /** @type {unknown} */ ({ projectId: null, state: null })
+    );
+    assert.deepEqual(
+      runsLib.mergeValidTextFilterDrafts(partial, {
+        branch: "bad ref",
+        actor: "-bad",
+        sha: "abc",
+      }),
+      { projectId: null, state: null, branch: null, actor: null, sha: null },
+    );
+
+    assert.throws(
+      () =>
+        runsLib.mergeValidTextFilterDrafts(
+          current,
+          /** @type {any} */ ({ branch: 123, actor: "", sha: "" }),
+        ),
+      /text filter draft must be a string/,
+    );
+  });
+
+  it("preserves valid text filter drafts across project and trigger dropdown changes", () => {
+    const current = {
+      projectId: "42",
+      state: /** @type {import("../src/lib/runs").RunStateFilter | null} */ ("held"),
+      branch: "release",
+      trigger: /** @type {import("../src/lib/runs").RunTriggerFilter | null} */ ("push"),
+      actor: "alice",
+      sha: "deadbeef",
+    };
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: " main ", actor: " bob ", sha: " A1B2C3D " },
+        { projectId: "7" },
+      ),
+      "/runs?project=7&state=held&branch=main&trigger=push&actor=bob&sha=a1b2c3d",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: " main ", actor: " bob ", sha: " A1B2C3D " },
+        { trigger: "pull_request" },
+      ),
+      "/runs?project=42&state=held&branch=main&trigger=pull-request&actor=bob&sha=a1b2c3d",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "bad ref", actor: "-bad", sha: "abc" },
+        { projectId: null },
+      ),
+      "/runs?state=held&branch=release&trigger=push&actor=alice&sha=deadbeef",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "feature/draft", actor: "bob", sha: "1234abcd" },
+        {
+          projectId: null,
+          state: null,
+          branch: null,
+          trigger: null,
+          actor: null,
+          sha: null,
+        },
+      ),
+      "/runs",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "feature/draft", actor: "bob", sha: "abc" },
+        { branch: "feature/draft", actor: "bob", sha: "abc" },
+      ),
+      "/runs?project=42&state=held&branch=feature%2Fdraft&trigger=push&actor=bob&sha=abc",
+    );
+  });
+
+  it("builds deterministic focus candidates for held-run release and banner dismissal", () => {
+    assert.equal(runsLib.releaseRunButtonId("4821"), "release-run-4821");
+    assert.equal(runsLib.runRowLinkId("4821"), "run-link-4821");
+    assert.throws(() => runsLib.releaseRunButtonId("  "), /Invariant violation/);
+    assert.throws(() => runsLib.runRowLinkId(""), /Invariant violation/);
+
+    const middle = runsLib.captureHeldRunFocusNeighbors(["10", "20", "30"], "20");
+    assert.deepEqual(runsLib.releaseRunFocusCandidateIds(middle, "deleted", "10"), [
+      "release-run-30",
+      "release-run-10",
+      "run-link-20",
+      runsLib.RUNS_RELEASE_BANNER_LINK_ID,
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
+    assert.deepEqual(runsLib.releaseRunFocusCandidateIds(middle, "retained", "10"), [
+      "release-run-20",
+      "release-run-30",
+      "release-run-10",
+      "run-link-20",
+      runsLib.RUNS_RELEASE_BANNER_LINK_ID,
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
+
+    const onlyHeld = runsLib.captureHeldRunFocusNeighbors(["4821"], "4821");
+    assert.deepEqual(runsLib.releaseRunFocusCandidateIds(onlyHeld, "deleted", null), [
+      "run-link-4821",
+      runsLib.RUNS_RELEASE_BANNER_LINK_ID,
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
+
+    const manyHeld = Array.from({ length: 1100 }, (_, index) => String(index + 1));
+    for (const [releasing, nextId, prevId] of [
+      ["1", "2", null],
+      ["500", "501", "499"],
+      ["1100", null, "1099"],
+      ["2000", null, null],
+    ]) {
+      assert.ok(releasing !== null);
+      assert.deepEqual(runsLib.captureHeldRunFocusNeighbors(manyHeld, releasing), {
+        deletingId: releasing,
+        nextId,
+        prevId,
+      });
+    }
+
+    assert.deepEqual(
+      runsLib.dismissReleaseBannerFocusCandidateIds(
+        { kind: "started_another", runId: "4820", startedRunId: "4822" },
+        "4821",
+      ),
+      ["run-link-4820", "run-link-4822", "run-link-4821", runsLib.RUNS_FILTER_FALLBACK_ID],
+    );
+    assert.deepEqual(
+      runsLib.dismissReleaseBannerFocusCandidateIds({ kind: "released", runId: "4820" }, "4820"),
+      ["run-link-4820", runsLib.RUNS_FILTER_FALLBACK_ID],
+    );
+    assert.deepEqual(runsLib.dismissReleaseBannerFocusCandidateIds(null, null), [
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
   });
 
   it("identifies rerunnable job states", () => {
@@ -242,6 +430,53 @@ describe("runs helpers", () => {
     assert.equal(runsLib.jobWaitLabel("held from macbook"), "Held from worker");
     assert.equal(runsLib.jobWaitLabel("released by macbook: busy"), "Released back to queue");
     assert.equal(runsLib.jobWaitLabel("waiting for macbook: idle"), "Waiting for gated worker");
+    assert.equal(
+      runsLib.jobWaitLabel("waiting for 3.0 GiB of the Nix daemon's memory on homelab-2"),
+      "Waiting for worker",
+    );
+  });
+
+  it("raises no alarm while a job waits for its turn", () => {
+    /** @param {string} waitReason */
+    const queued = (waitReason) => ({
+      id: "1",
+      name: "deploy",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+      waitReason,
+    });
+    const routine = [
+      "run is held — waiting for a person to release it",
+      "waiting for job build",
+      "waiting for jobs build, lint and 3 more",
+      "waiting for upstream dependencies",
+      "waiting for next worker poll on homelab-2",
+      "waiting with 3 other ready jobs of the same or higher priority for homelab-2",
+      "waiting behind 2 ready CI jobs for homelab-2",
+    ];
+    assert.deepEqual(runsLib.queuedWaitJobs(routine.map(queued)), []);
+
+    const blocked = [
+      "secrets are not allowed for this run",
+      "no x86_64 deploy worker is configured",
+      "no free build slot on homelab-2",
+      "waiting for jobs: disk full",
+    ];
+    assert.equal(runsLib.queuedWaitJobs(blocked.map(queued)).length, blocked.length);
+
+    const lost = { ...queued(routine[5]), lostOnWorkers: ["homelab-2"] };
+    assert.deepEqual(runsLib.jobWait(lost), { kind: "lost_lease" });
   });
 
   it("formats compact priority badges and ranks", () => {
@@ -291,6 +526,107 @@ describe("runs helpers", () => {
       tone: "ok",
       label: "Reused",
     });
+  });
+
+  it("identifies and summarizes network-only failures among failing jobs", () => {
+    assert.equal(
+      runsLib.isNetworkOnlyFailure({ state: "worker_lost", networkFailure: true }),
+      true,
+    );
+    assert.equal(
+      runsLib.isNetworkOnlyFailure({ state: "worker_lost", networkFailure: false }),
+      false,
+    );
+    assert.equal(
+      runsLib.isNetworkOnlyFailure({
+        state: "worker_lost",
+        networkFailure: true,
+        lostLeaseTerminal: true,
+      }),
+      false,
+    );
+    for (const nonFailing of ["succeeded", "queued", "running", "skipped", "cancelled"]) {
+      assert.equal(
+        runsLib.isNetworkOnlyFailure({ state: nonFailing, networkFailure: true }),
+        false,
+        `${nonFailing} must not count as a network-only failure`,
+      );
+    }
+    assert.throws(
+      () => runsLib.isNetworkOnlyFailure({ state: "   ", networkFailure: true }),
+      /Invariant violation/,
+    );
+
+    assert.deepEqual(runsLib.summarizeNetworkFailures([]), { kind: "none" });
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { state: "failed", networkFailure: false },
+        { state: "worker_lost", networkFailure: undefined },
+        { state: "worker_lost", networkFailure: true, lostLeaseTerminal: true },
+        { state: "timed_out" },
+      ]),
+      { kind: "none" },
+    );
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { state: "failed", networkFailure: false },
+        { state: "worker_lost", networkFailure: true },
+        { state: "worker_lost", networkFailure: true },
+      ]),
+      {
+        kind: "partial",
+        networkOnlyCount: 2,
+        failingCount: 3,
+      },
+    );
+    assert.deepEqual(
+      runsLib.summarizeNetworkFailures([
+        { state: "worker_lost", networkFailure: true },
+        { state: "worker_lost", networkFailure: true },
+      ]),
+      {
+        kind: "all",
+        networkOnlyCount: 2,
+      },
+    );
+    assert.throws(
+      () => runsLib.summarizeNetworkFailures([{ state: "succeeded", networkFailure: false }]),
+      /Invariant violation/,
+    );
+    const oversized = Array.from({ length: runsLib.RUN_JOBS_MAX + 1 }, () => ({
+      state: "worker_lost",
+      networkFailure: true,
+    }));
+    assert.throws(() => runsLib.summarizeNetworkFailures(oversized), /RUN_JOBS_MAX/);
+
+    assert.equal(runsLib.networkFailureBannerGuidance({ kind: "none" }, "failed"), null);
+    assert.equal(
+      runsLib.networkFailureBannerGuidance(
+        { kind: "partial", networkOnlyCount: 1, failingCount: 2 },
+        "failed",
+      ),
+      null,
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 1 }, "failed"),
+      "This failing job hit a transient network fetch — safe to rerun failed jobs",
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 2 }, "cancelled"),
+      "All failing jobs hit transient network fetches — safe to rerun failed jobs",
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 1 }, "running"),
+      "This failing job hit a transient network fetch",
+    );
+    assert.equal(
+      runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 2 }, "running"),
+      "All failing jobs so far hit transient network fetches",
+    );
+    assert.throws(
+      () => runsLib.networkFailureBannerGuidance({ kind: "all", networkOnlyCount: 0 }, "failed"),
+      /Invariant violation/,
+    );
   });
 });
 
@@ -553,6 +889,11 @@ describe("runs list page", () => {
     assert.match(body, /Run now/);
     assert.match(body, /was no longer held:[\s\S]*?#4820[\s\S]*?View run #4822/);
     assert.match(body, /href="\/runs\/4822"/);
+    assert.match(body, /id="runs-filter-project"/);
+    assert.match(body, /id="runs-release-banner-link"/);
+    assert.match(body, /id="run-link-4821"/);
+    assert.match(body, /id="run-link-141"/);
+    assert.match(body, /<button[^>]*id="release-run-4821"[^>]*aria-describedby="run-link-4821"/);
     assert.equal((body.match(/Run now/g) ?? []).length, 1);
   });
 

@@ -1,6 +1,6 @@
 # Observability
 
-`garimpo` exports OpenTelemetry traces, logs, and metrics over OTLP/HTTP (`application/x-protobuf`, gzip-compressed) whenever `OTEL_EXPORTER_OTLP_ENDPOINT` (or a signal-specific `OTEL_EXPORTER_OTLP_*_ENDPOINT`) is configured. Metrics use cumulative temporality and export every `10s`.
+`garimpo` exports OpenTelemetry traces, logs, and metrics over OTLP/HTTP (`application/x-protobuf`, gzip-compressed) whenever `OTEL_EXPORTER_OTLP_ENDPOINT` (or a signal-specific `OTEL_EXPORTER_OTLP_*_ENDPOINT`) is configured. Metrics use cumulative temporality and export every `60s`.
 
 ## Metrics
 
@@ -12,48 +12,37 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Recorded Where |
 | --- | --- | --- | --- | --- | --- |
-| `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`10s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). Leaves out the jobs of held runs. |
-| `garimpo.runs` | `garimpo_runs` | Gauge (`u64`) | `{run}` | `project.slug`, `run.state` | Leader-only periodic DB query (`10s`) over unfinished runs; a series is zeroed when its count drops to `0`. |
-| `garimpo.jobs.leases.overdue` | `garimpo_jobs_leases_overdue` | Gauge (`u64`) | `{job}` | *(none)* | Leader-only periodic DB query (`10s`); active jobs (`leased`, `running`, `stopping`) whose lease is more than `60s` past expiry. Also emits a `WARN` log while non-zero. |
-| `garimpo.workers` | `garimpo_workers` | Gauge (`u64`) | `{worker}` | `worker.status` | Leader-only periodic DB query (`10s`); always emits all five statuses (`online`, `gated`, `offline`, `draining`, `revoked`). Workers disk-gated for more than `15m` also emit a `WARN` log and one fleet alert per episode on configured notification channels. |
+| `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`60s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). Leaves out the jobs of held runs. |
+| `garimpo.runs` | `garimpo_runs` | Gauge (`u64`) | `{run}` | `project.slug`, `run.state` | Leader-only periodic DB query (`60s`) over unfinished runs; a series is zeroed when its count drops to `0`. |
+| `garimpo.jobs.leases.overdue` | `garimpo_jobs_leases_overdue` | Gauge (`u64`) | `{job}` | *(none)* | Leader-only periodic DB query (`60s`); active jobs (`leased`, `running`, `stopping`) whose lease is more than `60s` past expiry. Also emits a `WARN` log while non-zero. |
+| `garimpo.workers` | `garimpo_workers` | Gauge (`u64`) | `{worker}` | `worker.status` | Leader-only periodic DB query (`60s`); always emits all five statuses (`online`, `gated`, `offline`, `draining`, `revoked`). Workers disk-gated for more than `15m` also emit a `WARN` log and one fleet alert per episode on configured notification channels. |
 | `garimpo.jobs.completed` | `garimpo_jobs_completed` | Counter (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)*, `failure.cause` *(optional)*, `job.retried` *(optional)* | Whenever a job transitions into a terminal state, and for each failed attempt that is [retried](worker.md#automatic-retries) (`complete_job`, `cancel_run`, `ingest_github_webhook` when a newer commit supersedes a queued run, `reap_stale`, `release_unstarted_lease`, `revoke_worker`, `tick_batch_scheduler`). |
+| `garimpo.jobs.out_of_memory` | `garimpo_jobs_out_of_memory` | Counter (`u64`) | `{job}` | `worker.name`, `check.name` | For each job attempt whose worker says that the kernel killed its Nix daemon [for its memory](design/008-placement.md#step-7-723--implemented-the-memory-of-the-nix-daemon) (`complete_job`). |
 | `garimpo.job.queue.wait` | `garimpo_job_queue_wait_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `check.name`, `worker.name` | When a worker leases a queued job (`lease_job`), measuring `leased_at - queued_at`. |
 | `garimpo.job.run.duration` | `garimpo_job_run_duration_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job that reached `running` (`started_at IS NOT NULL`) transitions to a terminal state, measuring `finished_at - started_at`. |
 | `garimpo.github.webhooks` | `garimpo_github_webhooks` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | On every GitHub webhook delivery handled by `/webhooks/github` (`ingest_github_webhook` and header validation), replayed from the delivery log, or recovered from GitHub. A missed delivery whose payload GitHub cannot return counts as `bad_request`. |
 | `garimpo.github.webhooks.recovered` | `garimpo_github_webhooks_recovered` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | When the leader recovers a delivery that garimpo missed or answered with a 5xx. It also counts in `garimpo.github.webhooks`. |
 | `garimpo.github.check_run.failures` | `garimpo_github_check_run_failures` | Counter (`u64`) | `{failure}` | `check_run.stage`, `project.slug` *(optional)*, `check.name` *(optional)* | When the outbox `ReportCheckRun` handler fails to load job context, call GitHub Checks API, or persist the Check Run ID. |
-| `garimpo.github.pull_requests` | `garimpo_github_pull_requests` | Gauge (`u64`) | `{pull_request}` | `project.slug`, `pull_request.author`, `pull_request.state` | Leader-only periodic DB query (`10s`) over `project_pull_requests` for enabled, backfilled projects; per project, top 8 authors by total PRs plus `other`, emitting `open`, `merged`, and `closed`. |
+| `garimpo.github.pull_requests` | `garimpo_github_pull_requests` | Gauge (`u64`) | `{pull_request}` | `project.slug`, `pull_request.author`, `pull_request.state` | Leader-only periodic DB query (`60s`) over `project_pull_requests` for enabled, backfilled projects; per project, top 8 authors by total PRs plus `other`, emitting `open`, `merged`, and `closed`. |
 | `garimpo.worker.nix.builds` | `garimpo_worker_nix_builds` | Counter (`u64`) | `{build}` | `worker.name`, `project.slug`, `nix.build.result` | When a worker completes a job (`CompleteJob`) and includes `stats.nix_builds` (built fresh vs served from cache). |
 | `garimpo.worker.eval.cache` | `garimpo_worker_eval_cache` | Counter (`u64`) | `{derivation}` | `worker.name`, `project.slug`, `eval.cache.status` | When a worker completes a job (`CompleteJob`) and includes `stats.eval_cache_status`. |
 | `garimpo.worker.phase.duration` | `garimpo_worker_phase_duration_{bucket,count,sum}` | Histogram (`f64`) | `s` | `worker.name`, `project.slug`, `worker.phase` | When a worker completes a job (`CompleteJob`) and reports phase durations (`checkout`, `eval`, `build`, `upload`). |
 | `garimpo.worker.log.bytes_lost` | `garimpo_worker_log_bytes_lost` | Counter (`u64`) | `By` | `worker.name`, `project.slug` | When a worker completes a job (`CompleteJob`) and reports non-zero `stats.log_bytes_lost`. |
-| `garimpo.worker.headroom.cores_free` | `garimpo_worker_headroom_cores_free` | ObservableGauge (`f64`) | `{core}` | `worker.name` | Leader-only periodic DB query (`10s`); fresh live free CPU cores per worker (omitted when stale `> 30s` or unknown). |
-| `garimpo.worker.headroom.memory_available` | `garimpo_worker_headroom_memory_available` | ObservableGauge (`u64`) | `MiBy` | `worker.name` | Leader-only periodic DB query (`10s`); fresh live available memory in MiB against the tightest host/cgroup/Nix-daemon limit (omitted when stale or unknown). |
-| `garimpo.worker.headroom.disk_free` | `garimpo_worker_headroom_disk_free` | ObservableGauge (`u64`) | `MiBy` | `worker.name`, `disk.mount` | Leader-only periodic DB query (`10s`); fresh free disk on `root` and `nix_store` (omitted when stale or unknown). |
-| `garimpo.worker.headroom.owner_active` | `garimpo_worker_headroom_owner_active` | ObservableGauge (`u64`) | `{state}` | `worker.name` | Leader-only periodic DB query (`10s`); `1` when owner is active, `0` when away, for fresh reports. |
-| `garimpo.worker.headroom.age` | `garimpo_worker_headroom_age` | ObservableGauge (`u64`) | `s` | `worker.name` | Leader-only periodic DB query (`10s`); seconds since last headroom report for non-revoked workers that have reported headroom. |
+| `garimpo.worker.headroom.cores_free` | `garimpo_worker_headroom_cores_free` | ObservableGauge (`f64`) | `{core}` | `worker.name` | Leader-only periodic DB query (`60s`); fresh live free CPU cores per worker (omitted when stale `> 30s` or unknown). |
+| `garimpo.worker.headroom.memory_available` | `garimpo_worker_headroom_memory_available` | ObservableGauge (`u64`) | `MiBy` | `worker.name` | Leader-only periodic DB query (`60s`); fresh live available memory in MiB against the tightest host/cgroup/Nix-daemon limit (omitted when stale or unknown). |
+| `garimpo.worker.headroom.disk_free` | `garimpo_worker_headroom_disk_free` | ObservableGauge (`u64`) | `MiBy` | `worker.name`, `disk.mount` | Leader-only periodic DB query (`60s`); fresh free disk on `root` and `nix_store` (omitted when stale or unknown). |
+| `garimpo.worker.headroom.owner_active` | `garimpo_worker_headroom_owner_active` | ObservableGauge (`u64`) | `{state}` | `worker.name` | Leader-only periodic DB query (`60s`); `1` when owner is active, `0` when away, for fresh reports. |
+| `garimpo.worker.headroom.age` | `garimpo_worker_headroom_age` | ObservableGauge (`u64`) | `s` | `worker.name` | Leader-only periodic DB query (`60s`); seconds since last headroom report for non-revoked workers that have reported headroom. |
 | `garimpo.job.peak_memory` | `garimpo_job_peak_memory_{bucket,count,sum}` | Histogram (`f64`) | `MiBy` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.peak_memory_mib` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_time` | `garimpo_job_cpu_time_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_time_ms` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_cores` | `garimpo_job_cpu_cores_{bucket,count,sum}` | Histogram (`f64`) | `{core}` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_cores_millicores` (no PR-controlled `check.name` label). |
-| `garimpo.sentinel.sweeps` | `garimpo_sentinel_sweeps` | Counter (`u64`) | `{sweep}` | `sentinel.trigger`, `sentinel.result` | When a Sentinel sweep ends, or is refused because another runs or Sentinel is paused. |
-| `garimpo.sentinel.probe.failures` | `garimpo_sentinel_probe_failures` | Counter (`u64`) | `{probe}` | *(none)* | When a finished sweep had probes that failed. |
-| `garimpo.sentinel.budget.refusals` | `garimpo_sentinel_budget_refusals` | Counter (`u64`) | `{suggestion}` | `sentinel.budget` | When a finished sweep held a suggestion back because a budget was spent. A finding counts again in each sweep that holds it. |
-| `garimpo.sentinel.github.writes` | `garimpo_sentinel_github_writes` | Counter (`u64`) | `{write}` | `sentinel.write`, `sentinel.result` | When the outbox delivers a write that a person filed, or gives up on it. Issues filed are `sentinel.write="open"` with `sentinel.result="written"`. |
-| `garimpo.sentinel.findings` | `garimpo_sentinel_findings` | Gauge (`u64`) | `{finding}` | `sentinel.state` | Leader-only periodic DB query (`10s`); always emits all six states. |
-| `garimpo.sentinel.suggestions.waiting` | `garimpo_sentinel_suggestions_waiting` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions that wait for a person. |
-| `garimpo.sentinel.suggestions.last_day` | `garimpo_sentinel_suggestions_last_day` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions made in the last 24 hours and not withdrawn, which the daily budget counts. |
-| `garimpo.sentinel.paused` | `garimpo_sentinel_paused` | Gauge (`u64`) | `{state}` | *(none)* | Leader-only periodic DB query (`10s`); `1` while Sentinel is paused, else `0`. |
-| `garimpo.sentinel.outcomes` | `garimpo_sentinel_outcomes` | Gauge (`u64`) | `{finding}` | `sentinel.outcome` | Leader-only periodic DB query (`10s`) of the scorecard that the last hourly sweep stored; findings raised in the last 28 days. Absent until the first scorecard. |
-| `garimpo.sentinel.precision` | `garimpo_sentinel_precision` | Gauge (`f64`) | `1` | *(none)* | Same scorecard; acted on / (acted on + dismissed + ignored). Absent while nothing is decided. |
-| `garimpo.sentinel.time_to_action` | `garimpo_sentinel_time_to_action` | Gauge (`f64`) | `s` | *(none)* | Same scorecard; median time from raising a finding to acting on it. Absent while nobody acted. |
-| `garimpo.sentinel.fixes` | `garimpo_sentinel_fixes` | Gauge (`u64`) | `{fix}` | `sentinel.fix` | Same scorecard; issues closed as completed in the last 28 days, by what happened to their signal. |
 
 > Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters, `_seconds` to durations and `_ratio` to gauges with the unit `1`.
 
 ### Delivery Gauges
 
 The leader reads these from Postgres once a minute, and they stop when it stops leading. The
-[Sentinel probes](design/007-sentinel.md#the-homelab-probes) of the homelab read them.
+Grafana alerts in the homelab read them.
 
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Value |
 | --- | --- | --- | --- | --- | --- |
@@ -67,9 +56,10 @@ The leader reads these from Postgres once a minute, and they stop when it stops 
 | `garimpo.worker.unavailable` | `garimpo_worker_unavailable` | ObservableGauge (`f64`) | `s` | `worker.name`, `worker.status`, `worker.gate` | How long a worker has been offline or gated. |
 | `garimpo.worker.build.behind` | `garimpo_worker_build_behind` | ObservableGauge (`f64`) | `s` | `worker.name` | `0` on the newest build, or how long ago a worker first reported a newer one. Leaves out offline workers. |
 
-A worker's build is a hash of the sources that it was built from (`nix/worker-build.nix`), so two
-machines with the same sources report the same build on any platform. A worker built without Nix
-reports none.
+A worker's build is a hash of the sources that it was built from (`nix/worker-build.nix`, and
+`workerBuild` in `nix/files.nix`), so two machines with the same sources report the same build on any
+platform. Only the crates that the worker is made of count, without their tests. A worker built
+without Nix reports none.
 
 The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 `garimpo_job_queued_oldest_seconds` there.
@@ -80,8 +70,8 @@ The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 | --- | --- | --- |
 | `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.runs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.github.pull_requests`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost`, `garimpo.job.running.duration`, `garimpo.job.running.p95`, `garimpo.job.queued.oldest`, `garimpo.job.network_failures`, `garimpo.deploy.last.duration`, `garimpo.deploy.last.failed`, `garimpo.schedule.failing_slots` |
 | `run.state` | Unfinished run state (`runs.state`): `held`, `pending`, `waiting`, `running`. | `garimpo.runs` |
-| `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures`, `garimpo.job.running.duration`, `garimpo.job.running.p95`, `garimpo.deploy.last.duration`, `garimpo.deploy.last.failed` |
-| `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost`, `garimpo.worker.unavailable`, `garimpo.worker.build.behind` |
+| `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.jobs.out_of_memory`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures`, `garimpo.job.running.duration`, `garimpo.job.running.p95`, `garimpo.deploy.last.duration`, `garimpo.deploy.last.failed` |
+| `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.jobs.out_of_memory`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost`, `garimpo.worker.unavailable`, `garimpo.worker.build.behind` |
 | `job.state` | Job state enum (`jobs.state`): non-terminal (`queued`, `leased`, `running`, `stopping`) and terminal (`succeeded`, `failed`, `cancelled`, `timed_out`, `worker_lost`, `crashed`, `incomplete`, `preempted`). `garimpo.jobs.completed` and `garimpo.job.run.duration` only emit terminal states. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.run.duration` |
 | `failure.cause` | [Why the job failed](ci-insights.md#why-jobs-failed) (`jobs.failure_cause`): `code`, `deploy`, `infrastructure`, `network`, `timeout`, `unknown`, `dependency`. Omitted when the job didn't fail. | `garimpo.jobs.completed` |
 | `job.retried` | Why a failed attempt ran again: `automatic` (because of its cause) or `setting` (its `retries` or `max_attempts`). `job.state` is then the state that the attempt would have ended in. Omitted for the last attempt, so a query for finished jobs needs `job_retried=""`. | `garimpo.jobs.completed` |
@@ -98,16 +88,6 @@ The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 | `disk.mount` | Headroom disk mount enum: `root` or `nix_store`. | `garimpo.worker.headroom.disk_free` |
 | `job.kind` | Job kind enum: `nix_eval`, `nix_build`, `step`, `fuzz`, `mutation`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores`, `garimpo.schedule.failing_slots` |
 | `worker.arch` | Required worker architecture enum: `x86_64`, `aarch64`, `i686`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
-| `sentinel.trigger` | What started the sweep: `schedule` or `person`. | `garimpo.sentinel.sweeps` |
-| `sentinel.result` | Sweeps: `finished`, `paused`, `already_running`, `timed_out`, `failed`. Writes: `written`, `refused`. | `garimpo.sentinel.sweeps`, `garimpo.sentinel.github.writes` |
-| `sentinel.budget` | The spent budget: `hour`, `day`, `repository_hour`, `repository_day`. | `garimpo.sentinel.budget.refusals` |
-| `sentinel.write` | `open`, `comment`, `reopen`, `quiet`. | `garimpo.sentinel.github.writes` |
-| `sentinel.state` | Finding state: `held`, `open`, `quiet`, `closed_completed`, `closed_not_planned`, `muted`. | `garimpo.sentinel.findings` |
-| `sentinel.outcome` | What people did with a finding: `acted`, `dismissed`, `ignored`, `undecided`. | `garimpo.sentinel.outcomes` |
-| `sentinel.fix` | The signal after a fix: `gone`, `reduced`, `unchanged`, `too_early`, `unknown`. | `garimpo.sentinel.fixes` |
-
-[`dashboards/sentinel.json`](dashboards/sentinel.json) is a Grafana dashboard of the Sentinel
-metrics. Import it and choose the Mimir data source.
 
 #### Time Held, Waiting and Running
 
@@ -156,7 +136,7 @@ persisted counts immediately without dropping to zero or re-fetching history.
   export includes full history.
 - **Webhook updates (`0` API calls):** Every signed `pull_request` webhook delivery for a
   registered project updates `project_pull_requests` in the same transaction without changing CI
-  routing, priority, or check reporting, so opens, merges, and closes appear on the next `10s`
+  routing, priority, or check reporting, so opens, merges, and closes appear on the next `60s`
   gauge tick.
 - **Periodic reconcile (every `4m`, checked every `1m`):** After backfill, each refresh requests
   `GET /repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100` and stops as
@@ -204,8 +184,6 @@ A message that was handled but couldn't be deleted isn't counted yet: it is deli
 counts when it ends. A dead message that is revived counts again when it ends.
 
 Neither counts a message when the answer to its commit is lost, as the commit may have failed.
-`garimpo admin` commands export no metrics, so `garimpo.outbox.created` misses what
-`garimpo admin sentinel file` sends, and `garimpo.outbox.processed` still counts it.
 
 Every database transaction that fails with a serialization failure (`40001`) or a deadlock
 (`40P01`) is retried, up to 10 attempts, after a jittered pause that doubles from 10 ms to 500 ms
@@ -301,74 +279,3 @@ histogram_quantile(0.5, sum by (le) (
    ```
 
 3. Open Grafana at <http://127.0.0.1:3000> -> **Explore** -> **Mimir** and query any of the PromQL series above (for example, `garimpo_jobs`, `garimpo_jobs_leases_overdue`, `garimpo_workers`, `garimpo_jobs_completed`, `garimpo_job_queue_wait_bucket`, `garimpo_job_run_duration_bucket`, `garimpo_github_webhooks`, `garimpo_github_check_run_failures`).
-
-## Data Sources
-
-A signed-in admin connects a Grafana under **Data sources** (`/data-sources`), with no deployment
-change. Project probes then read its Loki, Prometheus (or Mimir) and Tempo datasources, which
-garimpo calls **feeds**.
-
-1. **Create a token.** In Grafana, add a service account with the **Viewer** role and create a
-   token for it. garimpo warns when a token can do more than read.
-2. **Connect.** Paste the Grafana URL and the token. garimpo first checks that the URL answers as
-   a Grafana, without the token, then lists the datasources. An unreachable host, a redirect,
-   something other than Grafana, a refused token and a token that sees no usable feed each show
-   their own error, and nothing is saved.
-3. **Map the project.** On the project's observability page, choose feeds and **Suggest scope**.
-   garimpo proposes the services named like the project's slug (for `elo`: `elo`, `elo-signet`,
-   `elo-testnet4`). Nothing is saved until a person saves the scope.
-4. **Add a probe** and choose its feed. Metrics need a Prometheus feed, logs a Loki feed, and
-   traces a Tempo or Prometheus feed. The next sweep runs it.
-5. **Or ask for probes.** With [analysis turned on](analyst.md#opt-in) and a runner paired,
-   **Propose probes** asks an agent for some, and you
-   [accept, edit or reject](analyst.md#proposed-probes) each one.
-
-Rules garimpo keeps:
-
-- The token is sealed in Postgres, bound to its own row. No page, API answer, log line or trace
-  shows it. To change it, paste a new one. To change the URL, connect a new data source.
-- Requests go only to the host of the base URL, with a timeout and a size limit. Redirects are
-  never followed.
-- The URL must use `https`. Plain `http` is an explicit choice for a private or in-cluster host,
-  and garimpo refuses it when the name resolves to a public address.
-- A data source that probes use can't be disconnected. The error names the probes.
-- garimpo keeps at most 64 feeds of one Grafana: first those that probes use, then those it
-  already knows.
-- A datasource that disappears from Grafana is marked missing at the next check. Its probes stay.
-
-### Analyst Queries
-
-An MCP token of scope `analyst` reads the signals of one project through this Grafana: see
-[Signal Tools](mcp.md#signal-tools-analyst-scope-only). The project's saved scope decides what it
-can read. garimpo parses every query and writes the scoped one itself, so a query that it doesn't
-fully understand is refused.
-
-| Signal | Scope added | What the caller writes |
-| --- | --- | --- |
-| Logs | The scope's Loki selector, or `namespace` and `service_name` from the scope | A pipeline, after the selector |
-| Metrics | A `job` matcher in every selector | PromQL |
-| Traces | `resource.service.name` is the scope's Tempo service, or one of its services | A condition on one span |
-
-For metrics, `job` must be a service of the project, alone or after a `/` and the project's slug,
-its namespace, or one of its services (for `elo`: `elo`, `elo-signet`, `elo/elo-signet`). Series
-with any other `job`, or with none, stay out of reach.
-
-Refused queries:
-
-- **PromQL:** comments, the `@` modifier, negative offsets, unknown functions, labels starting with
-  `__` other than `__name__`, over 16 selectors, over 2 nested subqueries, a subquery with over
-  11000 points across the window and its own range, and ranges or offsets reaching over 14 days
-  back.
-- **LogQL:** a stream selector, a metric query, and the stages `line_format`, `label_format`,
-  `unwrap`, `drop`, `keep` and `distinct`.
-- **TraceQL:** braces, pipelines, and fields that aren't the span's own, such as `rootServiceName`
-  and `parent.*`.
-
-Limits to know about:
-
-- Widening a project's scope widens what its analyst tokens can read, at once.
-- Traces are matched by service name alone. Two projects that share a service name see each
-  other's spans.
-- Secrets of known shapes are replaced by `[REDACTED]` in signal results. This catches accidents
-  and isn't a boundary: a secret of an unknown shape passes. `job_log` is redacted the same way for
-  `analyst` tokens, and not for `read` and `write` ones.

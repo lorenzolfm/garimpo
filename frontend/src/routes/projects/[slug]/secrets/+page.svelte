@@ -1,25 +1,28 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
+  import { afterNavigate } from "$app/navigation";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
+  import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import { tick } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    FormField,
-    HiddenInput,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    TextareaInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
     PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
+    canSubmitSecretSave,
     defaultBranchPatternFor,
     secretByteLength,
+    shouldDismissSecretPanelOnEscape,
     type ProjectSecretMetaView,
+    type SecretPendingMutation,
   } from "$lib/secrets";
   import type { ActionData, PageData } from "./$types";
 
@@ -50,8 +53,10 @@
   }
 
   let panel = $derived(panelFor(form, data.project.id));
-  let pending = $state<"save" | "delete" | null>(null);
-  let valueBytes = $state<number | null>(0);
+  let pending = $state<SecretPendingMutation>(null);
+  let activeMutationToken = 0;
+  let secretValue = $state("");
+  const valueBytes = $derived(secretByteLength(secretValue));
   const valueTooLarge = $derived(valueBytes === null);
   const byteLimit = PROJECT_SECRET_PLAINTEXT_BYTES_MAX.toLocaleString("en-US");
   const defaultBranchPattern = $derived(defaultBranchPatternFor(data.project.defaultBranch));
@@ -63,6 +68,13 @@
     data.secretsState.kind === "loaded" ? data.secretsState.secrets.length : null,
   );
   const atLimit = $derived(secretCount !== null && secretCount >= data.secretLimit);
+  const canSaveSecret = $derived(canSubmitSecretSave({ pending, valueTooLarge, secretsProblem }));
+
+  afterNavigate(() => {
+    activeMutationToken += 1;
+    pending = null;
+    secretValue = "";
+  });
 
   let addSecretButton = $state<HTMLButtonElement | undefined>(undefined);
   let addFirstSecretButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -70,15 +82,53 @@
   let secretValueInput = $state<HTMLTextAreaElement | undefined>(undefined);
   let keepSecretButton = $state<HTMLButtonElement | undefined>(undefined);
 
+  function focusEnabledButton(button: HTMLButtonElement | undefined): boolean {
+    if (!button || button.disabled) {
+      return false;
+    }
+    button.focus();
+    return true;
+  }
+
+  function focusEnabledTriggerById(elementId: string): boolean {
+    if (typeof document === "undefined") {
+      return false;
+    }
+    const trigger = document.getElementById(elementId);
+    if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
+      trigger.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function focusFirstRowRotateTrigger(): boolean {
+    const firstId = secrets[0]?.id;
+    return firstId ? focusEnabledTriggerById(`rotate-secret-${firstId}`) : false;
+  }
+
   async function openCreateForm(source: "header" | "empty") {
-    valueBytes = 0;
+    if (pending !== null) {
+      return;
+    }
+    secretValue = "";
+    const token = activeMutationToken;
+    const projectId = data.project.id;
     panel = { mode: "create", source, name: "", branchPattern: defaultBranchPattern };
     await tick();
+    if (token !== activeMutationToken || data.project.id !== projectId || panel.mode !== "create") {
+      return;
+    }
     secretNameInput?.focus();
   }
 
   async function openRotateForm(secret: ProjectSecretMetaView) {
-    valueBytes = 0;
+    if (pending !== null) {
+      return;
+    }
+    secretValue = "";
+    const token = activeMutationToken;
+    const projectId = data.project.id;
     panel = {
       mode: "rotate",
       secretId: secret.id,
@@ -86,36 +136,103 @@
       branchPattern: secret.branchPattern,
     };
     await tick();
+    if (
+      token !== activeMutationToken ||
+      data.project.id !== projectId ||
+      panel.mode !== "rotate" ||
+      panel.secretId !== secret.id
+    ) {
+      return;
+    }
     secretValueInput?.focus();
   }
 
   async function closeForm() {
+    if (pending !== null || panel.mode === "closed") {
+      return;
+    }
     const previous = panel;
+    const token = activeMutationToken;
+    const projectId = data.project.id;
+    secretValue = "";
     panel = { mode: "closed" };
     await tick();
-    if (previous.mode === "create" && previous.source === "empty" && addFirstSecretButton) {
-      addFirstSecretButton.focus();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      data.project.id !== projectId ||
+      panel.mode !== "closed"
+    ) {
+      return;
+    }
+    if (
+      previous.mode === "create" &&
+      previous.source === "empty" &&
+      focusEnabledButton(addFirstSecretButton)
+    ) {
       return;
     }
     if (previous.mode === "rotate" || previous.mode === "delete") {
       const prefix = previous.mode === "rotate" ? "rotate-secret" : "delete-secret-trigger";
-      const trigger = document.getElementById(`${prefix}-${previous.secretId}`);
-      if (trigger) {
-        trigger.focus();
+      if (focusEnabledTriggerById(`${prefix}-${previous.secretId}`)) {
         return;
       }
     }
-    addSecretButton?.focus();
+    if (focusEnabledButton(addSecretButton)) {
+      return;
+    }
+    focusFirstRowRotateTrigger();
   }
 
   async function toggleDelete(secretId: string) {
+    if (pending !== null) {
+      return;
+    }
     if (panel.mode === "delete" && panel.secretId === secretId) {
       await closeForm();
       return;
     }
+    const token = activeMutationToken;
+    const projectId = data.project.id;
     panel = { mode: "delete", secretId };
     await tick();
+    if (
+      token !== activeMutationToken ||
+      data.project.id !== projectId ||
+      panel.mode !== "delete" ||
+      panel.secretId !== secretId
+    ) {
+      return;
+    }
     keepSecretButton?.focus();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (typeof document === "undefined") {
+      return;
+    }
+    let focusInsideDeleteControls = false;
+    if (panel.mode === "delete") {
+      const row = document.getElementById(`delete-secret-${panel.secretId}`);
+      const trigger = document.getElementById(`delete-secret-trigger-${panel.secretId}`);
+      const active = document.activeElement;
+      focusInsideDeleteControls = Boolean(row?.contains(active) || active === trigger);
+    }
+    if (
+      !shouldDismissSecretPanelOnEscape({
+        panelMode: panel.mode,
+        pending,
+        key: event.key,
+        isComposing: event.isComposing,
+        defaultPrevented: event.defaultPrevented,
+        externalDialogOpen: hasExternalOpenDialog(document, null),
+        focusInsideDeleteControls,
+      })
+    ) {
+      return;
+    }
+    event.preventDefault();
+    void closeForm();
   }
 
   const columns: DataTableColumns = [
@@ -125,6 +242,8 @@
     { label: "Actions", align: "right" },
   ];
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-6">
   <div class="flex flex-wrap items-start justify-between gap-4">
@@ -193,7 +312,7 @@
         and Garimpo caches.
         <a
           href="/machines?pair=1&preset=deploy"
-          class="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+          class="font-medium text-fg-primary underline underline-offset-2 hover:decoration-2"
         >
           Pair a deploy worker
         </a>
@@ -250,19 +369,79 @@
           method="POST"
           action="?/save"
           class="space-y-4"
-          use:enhance={({ formElement }) => {
+          use:enhance={({ cancel, formElement }) => {
+            if (!canSubmitSecretSave({ pending, valueTooLarge, secretsProblem })) {
+              cancel();
+              return;
+            }
+            const token = ++activeMutationToken;
+            const submittedProjectId = data.project.id;
             const source = panel.mode === "create" ? panel.source : undefined;
+            const rotatedSecretId = panel.mode === "rotate" ? panel.secretId : null;
             pending = "save";
-            formElement.reset();
-            valueBytes = 0;
-            return async ({ update }) => {
+            secretValue = "";
+            return async ({ result, update }) => {
               try {
+                if (token !== activeMutationToken || data.project.id !== submittedProjectId) {
+                  return;
+                }
                 await update({ reset: false });
+                if (token !== activeMutationToken || data.project.id !== submittedProjectId) {
+                  return;
+                }
+                if (result.type === "success") {
+                  formElement.reset();
+                }
                 if (source && panel.mode === "create") {
                   panel = { ...panel, source };
                 }
               } finally {
-                pending = null;
+                if (token === activeMutationToken) {
+                  secretValue = "";
+                  if (pending === "save") {
+                    pending = null;
+                  }
+                }
+              }
+              if (
+                result.type === "redirect" ||
+                token !== activeMutationToken ||
+                data.project.id !== submittedProjectId
+              ) {
+                return;
+              }
+              await tick();
+              if (
+                typeof document === "undefined" ||
+                token !== activeMutationToken ||
+                data.project.id !== submittedProjectId ||
+                pending !== null
+              ) {
+                return;
+              }
+              if (result.type === "success" && panel.mode === "closed") {
+                const savedSecretId =
+                  form?.intent === "save" && form.saved ? form.secret.id : rotatedSecretId;
+                if (
+                  rotatedSecretId !== null &&
+                  focusEnabledTriggerById(`rotate-secret-${rotatedSecretId}`)
+                ) {
+                  return;
+                }
+                if (focusEnabledButton(addSecretButton)) {
+                  return;
+                }
+                if (
+                  savedSecretId !== null &&
+                  focusEnabledTriggerById(`rotate-secret-${savedSecretId}`)
+                ) {
+                  return;
+                }
+                focusFirstRowRotateTrigger();
+              } else if (panel.mode === "create") {
+                secretNameInput?.focus();
+              } else if (panel.mode === "rotate") {
+                secretValueInput?.focus();
               }
             };
           }}
@@ -340,12 +519,12 @@
           <FormField for="secret-value" label="Secret value">
             <TextareaInput
               bind:element={secretValueInput}
+              bind:value={secretValue}
               id="secret-value"
               name="value"
               rows={4}
               mono
               disabled={pending !== null}
-              oninput={(event) => (valueBytes = secretByteLength(event.currentTarget.value))}
               required
               autocomplete="off"
               spellcheck={false}
@@ -379,12 +558,7 @@
               disabled={pending !== null}
               onclick={closeForm}>Cancel</Button
             >
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              disabled={pending !== null || valueTooLarge || secretsProblem !== null}
-            >
+            <Button type="submit" variant="primary" size="sm" disabled={!canSaveSecret}>
               {#if pending === "save"}
                 Saving...
               {:else if panel.mode === "rotate"}
@@ -421,7 +595,7 @@
       {/if}
     </SurfaceCard>
   {:else if secrets.length > 0}
-    <DataTable caption={`Secrets for ${data.project.slug}`} {columns}>
+    <DataTable caption={`Secrets for ${data.project.slug}`} {columns} stickyLastColumn>
       {#each secrets as secret (secret.id)}
         {@const isConfirmingDelete = panel.mode === "delete" && panel.secretId === secret.id}
         {@const deletePanelId = `delete-secret-${secret.id}`}
@@ -473,14 +647,61 @@
                 method="POST"
                 action="?/delete"
                 class="flex flex-wrap items-center justify-between gap-3"
-                use:enhance={() => {
+                use:enhance={({ cancel }) => {
+                  if (pending !== null) {
+                    cancel();
+                    return;
+                  }
+                  const token = ++activeMutationToken;
+                  const submittedProjectId = data.project.id;
+                  const deletingId = secret.id;
+                  const neighbors = captureDeleteFocusNeighbors(
+                    secrets.map((item) => item.id),
+                    deletingId,
+                  );
                   pending = "delete";
-                  return async ({ update }) => {
+                  return async ({ result, update }) => {
                     try {
+                      if (token !== activeMutationToken || data.project.id !== submittedProjectId) {
+                        return;
+                      }
                       await update({ reset: false });
                     } finally {
-                      pending = null;
+                      if (token === activeMutationToken && pending === "delete") {
+                        pending = null;
+                      }
                     }
+                    if (
+                      result.type === "redirect" ||
+                      token !== activeMutationToken ||
+                      data.project.id !== submittedProjectId
+                    ) {
+                      return;
+                    }
+                    await tick();
+                    if (
+                      typeof document === "undefined" ||
+                      token !== activeMutationToken ||
+                      data.project.id !== submittedProjectId ||
+                      pending !== null ||
+                      panel.mode !== "closed"
+                    ) {
+                      return;
+                    }
+                    const candidateIds = deleteFocusCandidateIds(
+                      neighbors,
+                      result.type === "success" ? "deleted" : "retained",
+                      secrets[0]?.id ?? null,
+                    );
+                    for (const candidateId of candidateIds) {
+                      if (focusEnabledTriggerById(`delete-secret-trigger-${candidateId}`)) {
+                        return;
+                      }
+                    }
+                    if (focusEnabledButton(addFirstSecretButton)) {
+                      return;
+                    }
+                    focusEnabledButton(addSecretButton);
                   };
                 }}
               >

@@ -1,9 +1,15 @@
 import type { ActionResult } from "$app/forms";
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import type { FailureCauseName } from "$lib/failures";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
-import { assertInvariant } from "$lib/invariant";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { jobStateLabel } from "$lib/labels";
+import {
+  captureDeleteFocusNeighbors,
+  deleteFocusCandidateIds,
+  type DeleteFocusNeighbors,
+  type DeleteFocusOutcome,
+} from "$lib/list-focus";
 
 export type RunPriority = "high" | "normal" | "low";
 
@@ -170,6 +176,61 @@ export function pruneUnsetDispatchInputFormData(
 }
 
 const DISPATCH_FAILURE_FALLBACK = "The run could not be started. Please try again.";
+export const DISPATCH_INPUTS_LOAD_FALLBACK = "Could not load dispatch inputs for this branch.";
+
+function nonEmptyTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function dispatchInputsLoadErrorMessage(body: unknown): string {
+  assertInvariant(
+    DISPATCH_INPUTS_LOAD_FALLBACK.trim().length > 0,
+    "dispatch inputs load fallback message must be non-empty",
+  );
+  if (typeof body === "object" && body !== null) {
+    const record = body as Record<string, unknown>;
+    const problem = nonEmptyTrimmedString(record.problem);
+    if (problem !== null) {
+      return problem;
+    }
+    const error = nonEmptyTrimmedString(record.error);
+    if (error !== null) {
+      return error;
+    }
+  }
+  return DISPATCH_INPUTS_LOAD_FALLBACK;
+}
+
+export type DispatchInputsFetchResult =
+  | { readonly ok: true; readonly inputs: DispatchInputSpecView[] }
+  | { readonly ok: false; readonly message: string };
+
+export function parseDispatchInputsResponse(ok: boolean, body: unknown): DispatchInputsFetchResult {
+  assertInvariant(typeof ok === "boolean", "dispatch inputs response ok flag must be boolean");
+  assertInvariant(
+    DISPATCH_INPUTS_LOAD_FALLBACK.trim().length > 0,
+    "dispatch inputs load fallback message must be non-empty",
+  );
+  if (!ok) {
+    return { ok: false, message: dispatchInputsLoadErrorMessage(body) };
+  }
+  if (
+    typeof body === "object" &&
+    body !== null &&
+    "inputs" in body &&
+    Array.isArray((body as { inputs?: unknown }).inputs)
+  ) {
+    return {
+      ok: true,
+      inputs: (body as { inputs: DispatchInputSpecView[] }).inputs,
+    };
+  }
+  return { ok: false, message: DISPATCH_INPUTS_LOAD_FALLBACK };
+}
 
 export function dispatchFailureMessage(
   result: Extract<ActionResult, { type: "failure" | "error" }>,
@@ -269,6 +330,107 @@ export function jobStatusBadge(
     return { tone: stateTone(job.state), label: "Waiting for a deploy worker" };
   }
   return { tone: stateTone(job.state), label: jobStateLabel(job.state) };
+}
+
+export const RUN_JOBS_MAX = 512;
+
+assertInvariant(Number.isInteger(RUN_JOBS_MAX), "RUN_JOBS_MAX must be an integer");
+assertInvariant(RUN_JOBS_MAX > 0, "RUN_JOBS_MAX must be positive");
+
+const FAILING_JOB_STATES = new Set(["failed", "crashed", "timed_out", "worker_lost", "incomplete"]);
+
+export function isFailingJobState(state: string): boolean {
+  return FAILING_JOB_STATES.has(state);
+}
+
+export type NetworkFailureSummary =
+  | { readonly kind: "none" }
+  | {
+      readonly kind: "partial";
+      readonly networkOnlyCount: number;
+      readonly failingCount: number;
+    }
+  | {
+      readonly kind: "all";
+      readonly networkOnlyCount: number;
+    };
+
+export function isNetworkOnlyFailure(
+  job: Pick<JobView, "state" | "networkFailure" | "lostLeaseTerminal">,
+): boolean {
+  assertInvariant(typeof job.state === "string", "job state must be a string");
+  assertInvariant(job.state.trim().length > 0, "job state must be non-empty");
+  return (
+    isFailingJobState(job.state) && job.networkFailure === true && job.lostLeaseTerminal !== true
+  );
+}
+
+export function summarizeNetworkFailures(
+  failingJobs: readonly Pick<JobView, "state" | "networkFailure" | "lostLeaseTerminal">[],
+): NetworkFailureSummary {
+  assertInvariant(
+    failingJobs.length <= RUN_JOBS_MAX,
+    `failing job count ${failingJobs.length} exceeds RUN_JOBS_MAX (${RUN_JOBS_MAX})`,
+  );
+  const failingCount = failingJobs.length;
+  let networkOnlyCount = 0;
+  for (const job of failingJobs) {
+    assertInvariant(
+      isFailingJobState(job.state),
+      `summarizeNetworkFailures expects failing jobs, got state ${job.state}`,
+    );
+    if (isNetworkOnlyFailure(job)) {
+      networkOnlyCount += 1;
+    }
+  }
+  assertInvariant(networkOnlyCount >= 0, "networkOnlyCount must be non-negative");
+  assertInvariant(
+    networkOnlyCount <= failingCount,
+    "networkOnlyCount must not exceed failingCount",
+  );
+  if (networkOnlyCount === 0) {
+    return { kind: "none" };
+  }
+  if (networkOnlyCount === failingCount) {
+    assertInvariant(networkOnlyCount > 0, "all-network summary requires at least one failing job");
+    return { kind: "all", networkOnlyCount };
+  }
+  assertInvariant(
+    networkOnlyCount < failingCount,
+    "partial-network summary requires non-network failing jobs",
+  );
+  return { kind: "partial", networkOnlyCount, failingCount };
+}
+
+export function networkFailureBannerGuidance(
+  summary: NetworkFailureSummary,
+  runState: string,
+): string | null {
+  assertInvariant(typeof runState === "string", "runState must be a string");
+  assertInvariant(runState.trim().length > 0, "runState must be non-empty");
+  switch (summary.kind) {
+    case "none":
+    case "partial":
+      return null;
+    case "all": {
+      assertInvariant(
+        Number.isInteger(summary.networkOnlyCount),
+        "networkOnlyCount must be an integer",
+      );
+      assertInvariant(summary.networkOnlyCount > 0, "all-network summary must be non-empty");
+      const canRerunFailedRun = runState === "failed" || runState === "cancelled";
+      if (canRerunFailedRun) {
+        return summary.networkOnlyCount === 1
+          ? "This failing job hit a transient network fetch — safe to rerun failed jobs"
+          : "All failing jobs hit transient network fetches — safe to rerun failed jobs";
+      }
+      return summary.networkOnlyCount === 1
+        ? "This failing job hit a transient network fetch"
+        : "All failing jobs so far hit transient network fetches";
+    }
+    default:
+      return assertNever(summary, "NetworkFailureSummary");
+  }
 }
 
 export type JobResourceUsageView = {
@@ -371,6 +533,17 @@ export type JobWait =
   | { readonly kind: "lost_lease" };
 
 const RECOVERY_REASON_PREFIXES = ["retry backoff", "lost lease on "];
+const ROUTINE_REASON_PREFIXES = [
+  "run is held",
+  "waiting behind ",
+  "waiting for job ",
+  "waiting for jobs ",
+  "waiting for next worker poll",
+  "waiting for upstream dependencies",
+  "waiting with ",
+];
+const NO_WORKER_WAIT_PREFIXES = [...RECOVERY_REASON_PREFIXES, ...ROUTINE_REASON_PREFIXES];
+const GATED_REASON = /^waiting for \S+: /;
 
 export function jobWait(job: JobView, now: Date = new Date()): JobWait | null {
   if (job.state !== "queued") {
@@ -381,7 +554,7 @@ export function jobWait(job: JobView, now: Date = new Date()): JobWait | null {
     return { kind: "backoff", countdown };
   }
   const reason = (job.waitReason ?? "").trim();
-  if (reason.length > 0 && !RECOVERY_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix))) {
+  if (reason.length > 0 && !NO_WORKER_WAIT_PREFIXES.some((prefix) => reason.startsWith(prefix))) {
     return { kind: "worker", reason };
   }
   if (jobLostWorkers(job).length > 0 && job.waitsForDeployWorker !== true) {
@@ -464,7 +637,7 @@ export function classifyWaitReason(reason: string | null | undefined): WaitReaso
   if (normalized.startsWith("released by ")) {
     return "released";
   }
-  if (normalized.startsWith("waiting for ")) {
+  if (GATED_REASON.test(normalized)) {
     return "gated";
   }
   return "waiting";
@@ -719,10 +892,6 @@ export function streamBadge(stream: LogStreamName): LogStreamBadge | null {
   }
 }
 
-export function streamLabel(stream: LogStreamName): LogStreamBadge["label"] | null {
-  return streamBadge(stream)?.label ?? null;
-}
-
 export function streamBadgeClass(stream: BadgedLogStreamName): string {
   switch (stream) {
     case "stderr":
@@ -948,6 +1117,68 @@ export function isValidShaFilter(value: string): boolean {
   return COMMIT_PREFIX_PATTERN.test(value);
 }
 
+function resolveValidTextFilterDraft(
+  rawDraft: string,
+  currentValue: string | null | undefined,
+  normalize: (raw: string | null | undefined) => string | null,
+  isValid: (value: string) => boolean,
+): string | null {
+  assertInvariant(typeof rawDraft === "string", "text filter draft must be a string");
+  assertInvariant(
+    currentValue === null || currentValue === undefined || typeof currentValue === "string",
+    "current text filter must be a string, null, or undefined",
+  );
+  const normalized = normalize(rawDraft);
+  if (normalized === null) {
+    return null;
+  }
+  if (isValid(normalized)) {
+    return normalized;
+  }
+  return currentValue ?? null;
+}
+
+export function mergeValidTextFilterDrafts(
+  current: RunsFilters,
+  drafts: RunsTextDrafts,
+): RunsFilters {
+  assertInvariant(
+    current !== null && typeof current === "object",
+    "current filters must be an object",
+  );
+  assertInvariant(drafts !== null && typeof drafts === "object", "text drafts must be an object");
+  return {
+    ...current,
+    branch: resolveValidTextFilterDraft(
+      drafts.branch,
+      current.branch,
+      normalizeBranchFilter,
+      isValidBranchFilter,
+    ),
+    actor: resolveValidTextFilterDraft(
+      drafts.actor,
+      current.actor,
+      normalizeActorFilter,
+      isValidActorFilter,
+    ),
+    sha: resolveValidTextFilterDraft(drafts.sha, current.sha, normalizeShaFilter, isValidShaFilter),
+  };
+}
+
+export function buildRunsFilterLinkUrl(
+  current: RunsFilters,
+  drafts: RunsTextDrafts,
+  overrides: Partial<RunsFilters>,
+): string {
+  assertInvariant(
+    overrides !== null && typeof overrides === "object",
+    "filter overrides must be an object",
+  );
+  const url = buildRunsUrl({ ...mergeValidTextFilterDrafts(current, drafts), ...overrides });
+  assertInvariant(url === "/runs" || url.startsWith("/runs?"), `unexpected runs url: ${url}`);
+  return url;
+}
+
 export function buildRunsUrl(filters: Partial<RunsFilters>, show?: number): string {
   const params = new URLSearchParams();
   if (filters.projectId !== undefined && filters.projectId !== null) {
@@ -973,6 +1204,62 @@ export function buildRunsUrl(filters: Partial<RunsFilters>, show?: number): stri
   }
   const query = params.toString();
   return query === "" ? "/runs" : `/runs?${query}`;
+}
+
+export const RUNS_FILTER_FALLBACK_ID = "runs-filter-project";
+export const RUNS_RELEASE_BANNER_LINK_ID = "runs-release-banner-link";
+
+export function releaseRunButtonId(runId: string): string {
+  assertInvariant(runId.trim().length > 0, "runId must be non-empty");
+  return `release-run-${runId}`;
+}
+
+export function runRowLinkId(runId: string): string {
+  assertInvariant(runId.trim().length > 0, "runId must be non-empty");
+  return `run-link-${runId}`;
+}
+
+export function captureHeldRunFocusNeighbors(
+  heldRunIds: readonly string[],
+  releasingRunId: string,
+): DeleteFocusNeighbors {
+  const index = heldRunIds.indexOf(releasingRunId);
+  const nearbyRunIds = index === -1 ? [] : heldRunIds.slice(Math.max(0, index - 1), index + 2);
+  return captureDeleteFocusNeighbors(nearbyRunIds, releasingRunId);
+}
+
+export function releaseRunFocusCandidateIds(
+  neighbors: DeleteFocusNeighbors,
+  outcome: DeleteFocusOutcome,
+  firstHeldRunId: string | null,
+): string[] {
+  return [
+    ...deleteFocusCandidateIds(neighbors, outcome, firstHeldRunId).map(releaseRunButtonId),
+    runRowLinkId(neighbors.deletingId),
+    RUNS_RELEASE_BANNER_LINK_ID,
+    RUNS_FILTER_FALLBACK_ID,
+  ];
+}
+
+export type HeldRunRelease =
+  | { kind: "released"; runId: string }
+  | { kind: "started_another"; runId: string; startedRunId: string };
+
+export function dismissReleaseBannerFocusCandidateIds(
+  release: HeldRunRelease | null,
+  firstVisibleRunId: string | null,
+): string[] {
+  const runIds: string[] = [];
+  if (release !== null) {
+    runIds.push(release.runId);
+    if (release.kind === "started_another") {
+      runIds.push(release.startedRunId);
+    }
+  }
+  if (firstVisibleRunId !== null) {
+    runIds.push(firstVisibleRunId);
+  }
+  return [...new Set(runIds.map(runRowLinkId)), RUNS_FILTER_FALLBACK_ID];
 }
 
 export function formatWorkerLabel(

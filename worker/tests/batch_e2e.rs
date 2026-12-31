@@ -186,6 +186,12 @@ async fn a_shutdown_ends_the_podman_probe() {
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: missing.clone(),
         nix_eval_jobs_binary: missing,
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: Some(garimpo_worker::options::BatchConfig {

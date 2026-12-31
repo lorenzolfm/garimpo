@@ -16,6 +16,15 @@ pub(crate) fn relying_party() -> webauthn::RelyingParty {
     webauthn::RelyingParty::new(RELYING_PARTY_ID, ORIGIN).unwrap()
 }
 
+pub(crate) struct Base<'a> {
+    pub(crate) sql: &'a str,
+    pub(crate) connections_max: std::num::NonZeroU16,
+    pub(crate) idle_max: std::time::Duration,
+}
+
+const DEFAULTS: Base<'static> =
+    Base { sql: "", connections_max: std::num::NonZeroU16::MIN, idle_max: IDLE_MAX };
+
 pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
@@ -36,41 +45,42 @@ impl Served {
     pub(crate) async fn start_behind(
         trusted_proxies: features::forwarded::TrustedProxies,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(trusted_proxies, "1".parse()?, None).await
+        Self::start_with(DEFAULTS, trusted_proxies, "1".parse()?).await
     }
 
     pub(crate) async fn start_held(
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(features::forwarded::TrustedProxies::none(), error_floor, None).await
+        let trusted_proxies = features::forwarded::TrustedProxies::none();
+        Self::start_with(DEFAULTS, trusted_proxies, error_floor).await
     }
 
-    pub(crate) async fn start_reading(
-        integrations: features::integrations::Source,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) async fn start_on(base: Base<'_>) -> Result<Self, Box<dyn std::error::Error>> {
         let trusted_proxies = features::forwarded::TrustedProxies::none();
-        Self::start_with(trusted_proxies, "1".parse()?, Some(integrations)).await
+        Self::start_with(base, trusted_proxies, "1".parse()?).await
     }
 
     async fn start_with(
+        base: Base<'_>,
         trusted_proxies: features::forwarded::TrustedProxies,
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
-        integrations: Option<features::integrations::Source>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
+        look(&test_database).await?.batch_execute(base.sql).await?;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
         let (database, _close_pool) = database_runtime::Database::build(
             test_database.database_url(),
-            database_runtime::PoolOptions::new("test", std::num::NonZeroU16::MIN, wait),
+            database_runtime::PoolOptions::new("test", base.connections_max, wait),
         );
         let pool = database.pool();
         let (sessions, _close_sessions) =
             database_runtime::Sessions::new(test_database.database_url());
         let cipher = std::sync::Arc::new(seal::testing::cipher());
-        let mut watches = garimpo::watch::Builder::bounded(STREAMS_MAX, IDLE_MAX);
+        let mut watches = garimpo::watch::Builder::bounded(STREAMS_MAX, base.idle_max);
         let run_watch = watches.hub::<features::ci_watch::RunWatch>();
         let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
         let watches = watches.build();
+        let (job_logs, log_waker) = features::job_logs::new();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
         let schedule = std::sync::Arc::new(garimpo::cron::Schedule::new(garimpo::crons::CRONS)?);
         let admin = handlers::grpc::admin::AdminState {
@@ -85,33 +95,23 @@ impl Served {
             schedule,
             commit: COMMIT.parse()?,
         };
-        let connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
-            garimpo::github::client::SharedTls::default(),
-        ));
         let state = handlers::state::AppState {
-            database: pool,
+            database: pool.clone(),
             cipher,
             indexes,
             commit: COMMIT.parse()?,
             run_watch,
             job_logs_watch,
+            job_logs,
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,
             issue_opener: None,
-            data_source_connector: std::sync::Arc::<garimpo::data_sources::GrafanaConnector>::clone(
-                &connector,
-            ),
-            signal_reader: Some(connector),
-            integrations,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),
@@ -128,6 +128,7 @@ impl Served {
         let rest_address = listeners.rest.local_addr()?;
         let mut tasks = stop::Tasks::new();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
+        tasks.spawn("log waker", |stop| log_waker.run(pool, stop));
         let (draining, drain) =
             crate::serve::spawn_drained(&mut tasks, listeners, state.clone(), admin.clone());
         let router = handlers::rest::router(state, draining.clone());
@@ -169,12 +170,18 @@ impl Served {
     }
 
     pub(crate) async fn look(&self) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
-        let (client, connection) =
-            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
-        tokio::spawn(connection);
-        client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
-        Ok(client)
+        look(&self.test_database).await
     }
+}
+
+async fn look(
+    test_database: &database::testing::TestDatabase,
+) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    client.batch_execute("SET default_transaction_isolation = 'read committed'").await?;
+    Ok(client)
 }
 
 pub(crate) fn hmac_sha256_hex(secret: &str, body: &[u8]) -> String {

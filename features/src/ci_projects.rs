@@ -90,6 +90,7 @@ struct RawProjectDefaults {
     default_labels: Option<Vec<String>>,
     cache: Option<String>,
     hold_bot_pull_requests: Option<bool>,
+    before_merge_check: Option<bool>,
     pull_request_priority: Option<RawPullRequestPriority>,
     reuse_pull_request_results: Option<bool>,
 }
@@ -113,6 +114,7 @@ struct RawDeclaredProject {
     #[serde(default)]
     cache_push_branches: Vec<String>,
     hold_bot_pull_requests: Option<bool>,
+    before_merge_check: Option<bool>,
     pull_request_priority: Option<RawPullRequestPriority>,
     reuse_pull_request_results: Option<bool>,
 }
@@ -309,6 +311,10 @@ pub fn parse_projects_toml(
             cache_name,
             cache_push_branches,
             hold_bot_pull_requests: entry.hold_bot_pull_requests.unwrap_or(default_hold),
+            before_merge_check: entry
+                .before_merge_check
+                .or(parsed.defaults.before_merge_check)
+                .unwrap_or(false),
             raise_pull_requests: pull_request_priority == RawPullRequestPriority::High,
             reuse_pull_request_results: entry.reuse_pull_request_results.unwrap_or(default_reuse),
             enabled,
@@ -355,6 +361,7 @@ pub async fn reconcile_declared_projects(
     let outcome = pool
         .write(async move |connection| {
             let declared = std::sync::Arc::clone(&declared);
+            let checking = database::queries::before_merge::enabled_projects(connection).await?;
             let outcome =
                 database::queries::ci_projects::reconcile_git_projects(connection, &declared)
                     .await?;
@@ -363,6 +370,18 @@ pub async fn reconcile_declared_projects(
                 ..
             } = &outcome
             {
+                for project in upserted.iter().filter(|p| p.enabled && p.before_merge_check) {
+                    match checking.iter().find(|prior| prior.id == project.id) {
+                        None => crate::before_merge::backfill(connection, project.id, None).await?,
+                        Some(prior)
+                            if database::types::ProjectMode::from_stored(prior.mode)
+                                != project.mode =>
+                        {
+                            crate::before_merge::refresh(connection, project.id, None).await?;
+                        },
+                        Some(_) => {},
+                    }
+                }
                 for project in upserted.iter().filter(|project| project.hold_bot_pull_requests) {
                     crate::github::hold_pending_bot_runs(connection, project).await?;
                 }

@@ -1,23 +1,14 @@
 <script lang="ts">
-  import { deserialize, enhance, type SubmitFunction } from "$app/forms";
-  import { goto, invalidate } from "$app/navigation";
-  import StepUpModal, {
-    StepUpActionError,
-    type StepUpPayload,
-  } from "$lib/components/StepUpModal.svelte";
-  import DesignCanvas from "$lib/components/loops/DesignCanvas.svelte";
-  import DesignSystem from "$lib/components/loops/DesignSystem.svelte";
-  import SuggestionEvidence from "$lib/components/loops/SuggestionEvidence.svelte";
-  import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
-  import { AlertBanner, Button, SurfaceCard, TabList } from "$lib/components/ui";
-  import { versionToStart, type DesignVersionView } from "$lib/design-canvas";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { goto } from "$app/navigation";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TabList from "$lib/components/ui/TabList.svelte";
   import { canCheckNow, planEdit, type PlanEdit } from "$lib/fix-check";
-  import { INBOX_KINDS, itemHref, labelIn } from "$lib/inbox";
+  import { itemHref } from "$lib/inbox";
   import {
     ITEM_TABS,
-    STARTED_POLLS_MAX,
-    STARTED_POLL_MS,
-    needsStepUp,
     neighbourOfKey,
     originText,
     startText,
@@ -25,45 +16,28 @@
     type ItemView,
     type SolutionView,
   } from "$lib/inbox-item";
+  import { ssrOptionalInboxPanels, type PreloadedInboxPanels } from "$lib/inbox-ssr-panels";
+  import { assertInvariant } from "$lib/invariant";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
-  import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
-  import { readFilingOutcome } from "$lib/sentinel";
-  import type { PasskeyEnrollment } from "$lib/step-up";
-  import { tick, untrack } from "svelte";
-  import FixPlan from "./FixPlan.svelte";
-  import FixResult from "./FixResult.svelte";
-  import ItemActivity from "./ItemActivity.svelte";
-  import ItemEvidence from "./ItemEvidence.svelte";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
+  import { optionOfKey } from "$lib/solutions";
+  import { onDestroy, tick, untrack } from "svelte";
   import ItemHeader from "./ItemHeader.svelte";
   import SolutionCard, { type PromptDraft } from "./SolutionCard.svelte";
 
   interface Props {
     item: ItemView;
-    suggestion: SuggestionDetailView | null;
-    hasFailed: boolean;
     now: number;
-    passkeyEnrollment: PasskeyEnrollment | null;
-    totpEnabled: boolean;
+    preloadedPanels?: PreloadedInboxPanels;
     problem?: string;
     message?: string;
   }
 
-  let {
-    item,
-    suggestion,
-    hasFailed,
-    now,
-    passkeyEnrollment,
-    totpEnabled,
-    problem,
-    message,
-  }: Props = $props();
+  let { item, now, preloadedPanels, problem, message }: Props = $props();
 
   const uid = $props.id();
-  const design = $derived(suggestion?.design ?? null);
   const ready = $derived(item.start.kind === "ready" ? item.start.ready : null);
-  const isQueued = $derived(item.start.kind === "queued");
-  const issue = $derived(suggestion === null ? item.member.issueUrl : null);
+  const issue = $derived(item.member.issueUrl);
   const hasIssue = $derived(item.member.issueUrl !== null);
   const plan = $derived.by(() => {
     if (item.plan === null) {
@@ -71,63 +45,135 @@
     }
     return planEdits?.digest === item.plan.digest ? planEdits : planEdit(item.plan);
   });
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 
+  const facts = $derived(item.sources);
   let tab = $state<ItemTabName>("solutions");
   let edits = $state<Record<string, Partial<PromptDraft>>>({});
   let startingOption = $state<number | null>(null);
+  let isCheckingNow = $state(false);
   let planEdits = $state<PlanEdit | null>(null);
-  let toConfirm = $state<{ action: "start" | "answerFix"; form: FormData; title: string } | null>(
-    null,
-  );
-  let isPollingPaused = $state(false);
-  let pickedOption = $state(untrack(() => item.chosen ?? item.recommended));
-  let picks = $state<Record<number, string>>(
-    untrack(() => {
-      const first =
-        design && (design.chosenVersion ?? versionToStart(design, pickedOption, {})?.publicId);
-      return first ? { [pickedOption]: first } : {};
-    }),
-  );
+  let pendingSourceFocusId = $state<string | null>(null);
+  let sourceFocusGeneration = 0;
+  function createReactiveLazyComponent<T>(
+    label: string,
+    load: () => Promise<{ readonly default: T }>,
+    initial: T | null = null,
+  ) {
+    const controller = createLazyComponentController<T>({
+      label,
+      load,
+      initial,
+      onStateChange: (next) => {
+        state = next;
+      },
+    });
+    let state = $state.raw<LazyComponentState<T>>(controller.getState());
 
-  function versionOf({ option }: SolutionView): DesignVersionView | null {
-    return design && versionToStart(design, option, picks);
+    return {
+      get state() {
+        return state;
+      },
+      ensure: controller.ensure,
+      retry: controller.retry,
+      resetFailed: controller.resetFailed,
+      seed: controller.seed,
+      dispose: controller.dispose,
+    };
   }
 
-  function pick(version: DesignVersionView) {
-    pickedOption = version.option;
-    picks[version.option] = version.publicId;
-  }
+  const initialOptionalPanels = untrack(() => preloadedPanels ?? ssrOptionalInboxPanels);
 
-  function pickSolution(solution: SolutionView) {
-    const version = versionOf(solution);
-    if (version !== null) {
-      pick(version);
+  const fixPlanLoader = createReactiveLazyComponent(
+    "fix plan",
+    () => import("./FixPlan.svelte"),
+    initialOptionalPanels.fixPlan,
+  );
+  const fixResultLoader = createReactiveLazyComponent(
+    "fix result",
+    () => import("./FixResult.svelte"),
+    initialOptionalPanels.fixResult,
+  );
+  const itemActivityLoader = createReactiveLazyComponent(
+    "activity",
+    () => import("./ItemActivity.svelte"),
+    ssrOptionalInboxPanels.itemActivity,
+  );
+  const itemEvidenceLoader = createReactiveLazyComponent(
+    "evidence",
+    () => import("./ItemEvidence.svelte"),
+    ssrOptionalInboxPanels.itemEvidence,
+  );
+  const allLazyLoaders = [
+    fixPlanLoader,
+    fixResultLoader,
+    itemActivityLoader,
+    itemEvidenceLoader,
+  ] as const;
+
+  onDestroy(() => {
+    for (const loader of allLazyLoaders) {
+      loader.dispose();
     }
-  }
+  });
 
-  function keyOf(solution: SolutionView): string {
-    return `${solution.option}:${versionOf(solution)?.publicId ?? ""}`;
-  }
+  $effect.pre(() => {
+    if (!preloadedPanels) {
+      return;
+    }
+    fixPlanLoader.seed(preloadedPanels.fixPlan);
+    fixResultLoader.seed(preloadedPanels.fixResult);
+  });
+
+  $effect(() => {
+    if (item.plan && plan) {
+      fixPlanLoader.ensure();
+    }
+  });
+
+  $effect(() => {
+    if (item.fix) {
+      fixResultLoader.ensure();
+    }
+  });
+
+  $effect(() => {
+    if (tab === "activity") {
+      itemActivityLoader.ensure();
+    }
+    if (tab === "evidence") {
+      itemEvidenceLoader.ensure();
+    }
+  });
+
+  $effect(() => {
+    const targetId = pendingSourceFocusId;
+    if (targetId === null) {
+      return;
+    }
+    if (tab !== "evidence") {
+      pendingSourceFocusId = null;
+      return;
+    }
+    if (itemEvidenceLoader.state.kind !== "loaded") {
+      return;
+    }
+    const generation = sourceFocusGeneration;
+    pendingSourceFocusId = null;
+    void tick().then(() => {
+      if (tab === "evidence" && sourceFocusGeneration === generation) {
+        document.getElementById(`source-${targetId}`)?.focus();
+      }
+    });
+  });
 
   function draftOf(solution: SolutionView): PromptDraft {
-    const { issueTitle, issueBody } = versionOf(solution) ?? solution;
-    return { title: issueTitle, body: issueBody, ...edits[keyOf(solution)] };
-  }
-
-  function problemOf(solution: SolutionView): string | null {
-    return design !== null && versionOf(solution) === null
-      ? "No version of this design passes the checks. Ask for a revision first."
-      : null;
+    const { issueTitle, issueBody } = solution;
+    return { title: issueTitle, body: issueBody, ...edits[solution.option] };
   }
 
   function submitting(solution: SolutionView): SubmitFunction {
-    return ({ formData, cancel }) => {
-      if (needsStepUp(item.member.kind)) {
-        cancel();
-        toConfirm = { action: "start", form: formData, title: solution.title };
-        return;
-      }
+    return () => {
       startingOption = solution.option;
       return async ({ update }) => {
         try {
@@ -139,63 +185,45 @@
     };
   }
 
-  const answering: SubmitFunction = ({ formData, cancel }) => {
-    if (needsStepUp(item.member.kind)) {
+  const checkingNow: SubmitFunction = ({ cancel }) => {
+    if (isCheckingNow) {
       cancel();
-      const title = formData.get("answer") === "reopen" ? "Reopen the issue" : "Add the comment";
-      toConfirm = { action: "answerFix", form: formData, title };
       return;
     }
+    isCheckingNow = true;
+    return async ({ update }) => {
+      try {
+        await update({ reset: false });
+      } finally {
+        assertInvariant(isCheckingNow, "checkingNow must own pending state");
+        isCheckingNow = false;
+      }
+    };
+  };
+
+  const answering: SubmitFunction = () => {
     return ({ update }) => update({ reset: false });
   };
 
-  async function confirmStart(stepUp: StepUpPayload) {
-    if (toConfirm === null) {
+  async function openSolution(index: number) {
+    sourceFocusGeneration += 1;
+    pendingSourceFocusId = null;
+    tab = "solutions";
+    const generation = sourceFocusGeneration;
+    await tick();
+    if (tab !== "solutions" || sourceFocusGeneration !== generation) {
       return;
     }
-    const { action, form: body } = toConfirm;
-    for (const name of ["assertion", "password", "secondFactorKind", "secondFactorCode"]) {
-      body.delete(name);
-    }
-    if (stepUp.kind === "passkey") {
-      body.set("assertion", JSON.stringify(stepUp.assertion));
-    } else {
-      body.set("password", stepUp.password);
-      body.set("secondFactorKind", stepUp.secondFactorKind);
-      if (stepUp.secondFactorKind !== "none") {
-        body.set("secondFactorCode", stepUp.secondFactorCode);
-      }
-    }
-    let responseText: string;
-    try {
-      const response = await fetch(`${itemHref(item.member)}?/${action}`, {
-        method: "POST",
-        headers: { accept: "application/json", "x-sveltekit-action": "true" },
-        body,
-      });
-      responseText = await response.text();
-    } catch {
-      throw new StepUpActionError("Could not reach the server. Please try again.");
-    }
-    let result: unknown;
-    try {
-      result = deserialize(responseText);
-    } catch {
-      throw new StepUpActionError("Unexpected server response. Please try again.");
-    }
-    const outcome = readFilingOutcome(result);
-    if (outcome.kind === "failed") {
-      await invalidate("garimpo:inbox-item");
-      throw new StepUpActionError(outcome.problem);
-    }
-    toConfirm = null;
-    await goto(outcome.location, { refreshAll: true });
+    const card = document.getElementById(`solution-${index + 1}`);
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView();
   }
 
   async function openSource(id: string) {
+    sourceFocusGeneration += 1;
     tab = "evidence";
-    await tick();
-    document.getElementById(`source-${id}`)?.focus();
+    pendingSourceFocusId = id;
+    itemEvidenceLoader.ensure();
   }
 
   async function handleKeydown(event: KeyboardEvent) {
@@ -218,86 +246,64 @@
     const solution = optionOfKey(event.key, item.solutions.length);
     if (solution !== null) {
       event.preventDefault();
-      tab = "solutions";
-      await tick();
-      document.getElementById(`solution-${solution + 1}`)?.focus();
+      await openSolution(solution);
     }
   }
-
-  $effect(() => {
-    isPollingPaused = false;
-    if (!isQueued) {
-      return;
-    }
-    let remaining = STARTED_POLLS_MAX;
-    let isActive = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      remaining -= 1;
-      try {
-        await invalidate("garimpo:inbox-item");
-      } catch {
-        remaining = 0;
-      }
-      if (!isActive) {
-        return;
-      }
-      if (remaining > 0) {
-        timer = setTimeout(refresh, STARTED_POLL_MS);
-      } else {
-        isPollingPaused = true;
-      }
-    }
-    timer = setTimeout(refresh, STARTED_POLL_MS);
-    return () => {
-      isActive = false;
-      clearTimeout(timer);
-    };
-  });
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#snippet lazyPanelFallback(label: string, state: LazyComponentState<unknown>, onRetry: () => void)}
+  {#if state.kind === "failed"}
+    <AlertBanner tone="error" title={`Could not load ${label}`}>
+      {#snippet action()}
+        <Button type="button" size="sm" variant="secondary" onclick={onRetry}>Retry</Button>
+      {/snippet}
+      <p>The {label} panel failed to load. Check your connection and try again.</p>
+    </AlertBanner>
+  {:else}
+    <p role="status" class="text-xs text-fg-muted">Loading {label}…</p>
+  {/if}
+{/snippet}
+
 <div class="space-y-6">
-  <ItemHeader {item} {now} onsource={openSource} />
+  <ItemHeader {item} {now} onsource={openSource} onsolution={openSolution} />
 
   {#if problem}
     <AlertBanner>{problem}</AlertBanner>
   {:else if message}
     <AlertBanner tone="ok">{message}</AlertBanner>
   {/if}
-  {#if isQueued}
-    <AlertBanner tone="status">
-      Started. It waits for GitHub.
-      {#if isPollingPaused}
-        Automatic updates paused. <a href={itemHref(item.member)} class={link} data-sveltekit-reload
-          >Check again</a
-        >
-      {/if}
-    </AlertBanner>
-  {:else if hasFailed}
-    <AlertBanner>GitHub didn't take it. Activity says why. You can start it again.</AlertBanner>
-  {/if}
-  {#if ready?.warning}
-    <AlertBanner tone="warning">{ready.warning}</AlertBanner>
-  {/if}
   {#if issue}
     <AlertBanner tone="ok">
       It is on GitHub: <a class={link} href={issue} rel="noopener noreferrer">open the issue</a>
     </AlertBanner>
   {/if}
-  {#if suggestion}
-    <SuggestionProgress suggestion={suggestion.item.suggestion} />
-  {/if}
 
   {#if item.fix}
-    <FixResult fix={item.fix} canCheck={canCheckNow(item.fix, hasIssue)} onanswer={answering} />
+    {#if fixResultLoader.state.kind === "loaded"}
+      {@const FixResultView = fixResultLoader.state.component}
+      <FixResultView
+        fix={item.fix}
+        canCheck={canCheckNow(item.fix, hasIssue)}
+        onanswer={answering}
+      />
+    {:else}
+      {@render lazyPanelFallback("fix result", fixResultLoader.state, fixResultLoader.retry)}
+    {/if}
   {:else if canCheckNow(null, hasIssue)}
-    <form method="POST" action="?/checkNow" use:enhance class="space-y-2">
+    <form method="POST" action="?/checkNow" use:enhance={checkingNow} class="space-y-2">
       <p class="max-w-3xl text-sm text-fg-secondary">
-        Is its fix deployed already? garimpo can check it, but it didn't read the values before.
+        Has the fix already taken effect? garimpo can check it, but it didn't read the values
+        before.
       </p>
-      <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-9">
+      <Button
+        type="submit"
+        variant="secondary"
+        size="sm"
+        class="min-h-11 sm:min-h-9"
+        disabled={isCheckingNow}
+      >
         Check now
       </Button>
     </form>
@@ -331,48 +337,35 @@
         {:else if item.start.kind === "blocked"}
           <p>You can't start it: {item.start.reason}</p>
         {/if}
-        {#each item.sameProblem as other (`${other.kind}:${other.id}`)}
-          <p>
-            Same problem: <a class={link} href={itemHref(other)}>{other.title}</a>
-            ({labelIn(INBOX_KINDS, other.kind)}{other.isUnderWay ? ", already started" : ""})
-          </p>
-        {/each}
       </div>
-      {#if design && suggestion}
-        <DesignCanvas
-          suggestionId={suggestion.item.suggestion.publicId}
-          {design}
-          isNew={suggestion.item.suggestion.state === "new"}
-          picked={picks[pickedOption] ?? null}
-          onpick={pick}
-        />
-      {/if}
       {#if item.plan && plan}
-        <FixPlan plan={item.plan} edit={plan} onedit={(edit) => (planEdits = edit)} />
+        {#if fixPlanLoader.state.kind === "loaded"}
+          {@const FixPlanView = fixPlanLoader.state.component}
+          <FixPlanView plan={item.plan} edit={plan} onedit={(edit) => (planEdits = edit)} />
+        {:else}
+          {@render lazyPanelFallback("fix plan", fixPlanLoader.state, fixPlanLoader.retry)}
+        {/if}
       {/if}
       {#each item.solutions as solution, index (solution.option)}
         <SolutionCard
           {solution}
           {index}
           count={item.solutions.length}
+          isRecommended={item.noRecommendation === null}
           {ready}
           draft={draftOf(solution)}
-          isEdited={edits[keyOf(solution)] !== undefined}
+          isEdited={edits[solution.option] !== undefined}
           isChosen={item.chosen === solution.option}
           isPending={startingOption === solution.option}
-          version={versionOf(solution)?.publicId ?? null}
-          problem={problemOf(solution)}
           {plan}
           onedit={(change) => {
-            const key = keyOf(solution);
+            const key = solution.option;
             edits[key] = { ...edits[key], ...change };
           }}
-          onreset={() => delete edits[keyOf(solution)]}
+          onreset={() => delete edits[solution.option]}
           onstart={submitting(solution)}
-          onselect={() => pickSolution(solution)}
         />
       {/each}
-      {#if design}<DesignSystem system={design.system} />{/if}
     </div>
 
     <div
@@ -383,7 +376,16 @@
     >
       <SurfaceCard as="section" ariaLabelledby={`${uid}-activity`} class="space-y-4">
         <h2 id={`${uid}-activity`} class="text-lg font-semibold tracking-tight">Activity</h2>
-        <ItemActivity summary={item.activity} events={item.events} />
+        {#if itemActivityLoader.state.kind === "loaded"}
+          {@const ItemActivityView = itemActivityLoader.state.component}
+          <ItemActivityView summary={item.activity} events={item.events} {now} />
+        {:else if tab === "activity"}
+          {@render lazyPanelFallback(
+            "activity",
+            itemActivityLoader.state,
+            itemActivityLoader.retry,
+          )}
+        {/if}
       </SurfaceCard>
     </div>
 
@@ -395,30 +397,17 @@
     >
       <SurfaceCard as="section" ariaLabelledby={`${uid}-evidence`} class="space-y-4">
         <h2 id={`${uid}-evidence`} class="text-lg font-semibold tracking-tight">Evidence</h2>
-        <ItemEvidence sources={item.sources} chart={item.chart} {now} />
-        {#if suggestion}<SuggestionEvidence detail={suggestion} />{/if}
+        {#if itemEvidenceLoader.state.kind === "loaded"}
+          {@const ItemEvidenceView = itemEvidenceLoader.state.component}
+          <ItemEvidenceView sources={facts} chart={item.chart} {now} />
+        {:else if tab === "evidence"}
+          {@render lazyPanelFallback(
+            "evidence",
+            itemEvidenceLoader.state,
+            itemEvidenceLoader.retry,
+          )}
+        {/if}
       </SurfaceCard>
     </div>
   </div>
 </div>
-
-{#if passkeyEnrollment}
-  <StepUpModal
-    open={toConfirm !== null}
-    title={toConfirm?.action === "answerFix" ? "Answer on GitHub" : "Start"}
-    description="Verify your identity to authorize this write to GitHub."
-    summaryItems={[
-      { label: "Finding", value: item.member.title },
-      {
-        label: toConfirm?.action === "answerFix" ? "Action" : "Solution",
-        value: toConfirm?.title ?? "",
-      },
-    ]}
-    confirmLabel={toConfirm?.action === "answerFix" ? "Send" : "Start"}
-    confirmTone="primary"
-    {passkeyEnrollment}
-    {totpEnabled}
-    onConfirm={confirmStart}
-    onClose={() => (toConfirm = null)}
-  />
-{/if}

@@ -1,13 +1,18 @@
 pub mod suggest;
+pub(crate) mod wording;
 
 pub const BASELINE_DAYS_DEFAULT: u16 = 30;
 pub const BASELINE_DAYS_MAX: u16 = 365;
 pub const WEEKLY_RECHECK_DAYS: i64 = 7;
+pub const REFLECT_TRANSACTIONS_MAX: u16 = 4;
+const PENDING_EVALUATIONS_MAX: u16 = 2 * database::queries::insights::REFLECT_BATCH_MAX;
 const ISSUE_FETCH_CONCURRENCY_MAX: usize = 8;
 
 const _: () = assert!(BASELINE_DAYS_DEFAULT >= 1);
 const _: () = assert!(BASELINE_DAYS_DEFAULT <= BASELINE_DAYS_MAX);
 const _: () = assert!(WEEKLY_RECHECK_DAYS == 7);
+const _: () = assert!(REFLECT_TRANSACTIONS_MAX == 4);
+const _: () = assert!(PENDING_EVALUATIONS_MAX == 256);
 const _: () = assert!(ISSUE_FETCH_CONCURRENCY_MAX >= 1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -617,13 +622,12 @@ fn escape_markdown_link_label(label: &str) -> String {
 
 fn format_evidence_reference(link: &str, label: &str, details_base_url: Option<&str>) -> String {
     let resolved = if link.starts_with('/') {
-        let Some(base) = details_base_url.map(|raw| raw.trim_end_matches('/')) else {
+        let Some(console) =
+            details_base_url.and_then(|raw| crate::console::ConsoleUrl::parse(raw).ok())
+        else {
             return format!("- Reference: `{link}`");
         };
-        if !base.starts_with("https://") && !base.starts_with("http://") {
-            return format!("- Reference: `{link}`");
-        }
-        format!("{base}{link}")
+        console.join(link)
     } else {
         link.to_owned()
     };
@@ -647,20 +651,33 @@ pub(crate) fn public_action(insight: &database::queries::insights::Insight) -> &
     }
 }
 
+pub(crate) fn useful_options(
+    insight: &database::queries::insights::Insight,
+) -> Vec<(usize, &database::types::insights::InsightOption)> {
+    let chosen =
+        insight.chosen_option.as_ref().map(database::types::insights::InsightTitle::as_str);
+    let is_useful = |option: &database::types::insights::InsightOption| {
+        chosen == Some(option.title()) || !crate::vague::says_nothing(option.title())
+    };
+    let options = insight.options.as_slice().iter().enumerate();
+    options.filter(|(_, option)| is_useful(option)).collect()
+}
+
+pub(crate) fn recommended_option(
+    insight: &database::queries::insights::Insight,
+) -> Option<(usize, &database::types::insights::InsightOption)> {
+    let useful = useful_options(insight);
+    let recommended = useful.iter().find(|(_, option)| option.recommended());
+    recommended.or_else(|| useful.first()).copied()
+}
+
 pub(crate) fn issue_labels(insight: &database::queries::insights::Insight) -> Vec<String> {
     vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())]
 }
 
-pub(crate) fn audience(
-    repository: &str,
-    visibilities: &crate::sentinel::suggestions::Visibilities,
-) -> sentinel::render::Audience {
-    let visibility =
-        sentinel::config::Repo::parse(repository).ok().and_then(|repo| visibilities.of(&repo));
-    match visibility {
-        Some(sentinel::config::RepoVisibility::Private) => sentinel::render::Audience::Private,
-        Some(sentinel::config::RepoVisibility::Public) | None => sentinel::render::Audience::Public,
-    }
+#[must_use]
+pub fn shown_title(project: &database::types::ProjectSlug, stored: &str) -> String {
+    wording::shown_title(project.as_str(), stored)
 }
 
 #[must_use]
@@ -673,7 +690,7 @@ pub fn render_handoff_issue(
     let fleet = is_about_the_fleet(insight);
     let action = public_action(insight);
     let scope = if fleet { "fleet".to_owned() } else { insight.target.scope().to_string() };
-    let title = insight.title.as_str().to_owned();
+    let title = wording::title(project_slug.as_str(), insight);
     assert_ne!(title, "");
     let mut lines: Vec<String> = Vec::new();
     lines.push("## Why".to_owned());
@@ -802,7 +819,7 @@ pub async fn handoff(
     issue_opener: Option<&dyn IssueOpener>,
     insight_id: database::types::InsightId,
     option_index: Option<usize>,
-    written: Option<&crate::loops::brief::Draft>,
+    written: Option<&crate::brief::Draft>,
     by: crate::inbox::deeds::By,
 ) -> Result<HandoffInsightOutcome, database::Error> {
     let Some(opener) = issue_opener else {
@@ -823,13 +840,9 @@ pub async fn handoff(
             ) {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             }
-            if loaded.insight.is_copy() {
-                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
-            }
-            let options = loaded.insight.options.as_slice();
-            let option_index =
-                option_index.filter(|idx| *idx > 0 || !is_written || !options.is_empty());
-            if option_index.is_some_and(|idx| idx >= options.len()) {
+            let has_offers = !useful_options(&loaded.insight).is_empty();
+            let option_index = option_index.filter(|idx| *idx > 0 || !is_written || has_offers);
+            if option_index.is_some_and(|idx| idx >= loaded.insight.options.as_slice().len()) {
                 return Ok(Err(HandoffInsightOutcome::InvalidOptionIndex));
             }
             let Some(until) =
@@ -837,18 +850,16 @@ pub async fn handoff(
             else {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             };
-            Ok(Ok((loaded, until)))
+            Ok(Ok((loaded, option_index, until)))
         })
         .await?;
-    let (loaded, until) = match reservation {
-        Ok(pair) => pair,
+    let (loaded, option_index, until) = match reservation {
+        Ok(reserved) => reserved,
         Err(outcome) => return Ok(outcome),
     };
-    let options = loaded.insight.options.as_slice();
     let chosen = option_index
-        .and_then(|idx| options.get(idx))
-        .or_else(|| options.iter().find(|opt| opt.recommended()))
-        .or_else(|| options.first());
+        .and_then(|idx| loaded.insight.options.as_slice().get(idx))
+        .or_else(|| recommended_option(&loaded.insight).map(|(_, option)| option));
 
     let (title, body, labels) = match written {
         Some(draft) => (draft.title.clone(), draft.body.clone(), issue_labels(&loaded.insight)),
@@ -896,9 +907,8 @@ pub async fn handoff(
             if matches!(linked, database::queries::insights::LinkIssueOutcome::Linked(_)) {
                 let item = database::queries::inbox::Item::Insight(insight_id);
                 let deed = database::queries::inbox::Deed::Start;
-                let note = chosen_title
-                    .as_ref()
-                    .and_then(|title| crate::sentinel::non_empty(title.as_str()));
+                let note =
+                    chosen_title.as_ref().and_then(|title| crate::text::non_empty(title.as_str()));
                 crate::inbox::deeds::record(connection, &item, &deed, note.as_ref(), by).await?;
             }
             Ok(linked)
@@ -1042,12 +1052,10 @@ pub async fn reflect_once(
         }
     }
 
-    let (evaluated, rechecked, regressed) = pool
-        .write(async move |connection| {
+    let mut pending_evaluations: Vec<PendingEvaluation> = pool
+        .read(async move |connection| {
             let now = connection.now().get();
-            let mut evaluated_count: u32 = 0;
-            let mut rechecked_count: u32 = 0;
-            let mut regressed_count: u32 = 0;
+            let mut pending = Vec::new();
 
             let tracking = database::queries::insights::list_tracking_insights(
                 connection,
@@ -1100,19 +1108,7 @@ pub async fn reflect_once(
                 .unwrap_or_else(|error| {
                     unreachable!("now >= min_end > tracking_started_at: {error}")
                 });
-                if matches!(
-                    database::queries::insights::record_evaluation(
-                        connection,
-                        insight.id,
-                        database::queries::insights::ExpectedEvaluationState::Tracking,
-                        outcome,
-                        evaluation,
-                    )
-                    .await?,
-                    database::queries::insights::RecordEvaluationOutcome::Recorded(_)
-                ) {
-                    evaluated_count = evaluated_count.saturating_add(1);
-                }
+                pending.push(PendingEvaluation::initial(insight.id, outcome, evaluation));
             }
 
             let recheck_cutoff = now - time::Duration::days(WEEKLY_RECHECK_DAYS);
@@ -1167,38 +1163,127 @@ pub async fn reflect_once(
                     now,
                 )
                 .unwrap_or_else(|error| unreachable!("now > recent_start: {error}"));
-                if matches!(
-                    database::queries::insights::record_evaluation(
-                        connection,
-                        insight.id,
-                        database::queries::insights::ExpectedEvaluationState::Evaluated {
-                            outcome: insight.outcome,
-                            previous_evaluated_at: insight.evaluation.evaluated_at(),
-                        },
-                        next_outcome,
-                        evaluation,
-                    )
-                    .await?,
-                    database::queries::insights::RecordEvaluationOutcome::Recorded(_)
-                ) {
-                    rechecked_count = rechecked_count.saturating_add(1);
-                    if insight.outcome != database::types::insights::InsightOutcomeState::Worse
-                        && next_outcome == database::types::insights::InsightOutcomeState::Worse
-                    {
-                        regressed_count = regressed_count.saturating_add(1);
-                    }
-                }
+                pending.push(PendingEvaluation::recheck(
+                    insight.id,
+                    insight.outcome,
+                    insight.evaluation.evaluated_at(),
+                    next_outcome,
+                    evaluation,
+                ));
             }
 
-            assert!(regressed_count <= rechecked_count);
-            Ok((evaluated_count, rechecked_count, regressed_count))
+            Ok(pending)
         })
         .await?;
 
-    summary.evaluated = evaluated;
-    summary.rechecked = rechecked;
-    summary.regressed = regressed;
+    assert!(pending_evaluations.len() <= usize::from(PENDING_EVALUATIONS_MAX));
+    if !pending_evaluations.is_empty() {
+        pending_evaluations.sort_unstable_by_key(|entry| *entry.insight_id);
+        assert!(
+            pending_evaluations.windows(2).all(|pair| *pair[0].insight_id < *pair[1].insight_id)
+        );
+        let (evaluated, rechecked, regressed) = pool
+            .write(async move |connection| {
+                let mut evaluated_count: u32 = 0;
+                let mut rechecked_count: u32 = 0;
+                let mut regressed_count: u32 = 0;
+                for entry in &pending_evaluations {
+                    match database::queries::insights::record_evaluation(
+                        connection,
+                        entry.insight_id,
+                        entry.expected,
+                        entry.outcome,
+                        entry.evaluation,
+                    )
+                    .await?
+                    {
+                        database::queries::insights::RecordEvaluationOutcome::Recorded(_) => {
+                            match entry.expected {
+                                database::queries::insights::ExpectedEvaluationState::Tracking => {
+                                    evaluated_count = evaluated_count.saturating_add(1);
+                                },
+                                database::queries::insights::ExpectedEvaluationState::Evaluated {
+                                    outcome: previous_outcome,
+                                    ..
+                                } => {
+                                    rechecked_count = rechecked_count.saturating_add(1);
+                                    if previous_outcome
+                                        != database::types::insights::InsightOutcomeState::Worse
+                                        && entry.outcome
+                                            == database::types::insights::InsightOutcomeState::Worse
+                                    {
+                                        regressed_count = regressed_count.saturating_add(1);
+                                    }
+                                },
+                            }
+                        },
+                        database::queries::insights::RecordEvaluationOutcome::StateChanged => {},
+                    }
+                }
+                let batch_max = u32::from(database::queries::insights::REFLECT_BATCH_MAX);
+                assert!(evaluated_count <= batch_max);
+                assert!(rechecked_count <= batch_max);
+                assert!(regressed_count <= rechecked_count);
+                let total_recorded = usize::try_from(evaluated_count + rechecked_count)
+                    .unwrap_or_else(|_| unreachable!("bounded by PENDING_EVALUATIONS_MAX"));
+                assert!(total_recorded <= pending_evaluations.len());
+                Ok((evaluated_count, rechecked_count, regressed_count))
+            })
+            .await?;
+
+        summary.evaluated = evaluated;
+        summary.rechecked = rechecked;
+        summary.regressed = regressed;
+    }
+
     Ok(summary)
+}
+
+struct PendingEvaluation {
+    insight_id: database::types::InsightId,
+    expected: database::queries::insights::ExpectedEvaluationState,
+    outcome: database::types::insights::InsightOutcomeState,
+    evaluation: database::types::insights::InsightEvaluation,
+}
+
+impl PendingEvaluation {
+    fn initial(
+        insight_id: database::types::InsightId,
+        outcome: database::types::insights::InsightOutcomeState,
+        evaluation: database::types::insights::InsightEvaluation,
+    ) -> Self {
+        let expected = database::queries::insights::ExpectedEvaluationState::Tracking;
+        assert!(expected.allows_transition(outcome));
+        Self { insight_id, expected, outcome, evaluation }
+    }
+
+    fn recheck(
+        insight_id: database::types::InsightId,
+        previous_outcome: database::types::insights::InsightOutcomeState,
+        previous_evaluated_at: time::OffsetDateTime,
+        outcome: database::types::insights::InsightOutcomeState,
+        evaluation: database::types::insights::InsightEvaluation,
+    ) -> Self {
+        let expected = database::queries::insights::ExpectedEvaluationState::Evaluated {
+            outcome: previous_outcome,
+            previous_evaluated_at,
+        };
+        assert!(expected.allows_transition(outcome));
+        assert!(evaluation.evaluated_at() > previous_evaluated_at);
+        Self { insight_id, expected, outcome, evaluation }
+    }
+}
+
+pub(crate) async fn audience(
+    connection: &mut database::ReadConnection<'_>,
+    repository: Option<&str>,
+) -> Result<crate::solution::Audience, database::Error> {
+    if let Some(repository) = repository
+        && database::queries::projects::repository_is_private(connection, repository).await?
+    {
+        return Ok(crate::solution::Audience::Private);
+    }
+    Ok(crate::solution::Audience::Public)
 }
 
 #[cfg(test)]

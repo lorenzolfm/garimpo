@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -8,11 +8,7 @@ let vite;
 let shortcuts;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   shortcuts = /** @type {typeof import("../src/lib/keyboard-shortcuts")} */ (
     await vite.ssrLoadModule("/src/lib/keyboard-shortcuts.ts")
   );
@@ -90,7 +86,6 @@ describe("keyboard shortcut router", () => {
       ["r", "/runs"],
       ["s", "/schedule"],
       ["f", "/performance"],
-      ["d", "/data-sources"],
       ["a", "/admin"],
     ];
 
@@ -250,7 +245,7 @@ describe("keyboard shortcut router", () => {
       shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, "workers").map((s) => s.href),
       ["/machines"],
     );
-    for (const word of ["sentinel", "insights"]) {
+    for (const word of ["insights"]) {
       assert.deepEqual(
         shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, word).map((s) => s.href),
         ["/inbox"],
@@ -439,7 +434,7 @@ describe("keyboard shortcut router", () => {
     );
     assert.deepEqual(
       shortcuts.SECONDARY_NAV_SECTIONS.map((s) => s.href),
-      ["/performance", "/data-sources", "/admin"],
+      ["/performance", "/admin"],
     );
     assert.equal(
       shortcuts.PRIMARY_NAV_SECTIONS.length + shortcuts.SECONDARY_NAV_SECTIONS.length,
@@ -484,5 +479,205 @@ describe("keyboard shortcut router", () => {
     // Handles null trigger safely.
     assert.equal(shortcuts.resolveMenuTabFocusTarget(header, null, menu, false), null);
     assert.equal(shortcuts.resolveMenuTabFocusTarget(header, null, menu, true), null);
+  });
+
+  it("keeps Quick Jump tabindex=-1 option links out of the Tab trap loop", () => {
+    /** @type {string[]} */
+    const focused = [];
+    const closeButton = {
+      tag: "button",
+      tabindex: null,
+      focus() {
+        focused.push("close");
+      },
+    };
+    const searchInput = {
+      tag: "input",
+      tabindex: null,
+      focus() {
+        focused.push("input");
+      },
+    };
+    const optionOverview = {
+      tag: "a",
+      href: "/",
+      tabindex: "-1",
+      focus() {
+        focused.push("overview");
+      },
+    };
+    const optionInbox = {
+      tag: "a",
+      href: "/inbox",
+      tabindex: "-1",
+      focus() {
+        focused.push("inbox");
+      },
+    };
+
+    const allElements = [closeButton, searchInput, optionOverview, optionInbox];
+    const quickJumpContainer = {
+      /** @param {string} selector */
+      querySelectorAll(selector) {
+        assert.equal(selector, shortcuts.FOCUSABLE_SELECTOR);
+        const excludesNegativeAnchors = selector.includes('a[href]:not([tabindex="-1"])');
+        return allElements.filter((el) => !(excludesNegativeAnchors && el.tabindex === "-1"));
+      },
+    };
+
+    const focusables = shortcuts.getFocusableElements(quickJumpContainer);
+    assert.deepEqual(focusables, [closeButton, searchInput]);
+
+    // Tab from the search input wraps directly to the close button (skipping option links).
+    const tabFromInput = createKeyEvent("Tab");
+    assert.equal(
+      shortcuts.trapFocusInContainer(tabFromInput, quickJumpContainer, searchInput),
+      true,
+    );
+    assert.equal(tabFromInput.prevented, true);
+
+    // Tab from the close button moves naturally to the search input.
+    const tabFromClose = createKeyEvent("Tab");
+    assert.equal(
+      shortcuts.trapFocusInContainer(tabFromClose, quickJumpContainer, closeButton),
+      false,
+    );
+    assert.equal(tabFromClose.prevented, false);
+
+    // Shift+Tab from the close button wraps directly back to the search input.
+    const shiftTabFromClose = createKeyEvent("Tab", { shiftKey: true });
+    assert.equal(
+      shortcuts.trapFocusInContainer(shiftTabFromClose, quickJumpContainer, closeButton),
+      true,
+    );
+    assert.equal(shiftTabFromClose.prevented, true);
+
+    assert.deepEqual(focused, ["close", "input"]);
+  });
+
+  it("wraps mobile drawer focus trap across the drawer Close button and trailing actions", () => {
+    /** @type {string[]} */
+    const focused = [];
+    const drawerClose = {
+      focus() {
+        focused.push("drawer-close");
+      },
+    };
+    const overviewLink = {
+      focus() {
+        focused.push("overview");
+      },
+    };
+    const signOut = {
+      focus() {
+        focused.push("sign-out");
+      },
+    };
+    const drawer = {
+      querySelectorAll: () => [drawerClose, overviewLink, signOut],
+    };
+
+    const tabOnSignOut = createKeyEvent("Tab");
+    assert.equal(shortcuts.trapFocusInContainer(tabOnSignOut, drawer, signOut), true);
+    assert.equal(tabOnSignOut.prevented, true);
+
+    const shiftTabOnClose = createKeyEvent("Tab", { shiftKey: true });
+    assert.equal(shortcuts.trapFocusInContainer(shiftTabOnClose, drawer, drawerClose), true);
+    assert.equal(shiftTabOnClose.prevented, true);
+
+    assert.deepEqual(focused, ["drawer-close", "sign-out"]);
+  });
+
+  it("resolves Quick Jump ArrowDown, ArrowUp, Home, and End selection indices", () => {
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 9, "ArrowDown"), 1);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(8, 9, "ArrowDown"), 0);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 9, "ArrowUp"), 8);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(4, 9, "ArrowUp"), 3);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(null, 9, "ArrowDown"), 0);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(null, 9, "ArrowUp"), 8);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(5, 9, "Home"), 0);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 9, "End"), 8);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(null, 0, "Home"), null);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 0, "Home"), null);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 0, "End"), null);
+    assert.equal(shortcuts.resolveQuickJumpOptionIndex(0, 9, "Enter"), null);
+    assert.throws(
+      () => shortcuts.resolveQuickJumpOptionIndex(0, -1, "Home"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => shortcuts.resolveQuickJumpOptionIndex(-1, 9, "ArrowDown"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => shortcuts.resolveQuickJumpOptionIndex(Number.NaN, 9, "ArrowDown"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => shortcuts.resolveQuickJumpOptionIndex(1.5, 9, "ArrowDown"),
+      /Invariant violation/,
+    );
+  });
+
+  it("formats Quick Jump live status counts for unfiltered and filtered queries", () => {
+    assert.equal(shortcuts.formatQuickJumpResultCount(9, ""), "9 sections");
+    assert.equal(shortcuts.formatQuickJumpResultCount(1, "   "), "1 section");
+    assert.equal(shortcuts.formatQuickJumpResultCount(3, "run"), "3 matching");
+    assert.equal(shortcuts.formatQuickJumpResultCount(0, "zzz"), "0 matching");
+    assert.throws(() => shortcuts.formatQuickJumpResultCount(-1, ""), /Invariant violation/);
+    assert.throws(() => shortcuts.formatQuickJumpResultCount(1.5, ""), /Invariant violation/);
+  });
+
+  it("locks and restores document scrolling idempotently and across nested locks", () => {
+    const doc = {
+      documentElement: { style: { overflow: "auto" } },
+      body: { style: { overflow: "" } },
+    };
+
+    const release = shortcuts.lockDocumentScroll(doc);
+    assert.equal(doc.documentElement.style.overflow, "hidden");
+    assert.equal(doc.body.style.overflow, "hidden");
+
+    release();
+    assert.equal(doc.documentElement.style.overflow, "auto");
+    assert.equal(doc.body.style.overflow, "");
+
+    // Second release does not clobber subsequent styles.
+    doc.documentElement.style.overflow = "clip";
+    release();
+    assert.equal(doc.documentElement.style.overflow, "clip");
+
+    // Overlapping locks preserve the original overflow until the final release.
+    const releaseOuter = shortcuts.lockDocumentScroll(doc);
+    const releaseInner = shortcuts.lockDocumentScroll(doc);
+    assert.equal(doc.documentElement.style.overflow, "hidden");
+    assert.equal(doc.body.style.overflow, "hidden");
+
+    releaseOuter();
+    assert.equal(doc.documentElement.style.overflow, "hidden");
+    assert.equal(doc.body.style.overflow, "hidden");
+
+    releaseOuter();
+    assert.equal(doc.documentElement.style.overflow, "hidden");
+
+    releaseInner();
+    assert.equal(doc.documentElement.style.overflow, "clip");
+    assert.equal(doc.body.style.overflow, "");
+
+    // Bounded lock depth rejects runaway nested locks.
+    /** @type {Array<() => void>} */
+    const releases = [];
+    for (let i = 0; i < shortcuts.SCROLL_LOCK_DEPTH_MAX; i += 1) {
+      releases.push(shortcuts.lockDocumentScroll(doc));
+    }
+    assert.throws(() => shortcuts.lockDocumentScroll(doc), /Invariant violation/);
+    for (const unlock of releases) {
+      unlock();
+    }
+    assert.equal(doc.documentElement.style.overflow, "clip");
+
+    // Handles null/partial documents safely.
+    const noop = shortcuts.lockDocumentScroll(null);
+    noop();
   });
 });

@@ -75,10 +75,19 @@ Each artifact class has a distinct lifecycle enforced by `artifacts::retention::
   transaction timestamp, unlinks the returned `RelativePath`s under `DATA_DIR`, and records their
   removal in Postgres.
 - **Corpus minimization:** Each fuzz run seeds from `corpus/<target>/` and writes newly discovered
-  inputs into a per-run working directory. Periodically (every N runs or once a corpus exceeds its
-  size/entry threshold), a maintenance job runs libFuzzer with `-merge=1` into a clean staging
-  directory and atomically swaps it into `corpus/<target>/`, keeping coverage-equivalent minimal
-  inputs without unbounded disk growth.
+  inputs into a per-run working directory. Before starting a fuzz run, the worker acquires a
+  per-target corpus lock, recovers any interrupted swap or leftover `.merge-*` artifacts (also run
+  across all projects on worker startup), scans `corpus/<target>/` with a bounded 100,000-entry
+  limit (recording truncation visibly instead of failing the run), and feeds the stats and
+  persisted `.minimization-<target>.json` state into `artifacts::corpus::plan_minimization`. When
+  thresholds are met (default: 10 runs, 10,000 entries, or 64 MiB, with a 24h cooldown), the
+  worker builds a `-merge=1` job via `runner::build_merge_run_spec` sized to the target's CPU,
+  memory, and slot budget (bounded by the worker's batch lane limits) and runs it into a sibling
+  staging directory `.merge-<run_id>-<target>` with a control file on `/data`. Only when the merge
+  exits cleanly with a non-empty, regular-file staging directory does the worker swap it into
+  `corpus/<target>/` via backup-and-rename and reset the persisted counter. A failed, timed-out,
+  cancelled, or empty merge leaves the existing corpus untouched and cleans up its staging
+  directory, and the fuzz run proceeds with the remaining slot time.
 
 ## 4. What the UI Shows for a Finished Run
 

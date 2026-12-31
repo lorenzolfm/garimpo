@@ -1,24 +1,31 @@
 <script lang="ts">
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { page } from "$app/state";
-  import { Button, TextInput } from "$lib/components/ui";
+  import BrandMark from "$lib/components/BrandMark.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { ACT_NOW_KEY, ACT_NOW_REFRESH_MS, actNowText, isAway } from "$lib/inbox";
   import { assertNever } from "$lib/invariant";
   import {
     createKeyboardShortcutRouter,
     filterQuickJumpSections,
+    formatQuickJumpResultCount,
+    getFocusableElements,
     hasExternalOpenDialog,
+    lockDocumentScroll,
     NAV_SECTIONS,
     PRIMARY_NAV_SECTIONS,
     resolveMenuTabFocusTarget,
+    resolveQuickJumpOptionIndex,
     SECONDARY_NAV_SECTIONS,
     trapFocusInContainer,
     type NavSection,
     type NavSectionHref,
     type NavSectionIcon,
   } from "$lib/keyboard-shortcuts";
-  import { INBOX_SHORTCUTS } from "$lib/loops";
+  import { INBOX_SHORTCUTS } from "$lib/solutions";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
+  import { RUN_DETAIL_SHORTCUTS } from "$lib/run-detail-controls";
   import { onDestroy, tick } from "svelte";
   import "../app.css";
   import type { LayoutProps } from "./$types";
@@ -46,7 +53,7 @@
       buttonClass: "min-h-9 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "top-bar": {
-      buttonClass: "min-h-11 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
+      buttonClass: "whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "mobile-drawer": {
       formClass: "w-full",
@@ -71,6 +78,7 @@
   let moreMenuElement = $state<HTMLDivElement | undefined>(undefined);
   let dialogElement = $state<HTMLDivElement | undefined>(undefined);
   let overlay = $state<ShellOverlay>({ kind: "closed" });
+  let overlayEpoch = 0;
   let destroyed = false;
 
   const isMobileMenuOpen = $derived(isAuthenticated && overlay.kind === "mobile-menu");
@@ -78,21 +86,47 @@
   const isQuickJumpOpen = $derived(isAuthenticated && overlay.kind === "quick-jump");
   const isShortcutHelpOpen = $derived(isAuthenticated && overlay.kind === "shortcut-help");
   const isDialogOpen = $derived(isQuickJumpOpen || isShortcutHelpOpen);
+  const isModalOverlayOpen = $derived(isDialogOpen || isMobileMenuOpen);
   const activeSecondarySection = $derived(
     SECONDARY_NAV_SECTIONS.find((section) => isSectionActive(section)),
   );
   const quickJumpQuery = $derived(overlay.kind === "quick-jump" ? overlay.query : "");
   const filteredSections = $derived(filterQuickJumpSections(sections, quickJumpQuery));
-  const clampedQuickJumpIndex = $derived(
+  const quickJumpResultCount = $derived(
+    formatQuickJumpResultCount(filteredSections.length, quickJumpQuery),
+  );
+  const clampedQuickJumpIndex = $derived<number | null>(
     overlay.kind !== "quick-jump" || filteredSections.length === 0
-      ? -1
+      ? null
       : Math.max(0, Math.min(overlay.selectedIndex, filteredSections.length - 1)),
   );
   const activeQuickJumpOptionId = $derived(
-    clampedQuickJumpIndex >= 0
+    clampedQuickJumpIndex !== null
       ? `quick-jump-option-${filteredSections[clampedQuickJumpIndex].chordKey}`
       : undefined,
   );
+
+  function setOverlay(next: ShellOverlay): number {
+    overlay = next;
+    overlayEpoch += 1;
+    return overlayEpoch;
+  }
+
+  function restoreFocusAfterTick(target: HTMLElement | null | undefined, expectedEpoch: number) {
+    if (!target) {
+      return;
+    }
+    void tick().then(() => {
+      if (
+        !destroyed &&
+        overlayEpoch === expectedEpoch &&
+        overlay.kind === "closed" &&
+        target.isConnected
+      ) {
+        target.focus();
+      }
+    });
+  }
 
   function isSectionActive(section: NavSection): boolean {
     return routeId !== null && section.owns(routeId);
@@ -102,22 +136,22 @@
     if (!isAuthenticated) {
       return;
     }
-    overlay = { kind: "mobile-menu" };
+    const epoch = setOverlay({ kind: "mobile-menu" });
     await tick();
-    if (destroyed || !isMobileMenuOpen) {
+    if (destroyed || overlayEpoch !== epoch || !isMobileMenuOpen) {
       return;
     }
-    const firstLink = mobileNavElement?.querySelector<HTMLElement>("a[href]");
-    firstLink?.focus();
+    const firstFocusable = getFocusableElements<HTMLElement>(mobileNavElement)[0];
+    firstFocusable?.focus();
   }
 
   function closeMobileMenu(restoreFocus: boolean) {
     if (overlay.kind !== "mobile-menu") {
       return;
     }
-    overlay = { kind: "closed" };
-    if (restoreFocus && menuButton?.isConnected) {
-      menuButton.focus();
+    const epoch = setOverlay({ kind: "closed" });
+    if (restoreFocus) {
+      restoreFocusAfterTick(menuButton, epoch);
     }
   }
 
@@ -140,9 +174,9 @@
     if (!isAuthenticated) {
       return;
     }
-    overlay = { kind: "more-menu" };
+    const epoch = setOverlay({ kind: "more-menu" });
     await tick();
-    if (destroyed || !isMoreMenuOpen) {
+    if (destroyed || overlayEpoch !== epoch || !isMoreMenuOpen) {
       return;
     }
     const items = getMoreMenuItems();
@@ -154,7 +188,7 @@
     if (overlay.kind !== "more-menu") {
       return;
     }
-    overlay = { kind: "closed" };
+    setOverlay({ kind: "closed" });
     if (restoreFocus && moreMenuButton?.isConnected) {
       moreMenuButton.focus();
     }
@@ -244,13 +278,14 @@
       previousFocus = document.activeElement;
     }
 
-    overlay =
+    const epoch = setOverlay(
       kind === "quick-jump"
         ? { kind: "quick-jump", query: "", selectedIndex: 0, previousFocus }
-        : { kind: "shortcut-help", previousFocus };
+        : { kind: "shortcut-help", previousFocus },
+    );
 
     await tick();
-    if (destroyed || !isAuthenticated || overlay.kind !== kind) {
+    if (destroyed || overlayEpoch !== epoch || !isAuthenticated || overlay.kind !== kind) {
       return;
     }
     if (kind === "quick-jump") {
@@ -267,9 +302,9 @@
       return;
     }
     const target = overlay.previousFocus;
-    overlay = { kind: "closed" };
-    if (restoreFocus && target?.isConnected) {
-      target.focus();
+    const epoch = setOverlay({ kind: "closed" });
+    if (restoreFocus) {
+      restoreFocusAfterTick(target, epoch);
     }
   }
 
@@ -282,7 +317,7 @@
   }
 
   function navigateToSection(href: NavSectionHref) {
-    overlay = { kind: "closed" };
+    setOverlay({ kind: "closed" });
     void goto(href).catch((caught) => {
       console.error("Section navigation failed:", caught);
     });
@@ -347,27 +382,34 @@
   });
 
   afterNavigate(() => {
-    overlay = { kind: "closed" };
+    setOverlay({ kind: "closed" });
     shortcutRouter.reset();
   });
 
   $effect(() => {
+    if (!isModalOverlayOpen) {
+      return;
+    }
+    return lockDocumentScroll(document);
+  });
+
+  $effect(() => {
     if (!isAuthenticated) {
-      overlay = { kind: "closed" };
+      setOverlay({ kind: "closed" });
       shortcutRouter.reset();
       return;
     }
     const mediaQuery = window.matchMedia(DESKTOP_MEDIA_QUERY);
     if (mediaQuery.matches && overlay.kind === "mobile-menu") {
-      overlay = { kind: "closed" };
+      setOverlay({ kind: "closed" });
     } else if (!mediaQuery.matches && overlay.kind === "more-menu") {
-      overlay = { kind: "closed" };
+      setOverlay({ kind: "closed" });
     }
     const handleViewportChange = (event: MediaQueryListEvent) => {
       if (event.matches && overlay.kind === "mobile-menu") {
-        overlay = { kind: "closed" };
+        setOverlay({ kind: "closed" });
       } else if (!event.matches && overlay.kind === "more-menu") {
-        overlay = { kind: "closed" };
+        setOverlay({ kind: "closed" });
       }
     };
     mediaQuery.addEventListener("change", handleViewportChange);
@@ -410,17 +452,13 @@
   });
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (isDialogOpen) {
+    if (isModalOverlayOpen) {
       if (event.key === "Tab") {
-        trapFocusInContainer(event, dialogElement, document.activeElement);
+        const activeContainer = isDialogOpen ? dialogElement : mobileNavElement;
+        trapFocusInContainer(event, activeContainer, document.activeElement);
       } else {
         shortcutRouter.handleKeydown(event);
       }
-      event.stopImmediatePropagation();
-      return;
-    }
-    if (isMobileMenuOpen && event.key === "Tab") {
-      trapFocusInContainer(event, mobileNavElement, document.activeElement);
       event.stopImmediatePropagation();
       return;
     }
@@ -446,23 +484,29 @@
   }
 
   function handleQuickJumpInputKeydown(event: KeyboardEvent) {
-    if (event.isComposing || overlay.kind !== "quick-jump") {
+    if (
+      event.isComposing ||
+      event.defaultPrevented ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.shiftKey ||
+      overlay.kind !== "quick-jump"
+    ) {
       return;
     }
-    if (event.key === "ArrowDown") {
+    const nextIndex = resolveQuickJumpOptionIndex(
+      clampedQuickJumpIndex,
+      filteredSections.length,
+      event.key,
+    );
+    if (nextIndex !== null) {
       event.preventDefault();
-      if (filteredSections.length > 0) {
-        overlay.selectedIndex = (clampedQuickJumpIndex + 1) % filteredSections.length;
-        void tick().then(scrollSelectedQuickJumpIntoView);
-      }
-    } else if (event.key === "ArrowUp") {
+      overlay.selectedIndex = nextIndex;
+      void tick().then(scrollSelectedQuickJumpIntoView);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      if (filteredSections.length > 0) {
-        overlay.selectedIndex =
-          (clampedQuickJumpIndex - 1 + filteredSections.length) % filteredSections.length;
-        void tick().then(scrollSelectedQuickJumpIntoView);
-      }
-    } else if (event.key === "Enter") {
+    } else if (event.key === "Enter" && clampedQuickJumpIndex !== null) {
       const selected = filteredSections[clampedQuickJumpIndex];
       if (selected) {
         event.preventDefault();
@@ -509,7 +553,7 @@
 
 {#snippet sectionIcon(icon: NavSectionIcon, active: boolean)}
   <svg
-    class={`h-4 w-4 shrink-0 ${active ? "text-accent" : "text-current"}`}
+    class={`h-4 w-4 shrink-0 ${active ? "text-fg-primary" : "text-current"}`}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
@@ -544,10 +588,6 @@
       <line x1="3" x2="21" y1="10" y2="10" />
     {:else if icon === "performance"}
       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-    {:else if icon === "data-sources"}
-      <ellipse cx="12" cy="5" rx="9" ry="3" />
-      <path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5" />
-      <path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3" />
     {:else if icon === "admin"}
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     {:else}
@@ -559,8 +599,9 @@
 <div class="min-h-screen">
   <a
     href="#main-content"
+    inert={isModalOverlayOpen}
     class="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50
-           focus:inline-flex focus:items-center focus:rounded-control focus:bg-accent
+           focus:inline-flex focus:items-center focus:rounded-control focus:bg-fg-primary
            focus:px-3.5 focus:py-2 focus:font-mono focus:text-xs focus:font-semibold
            focus:text-canvas focus:shadow-lg focus:ring-2 focus:ring-canvas
            focus:outline-2 focus:outline-offset-2 focus:outline-fg-primary"
@@ -570,6 +611,7 @@
 
   <header
     bind:this={headerElement}
+    inert={isDialogOpen}
     class="sticky top-0 z-30 border-b border-border-subtle bg-surface-header/80 backdrop-blur-md"
   >
     <div
@@ -579,9 +621,10 @@
         <a
           href="/"
           onclick={() => closeMobileMenu(false)}
-          class="inline-flex min-h-11 items-center rounded-sm font-mono text-lg font-semibold
-                 tracking-tight text-accent transition-colors hover:text-accent-hover"
+          class="inline-flex min-h-11 items-center gap-2 rounded-sm font-mono text-lg font-semibold
+                 tracking-tight text-fg-primary"
         >
+          <BrandMark class="h-6 w-6" />
           garimpo
         </a>
         <span
@@ -608,8 +651,8 @@
                        focus-visible:-outline-offset-2 aria-[current=page]:text-fg-primary
                        aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-1.5
                        aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-                       aria-[current=page]:after:rounded-full aria-[current=page]:after:bg-accent
-                       xl:-mx-2.5 xl:px-2.5"
+                       aria-[current=page]:after:rounded-full
+                       aria-[current=page]:after:bg-fg-primary xl:-mx-2.5 xl:px-2.5"
               >
                 {section.label}
                 {#if section.href === "/inbox"}
@@ -637,7 +680,7 @@
                        focus-visible:-outline-offset-2 data-[active=true]:text-fg-primary
                        data-[active=true]:after:absolute data-[active=true]:after:inset-x-1.5
                        data-[active=true]:after:bottom-0 data-[active=true]:after:h-0.5
-                       data-[active=true]:after:rounded-full data-[active=true]:after:bg-accent
+                       data-[active=true]:after:rounded-full data-[active=true]:after:bg-fg-primary
                        xl:-mx-2.5 xl:px-2.5"
               >
                 <span>{activeSecondarySection?.label ?? "More"}</span>
@@ -814,8 +857,9 @@
       {:else if data.admin?.status === "must_change_password"}
         <div class="flex items-center gap-4">
           <span
-            class="hidden rounded-control border border-accent/40 bg-accent/10 px-2.5 py-1 font-mono
-                   text-xs whitespace-nowrap text-accent-hover sm:inline-flex"
+            class="hidden rounded-control border border-status-warning-border
+                   bg-status-warning-bg px-2.5 py-1 font-mono text-xs whitespace-nowrap
+                   text-status-warning-text sm:inline-flex"
           >
             Password change required
           </span>
@@ -832,9 +876,26 @@
           bind:this={mobileNavElement}
           id="mobile-primary-nav"
           aria-label="Mobile primary"
-          class="max-h-[calc(100dvh-4rem)] overflow-y-auto border-t border-border-subtle bg-surface
-                 px-4 py-3 sm:px-6 lg:hidden"
+          class="max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-t
+                 border-border-subtle bg-surface px-4 py-3 sm:px-6 lg:hidden"
         >
+          <div
+            class="mb-2.5 flex items-center justify-between gap-3 border-b border-border-subtle
+                   pb-2.5"
+          >
+            <span class="font-mono text-xs font-semibold tracking-wider text-fg-muted uppercase">
+              Navigation
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="Close navigation menu"
+              onclick={() => closeMobileMenu(true)}
+              class="px-3 text-fg-secondary hover:text-fg-primary"
+            >
+              Close
+            </Button>
+          </div>
           <div class="flex flex-col gap-1">
             {#each sections as section (section.href)}
               {@const active = isSectionActive(section)}
@@ -845,7 +906,7 @@
                 class="flex min-h-12 items-center gap-3 rounded-control border-l-2
                        border-transparent px-3 text-sm font-medium text-fg-secondary
                        transition-colors hover:bg-surface-subtle hover:text-fg-primary
-                       aria-[current=page]:border-accent aria-[current=page]:bg-surface-elevated
+                       aria-[current=page]:border-fg-primary aria-[current=page]:bg-surface-elevated
                        aria-[current=page]:text-fg-primary"
               >
                 {@render sectionIcon(section.icon, active)}
@@ -931,17 +992,29 @@
         </nav>
       {/if}
     {:else if data.admin?.status === "must_change_password"}
-      <div class="border-t border-accent/25 bg-accent/10 px-4 py-2 sm:hidden">
-        <p class="font-mono text-xs font-medium text-accent-hover">Password change required</p>
+      <div class="border-t border-status-warning-border bg-status-warning-bg px-4 py-2 sm:hidden">
+        <p class="font-mono text-xs font-medium text-status-warning-text">
+          Password change required
+        </p>
       </div>
     {:else if data.admin !== null}
       {assertNever(data.admin)}
     {/if}
   </header>
 
+  {#if isMobileMenuOpen}
+    <div
+      aria-hidden="true"
+      data-mobile-nav-backdrop
+      class="fixed inset-0 z-20 bg-surface-overlay backdrop-blur-xs lg:hidden"
+      onclick={() => closeMobileMenu(false)}
+    ></div>
+  {/if}
+
   <main
     id="main-content"
     tabindex="-1"
+    inert={isModalOverlayOpen}
     class="mx-auto max-w-6xl scroll-mt-16 px-4 py-10 sm:px-6 lg:px-8 lg:py-12"
   >
     {@render children()}
@@ -965,19 +1038,30 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="quick-jump-title"
-        class="flex max-h-full w-full max-w-lg flex-col overflow-y-auto rounded-card border
-               border-border-default bg-surface p-4 shadow-2xl"
+        class="flex max-h-full w-full max-w-lg flex-col overflow-y-auto overscroll-contain
+               rounded-card border border-border-default bg-surface p-4 shadow-2xl"
       >
         <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-3">
           <h2 id="quick-jump-title" class="text-sm font-semibold text-fg-primary">Quick jump</h2>
-          <Button
-            variant="secondary"
-            size="sm"
-            aria-label="Close quick jump"
-            onclick={() => closeDialog(true)}
-          >
-            Esc
-          </Button>
+          <div class="flex items-center gap-3">
+            <span
+              id="quick-jump-status"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              class="font-mono text-xs text-fg-muted"
+            >
+              {quickJumpResultCount}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="Close quick jump"
+              onclick={() => closeDialog(true)}
+            >
+              Esc
+            </Button>
+          </div>
         </div>
 
         <div class="mt-3">
@@ -1013,6 +1097,7 @@
                   <a
                     id={`quick-jump-option-${section.chordKey}`}
                     role="option"
+                    tabindex="-1"
                     aria-selected={selected}
                     href={section.href}
                     data-selected={selected ? "true" : undefined}
@@ -1047,6 +1132,18 @@
             </ul>
           {/if}
         </div>
+
+        <div
+          aria-hidden="true"
+          class="-mx-4 -mb-4 mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t
+                 border-border-subtle bg-surface-subtle px-4 py-2.5 font-mono text-[11px]
+                 text-fg-muted"
+        >
+          <span>↑↓ Move</span>
+          <span>Home/End Jump</span>
+          <span>Enter Open</span>
+          <span>Esc Close</span>
+        </div>
       </div>
     </div>
   {:else if isShortcutHelpOpen}
@@ -1067,8 +1164,8 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="shortcut-help-title"
-        class="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-card border
-               border-border-default bg-surface p-5 shadow-2xl"
+        class="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto overscroll-contain
+               rounded-card border border-border-default bg-surface p-5 shadow-2xl"
       >
         <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-3">
           <h2 id="shortcut-help-title" class="text-base font-semibold text-fg-primary">
@@ -1119,10 +1216,30 @@
 
           <div class="space-y-2 border-t border-border-subtle pt-4">
             <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
-              Inbox and suggestions
+              Inbox
             </h3>
             <dl class="space-y-1.5 text-sm">
               {#each INBOX_SHORTCUTS as shortcut (shortcut.keys)}
+                <div class="flex items-center justify-between gap-4">
+                  <dt class="text-fg-secondary">{shortcut.label}</dt>
+                  <dd class="font-mono text-xs text-fg-primary">
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5"
+                    >
+                      {shortcut.keys}
+                    </kbd>
+                  </dd>
+                </div>
+              {/each}
+            </dl>
+          </div>
+
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Run detail
+            </h3>
+            <dl class="space-y-1.5 text-sm">
+              {#each RUN_DETAIL_SHORTCUTS as shortcut (shortcut.keys)}
                 <div class="flex items-center justify-between gap-4">
                   <dt class="text-fg-secondary">{shortcut.label}</dt>
                   <dd class="font-mono text-xs text-fg-primary">

@@ -1,19 +1,29 @@
 <script module lang="ts">
-  export interface TabListItem<T extends string = string> {
+  import { assertInvariant } from "$lib/invariant";
+
+  export const TAB_LIST_ITEMS_MAX = 64;
+
+  export type TabListWarning =
+    | { readonly warning?: false; readonly warningLabel?: never }
+    | { readonly warning: true; readonly warningLabel?: string };
+
+  export type TabListItem<T extends string = string> = {
     readonly id: T;
     readonly label: string;
     readonly tabId?: string;
     readonly panelId?: string;
-    readonly warning?: boolean;
-  }
+  } & TabListWarning;
 
   export function nextTabIndex(index: number, count: number, key: string): number | null {
-    if (!Number.isInteger(count) || count < 2) {
-      throw new Error("Invariant violation: TabList requires at least two items");
-    }
-    if (!Number.isInteger(index) || index < 0 || index >= count) {
-      throw new Error("Invariant violation: tab index out of bounds");
-    }
+    assertInvariant(Number.isInteger(count) && count >= 2, "TabList requires at least two items");
+    assertInvariant(
+      count <= TAB_LIST_ITEMS_MAX,
+      `TabList supports at most ${TAB_LIST_ITEMS_MAX} items`,
+    );
+    assertInvariant(
+      Number.isInteger(index) && index >= 0 && index < count,
+      "tab index out of bounds",
+    );
     switch (key) {
       case "ArrowRight":
         return (index + 1) % count;
@@ -56,17 +66,31 @@
   let tabElements: Array<HTMLButtonElement | undefined> = [];
 
   const tabs = $derived.by(() => {
-    if (label.trim().length === 0) {
-      throw new Error("Invariant violation: TabList label must be non-empty");
-    }
-    if (items.length < 2) {
-      throw new Error("Invariant violation: TabList requires at least two items");
-    }
+    assertInvariant(label.trim().length > 0, "TabList label must be non-empty");
+    assertInvariant(items.length >= 2, "TabList requires at least two items");
+    assertInvariant(
+      items.length <= TAB_LIST_ITEMS_MAX,
+      `TabList supports at most ${TAB_LIST_ITEMS_MAX} items`,
+    );
+    const resolvedItems = items.map((item) => {
+      if (item.warningLabel !== undefined) {
+        assertInvariant(item.warning === true, "TabList warningLabel requires warning: true");
+        assertInvariant(
+          typeof item.warningLabel === "string" && item.warningLabel.trim().length > 0,
+          "TabList warningLabel must be non-empty when provided",
+        );
+      }
+      const warningText =
+        item.warning === true
+          ? item.warningLabel === undefined
+            ? "warning"
+            : item.warningLabel.trim()
+          : null;
+      return { item, warningText };
+    });
     const index = items.findIndex((item) => item.id === value);
-    if (index < 0) {
-      throw new Error("Invariant violation: TabList value must match a tab");
-    }
-    return { items, selectedIndex: index };
+    assertInvariant(index >= 0, "TabList value must match a tab");
+    return { items: resolvedItems, selectedIndex: index };
   });
 
   function resolveTabId(item: TabListItem<T>): string | undefined {
@@ -99,7 +123,8 @@
   aria-label={label}
   class={["flex flex-wrap gap-1.5 border-b border-border-subtle pb-2", className]}
 >
-  {#each tabs.items as item, index (item.id)}
+  {#each tabs.items as entry, index (entry.item.id)}
+    {@const item = entry.item}
     {@const selected = index === tabs.selectedIndex}
     <button
       bind:this={tabElements[index]}
@@ -112,18 +137,18 @@
       onclick={() => selectTab(item.id)}
       onkeydown={(event) => void handleKeydown(event, index)}
       class={[
-        "inline-flex items-center gap-1.5 rounded-control border px-3 py-1.5 " +
+        "inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-control border px-3 py-1.5 " +
           "font-mono text-xs transition-colors",
         selected
-          ? "border-accent/50 bg-accent/10 font-semibold text-accent"
-          : "border-border-default bg-surface-subtle text-fg-secondary " +
-            "hover:border-border-strong hover:text-fg-primary",
+          ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
+          : "border-border-control bg-surface-subtle text-fg-secondary " +
+            "hover:border-fg-secondary hover:text-fg-primary",
       ]}
     >
-      {item.label}{#if item.warning}<span
+      {item.label}{#if entry.warningText !== null}<span
           aria-hidden="true"
           class="inline-block h-1.5 w-1.5 rounded-full bg-status-warning-dot"
-        ></span>{/if}
+        ></span><span class="sr-only"> ({entry.warningText})</span>{/if}
     </button>
   {/each}
 </div>

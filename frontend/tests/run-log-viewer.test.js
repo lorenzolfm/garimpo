@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 import { CargoLog } from "../src/lib/cargo-log.ts";
 import { resolveHorizontalLogNav, resolveRovingNavKey } from "../src/lib/log-keyboard-nav.ts";
 
@@ -16,11 +16,7 @@ let runLog;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   runs = /** @type {typeof import("../src/lib/runs")} */ (
     await vite.ssrLoadModule("/src/lib/runs.ts")
@@ -72,16 +68,8 @@ describe("stream badges", () => {
     assert.deepEqual(runs.streamBadge("system"), { stream: "system", label: "[system]" });
     assert.equal(runs.streamBadge("stdout"), null);
 
-    assert.equal(runs.streamLabel("stderr"), "[stderr]");
-    assert.equal(runs.streamLabel("system"), "[system]");
-    assert.equal(runs.streamLabel("stdout"), null);
-
     assert.throws(
       () => runs.streamBadge(/** @type {any} */ ("unknown")),
-      /unexpected LogStreamName/,
-    );
-    assert.throws(
-      () => runs.streamLabel(/** @type {any} */ ("unknown")),
       /unexpected LogStreamName/,
     );
   });
@@ -168,8 +156,8 @@ garimpo-clippy>     Finished \`release\` profile [optimized] target(s) in 63s
     });
     const normal = render(component, { props: { timings } }).body;
     assert.doesNotMatch(normal, /cache miss/);
-    assert.match(normal, /120s/);
-    assert.match(normal, /63s/);
+    assert.match(normal, /2m 0\.0s/);
+    assert.match(normal, /1m 3\.0s/);
 
     const external = "garimpo-clippy>     Checking zeroize v1.9.1\n";
     const finished = "garimpo-clippy>     Finished `release` profile [optimized] target(s) in ";
@@ -187,12 +175,12 @@ ${external.repeat(200)}${finished}3m 04.5s
     const body = render(component, { props: { timings } }).body.replace(/\s+/g, " ");
     assert.match(body, /cache miss/);
     assert.match(body, /365 external crate builds or checks/);
-    assert.match(body, /256s in total/);
+    assert.match(body, /4m 16\.0s in total/);
     assert.match(body, /295 external crate builds or checks/);
-    assert.match(body, /206s across all 3 per-crate commands/);
+    assert.match(body, /3m 26\.0s across all 3 per-crate commands/);
     assert.match(body, /cargo clippy -p database --lib/);
-    assert.match(body, /20\.5s/);
-    assert.match(body, /184\.5s/);
+    assert.match(body, /20\.50s/);
+    assert.match(body, /3m 4\.5s/);
   });
 
   it("includes multi-package checks in the warning without a per-crate subtotal", async () => {
@@ -211,7 +199,7 @@ cargo check -p worker -pshared
     });
     const body = render(component, { props: { timings } }).body.replace(/\s+/g, " ");
     assert.match(body, /2 external crate builds or checks/);
-    assert.match(body, /5s in total/);
+    assert.match(body, /5\.00s in total/);
     assert.doesNotMatch(body, /per-crate commands/);
     assert.match(body, /cargo check -p api -pshared/);
     assert.match(body, /cargo check -p worker -pshared/);
@@ -235,10 +223,10 @@ cargo check -p worker -pshared
         ],
       },
     });
-    assert.match(body, /12\.1s/);
+    assert.match(body, /12\.10s/);
     assert.match(body, /ran alone for about/);
-    assert.match(body, /0\.4s/);
-    assert.match(body, /\+3\.7s/);
+    assert.match(body, /400ms/);
+    assert.match(body, /\+3\.70s/);
     assert.match(body, /suite &lt;slow/);
     assert.doesNotMatch(body, /<slow>/);
     assert.match(body, /No main baseline/);
@@ -290,7 +278,7 @@ cargo check -p worker -pshared
     assert.doesNotMatch(body, /\[stderr\]|\[system\]/);
   });
 
-  it("renders line numbers, #job-<id>-L<n> permalinks, and Jump to first error", async () => {
+  it("renders line links, error stepper, and shortcut hints", async () => {
     assert.ok(vite);
     const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
     const { body } = render(viewer, {
@@ -301,8 +289,9 @@ cargo check -p worker -pshared
           segments: [
             { stream: "stdout", text: "building crate\n" },
             { stream: "stderr", text: "error[E0308]: mismatched types\n" },
+            { stream: "stderr", text: "error[E0425]: cannot find value\n" },
           ],
-          bytes: 46,
+          bytes: 78,
         },
         connection: "live",
         pinnedPage: null,
@@ -316,8 +305,16 @@ cargo check -p worker -pshared
     assert.match(body, /href="#job-101-L2"/);
     assert.match(body, /aria-current="location"/);
     assert.match(body, /data-error-line="true"/);
-    assert.match(body, /Jump to first error/);
-    assert.match(body, /Jump to first error in build-and-test \(line 2\)/);
+    assert.match(body, /data-error-stepper/);
+    assert.doesNotMatch(body, /role="status"[^>]*data-error-stepper-status/);
+    assert.match(body, /1 of 2 errors/);
+    assert.match(body, /aria-keyshortcuts="\/"/);
+    assert.match(body, /aria-keyshortcuts="Shift\+N"/);
+    assert.match(body, /aria-keyshortcuts="n"/);
+    assert.match(body, /aria-keyshortcuts="Shift\+E"/);
+    assert.match(body, /aria-keyshortcuts="e"/);
+    assert.match(body, /Previous error in build-and-test \(2 total, first at line 2\)/);
+    assert.match(body, /Next error in build-and-test \(2 total, first at line 2\)/);
   });
 
   it("offers times only for timed logs and leaves them hidden by default", async () => {
@@ -340,7 +337,7 @@ cargo check -p worker -pshared
     }
   });
 
-  it("omits Jump to first error when no error lines are present", async () => {
+  it("omits the error stepper when no error lines are present", async () => {
     assert.ok(vite);
     const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
     const { body } = render(viewer, {
@@ -357,7 +354,7 @@ cargo check -p worker -pshared
       },
     });
     assert.match(body, /href="#job-101-L1"/);
-    assert.doesNotMatch(body, /Jump to first error/);
+    assert.doesNotMatch(body, /data-error-stepper/);
   });
 
   it("limits mounted rows and keeps the first error reachable from the tail", async () => {
@@ -374,7 +371,8 @@ cargo check -p worker -pshared
         onPinnedPageChange: () => {},
       },
     });
-    assert.match(body, /Jump to first error in build-and-test \(line 1\)/);
+    assert.match(body, /1 error/);
+    assert.match(body, /Next error in build-and-test \(1 total, first at line 1\)/);
     assert.match(body, /Previous lines/);
     assert.match(body, /href="#job-101-L65536"/);
     assert.match(body, /&lt;script>last/);

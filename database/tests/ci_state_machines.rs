@@ -1688,6 +1688,7 @@ fn declared_project(
         cache_name: None,
         cache_push_branches: database::types::ci::CachePushBranches::default(),
         hold_bot_pull_requests: false,
+        before_merge_check: false,
         raise_pull_requests: false,
         enabled: true,
         reuse_pull_request_results: true,
@@ -2134,6 +2135,7 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
         database::queries::ci_runs::AppendLogChunksOutcome::Appended(
             database::queries::ci_runs::AppendedLogChunks {
                 chunks_accepted: 3,
+                chunks_stored: 3,
                 last_seq: Some(database::types::NonNegativeBigint::try_from(2).unwrap()),
                 total_bytes: database::types::NonNegativeInteger::try_from(18).unwrap(),
                 truncated: false,
@@ -2166,6 +2168,7 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
         database::queries::ci_runs::AppendLogChunksOutcome::Appended(
             database::queries::ci_runs::AppendedLogChunks {
                 chunks_accepted: 1,
+                chunks_stored: 1,
                 last_seq: Some(database::types::NonNegativeBigint::try_from(3).unwrap()),
                 total_bytes: database::types::NonNegativeInteger::try_from(23).unwrap(),
                 truncated: false,
@@ -5581,7 +5584,7 @@ async fn check_aging_case(
 }
 
 fn check_aging_cases(batch: bool) -> Result<AgingCoverage, Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let config = proptest::test_runner::Config {
         cases: proptest::test_runner::Config::default().cases.div_ceil(16),
         failure_persistence: None,
@@ -7452,7 +7455,240 @@ async fn report_eval_jobs_is_idempotent_on_exact_retry_and_rejects_reserved_all(
         })
         .await
         .unwrap();
-    assert_eq!(conflict, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag);
+    let database::queries::ci_runs::ReportEvalJobsOutcome::DifferentJobs(difference) = conflict
+    else {
+        panic!("expected DifferentJobs, got {conflict:?}");
+    };
+    assert_eq!(difference.to_string(), "`fmtRust` is a step and was a nix_build");
+}
+
+async fn start_evaluation(
+    pool: &database::Pool,
+    worker: database::types::WorkerId,
+) -> Result<Box<database::queries::ci_runs::LeasedJob>, Box<dyn std::error::Error>> {
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let lane = database::queries::ci_runs::LeaseRequestLane::NixEval;
+    let outcome = lease_in_lane(pool, worker, ttl, lane).await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(eval) = outcome else {
+        return Err(format!("expected a lease, got {outcome:?}").into());
+    };
+    start_leased_job(pool, worker, &eval, ttl).await?;
+    Ok(eval)
+}
+
+async fn report_evaluation(
+    pool: &database::Pool,
+    worker: database::types::WorkerId,
+    eval: &database::queries::ci_runs::LeasedJob,
+    jobs: &[database::queries::ci_runs::NewJobSpec],
+) -> Result<database::queries::ci_runs::ReportEvalJobsOutcome, database::Error> {
+    pool.write(async |connection| {
+        database::queries::ci_runs::report_eval_jobs(
+            connection,
+            worker,
+            eval.job.id,
+            eval.lease_id,
+            None,
+            jobs,
+        )
+        .await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_evaluation_repeated_on_another_worker_keeps_the_first_jobs_and_their_cache_status()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (first, _) = pair_named_worker(pool, "first", vec!["nix".to_owned()], 2).await?;
+    let (second, _) = pair_named_worker(pool, "second", vec!["nix".to_owned()], 2).await?;
+    let eval = job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 3)?;
+    let run = create_run_with_jobs(pool, project.id, 1, vec![eval]).await?;
+    setup.advance(std::time::Duration::from_secs(1));
+
+    let jobs = |statuses: [&str; 2], needs| -> Result<Vec<_>, Box<dyn std::error::Error>> {
+        Ok(vec![
+            nix_build_spec("lint", Some(statuses[0]), Some(false))?,
+            nix_build_spec("release-eval", Some(statuses[1]), Some(false))?,
+            ci_step("release", needs, 1, serde_json::json!({}))?,
+        ])
+    };
+    let eval = start_evaluation(pool, first.id).await?;
+    let before = jobs(["not_built", "cached"], vec!["lint", "release-eval"])?;
+    let reported = report_evaluation(pool, first.id, &eval, &before).await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs: stored, .. } = reported
+    else {
+        return Err(format!("expected Inserted, got {reported:?}").into());
+    };
+    let lost = database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None };
+    let requeued = finish_step(pool, first.id, &eval, lost).await?;
+    assert!(matches!(requeued, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
+    setup.advance(std::time::Duration::from_secs(1));
+
+    let eval = start_evaluation(pool, second.id).await?;
+    let mut now = jobs(["cached", "local"], vec!["release-eval", "lint"])?;
+    now[0].reuse_key = Some(database::types::Sha256Digest::try_from(vec![7; 32])?);
+    let reported = report_evaluation(pool, second.id, &eval, &now).await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { jobs: kept, .. } =
+        reported
+    else {
+        return Err(format!("expected AlreadyReported, got {reported:?}").into());
+    };
+    assert_eq!(kept, stored);
+    for (job, spec) in kept.iter().zip(&before) {
+        assert_eq!(job.spec_json, spec.spec_json);
+    }
+
+    let succeeded = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    drop(finish_step(pool, second.id, &eval, succeeded.clone()).await?);
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    for _ in &kept {
+        let leased = lease_and_start_job(pool, second.id, ttl).await?;
+        drop(finish_step(pool, second.id, &leased, succeeded.clone()).await?);
+    }
+    let finished = read_run(pool, run.run.id).await?;
+    assert_eq!(finished.jobs.len(), 4);
+    assert_eq!(finished.run.lifecycle.state(), database::types::RunState::Succeeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_evaluation_with_other_jobs_is_refused_with_the_first_difference()
+-> Result<(), Box<dyn std::error::Error>> {
+    type Change = fn(
+        &mut Vec<database::queries::ci_runs::NewJobSpec>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".to_owned()], 2).await?;
+    let eval = job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?;
+    let run = create_run_with_jobs(pool, project.id, 1, vec![eval]).await?;
+    setup.advance(std::time::Duration::from_secs(1));
+
+    let mut deploy = ci_step("deploy", vec!["test"], 1, serde_json::json!({}))?;
+    deploy.required_labels =
+        database::types::ci::Labels::parse(vec!["nix".to_owned(), "big".to_owned()])?;
+    let jobs = vec![
+        nix_build_spec("lint", Some("local"), Some(false))?,
+        nix_build_spec("test", Some("local"), Some(false))?,
+        deploy,
+    ];
+    let eval = start_evaluation(pool, worker.id).await?;
+    let reported = report_evaluation(pool, worker.id, &eval, &jobs).await?;
+    assert!(matches!(reported, database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { .. }));
+    let stored = read_run(pool, run.run.id).await?;
+
+    let cases: [(&str, Change); 11] = [
+        ("`deploy` no longer depends on `test`", |jobs| {
+            jobs[2].depends_on = database::types::ci::JobDependencies::empty();
+            Ok(())
+        }),
+        ("`deploy` now depends on `lint`", |jobs| {
+            let needs = vec!["lint".to_owned(), "test".to_owned()];
+            jobs[2].depends_on = database::types::ci::JobDependencies::parse(needs, &jobs[2].name)?;
+            Ok(())
+        }),
+        ("`lint` needs aarch64 and needed x86_64", |jobs| {
+            jobs[0].required_arch = database::types::WorkerArch::Aarch64;
+            Ok(())
+        }),
+        ("`lint` now requires the label `big`", |jobs| {
+            jobs[0].required_labels = database::types::ci::Labels::parse(vec!["big".to_owned()])?;
+            Ok(())
+        }),
+        ("`deploy` no longer requires the label `big`", |jobs| {
+            jobs[2].required_labels = database::types::ci::Labels::empty();
+            Ok(())
+        }),
+        ("`test` has another `rebuild`", |jobs| {
+            jobs[1] = nix_build_spec("test", Some("cached"), Some(true))?;
+            Ok(())
+        }),
+        ("`deploy` has another `allow_failure`", |jobs| {
+            let spec = serde_json::json!({ "ci_toml_step": "deploy", "allow_failure": true });
+            jobs[2].spec_json = database::types::ci::JobSpecJson::try_new(spec)?;
+            Ok(())
+        }),
+        ("`deploy` has another `max_attempts`", |jobs| {
+            jobs[2].max_attempts = database::types::ci::MaxAttempts::try_new(2)?;
+            Ok(())
+        }),
+        ("`lint` is missing", |jobs| {
+            jobs.remove(0);
+            Ok(())
+        }),
+        ("`docs` is new", |jobs| {
+            jobs.push(nix_build_spec("docs", None, None)?);
+            Ok(())
+        }),
+        ("`docs` is new", |jobs| {
+            *jobs = vec![nix_build_spec("docs", None, None)?];
+            Ok(())
+        }),
+    ];
+    for (expected, change) in cases {
+        let mut changed = jobs.clone();
+        change(&mut changed)?;
+        let reported = report_evaluation(pool, worker.id, &eval, &changed).await?;
+        let database::queries::ci_runs::ReportEvalJobsOutcome::DifferentJobs(difference) = reported
+        else {
+            return Err(format!("{expected}: expected DifferentJobs, got {reported:?}").into());
+        };
+        assert_eq!(difference.to_string(), expected);
+    }
+    assert_eq!(read_run(pool, run.run.id).await?, stored);
+
+    let twice = [jobs[0].clone(), jobs[0].clone()];
+    let reported = report_evaluation(pool, worker.id, &eval, &twice).await?;
+    assert_eq!(reported, database::queries::ci_runs::ReportEvalJobsOutcome::InvalidDag);
+    let reported = report_evaluation(pool, worker.id, &eval, &jobs).await?;
+    assert!(matches!(
+        reported,
+        database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_evaluation_does_not_miss_jobs_that_it_never_reported()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".to_owned()], 2).await?;
+    let eval = |name| job_spec(name, database::types::JobKind::NixEval, vec![], 1);
+    let smoke = job_spec("smoke", database::types::JobKind::Step, vec!["right"], 1)?;
+
+    for (seed, evaluations) in [(1, vec!["right"]), (2, vec!["left", "right"])] {
+        let mut jobs = evaluations.iter().map(|name| eval(name)).collect::<Result<Vec<_>, _>>()?;
+        jobs.push(smoke.clone());
+        create_run_with_jobs(pool, project.id, seed, jobs).await?;
+        for name in evaluations {
+            setup.advance(std::time::Duration::from_secs(1));
+            let leased = start_evaluation(pool, worker.id).await?;
+            assert_eq!(leased.job.name.as_str(), name);
+            let jobs = [nix_build_spec(&format!("{name}-test"), Some("local"), Some(false))?];
+            let reported = report_evaluation(pool, worker.id, &leased, &jobs).await?;
+            assert!(matches!(
+                reported,
+                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { .. }
+            ));
+            let reported = report_evaluation(pool, worker.id, &leased, &jobs).await?;
+            assert!(matches!(
+                reported,
+                database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported { ref jobs, .. }
+                    if jobs.len() == 1
+            ));
+            let succeeded =
+                database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+            drop(finish_step(pool, worker.id, &leased, succeeded).await?);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -10205,10 +10441,11 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
         .await
         .unwrap()
     };
-    let appended = |accepted, last_seq: i64, total: i32| {
+    let appended = |accepted, stored, last_seq: i64, total: i32| {
         database::queries::ci_runs::AppendLogChunksOutcome::Appended(
             database::queries::ci_runs::AppendedLogChunks {
                 chunks_accepted: accepted,
+                chunks_stored: stored,
                 last_seq: Some(database::types::NonNegativeBigint::try_from(last_seq).unwrap()),
                 total_bytes: database::types::NonNegativeInteger::try_from(total).unwrap(),
                 truncated: false,
@@ -10217,9 +10454,9 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
     };
 
     let batch = [chunk("ab", 0, 0), chunk("ab", 2, 0)];
-    assert_eq!(append(first.lease_id, &batch[..1]).await, appended(1, 0, 2));
-    assert_eq!(append(first.lease_id, &batch).await, appended(2, 1, 4));
-    assert_eq!(append(first.lease_id, &batch).await, appended(2, 1, 4));
+    assert_eq!(append(first.lease_id, &batch[..1]).await, appended(1, 1, 0, 2));
+    assert_eq!(append(first.lease_id, &batch).await, appended(2, 1, 1, 4));
+    assert_eq!(append(first.lease_id, &batch).await, appended(2, 0, 1, 4));
 
     let mut stderr = chunk("ab", 2, 0);
     stderr.stream = database::types::JobLogStream::Stderr;
@@ -10247,8 +10484,8 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
     let notice = "[garimpo-worker] 6 bytes of log were lost to a failed upload\n";
     let total = 4 + i32::try_from(notice.len()).unwrap() + 1;
     let after_loss = [chunk("z", 10, 8)];
-    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 3, total));
-    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 3, total));
+    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 2, 3, total));
+    assert_eq!(append(first.lease_id, &after_loss).await, appended(1, 0, 3, total));
 
     setup.advance(std::time::Duration::from_secs(31));
     let expired = pool
@@ -10264,8 +10501,81 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
         append(first.lease_id, &batch).await,
         database::queries::ci_runs::AppendLogChunksOutcome::StaleLease
     );
-    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 4, total + 2));
-    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 4, total + 2));
+    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 1, 4, total + 2));
+    assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 0, 4, total + 2));
+}
+
+#[tokio::test]
+async fn an_append_of_log_chunks_commits_without_a_notification_and_the_jobs_end_sends_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "quiet", vec!["nix".to_owned()], 1).await?;
+    let trigger = database::queries::ci_runs::RunTrigger::Manual {
+        base_sha: None,
+        inputs: database::types::ci::RunInputs::empty(),
+    };
+    let jobs = vec![job_spec("logs", database::types::JobKind::Step, vec![], 1)?];
+    run_on_ref(pool, project.id, trigger, "refs/heads/main", 1, jobs).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let leased = lease_and_start_job(pool, worker.id, ttl).await?;
+    let job_id = leased.job.id;
+
+    let (sessions, _close) = database_runtime::Sessions::new(setup.test_database.database_url());
+    let mut listener = sessions.listen(database::listen::Channel::Watch).await?;
+    let chunk = database::queries::ci_runs::LogChunkInput {
+        received_at: None,
+        stream: database::types::JobLogStream::Stdout,
+        data: database::types::ci::JobLogChunkData::try_new(b"line\n".to_vec())?,
+        position: None,
+    };
+    let appended = pool
+        .write(async |connection| {
+            database::queries::ci_runs::append_log_chunks(
+                connection,
+                worker.id,
+                job_id,
+                leased.lease_id,
+                std::slice::from_ref(&chunk),
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        appended,
+        database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended)
+            if appended.chunks_stored == 1
+    ));
+    pool.write(async |connection| {
+        let watch = database::listen::Channel::Watch;
+        database::listen::notify(connection, watch, "after the append").await
+    })
+    .await?;
+    let completion =
+        database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let completed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                job_id,
+                leased.lease_id,
+                &completion,
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let ended = format!("job-logs {}", *job_id);
+    let mut heard = Vec::new();
+    while heard.last() != Some(&ended) {
+        heard.push(tokio::time::timeout(CONNECTION_WAIT_MAX.get(), listener.next()).await??);
+    }
+    assert_eq!(heard.first().map(String::as_str), Some("after the append"), "{heard:?}");
+    Ok(())
 }
 
 fn pull_request_trigger()
@@ -10406,6 +10716,11 @@ async fn steps_with_secrets_go_only_to_deploy_workers_and_wait_for_one() {
     .unwrap();
     let deploy_id = run.jobs.iter().find(|job| job.name.as_str() == "deploy").unwrap().id;
     assert!(run.deploy_waits.is_empty(), "a step waits for its needs first");
+    let wait = async || {
+        let found = read_run(pool, run.run.id).await.unwrap();
+        found.wait_reasons.get(&deploy_id).cloned()
+    };
+    assert_eq!(wait().await.as_deref(), Some("waiting for job build"));
 
     let build = next_lease(pool, ordinary.id).await.unwrap().unwrap();
     assert_eq!(build.job.name.as_str(), "build");
@@ -10440,11 +10755,46 @@ async fn steps_with_secrets_go_only_to_deploy_workers_and_wait_for_one() {
         .unwrap()
         .unwrap();
     assert!(check.waits_for_deploy_worker);
+    assert_eq!(
+        check.wait_reason.as_deref(),
+        Some("no x86_64 deploy worker with labels nix is configured"),
+    );
 
     let (deployer, _) =
-        pair_named_worker(pool, "deployer", labels(&["nix", "deploy"]), 4).await.unwrap();
+        pair_named_worker(pool, "deployer", labels(&["nix", "deploy"]), 1).await.unwrap();
+    let accept = async |code_rule| {
+        let patch = database::queries::ci_workers::WorkerUpdate {
+            code_rule: Some(code_rule),
+            ..Default::default()
+        };
+        let outcome = pool
+            .write(async |connection| {
+                database::queries::ci_workers::update_worker(connection, deployer.id, &patch).await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, database::queries::ci_workers::UpdateWorkerOutcome::Updated(_)));
+    };
+    accept(database::types::ci::CodeRule::default()).await;
+    assert!(next_lease(pool, deployer.id).await.unwrap().is_none());
+    assert_eq!(
+        wait().await.as_deref(),
+        Some("deployer does not accept this commit: it accepts nothing yet"),
+    );
+
+    accept(database::types::ci::CodeRule::AnyRun).await;
+    assert_eq!(wait().await.as_deref(), Some("waiting for next worker poll on deployer"));
     let deploy = next_lease(pool, deployer.id).await.unwrap().unwrap();
     assert_eq!(deploy.job.id, deploy_id);
+    assert_eq!(wait().await, None);
+    let again = secret_step("deploy", vec![], &["DEPLOY_TOKEN"]).unwrap();
+    let next = run_on_ref(pool, project.id, push_trigger(), "refs/heads/main", 2, vec![again])
+        .await
+        .unwrap();
+    assert_eq!(
+        next.wait_reasons.get(&next.jobs[0].id).map(String::as_str),
+        Some("no free deploy slot on deployer"),
+    );
     assert!(read_run(pool, run.run.id).await.unwrap().deploy_waits.is_empty());
 }
 
@@ -11525,7 +11875,7 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
             database::queries::ci_workers::heartbeat(
                 connection,
                 flaky.id,
-                flaky.hardware,
+                *flaky.hardware,
                 flaky.capabilities,
                 true,
                 None,
@@ -11552,7 +11902,7 @@ async fn cancelled_run_jobs_are_not_requeued_and_batch_jobs_keep_current_behavio
             database::queries::ci_workers::heartbeat(
                 connection,
                 worker.id,
-                worker.hardware,
+                *worker.hardware,
                 fuzz_caps,
                 true,
                 None,
@@ -12586,7 +12936,7 @@ async fn dedicated_lanes_preserve_priority_aging_roots_batch_holds_and_legacy_wo
             database::queries::ci_workers::heartbeat(
                 connection,
                 worker.id,
-                worker.hardware,
+                *worker.hardware,
                 worker.capabilities,
                 true,
                 Some(&held),
@@ -12934,7 +13284,10 @@ async fn send_budget_heartbeat(
     blocked: Option<&database::queries::ci_workers::BlockedCiSlots>,
     supports_budget_leasing: bool,
 ) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
-    let hw = hardware()?;
+    let hw = database::queries::ci_workers::WorkerHardware {
+        cpu_cores: database::types::PositiveInteger::try_from(18)?,
+        ..hardware()?
+    };
     let headroom = database::queries::ci_workers::WorkerHeadroom::try_from_raw(
         Some(cores_free_millicores),
         Some(memory_available_mib),
@@ -12963,6 +13316,7 @@ async fn send_budget_heartbeat(
                 } else {
                     database::queries::ci_workers::WorkerBudgetReport::Unsupported
                 },
+                database::queries::ci_workers::NixDaemonMemoryReport::Unlimited,
                 None,
             )
             .await
@@ -12997,6 +13351,7 @@ async fn report_budget_limit(
                 None,
                 None,
                 database::queries::ci_workers::WorkerBudgetReport::Supported { limit },
+                database::queries::ci_workers::NixDaemonMemoryReport::Unlimited,
                 None,
             )
             .await
@@ -14364,7 +14719,8 @@ async fn release(
     run_id: database::types::RunId,
 ) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
     pool.write(async |connection| {
-        database::queries::ci_runs::release_held_run(connection, run_id).await
+        let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+        database::queries::ci_runs::release_held_run(connection, run_id, start).await
     })
     .await
 }
@@ -14997,7 +15353,7 @@ async fn enable_worker_fuzz(
             database::queries::ci_workers::heartbeat(
                 connection,
                 worker.id,
-                worker.hardware,
+                *worker.hardware,
                 fuzz_caps,
                 true,
                 None,
@@ -15894,5 +16250,264 @@ async fn the_retries_of_a_step_still_apply_and_are_listed_as_a_setting()
             (2, "automatic", "infrastructure", line, "worker"),
         ]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn latest_mutation_jobs_keeps_failed_run_with_tested_mutants_and_skips_zero_tested()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "mutants-worker", vec![], 1).await?;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    client.execute("UPDATE workers SET cap_fuzz = TRUE WHERE id = $1", &[&*worker.id]).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(1))?;
+    let run_mutation = |seed: u8,
+                        completion: database::queries::ci_runs::JobCompletion,
+                        summary_json: serde_json::Value| {
+        let pool = pool.clone();
+        let project_id = project.id;
+        let worker_id = worker.id;
+        async move {
+            let created = pool
+                .write(async |connection| {
+                    let run = database::queries::runs::insert_run(
+                        connection,
+                        &database::queries::runs::NewRun {
+                            project_id,
+                            trigger_event: database::types::RunTriggerEvent::Schedule,
+                            ref_name: "refs/heads/main".parse().unwrap(),
+                            head_sha: format!("{seed:040x}").parse().unwrap(),
+                            base_sha: None,
+                            pr_number: None,
+                            actor: "lorenzolfm".parse().unwrap(),
+                        },
+                    )
+                    .await?;
+                    let jobs = database::queries::runs::insert_jobs(
+                        connection,
+                        &[database::queries::runs::NewJob {
+                            run_id: run.id,
+                            target_id: None,
+                            name: "mutation:garimpo-mutants".parse().unwrap(),
+                            kind: database::types::JobKind::Mutation,
+                            depends_on: Vec::new(),
+                            required_arch: database::types::WorkerArch::X86_64,
+                            required_labels: Vec::new(),
+                            spec_json: serde_json::json!({ "target": "garimpo-mutants" }),
+                            max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                        }],
+                    )
+                    .await?;
+                    Ok::<_, database::Error>(jobs[0].clone())
+                })
+                .await?;
+            let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+                })
+                .await?
+            else {
+                panic!("expected mutation job to be leased");
+            };
+            assert_eq!(leased.job.id, created.id);
+            let started = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::renew_lease(
+                        connection,
+                        worker_id,
+                        created.id,
+                        leased.lease_id,
+                        ttl,
+                        true,
+                    )
+                    .await
+                })
+                .await?;
+            assert!(matches!(
+                started,
+                database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+            ));
+            let done = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::complete_job_with_summary(
+                        connection,
+                        worker_id,
+                        created.id,
+                        leased.lease_id,
+                        &completion,
+                        None,
+                        Some(&summary_json),
+                        None,
+                        None,
+                    )
+                    .await
+                })
+                .await?;
+            assert!(matches!(
+                done,
+                database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+            ));
+            Ok::<_, Box<dyn std::error::Error>>(created)
+        }
+    };
+
+    let succeeded = run_mutation(
+        1,
+        database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 10,
+            "total": 10,
+            "caught": 10,
+            "missed": 0,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r1/report.json",
+        }),
+    )
+    .await?;
+    let _failed_zero = run_mutation(
+        2,
+        database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: None,
+            summary_markdown: Some(
+                database::types::SummaryMarkdown::try_from(
+                    "The kernel stopped the run: it needed more than its 1536 MiB of memory."
+                        .to_owned(),
+                )
+                .unwrap(),
+            ),
+        },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 0,
+            "total": 874,
+            "caught": 0,
+            "missed": 0,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r2/report.json",
+        }),
+    )
+    .await?;
+    let latest_after_zero = pool
+        .read(async |connection| {
+            database::queries::runs::latest_mutation_jobs(connection, project.id).await
+        })
+        .await?;
+    assert_eq!(latest_after_zero.len(), 1);
+    assert_eq!(latest_after_zero[0].id, succeeded.id);
+
+    for (seed, bad_summary) in [
+        (
+            10,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": 0.0,
+                "report_path": "projects/sample/reports/r10/report.json",
+            }),
+        ),
+        (
+            11,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": -1,
+                "report_path": "projects/sample/reports/r11/report.json",
+            }),
+        ),
+        (
+            12,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": "",
+                "report_path": "projects/sample/reports/r12/report.json",
+            }),
+        ),
+        (
+            13,
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "tested": 5,
+                "report_path": "",
+            }),
+        ),
+    ] {
+        let _bad = run_mutation(
+            seed,
+            database::queries::ci_runs::JobCompletion::Failed {
+                exit_code: None,
+                summary_markdown: None,
+            },
+            bad_summary,
+        )
+        .await?;
+    }
+    let latest_after_invalid = pool
+        .read(async |connection| {
+            database::queries::runs::latest_mutation_jobs(connection, project.id).await
+        })
+        .await?;
+    assert_eq!(latest_after_invalid.len(), 1);
+    assert_eq!(latest_after_invalid[0].id, succeeded.id);
+
+    let failed_partial = run_mutation(
+        3,
+        database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: None,
+            summary_markdown: Some(
+                database::types::SummaryMarkdown::try_from(
+                    "The kernel stopped the run: it needed more than its 1536 MiB of memory."
+                        .to_owned(),
+                )
+                .unwrap(),
+            ),
+        },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 42,
+            "total": 874,
+            "caught": 0,
+            "missed": 42,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r3/report.json",
+        }),
+    )
+    .await?;
+    let latest_after_partial = pool
+        .read(async |connection| {
+            database::queries::runs::latest_mutation_jobs(connection, project.id).await
+        })
+        .await?;
+    assert_eq!(latest_after_partial.len(), 1);
+    assert_eq!(latest_after_partial[0].id, failed_partial.id);
+    assert_eq!(latest_after_partial[0].state, database::types::JobState::Failed);
+    assert_eq!(latest_after_partial[0].summary_json["missed"], 42);
+
+    let followup = run_mutation(
+        4,
+        database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        serde_json::json!({
+            "target": "garimpo-mutants",
+            "tested": 50,
+            "total": 874,
+            "caught": 8,
+            "missed": 42,
+            "timeout": 0,
+            "unviable": 0,
+            "report_path": "projects/sample/reports/r4/report.json",
+        }),
+    )
+    .await?;
+    let previous = pool
+        .read(async |connection| {
+            database::queries::runs::previous_mutation_job(connection, project.id, &followup).await
+        })
+        .await?;
+    assert_eq!(previous.map(|job| job.id), Some(failed_partial.id));
     Ok(())
 }

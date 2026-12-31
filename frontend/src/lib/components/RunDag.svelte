@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button, StatusBadge } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     buildVisibleDagFocusColumns,
     nextDagFocusId,
@@ -263,7 +264,7 @@
 
     if (isCritical) {
       return {
-        stroke: "var(--color-accent)",
+        stroke: "var(--color-fg-primary)",
         strokeWidth: 2,
         dasharray: undefined,
         opacity: isRelated ? 1 : 0.45,
@@ -382,10 +383,10 @@
           "block rounded-control border text-left transition-colors",
           compact ? "px-2 py-1.5" : "p-2.5",
           isSelected
-            ? "border-accent bg-surface-elevated ring-2 ring-accent/35"
+            ? "border-fg-primary bg-surface-elevated ring-2 ring-fg-primary"
             : isCritical
-              ? "border-accent/60 bg-surface hover:bg-surface-elevated"
-              : "border-border-default bg-surface hover:border-border-strong " +
+              ? "border-fg-secondary bg-surface hover:bg-surface-elevated"
+              : "border-border-control bg-surface hover:border-fg-secondary " +
                 "hover:bg-surface-elevated",
         ]}
       >
@@ -506,7 +507,7 @@
                       "rounded-control border transition-opacity duration-150",
                       groupDimmed ? "opacity-45" : "opacity-100",
                       groupCritical
-                        ? "border-accent/60 bg-surface"
+                        ? "border-fg-secondary bg-surface"
                         : "border-border-default bg-surface",
                     ]}
                   >

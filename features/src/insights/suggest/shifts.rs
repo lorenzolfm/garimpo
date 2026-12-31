@@ -73,10 +73,10 @@ impl Shift {
     pub(super) fn describe(&self, subject: &str) -> String {
         let since = self.since.to_offset(time::UtcOffset::UTC);
         format!(
-            "{subject} went from a median of {} to {} on {} at {:02}:{:02} UTC. The estimate uses \
-             only the runs since then.",
-            crate::insights::suggest::format_duration_brief(self.earlier_seconds),
-            crate::insights::suggest::format_duration_brief(self.recent_seconds),
+            "{subject} went from {} to {} on {} at {:02}:{:02} UTC. The estimate uses only the \
+             runs since then.",
+            crate::insights::wording::duration(self.earlier_seconds),
+            crate::insights::wording::duration(self.recent_seconds),
             since.date(),
             since.hour(),
             since.minute()
@@ -128,7 +128,10 @@ impl CurrentCheck {
     }
 
     pub(super) fn describe_shift(&self) -> Option<String> {
-        self.shift.as_ref().map(|shift| shift.describe(&self.series.check_name))
+        self.shift.as_ref().map(|shift| {
+            let check = crate::insights::wording::name(&self.series.check_name);
+            shift.describe(&format!("A typical run of check {check}"))
+        })
     }
 }
 
@@ -268,8 +271,8 @@ mod tests {
     #[test]
     fn a_check_that_changed_is_estimated_from_its_recent_runs() {
         for (earlier, recent, medians) in [
-            (60, 600, "image went from a median of 1.0m to 10.0m on 1970-01-01 at 21:00 UTC."),
-            (1_200, 600, "image went from a median of 20.0m to 10.0m on 1970-01-01 at 21:00 UTC."),
+            (60, 600, "check image went from 1 min to 10 min on 1970-01-01 at 21:00 UTC."),
+            (1_200, 600, "check image went from 20 min to 10 min on 1970-01-01 at 21:00 UTC."),
         ] {
             let card = card(&inputs(&[(20, earlier), (10, recent)])).unwrap();
             assert_eq!(card.fingerprint.as_str(), "metrics:slowest-check:image");
@@ -278,10 +281,11 @@ mod tests {
             assert_eq!(*card.baseline_sample_count, 10);
             assert!((card.baseline_value.get() - 600.0).abs() < 1e-9);
             let details = card.evidence.details();
-            assert!(details[0].starts_with(medians), "{details:?}");
-            assert!(details[1].contains("the 10 most recent runs by 98.3m"), "{details:?}");
-            assert!(details[1].contains("all 30 runs of the last 7 days"), "{details:?}");
-            assert!(card.summary.as_str().contains(medians), "{:?}", card.summary);
+            assert!(details[0].contains(medians), "{details:?}");
+            let estimate = details.last().unwrap();
+            assert!(estimate.contains("the 10 most recent runs by 1.6 h"), "{details:?}");
+            assert!(estimate.contains("all 30 runs of the last 7 days"), "{details:?}");
+            assert!(card.summary.as_str().contains("takes 10 min in a typical run"));
             assert!(card.evidence.summary().contains("from 1970-01-01 to 1970-01-08"));
         }
     }

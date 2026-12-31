@@ -3,8 +3,6 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::mcp_run_actions::table, crate::schema::mcp_tokens::table);
-
 pub async fn active_writer(
     connection: &mut crate::ReadConnection<'_>,
     id: crate::types::McpTokenId,
@@ -42,35 +40,7 @@ pub async fn budget_available(
         .load_one(connection)
         .await?;
     assert!(schedule_count >= 0);
-    let combined = run_count.saturating_add(schedule_count);
-    if combined >= limit_i64 {
-        return Ok(false);
-    }
-    let observability_count: i64 = crate::schema::mcp_observability_actions::table
-        .filter(crate::schema::mcp_observability_actions::token_id.eq(token))
-        .filter(crate::schema::mcp_observability_actions::at.gt(cutoff))
-        .count()
-        .load_one(connection)
-        .await?;
-    assert!(observability_count >= 0);
-    Ok(combined.saturating_add(observability_count) < limit_i64)
-}
-
-pub async fn record_observability(
-    connection: &mut crate::WriteConnection<'_>,
-    log: crate::types::AdminLogId,
-    token: crate::types::McpTokenId,
-    tool: crate::types::mcp::McpObservabilityTool,
-) -> Result<(), crate::Error> {
-    diesel::insert_into(crate::schema::mcp_observability_actions::table)
-        .values((
-            crate::schema::mcp_observability_actions::admin_log_id.eq(log),
-            crate::schema::mcp_observability_actions::token_id.eq(token),
-            crate::schema::mcp_observability_actions::tool.eq(tool),
-            crate::schema::mcp_observability_actions::at.eq(connection.now()),
-        ))
-        .execute_one(connection)
-        .await
+    Ok(run_count.saturating_add(schedule_count) < limit_i64)
 }
 
 pub async fn record_schedule(

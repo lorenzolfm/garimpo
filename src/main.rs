@@ -77,22 +77,6 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Admin(crate::commands::AdminCommand::Analyst(command)) => {
-            crate::commands::admin_analyst(crate::environment::Settings::read()?, command).await?;
-            Ok(std::process::ExitCode::SUCCESS)
-        },
-        crate::commands::Command::Admin(crate::commands::AdminCommand::LoopsApply) => {
-            crate::commands::admin_loops_apply(crate::environment::Settings::read()?).await?;
-            Ok(std::process::ExitCode::SUCCESS)
-        },
-        crate::commands::Command::Admin(crate::commands::AdminCommand::Sentinel(command)) => {
-            Box::pin(crate::commands::admin_sentinel(
-                crate::environment::Settings::read()?,
-                command,
-            ))
-            .await?;
-            Ok(std::process::ExitCode::SUCCESS)
-        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
             crate::commands::PairingTokenCommand::Create(args),
         )) => {
@@ -142,13 +126,6 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep) => {
-            let settings = crate::environment::SentinelSettings::read()?;
-            Ok(crate::commands::sentinel_sweep(settings).await?)
-        },
-        crate::commands::Command::Integrations(command) => {
-            crate::commands::integrations(command, &mut std::io::stdout()).await
-        },
     }
 }
 
@@ -163,15 +140,14 @@ async fn serve(
         admin_grpc_socket,
         cache,
         webhook,
-        grafana_webhook_secret,
         github_app,
         projects_file,
-        integrations_dir,
-        sentinel,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
         relying_party,
+        console_url,
+        console_probe,
         login,
         database_url,
         cipher,
@@ -184,20 +160,33 @@ async fn serve(
         telemetry,
         ca_cert_file,
     } = settings;
-    let notification_details_base_url =
-        github_app.as_ref().map(|app| app.details_base_url.to_string());
-    let notification_ca_cert_file = github_app.as_ref().and_then(|app| app.ca_cert_file.clone());
+    if console_probe == crate::environment::ConsoleProbe::Verify {
+        garimpo::console_probe::verify(&console_url, ca_cert_file.as_deref())
+            .await
+            .map_err(|error| format!("console probe failed: {error}"))?;
+    }
+    let notification_details_base_url = Some(console_url.to_string());
+    let notification_ca_cert_file = github_app
+        .as_ref()
+        .and_then(|app| app.ca_cert_file.clone())
+        .or_else(|| ca_cert_file.clone());
     let github_client = match github_app {
-        Some(app) => Some(std::sync::Arc::new(
-            garimpo::github::Client::new(
-                app.app_id,
-                app.private_key.into_exposed(),
-                app.api_base_url,
-                app.details_base_url,
-                app.ca_cert_file.as_deref(),
-            )
-            .map_err(|error| format!("github: {error}"))?,
-        )),
+        Some(app) => {
+            let github_details_base_url: garimpo::github::DetailsBaseUrl = console_url
+                .as_str()
+                .parse()
+                .map_err(|error| format!("GARIMPO_CONSOLE_URL={console_url}: {error}"))?;
+            Some(std::sync::Arc::new(
+                garimpo::github::Client::new(
+                    app.app_id,
+                    app.private_key.into_exposed(),
+                    app.api_base_url,
+                    github_details_base_url,
+                    app.ca_cert_file.as_deref(),
+                )
+                .map_err(|error| format!("github: {error}"))?,
+            ))
+        },
         None => None,
     };
     let notification_client = match garimpo::notifications::Client::from_system_roots(
@@ -210,39 +199,7 @@ async fn serve(
             None
         },
     };
-    let configured_sentinel = match sentinel {
-        Some(sentinel_settings) => Some(
-            crate::commands::build_configured_sentinel(&sentinel_settings)
-                .map_err(|error| format!("sentinel: {error}"))?,
-        ),
-        None => None,
-    };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
-    let grafana_connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
-        garimpo::github::client::SharedTls::new(ca_cert_file.as_deref()),
-    ));
-    let sentinel_config =
-        configured_sentinel.as_ref().map(garimpo::sentinel::service::Configured::config);
-    let sentinel_runtime = std::sync::Arc::new(garimpo::sentinel::service::SentinelRuntime::new(
-        configured_sentinel,
-        std::sync::Arc::clone(&grafana_connector),
-        std::sync::Arc::clone(&cipher),
-    ));
-    let integration_configs = match &integrations_dir {
-        Some(directory) => crate::commands::load_integrations(directory)?,
-        None => features::integrations::Configs::default(),
-    };
-    let integration_source = features::integrations::Source {
-        configs: std::sync::Arc::new(integration_configs),
-        reader: std::sync::Arc::new(garimpo::integrations::Connector::new(
-            garimpo::github::client::SharedTls::new(ca_cert_file.as_deref()),
-            github_client.clone(),
-        )),
-    };
-    let cron_integrations = std::sync::Arc::new(features::integrations::Source {
-        configs: std::sync::Arc::clone(&integration_source.configs),
-        reader: std::sync::Arc::clone(&integration_source.reader),
-    });
     let crons = garimpo::crons::CRONS;
     #[cfg(feature = "testing")]
     let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
@@ -260,6 +217,7 @@ async fn serve(
     let run_watch = watches.hub::<features::ci_watch::RunWatch>();
     let job_logs_watch = watches.hub::<features::ci_watch::JobLogsWatch>();
     let watches = watches.build();
+    let (job_logs, log_waker) = features::job_logs::new();
     let admin = handlers::grpc::admin::AdminState {
         database: databases.admin.pool(),
         cipher: std::sync::Arc::clone(&cipher),
@@ -308,13 +266,8 @@ async fn serve(
             }),
             commit,
         })
-        .with_signals(grafana_connector.clone())
-        .with_integrations(integration_source.clone())
         .with_inbox(features::inbox::detail::Surroundings {
-            config: sentinel_config.clone(),
-            base_url: issue_opener
-                .as_ref()
-                .and_then(|opener| opener.details_base_url().map(str::to_owned)),
+            base_url: Some(console_url.as_str().to_owned()),
             can_file: issue_opener.is_some(),
         });
     let cache_cipher = std::sync::Arc::clone(&cipher);
@@ -338,8 +291,6 @@ async fn serve(
             let reader: std::sync::Arc<dyn features::nix_cache::NarReader> = cloned;
             reader
         });
-    let sentinel_sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> =
-        std::sync::Arc::<garimpo::sentinel::service::SentinelRuntime>::clone(&sentinel_runtime);
     let retention = cache
         .as_ref()
         .zip(cache_store.clone())
@@ -372,10 +323,6 @@ async fn serve(
         let lister: std::sync::Arc<dyn features::pull_request_sync::PullRequestLister> = cloned;
         lister
     });
-    let cron_signals = Some(garimpo::cron::Signals {
-        cipher: std::sync::Arc::clone(&cipher),
-        reader: grafana_connector.clone(),
-    });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -384,6 +331,7 @@ async fn serve(
         commit,
         run_watch,
         job_logs_watch,
+        job_logs,
         clone_token_minter,
         accessible_repo_lister,
         repo_file_fetcher,
@@ -396,13 +344,6 @@ async fn serve(
             .map_or(features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT, |settings| {
                 settings.retention.machines().max_bytes()
             }),
-        grafana_webhook_secret: grafana_webhook_secret
-            .map(|secret| std::sync::Arc::new(secret.into_exposed())),
-        sentinel_config,
-        sentinel_sweeper: Some(sentinel_sweeper),
-        signal_reader: Some(grafana_connector.clone()),
-        integrations: Some(integration_source),
-        data_source_connector: grafana_connector,
         notification_sender,
         webhook_trusted_senders,
     };
@@ -531,10 +472,12 @@ async fn serve(
             match queued {
                 Ok(enqueued) => {
                     if enqueued > 0 {
-                        tracing::info!(enqueued, "queued initial project config syncs");
+                        tracing::info!(enqueued, "queued project config syncs");
                     }
                 },
-                Err(error) => break 'ran failed(&format!("initial project config sync: {error}")),
+                Err(error) => {
+                    break 'ran failed(&format!("queueing project config syncs: {error}"));
+                },
             }
         }
         let bind_all = async {
@@ -625,9 +568,6 @@ async fn serve(
             garimpo::cron::Context {
                 database: databases.crons.clone(),
                 github: github_client.clone(),
-                sentinel: Some(std::sync::Arc::clone(&sentinel_runtime)),
-                signals: cron_signals,
-                integrations: Some(cron_integrations),
             },
             draining,
         );
@@ -638,7 +578,6 @@ async fn serve(
             database: databases.outbox.clone(),
             github: github_client.clone(),
             notifications: notification_delivery,
-            sentinel: Some(sentinel_runtime),
         };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();
@@ -650,6 +589,8 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
+        let log_waker_database = databases.public.pool();
+        tasks.spawn("log waker", |stop| log_waker.run(log_waker_database, stop));
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));

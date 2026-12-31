@@ -247,7 +247,14 @@ long builds:
   `ci.toml` `step` jobs.
   - In **fixed-slot mode** (the default, and always used for deploy workers, older workers, or
     workers with unknown/stale headroom), concurrency is `max_concurrency`, reduced by
-    `blocked_ci_slots` during a heavy batch job (minimum `1`).
+    `blocked_ci_slots` during a heavy batch job (minimum `1`). Except on deploy workers, a build also
+    needs its measured cores to be unreserved. If the first in line has to wait for them, no other
+    build passes it
+    ([008-placement.md](008-placement.md#step-8-740--implemented-cores-reserved-on-fixed-slots)).
+  - In both modes, the jobs together stay within
+    [the memory of the worker's Nix daemon](008-placement.md#step-7-723--implemented-the-memory-of-the-nix-daemon)
+    when the worker reports its limit. A job that must wait for that memory holds back the jobs behind
+    it on fixed slots. A job that can never fit is passed over.
   - In **budget mode**, concurrency is governed by the worker's operator-configured CPU/memory
     budget and fresh live headroom up to `budget_max_jobs` (default `8`, maximum `32`), pausing
     below `budget_memory_floor_mib` (default `2,048 MiB`). While a heavy batch job holds
@@ -289,6 +296,28 @@ command](012-prepare-commands.md), which is not a job and holds no slot. Older w
 requested lane in `LeaseJobRequest` continue leasing all supported CI kinds into their
 `max_concurrency` build slots, and new workers only activate dedicated lanes once the server
 advertises `dedicated_lanes` in `HeartbeatResponse`.
+
+### Repeated Evaluations
+
+A `nix_eval` job can report its jobs more than once per run: after a retry on another worker, a lost
+response or a rerun. The run keeps the jobs of the first report, and `ReportEvalJobs` accepts a
+later one only if it has the same jobs. The order of jobs, dependencies and labels doesn't matter.
+
+Three things may differ, and the server ignores what the later report says about them:
+
+- **`cache_status`** depends on the store and the caches of the worker that evaluates. It only picks
+  the first lane, and a build that the cached-build lane can't fetch moves to a build slot. The jobs
+  keep the status of the first report, because the database doesn't let the `spec_json` of a build
+  change and the performance page reads the status from finished builds.
+- **`reuse_key`** can depend on the version of the worker, and is immutable too.
+- **`max_attempts`** may be lower than the stored one, because retries and reruns raise that.
+
+The size that a job is expected to need isn't in the report. The server derives it from earlier
+runs. See [008-placement.md](008-placement.md).
+
+The server refuses every other difference, such as a new or missing job, another dependency, label,
+architecture or `drv_path`. The error names the first one, for example "`release` no longer depends
+on `test`". The run then fails, because its jobs may not be the ones that the commit needs.
 
 ### Nix Roots
 
@@ -387,13 +416,12 @@ The `scheduler` workspace crate implements the scheduling and slot-booking rules
 deterministic functions with zero I/O (taking explicit `time::OffsetDateTime` timestamps):
 
 - **Bounded domain types:** `CapacityUnit`, `CapacityUnitId`, `TimeWindow`, `GracePeriod`,
-  `TestKind`, `SlotStatus`, `RunState`, `TargetState`, `MutationProgress`, `BookingCandidate`,
-  `BookedSlot`, `RunOrigin`, `ActiveRunState`, `ActiveRun`, `IdleCandidate`, `StopReason`, and
-  `ScheduleAction`.
+  `TestKind`, `SlotStatus`, `RunState`, `TargetState`, `BookingCandidate`, `BookedSlot`,
+  `RunOrigin`, `ActiveRunState`, `ActiveRun`, `IdleCandidate`, `StopReason`, and `ScheduleAction`.
 - **`can_book(existing_slots, candidate)`:** rejects any overlapping non-cancelled slot on the
   same `CapacityUnitId` using half-open `[starts_at, ends_at)` semantics; order-independent.
 - **`allocate_fuzz_slices(remaining_seconds, targets)`:** deterministic equal time split with
-  exact remainder handling, plus `redistribute_after_crash` for early target crashes.
+  exact remainder handling.
 - **`plan_tick(now, grace_period, booked_slots, active_runs)`:** deterministically emits
   `ForceKill`, `RequestGracefulStop`, and `StartSlot` actions while enforcing at most one active
   run per capacity unit and fixed slot boundaries.

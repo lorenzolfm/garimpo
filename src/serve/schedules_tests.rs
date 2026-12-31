@@ -821,6 +821,43 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
     assert_eq!(recovered_last.run_id, second_run.id);
     assert_eq!(recovered_last.state, i32::from(crate::proto::RunState::Succeeded));
     assert_eq!(recovered_last.failure_reason, None);
+
+    let historical_slot = schedules
+        .get_slot(crate::proto::GetSlotRequest {
+            public_id: created.materialized_slots[0].public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    assert_eq!(historical_slot.failure_reason.as_deref(), Some(refusal));
+
+    let succeeded_slot = schedules
+        .get_slot(crate::proto::GetSlotRequest {
+            public_id: created.materialized_slots[1].public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    assert_eq!(succeeded_slot.failure_reason, None);
+
+    let listed_slots = schedules
+        .list_slots(crate::proto::ListSlotsRequest {
+            range_start: historical_slot.starts_at,
+            range_end: succeeded_slot.ends_at,
+            project_public_id: Some(project.public_id.clone()),
+            capacity_unit: None,
+            exclude_cancelled: false,
+            limit: Some(10),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slots;
+    assert_eq!(listed_slots, [historical_slot, succeeded_slot]);
 }
 
 #[tokio::test]
@@ -1017,6 +1054,7 @@ memory_mib = 1536
         .heartbeat(with_worker_bearer(
             crate::proto::HeartbeatRequest {
                 budget_limit: None,
+                nix_daemon_memory: None,
                 build: None,
                 owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
@@ -1169,13 +1207,28 @@ memory_mib = 1536
 
     let legacy_token = pair_batch_worker(&served.grpc_url, "homelab-legacy", None).await;
     assert_ne!(legacy_token, "");
-    projects
+    let mixed_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: "elo".to_owned(),
             config_toml: oversized_toml.to_owned(),
         })
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(mixed_err.code(), tonic::Code::InvalidArgument);
+    assert!(mixed_err.message().contains("homelab-2"), "{}", mixed_err.message());
+
+    let current = projects
+        .get_project(crate::proto::GetProjectRequest {
+            lookup: Some(crate::proto::get_project_request::Lookup::Slug("elo".to_owned())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.targets.len(), 1);
+    assert_eq!(current.targets[0].name, "garimpo-mutants");
+    let decision = current.targets[0].admissibility.as_ref().unwrap();
+    assert_eq!(decision.status(), crate::proto::TargetAdmissibilityStatus::Inadmissible);
+    assert!(decision.reason.as_deref().unwrap().contains("1024 MiB"));
 
     let tiny_toml = r#"
 [project]
@@ -1216,6 +1269,7 @@ memory_mib = 512
         ))
         .await
         .unwrap();
+    pair_batch_worker(&served.grpc_url, "large-worker", Some((4_000, 4_096))).await;
     let pinned_sync_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: "elo".to_owned(),

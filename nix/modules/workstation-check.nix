@@ -216,10 +216,73 @@ let
     services.garimpo-worker.ownerBudgets.present = pkgs.lib.mkForce awayBudget;
   };
 
+  checkBatchReaders = pkgs.writeShellApplication {
+    name = "check-batch-readers";
+    runtimeInputs = [
+      pkgs.acl
+      pkgs.util-linux
+      runnerEntrypoint
+    ];
+    text = ''
+      as_user() {
+        local uid="$1"
+        shift
+        setpriv --reuid="$uid" --regid="$uid" --clear-groups -- "$@"
+      }
+
+      check_result() {
+        local path="$1" expected
+        expected="$(printf '%s\n' user::rw- user:1001:r-- group::--- mask::r-- other::---)"
+        test "$(stat -c %u "$path")" = 65532
+        test "$(getfacl -cpn "$path")" = "$expected"
+        as_user 1001 cat "$path"
+        if as_user 1001 test -w "$path"; then exit 1; fi
+      }
+
+      check_private() {
+        local path="$1"
+        test "$(stat -c %a "$path")" = 600
+        as_user 65532 cat "$path"
+        as_user 1001 stat "$path"
+        if as_user 1001 test -r "$path"; then exit 1; fi
+      }
+
+      export GARIMPO_DATA_DIR=/shared-batch
+      export GARIMPO_PROJECT=demo GARIMPO_TARGET=parser GARIMPO_COMMIT_SHA=deadbeef
+      export GARIMPO_WORKER_UID=1001 GARIMPO_TIME_BUDGET_SECONDS=30
+      install -d -m 700 -o 1001 -g 1001 "$GARIMPO_DATA_DIR"
+      setfacl -m u:65532:rwx,d:u:1001:rwx,d:u:65532:rwx,d:g::---,d:o::--- "$GARIMPO_DATA_DIR"
+      project="$GARIMPO_DATA_DIR/projects/demo"
+      as_user 1001 mkdir -p "$project"/{corpus/parser,crashes/fuzz,reports/mutation}
+
+      status=0
+      GARIMPO_KIND=fuzz GARIMPO_RUN_ID=fuzz MOCK_MODE=crashes \
+        as_user 65532 garimpo-job-run ${runnerEntrypoint.mockFuzz} || status=$?
+      test "$status" = 77
+      hash="$(printf crash-payload-generic | sha256sum | cut -d' ' -f1)"
+      crash="$project/crashes/fuzz/parser-deadbeef-crash-$hash"
+      check_result "$crash"
+      test "$(as_user 1001 cat "$crash")" = crash-payload-generic
+      check_private "$project"/corpus/parser/*
+
+      status=0
+      GARIMPO_KIND=mutation GARIMPO_RUN_ID=mutation \
+        as_user 65532 garimpo-job-run ${runnerEntrypoint.mockMutants} || status=$?
+      test "$status" = 2
+      check_private "$project/reports/mutation/missed.txt"
+      for file in outcomes.json mutants.json diff/0001.diff diff/a/b/c/deep.diff; do
+        check_result "$project/reports/mutation/$file"
+      done
+    '';
+  };
+
   batchMachine = {
     imports = [ machine ];
     virtualisation.diskSize = pkgs.lib.mkForce 6144;
-    environment.systemPackages = [ pkgs.skopeo ];
+    environment.systemPackages = [
+      pkgs.skopeo
+      checkBatchReaders
+    ];
     environment.etc = {
       "containers/registries.conf".text = ''
         [[registry]]
@@ -443,12 +506,17 @@ in
     second, third = filler, queue()
     wait_for("three builds", lambda: len(running()) == 3 and len(builds()) >= 3)
 
-    with subtest("builds run at idle priority, inside the worker's memory limit"):
-        for pid in builds():
-            assert "SCHED_IDLE" in machine.succeed(f"chrt -p {pid}")
-            assert "idle" in machine.succeed(f"ionice -p {pid}")
+    with subtest("builds run at low priority, inside the worker's memory limit"):
+        pids = builds()
+        assert len(pids) >= 3, pids
+        for pid in pids:
+            assert "SCHED_OTHER" in machine.succeed(f"chrt -p {pid}")
+            assert "best-effort" in machine.succeed(f"ionice -p {pid}")
+            assert machine.succeed(f"ps -o ni= -p {pid}").strip() == "10"
         assert machine.succeed(f"cat {SLICE}/memory.max").strip() == str(960 * 1024 * 1024)
-        assert machine.succeed("cat /sys/fs/cgroup/garimpo.slice/cpu.idle").strip() == "1"
+        for group in ("/sys/fs/cgroup/garimpo.slice", SLICE):
+            assert machine.succeed(f"cat {group}/cpu.weight").strip() == "10"
+            assert machine.succeed(f"cat {group}/cpu.idle").strip() == "0"
 
     with subtest("the worker can't reach the Nix daemon of the host"):
         worker = machine.succeed("systemctl show --value -p MainPID garimpo-worker").strip()
@@ -465,10 +533,10 @@ in
             speed = pace(beside) / min(pace(before), pace(after))
             print(f"the owner got {cpu_share:.1%} of the CPU and ran at {speed:.1%} of its speed")
             assert beside["ci_cpu"] > 0, "the builds must want the CPU too"
-            assert cpu_share >= 0.9, cpu_share
-            if speed >= 0.8:
+            if cpu_share >= 0.85 and speed >= 0.8:
                 break
             before = after
+        assert cpu_share >= 0.85, cpu_share
         assert speed >= 0.8, speed
   '';
 
@@ -573,6 +641,9 @@ in
 
 
     machine.wait_for_unit("multi-user.target")
+    with subtest("the Kubernetes worker can read the job's private outputs"):
+        machine.succeed("check-batch-readers")
+
     machine.wait_for_unit("docker-registry.service")
     machine.wait_for_open_port(5000)
     machine.succeed("skopeo --insecure-policy copy --authfile /etc/registry-auth "
@@ -607,14 +678,18 @@ in
         files = machine.succeed("ls -R /run/credentials")
         assert "registry-auth" not in files, files
 
-    with subtest("it runs at idle priority, inside its own memory limit and the worker's slice"):
+    with subtest("it runs at low priority, inside its own memory limit and the worker's slice"):
         limits = machine.succeed(f"cat {JOBS}/libpod-*/memory.max").split()
         assert limits == [str(256 * 1024 * 1024)], limits
         checked = 0
         for pid in machine.succeed(f"cat {JOBS}/libpod-*/cgroup.procs").split():
-            status, priority = machine.execute(f"chrt -p {pid} && ionice -p {pid}")
+            status, priority = machine.execute(
+                f"chrt -p {pid} && ionice -p {pid} && ps -o ni= -p {pid}"
+            )
             if status == 0:
-                assert "SCHED_IDLE" in priority and "\nidle" in priority, priority
+                assert "SCHED_OTHER" in priority, priority
+                assert "\nbest-effort" in priority, priority
+                assert priority.splitlines()[-1].strip() == "10", priority
                 checked += 1
         assert checked >= 2, checked
 

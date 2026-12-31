@@ -624,9 +624,12 @@ fn run_url_for(
     details_base_url: Option<&str>,
     run_id: Option<database::types::RunId>,
 ) -> Option<String> {
-    let base = details_base_url?.trim_end_matches('/');
     let id = *run_id?;
-    Some(format!("{base}/runs/{id}"))
+    let base = details_base_url?;
+    Some(features::console::ConsoleUrl::parse(base).map_or_else(
+        |_| format!("{}/runs/{id}", base.trim_end_matches('/')),
+        |console| console.run(id),
+    ))
 }
 
 fn telegram_job_list(label: &str, names: &[String]) -> Option<String> {
@@ -721,8 +724,11 @@ pub fn encode_webhook_json(
 }
 
 fn machines_url_for(details_base_url: Option<&str>) -> Option<String> {
-    let base = details_base_url?.trim_end_matches('/');
-    Some(format!("{base}/machines"))
+    let base = details_base_url?;
+    Some(features::console::ConsoleUrl::parse(base).map_or_else(
+        |_| format!("{}/machines", base.trim_end_matches('/')),
+        |console| console.machines(),
+    ))
 }
 
 fn format_free_disk_mib(mib: i64) -> String {
@@ -1265,7 +1271,6 @@ mod tests {
             let context = crate::outbox::Context {
                 database: self.database.clone(),
                 github: None,
-                sentinel: None,
                 notifications: Some(crate::notifications::Delivery {
                     client: std::sync::Arc::new(crate::notifications::Client::for_tests(
                         base, None,

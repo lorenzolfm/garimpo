@@ -1,7 +1,8 @@
-import type { StatusTone } from "$lib/components/ui";
-import type { FixView, PlanView, ProposalView } from "$lib/fix-check";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import type { FixView, PlanView } from "$lib/fix-check";
 import type { InboxKindName, InboxMemberView, InboxStateName } from "$lib/inbox";
-import type { ChartPointView } from "$lib/loops";
+import { assertInvariant, assertNever } from "$lib/invariant";
+import type { ChartPointView } from "$lib/solutions";
 
 export const ARCHIVE_REASONS = [
   {
@@ -15,7 +16,6 @@ export const ARCHIVE_REASONS = [
 export type ArchiveReasonName = (typeof ARCHIVE_REASONS)[number]["id"];
 
 export const ARCHIVE_NOTE_MAX_LENGTH = 1_000;
-export const SOLUTIONS_MAX = 3;
 export const STARTED_POLL_MS = 3_000;
 export const STARTED_POLLS_MAX = 40;
 
@@ -27,8 +27,8 @@ export const ITEM_TABS = [
 export type ItemTabName = (typeof ITEM_TABS)[number]["id"];
 
 export type LevelName = "low" | "medium" | "high";
-export type OriginName = "investigation" | "model" | "runbook" | "rules" | "loop";
-export type VerbName = "open" | "comment" | "reopen" | "note" | "note-and-close";
+export type OriginName = "rules" | "evidence";
+export type VerbName = "open" | "reopen";
 
 export interface ClaimView {
   text: string;
@@ -39,6 +39,7 @@ export interface SourceView {
   id: string;
   label: string;
   text: string;
+  technicalDetail: string | null;
   url: string | null;
   at: string | null;
 }
@@ -57,7 +58,6 @@ export interface SolutionView {
   risk: RatingView;
   issueTitle: string;
   issueBody: string;
-  checks: ProposalView[];
 }
 
 export interface ReadyView {
@@ -65,14 +65,9 @@ export interface ReadyView {
   repository: string;
   issueNumber: string | null;
   labels: string[];
-  ending: string;
-  digest: string | null;
-  fixedText: string | null;
-  warning: string | null;
 }
 
-export type StartView =
-  { kind: "ready"; ready: ReadyView } | { kind: "queued" } | { kind: "blocked"; reason: string };
+export type StartView = { kind: "ready"; ready: ReadyView } | { kind: "blocked"; reason: string };
 
 export interface ItemChartView {
   label: string;
@@ -96,13 +91,12 @@ export interface NeighbourView {
   title: string;
 }
 
-export interface SameProblemView extends NeighbourView {
-  isUnderWay: boolean;
-}
-
 export interface ItemView {
   member: InboxMemberView;
   goal: string;
+  whatIsWrong: string | null;
+  whyItMatters: string | null;
+  noRecommendation: string | null;
   claims: ClaimView[];
   sources: SourceView[];
   solutions: SolutionView[];
@@ -116,9 +110,6 @@ export interface ItemView {
   activity: string;
   events: EventView[];
   isHearted: boolean;
-  canUnmute: boolean;
-  sameProblem: SameProblemView[];
-  coveringFinding: string | null;
   previous: NeighbourView | null;
   next: NeighbourView | null;
 }
@@ -146,9 +137,9 @@ export function tagView(tag: TagName, level: LevelName | null): TagView {
     : { tone: TONES[tag][level], label: `${TAGS[tag]}: ${LEVELS[level]}` };
 }
 
-export function solutionHeading(index: number, count: number): string {
+export function solutionHeading(index: number, count: number, isRecommended = true): string {
   if (index === 0) {
-    return "Recommended solution";
+    return isRecommended ? "Recommended solution" : "Where to start";
   }
   return count > 2 ? `Alternate approach ${index}` : "Alternate approach";
 }
@@ -158,13 +149,8 @@ export function solutionLetter(index: number): string {
 }
 
 const ORIGINS: Record<OriginName, string> = {
-  investigation:
-    "The analyst wrote this after it looked into the finding. garimpo measured the evidence again.",
-  model: "A model wrote this from the evidence that garimpo gave it. Read it before you start it.",
-  runbook:
-    "No model wrote this. It is the evidence and the runbook, for you or an agent to work from.",
   rules: "garimpo's rules wrote this from what they measured.",
-  loop: "An agent wrote this from data that others can influence, so read it before you start it.",
+  evidence: "The evidence shows what garimpo measured.",
 };
 
 export function originText(origin: OriginName): string {
@@ -179,24 +165,14 @@ export function startText(ready: ReadyView): string {
   const issue = issueText(ready);
   switch (ready.verb) {
     case "open":
-      return `Start opens an issue in ${issue} with the text you see.`;
-    case "comment":
-      return `Start adds the text you see to ${issue} as a comment.`;
+      return `Start opens an issue in ${issue} with the brief below.`;
     case "reopen":
-      return `Start reopens ${issue} and adds the text you see.`;
-    case "note":
-      return `Start tells ${issue} that it stopped, with the text you see.`;
-    case "note-and-close":
-      return `Start closes ${issue} with the text you see.`;
+      return `Start reopens ${issue} and adds the brief below.`;
   }
 }
 
 export function hasTitle(ready: ReadyView | null): boolean {
   return ready === null || ready.verb === "open";
-}
-
-export function needsStepUp(kind: InboxKindName): boolean {
-  return kind === "finding";
 }
 
 const CHECKED: readonly InboxStateName[] = ["got-worse", "not-fixed", "cant-tell"];
@@ -206,17 +182,13 @@ export function canArchive({ kind, state }: Pick<InboxMemberView, "kind" | "stat
     return true;
   }
   switch (kind) {
-    case "finding":
-      return state !== "muted";
     case "insight":
       return state === "suggested" || state === "filed";
-    case "suggestion":
-      return state === "suggested";
   }
 }
 
-export function canSnooze({ kind, state }: Pick<InboxMemberView, "kind" | "state">): boolean {
-  return kind === "finding" && state !== "muted";
+export function canSnooze({ state }: Pick<InboxMemberView, "kind" | "state">): boolean {
+  return state === "suggested" || state === "snoozed";
 }
 
 export function promptText(title: string, body: string, withTitle: boolean): string {
@@ -233,6 +205,183 @@ export function neighbourOfKey(
   return key === "k" ? item.previous : null;
 }
 
+export function solutionToShow(
+  item: Pick<ItemView, "solutions" | "chosen" | "recommended">,
+): SolutionView {
+  const wanted = item.chosen ?? item.recommended;
+  return item.solutions.find(({ option }) => option === wanted) ?? item.solutions[0];
+}
+
+export interface HeaderClaims {
+  wrongSourceIds: string[];
+  others: ClaimView[];
+}
+
+export function headerClaims(
+  item: Pick<ItemView, "claims" | "whatIsWrong" | "whyItMatters">,
+): HeaderClaims {
+  const wrong = item.whatIsWrong?.trim();
+  const matters = item.whyItMatters?.trim();
+  const repeated = item.claims.filter(({ text }) => text.trim() === wrong);
+  return {
+    wrongSourceIds: [...new Set(repeated.flatMap(({ sourceIds }) => sourceIds))],
+    others: item.claims.filter(({ text }) => ![wrong, matters].includes(text.trim())),
+  };
+}
+
+export interface TextPart {
+  isCode: boolean;
+  text: string;
+}
+
+export function textParts(text: string): TextPart[] {
+  return text
+    .split(/`([^`\n]+)`/)
+    .map((part, index) => ({ isCode: index % 2 === 1, text: part }))
+    .filter((part) => part.text !== "");
+}
+
+const EVIDENCE_LINE_MAX_LENGTH = 240;
+
+export interface EvidenceView {
+  line: string;
+  detail: string | null;
+  detailLabel: string;
+}
+
+function parsedJson(text: string): string | null {
+  if (!/^[[{]/.test(text)) {
+    return null;
+  }
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+function shortened(text: string): string {
+  const [first] = text.split("\n", 1);
+  if (first.length <= EVIDENCE_LINE_MAX_LENGTH) {
+    return first === text ? text : `${first} …`;
+  }
+  const cut = first.slice(0, EVIDENCE_LINE_MAX_LENGTH);
+  const line = cut.slice(0, cut.lastIndexOf(" ") > 0 ? cut.lastIndexOf(" ") : cut.length);
+  const isInCode = (line.match(/`/g) ?? []).length % 2 === 1;
+  return `${line}${isInCode ? "`" : ""} …`;
+}
+
+export function evidenceView({
+  text,
+  technicalDetail,
+}: Pick<SourceView, "text" | "technicalDetail">): EvidenceView {
+  const trimmed = text.trim();
+  const json = parsedJson(trimmed);
+  if (json !== null) {
+    return {
+      line: "garimpo has only the raw data of this.",
+      detail: technicalDetail === null ? json : `${json}\n\n${technicalDetail}`,
+      detailLabel: "Technical detail",
+    };
+  }
+  const line = shortened(trimmed);
+  if (line === trimmed) {
+    return { line, detail: technicalDetail, detailLabel: "Technical detail" };
+  }
+  return technicalDetail === null
+    ? { line, detail: trimmed, detailLabel: "Show all of it" }
+    : { line, detail: `${trimmed}\n\n${technicalDetail}`, detailLabel: "Technical detail" };
+}
+
 export function isInternal(url: string): boolean {
   return url.startsWith("/") && !url.startsWith("//");
 }
+
+const ARCHIVE_REASON_IDS: ReadonlySet<string> = new Set(ARCHIVE_REASONS.map((choice) => choice.id));
+const HEADER_PENDING_ACTIONS: ReadonlySet<string> = new Set(["none", "action", "archive"]);
+
+export interface ArchiveDraft {
+  readonly isOpen: boolean;
+  readonly reason: ArchiveReasonName | null;
+  readonly note: string;
+}
+
+export type ArchiveSubmitResult = "success" | "redirect" | "failure" | "error";
+
+export type HeaderPendingAction = "none" | "action" | "archive";
+
+export interface ArchiveKeydownEvent {
+  readonly key: string;
+  readonly isComposing?: boolean;
+  readonly defaultPrevented?: boolean;
+  readonly altKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly shiftKey?: boolean;
+}
+
+export function archiveAfterSubmit(
+  draft: ArchiveDraft,
+  resultType: ArchiveSubmitResult,
+): ArchiveDraft {
+  assertInvariant(draft.isOpen, "archive submission must settle from an open disclosure");
+  assertInvariant(
+    draft.reason === null || ARCHIVE_REASON_IDS.has(draft.reason),
+    `unknown archive reason: ${String(draft.reason)}`,
+  );
+  switch (resultType) {
+    case "success":
+    case "redirect":
+      return { isOpen: false, reason: null, note: "" };
+    case "failure":
+    case "error":
+      return { isOpen: true, reason: draft.reason, note: draft.note };
+    default:
+      return assertNever(resultType, "ArchiveSubmitResult");
+  }
+}
+
+export function shouldDismissArchiveOnKey(
+  event: ArchiveKeydownEvent,
+  isOpen: boolean,
+  pending: HeaderPendingAction,
+): boolean {
+  assertInvariant(typeof event.key === "string", "keydown event key must be a string");
+  assertInvariant(
+    HEADER_PENDING_ACTIONS.has(pending),
+    `unknown header pending action: ${String(pending)}`,
+  );
+  if (!isOpen || pending !== "none") {
+    return false;
+  }
+  if (event.defaultPrevented || event.isComposing) {
+    return false;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return false;
+  }
+  return event.key === "Escape";
+}
+
+export function restoreArchiveTriggerFocus(
+  button: { isConnected: boolean; focus: () => void } | null | undefined,
+): boolean {
+  if (button === null || button === undefined) {
+    return false;
+  }
+  assertInvariant(
+    typeof button.isConnected === "boolean",
+    "archive trigger must expose boolean isConnected",
+  );
+  assertInvariant(typeof button.focus === "function", "archive trigger must expose a focus method");
+  if (!button.isConnected) {
+    return false;
+  }
+  button.focus();
+  return true;
+}
+export const SNOOZE_LENGTHS = [
+  [24, "1 day"],
+  [24 * 7, "1 week"],
+  [24 * 30, "30 days"],
+] as const;

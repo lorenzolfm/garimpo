@@ -1,5 +1,7 @@
 <script lang="ts">
+  import MarkdownScrollRegion from "$lib/components/MarkdownScrollRegion.svelte";
   import {
+    labelRegions,
     parseMarkdown,
     type MarkdownInline,
     type MarkdownStrongChild,
@@ -14,11 +16,9 @@
 
   let { content, embedded = false, tableCaption }: Props = $props();
 
-  const blocks = $derived(parseMarkdown(content));
-  const resolvedTableCaption = $derived.by(() => {
-    const trimmed = tableCaption?.trim() ?? "";
-    return trimmed.length > 0 ? trimmed : "Summary table";
-  });
+  const blocks = $derived(
+    labelRegions(parseMarkdown(content), tableCaption?.trim() || "Summary table"),
+  );
 
   function alignClass(alignment: TableAlignment | undefined): string {
     if (alignment === "right") {
@@ -48,9 +48,11 @@
         href={node.href}
         target="_blank"
         rel="noopener noreferrer"
-        class="text-accent underline decoration-accent/40 underline-offset-2
-               hover:decoration-accent"
-        >{#each node.children as child, childIdx (childIdx)}{@render renderLeaf(child)}{/each}</a
+        class="relative text-fg-primary underline underline-offset-2
+               hover:decoration-2"
+        >{#each node.children as child, childIdx (childIdx)}{@render renderLeaf(child)}{/each}<span
+          class="sr-only">{" (opens in new tab)"}</span
+        ></a
       >{:else}{@render renderLeaf(node)}{/if}
   {/each}
 {/snippet}
@@ -103,9 +105,9 @@
         {/each}
       </ul>
     {:else if block.type === "table"}
-      <div class="relative overflow-x-auto rounded-md border border-border-subtle bg-canvas/70">
+      <MarkdownScrollRegion label={block.label}>
         <table class="w-full border-collapse text-xs">
-          <caption class="sr-only">{resolvedTableCaption}</caption>
+          <caption class="sr-only">{block.label}</caption>
           <thead>
             <tr class="border-b border-border-subtle bg-surface-header/70">
               {#each block.headers as header, colIdx (colIdx)}
@@ -131,12 +133,13 @@
             {/each}
           </tbody>
         </table>
-      </div>
+      </MarkdownScrollRegion>
     {:else if block.type === "code_block"}
-      <pre
-        class="overflow-x-auto rounded-md border border-border-subtle bg-canvas px-3 py-2.5
-               font-mono text-[11px] leading-relaxed text-fg-secondary"><code>{block.code}</code
-        ></pre>
+      <MarkdownScrollRegion label={block.label}>
+        <pre
+          class="bg-canvas px-3 py-2.5 font-mono text-[11px] leading-relaxed
+                 text-fg-secondary"><code>{block.code}</code></pre>
+      </MarkdownScrollRegion>
     {/if}
   {/each}
 </div>

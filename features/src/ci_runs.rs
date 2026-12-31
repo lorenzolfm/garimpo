@@ -44,8 +44,10 @@ pub async fn trigger_run(
 pub(crate) async fn release_run_in_tx(
     connection: &mut database::WriteConnection<'_>,
     run_id: database::types::RunId,
+    start: database::queries::ci_runs::HeldRunStart,
 ) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
-    let Some(released) = database::queries::ci_runs::release_held_run(connection, run_id).await?
+    let Some(released) =
+        database::queries::ci_runs::release_held_run(connection, run_id, start).await?
     else {
         return Ok(None);
     };
@@ -54,6 +56,7 @@ pub(crate) async fn release_run_in_tx(
         run_id = *run_id,
         project_id = *released.run.project_id,
         head_sha = released.run.head_sha.as_str(),
+        ?start,
         "released a held run"
     );
     Ok(Some(released))
@@ -66,7 +69,10 @@ pub(crate) async fn release_run_for_commit_in_tx(
 ) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
     let lookup = database::queries::ci_runs::HeldRunLookup::Commit(head_sha);
     match database::queries::ci_runs::find_held_run(connection, project_id, lookup).await? {
-        Some(held) => release_run_in_tx(connection, held.id).await,
+        Some(held) => {
+            let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+            release_run_in_tx(connection, held.id, start).await
+        },
         None => Ok(None),
     }
 }
@@ -1001,6 +1007,12 @@ pub async fn complete_job_with_summary(
                 ref cascaded,
             } = outcome
             {
+                if job.kind == database::types::JobKind::Mutation
+                    && job.lifecycle.state() == database::types::JobState::Succeeded
+                    && run.trigger.event() != database::types::RunTriggerEvent::PullRequest
+                {
+                    crate::survivors::record_survivors(connection, run.project_id, job.id).await?;
+                }
                 let github_triggered = crate::github::is_github_triggered(run.trigger.event());
                 let mut reports = Vec::with_capacity(1 + cascaded.len());
                 if github_triggered || job.github_check_run_id.is_some() {
@@ -1465,23 +1477,6 @@ pub async fn release_unstarted_lease(
         .await?;
     crate::metrics::record_terminal_events(&events);
     Ok(outcome)
-}
-
-pub async fn append_log_chunks(
-    pool: &database::Pool,
-    worker_id: database::types::WorkerId,
-    job_id: database::types::JobId,
-    lease_id: database::types::LeaseId,
-    chunks: &[database::queries::ci_runs::LogChunkInput],
-) -> Result<database::queries::ci_runs::AppendLogChunksOutcome, database::Error> {
-    let chunks = chunks.to_vec();
-    pool.write(async move |connection| {
-        database::queries::ci_runs::append_log_chunks(
-            connection, worker_id, job_id, lease_id, &chunks,
-        )
-        .await
-    })
-    .await
 }
 
 #[must_use]

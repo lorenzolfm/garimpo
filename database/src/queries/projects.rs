@@ -228,6 +228,31 @@ pub async fn get_public_ids_by_ids(
         .await
 }
 
+pub async fn repository_is_private(
+    connection: &mut crate::ReadConnection<'_>,
+    repository: &str,
+) -> Result<bool, crate::Error> {
+    let name = database_schema::sql_functions::concat_github_repo_full_name(
+        "/",
+        crate::schema::projects::github_owner,
+        crate::schema::projects::github_repo,
+    );
+    let folded = database_schema::sql_functions::translate_text(
+        name,
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "abcdefghijklmnopqrstuvwxyz",
+    );
+    let private =
+        || crate::schema::projects::visibility.eq(crate::types::ProjectVisibility::Private);
+    let matches: Vec<bool> = crate::schema::projects::table
+        .filter(folded.eq(repository.to_ascii_lowercase()))
+        .order(private().asc())
+        .select(private())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(matches == [true])
+}
+
 pub async fn get_by_id(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -278,17 +303,22 @@ pub async fn get_by_slug(
         .await
 }
 
+fn unsynced_or_refused() -> diesel::dsl::Or<
+    diesel::dsl::IsNull<crate::schema::projects::synced_config_toml>,
+    diesel::dsl::IsNotNull<crate::schema::projects::config_sync_error>,
+> {
+    crate::schema::projects::synced_config_toml
+        .is_null()
+        .or(crate::schema::projects::config_sync_error.is_not_null())
+}
+
 pub async fn needs_config_sync(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<bool, crate::Error> {
     let found: Option<crate::types::ProjectId> = crate::schema::projects::table
         .filter(crate::schema::projects::id.eq(project_id))
-        .filter(
-            crate::schema::projects::synced_config_toml
-                .is_null()
-                .or(crate::schema::projects::config_sync_error.is_not_null()),
-        )
+        .filter(unsynced_or_refused())
         .select(crate::schema::projects::id)
         .load_at_most_one(connection)
         .await?;
@@ -301,7 +331,7 @@ pub async fn list_projects_needing_config_sync(
     crate::schema::projects::table
         .filter(crate::schema::projects::enabled.eq(true))
         .filter(crate::schema::projects::installation_id.is_not_null())
-        .filter(crate::schema::projects::synced_config_toml.is_null())
+        .filter(unsynced_or_refused())
         .select(crate::schema::projects::id)
         .order(crate::schema::projects::id.asc())
         .load_page(connection, CONFIG_SYNC_SCAN_MAX)

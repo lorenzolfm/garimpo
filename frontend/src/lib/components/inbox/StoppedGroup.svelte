@@ -1,6 +1,5 @@
 <script lang="ts">
   import {
-    comebacksText,
     itemHref,
     momentText,
     placeText,
@@ -8,7 +7,7 @@
     rowKey,
     type InboxRowView,
   } from "$lib/inbox";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { EXACT_ZONE, exactTime } from "$lib/format";
   import InboxIcon from "./InboxIcon.svelte";
 
   interface Props {
@@ -26,7 +25,7 @@
 {#snippet moment(label: string, iso: string | null)}
   {#if iso}
     <span class="whitespace-nowrap">
-      {label} <time datetime={iso}>{momentText(iso, now, $viewerZone)}</time>
+      {label} <time datetime={iso} title={exactTime(iso)}>{momentText(iso, now, EXACT_ZONE)}</time>
     </span>
   {/if}
 {/snippet}
@@ -61,13 +60,12 @@
           data-row
           href={itemHref(head)}
           class="min-w-0 flex-1 basis-60 py-2 text-sm font-medium wrap-anywhere text-fg-primary
-                 hover:text-accent-hover sm:py-0"
+                 underline-offset-2 hover:underline sm:py-0"
         >
           {row.title}
         </a>
         <span class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-secondary">
           <span class="font-mono wrap-anywhere empty:hidden">{placeText(row)}</span>
-          {#if head.comebacks > 0}<span>{comebacksText(head.comebacks)}</span>{/if}
           {@render moment("started", row.startedAt)}
           {@render moment("stopped", head.stoppedAt)}
         </span>
@@ -77,7 +75,7 @@
   {#if total > shown}
     <p class="border-t border-border-subtle px-4 py-2 text-sm text-fg-secondary">
       Only the newest {shown} are here.
-      <a class="text-accent underline underline-offset-2 hover:text-accent-hover" href={allHref}>
+      <a class="text-fg-primary underline underline-offset-2 hover:decoration-2" href={allHref}>
         See everything that stopped
       </a>
     </p>

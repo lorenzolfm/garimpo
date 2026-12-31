@@ -14,70 +14,7 @@ pub(crate) enum ToolKind {
     ListMutationRuns,
     ListInsights,
     Inbox(crate::mcp::inbox::InboxTool),
-    GetProjectObservability,
-    Signal(crate::mcp::signals::SignalTool),
-    Integration(crate::mcp::integrations::IntegrationTool),
     Write(features::mcp::WriteTool),
-}
-
-impl ToolKind {
-    const fn read(self) -> Option<database::types::loops::LoopRead> {
-        match self {
-            Self::ListRuns | Self::GetRun => Some(database::types::loops::LoopRead::Runs),
-            Self::JobLog => Some(database::types::loops::LoopRead::JobLogs),
-            Self::ListCrashes
-            | Self::ListSchedules
-            | Self::ListFuzzTargetsAndRuns
-            | Self::ListMutationRuns => Some(database::types::loops::LoopRead::Tests),
-            Self::GetProjectObservability | Self::Signal(_) => {
-                Some(database::types::loops::LoopRead::Signals)
-            },
-            Self::ListInsights => Some(database::types::loops::LoopRead::Insights),
-            Self::ListProjects
-            | Self::ListWorkers
-            | Self::Inbox(_)
-            | Self::Integration(_)
-            | Self::Write(_) => None,
-        }
-    }
-
-    pub(crate) fn refusal(self, caller: Caller) -> Option<&'static str> {
-        if caller.loop_reads.is_some() && matches!(self, Self::Integration(_)) {
-            return Some("a loop may not read integrations");
-        }
-        if let (Some(reads), Some(read)) = (caller.loop_reads, self.read())
-            && !reads.allows(read)
-        {
-            return Some("this loop may not read that");
-        }
-        self.refusal_of_scope(caller.scope)
-    }
-
-    const fn refusal_of_scope(
-        self,
-        scope: database::types::mcp::McpTokenScope,
-    ) -> Option<&'static str> {
-        let analyst = matches!(scope, database::types::mcp::McpTokenScope::Analyst);
-        match self {
-            Self::Write(_) if !scope.writes() => Some("active write scope required"),
-            Self::Signal(_) | Self::Integration(_) if !analyst => Some("analyst scope required"),
-            Self::ListWorkers if analyst => Some("an analyst token reads only its own project"),
-            Self::Inbox(_) if analyst => Some("an analyst token may not read the inbox"),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Caller {
-    pub(crate) scope: database::types::mcp::McpTokenScope,
-    pub(crate) loop_reads: Option<database::queries::loops::LoopReads>,
-}
-
-impl Caller {
-    pub(crate) const fn of(token: &database::queries::mcp_tokens::AuthenticatedMcpToken) -> Self {
-        Self { scope: token.scope, loop_reads: token.loop_reads }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,18 +30,6 @@ const fn write_tool(tool: features::mcp::WriteTool, summary: &'static str) -> To
 
 const fn inbox_tool(tool: crate::mcp::inbox::InboxTool, name: &'static str) -> ToolSpec {
     ToolSpec { kind: ToolKind::Inbox(tool), name, summary: crate::mcp::inbox::summary(tool) }
-}
-
-const fn signal_tool(tool: crate::mcp::signals::SignalTool, name: &'static str) -> ToolSpec {
-    ToolSpec { kind: ToolKind::Signal(tool), name, summary: crate::mcp::signals::summary(tool) }
-}
-
-const fn integration_tool(
-    tool: crate::mcp::integrations::IntegrationTool,
-    name: &'static str,
-) -> ToolSpec {
-    let summary = crate::mcp::integrations::summary(tool);
-    ToolSpec { kind: ToolKind::Integration(tool), name, summary }
 }
 
 pub(crate) const TOOLS: &[ToolSpec] = &[
@@ -174,27 +99,11 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         name: "list_insights",
         summary: "List tracked CI performance insights with lifecycle status, baseline and \
                   current metric values, and linked GitHub issues, optionally filtered by \
-                  project (slug or public_id) and state. Bounded to 50 insights per page.",
+                  project (slug or public_id) and state. Bounded to 50 insights per page. \
+                  For what needs a person now, with grades and solutions, use list_inbox.",
     },
     inbox_tool(crate::mcp::inbox::InboxTool::List, "list_inbox"),
     inbox_tool(crate::mcp::inbox::InboxTool::Get, "get_inbox_item"),
-    ToolSpec {
-        kind: ToolKind::GetProjectObservability,
-        name: "get_project_observability",
-        summary: "Fetch a project's runtime observability topology (Kubernetes namespace, \
-                  service names, effective Loki selector, Tempo service) and configured \
-                  LGTM probes by project slug or public_id (read-only).",
-    },
-    signal_tool(crate::mcp::signals::SignalTool::ListSignals, "list_signals"),
-    signal_tool(crate::mcp::signals::SignalTool::QueryMetrics, "query_metrics"),
-    signal_tool(crate::mcp::signals::SignalTool::QueryLogs, "query_logs"),
-    signal_tool(crate::mcp::signals::SignalTool::QueryTraces, "query_traces"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::List, "list_integrations"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::RunSavedQuery, "run_saved_query"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::QueryDatabase, "query_database"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::ReadGithub, "read_github"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::ReadPage, "read_page"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::AuditPage, "audit_page"),
     write_tool(
         features::mcp::WriteTool::TriggerRun,
         "Start CI for a trusted GitHub push using a project slug or UUIDv7 and branch or full SHA.",
@@ -226,34 +135,15 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         "Cancel a scheduled or active agenda slot by slot_id (UUIDv7) with audit attribution.",
     ),
     write_tool(
-        features::mcp::WriteTool::SetProjectObservability,
-        "Configure a project's runtime LGTM observability scope (namespace, service_names, \
-         optional loki_selector override, optional tempo_service, enabled flag) in Postgres.",
-    ),
-    write_tool(
-        features::mcp::WriteTool::UpsertProjectProbe,
-        "Create or update a per-project metrics, logs, or traces observability probe in Postgres.",
-    ),
-    write_tool(
-        features::mcp::WriteTool::DeleteProjectProbe,
-        "Delete one per-project observability probe by probe_id (UUIDv7) or probe name.",
+        features::mcp::WriteTool::SetScheduleEnabled,
+        "Enable or disable a recurring fuzz or mutation schedule by public_id (UUIDv7); disabling \
+         removes untouched future scheduled slots while keeping active and past slots, and \
+         enabling materializes upcoming slots.",
     ),
 ];
 
 pub(crate) fn find_tool(name: &str) -> Option<ToolSpec> {
     TOOLS.iter().copied().find(|spec| spec.name == name)
-}
-
-const INBOX_POINTER: &str = " For what needs a person now, with grades and solutions, use \
-                             list_inbox: it holds the insights too.";
-
-fn tool_description(spec: ToolSpec, caller: Caller) -> String {
-    let inbox = ToolKind::Inbox(crate::mcp::inbox::InboxTool::List);
-    let pointer = match spec.kind {
-        ToolKind::ListInsights if inbox.refusal(caller).is_none() => INBOX_POINTER,
-        _ => "",
-    };
-    format!("{}{pointer} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
 }
 
 fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
@@ -303,8 +193,6 @@ fn page_limit_schema(what: &'static str) -> serde_json::Value {
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
         ToolKind::Inbox(tool) => crate::mcp::inbox::tool_input_schema(tool),
-        ToolKind::Signal(tool) => crate::mcp::signals::tool_input_schema(tool),
-        ToolKind::Integration(tool) => crate::mcp::integrations::tool_input_schema(tool),
         ToolKind::Write(tool) => match tool {
             features::mcp::WriteTool::TriggerRun => serde_json::json!({
                 "type": "object",
@@ -417,112 +305,20 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     }
                 }
             }),
-            features::mcp::WriteTool::SetProjectObservability => serde_json::json!({
+            features::mcp::WriteTool::SetScheduleEnabled => serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["project", "namespace"],
+                "required": ["public_id", "enabled"],
                 "properties": {
-                    "project": required_project_schema(),
-                    "namespace": {
+                    "public_id": {
                         "type": "string",
-                        "description": "Kubernetes namespace (lowercase letters, digits, '-', \
-                                        1..=63 bytes)."
-                    },
-                    "service_names": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": database::types::observability::OBSERVABILITY_SERVICE_NAMES_MAX,
-                        "description": "Unique service names (up to 32)."
-                    },
-                    "loki_selector": {
-                        "type": ["string", "null"],
-                        "description": "Optional LogQL stream selector override wrapped in \
-                                        '{...}' (at most 1024 bytes)."
-                    },
-                    "tempo_service": {
-                        "type": ["string", "null"],
-                        "description": "Optional Tempo service name."
+                        "description": "Schedule public_id (UUIDv7)."
                     },
                     "enabled": {
                         "type": "boolean",
-                        "description": "Whether project observability is enabled (default true)."
-                    }
-                }
-            }),
-            features::mcp::WriteTool::UpsertProjectProbe => serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["project", "name", "kind", "query"],
-                "properties": {
-                    "project": required_project_schema(),
-                    "probe_id": {
-                        "type": "string",
-                        "description": "Optional existing probe public_id (UUIDv7) to update."
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "Probe name unique within the project (lowercase letters, \
-                                        digits, '-', starting with a letter, 1..=64 bytes)."
-                    },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["metrics", "logs", "traces"],
-                        "description": "Probe signal kind."
-                    },
-                    "feed_public_id": {
-                        "type": "string",
-                        "description": "Feed public_id (UUIDv7) from get_project_observability. \
-                                        metrics needs a prometheus feed, logs a loki feed, traces \
-                                        a tempo or prometheus feed. Defaults to the probe's \
-                                        current feed, or the only connected feed for the kind."
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "PromQL, LogQL, or TraceQL query (1..=4096 bytes)."
-                    },
-                    "threshold": {
-                        "type": ["object", "null"],
-                        "additionalProperties": false,
-                        "required": ["comparator", "value"],
-                        "properties": {
-                            "comparator": {
-                                "type": "string",
-                                "enum": [">", ">=", "<", "<=", "gt", "gte", "lt", "lte"]
-                            },
-                            "value": { "type": "number" }
-                        },
-                        "description": "Optional threshold for metrics or traces probes."
-                    },
-                    "window_seconds": {
-                        "type": "integer",
-                        "minimum": database::types::observability::OBSERVABILITY_WINDOW_SECONDS_MIN,
-                        "maximum": database::types::observability::OBSERVABILITY_WINDOW_SECONDS_MAX,
-                        "description": "Evaluation window in seconds (60..=86400, default 3600)."
-                    },
-                    "severity": {
-                        "type": "string",
-                        "enum": ["info", "warning", "high", "critical"],
-                        "description": "Finding severity (default warning)."
-                    },
-                    "enabled": {
-                        "type": "boolean",
-                        "description": "Whether the probe is enabled (default true)."
-                    }
-                }
-            }),
-            features::mcp::WriteTool::DeleteProjectProbe => serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["project"],
-                "properties": {
-                    "project": required_project_schema(),
-                    "probe_id": {
-                        "type": "string",
-                        "description": "Probe public_id (UUIDv7). Provide probe_id or name."
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "Probe name within the project. Provide probe_id or name."
+                        "description": "True to enable the schedule and materialize upcoming \
+                                        slots, or false to disable it and remove untouched future \
+                                        scheduled slots while keeping active and past slots."
                     }
                 }
             }),
@@ -700,27 +496,19 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 "limit": page_limit_schema("insights to return")
             }
         }),
-        ToolKind::GetProjectObservability => serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["project"],
-            "properties": {
-                "project": required_project_schema()
-            }
-        }),
     }
 }
 
-pub(crate) fn tools_list_json(caller: Caller) -> serde_json::Value {
+pub(crate) fn tools_list_json(scope: database::types::mcp::McpTokenScope) -> serde_json::Value {
     let tools: Vec<serde_json::Value> = TOOLS
         .iter()
         .copied()
-        .filter(|spec| spec.kind.refusal(caller).is_none())
+        .filter(|spec| scope.writes() || !matches!(spec.kind, ToolKind::Write(_)))
         .map(|spec| {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
                 "name": spec.name,
-                "description": tool_description(spec, caller),
+                "description": format!("{} {UNTRUSTED_TEXT_NOTICE}", spec.summary),
                 "inputSchema": tool_input_schema(spec.kind),
                 "annotations": {
                     "readOnlyHint": !write,
@@ -759,56 +547,6 @@ struct ListRunsArgs {
 #[serde(deny_unknown_fields)]
 struct GetRunArgs {
     run_id: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GetProjectObservabilityArgs {
-    project: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetProjectObservabilityArgs {
-    project: String,
-    namespace: String,
-    #[serde(default)]
-    service_names: Vec<String>,
-    loki_selector: Option<String>,
-    tempo_service: Option<String>,
-    #[serde(default = "default_true")]
-    enabled: bool,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProbeThresholdArg {
-    comparator: String,
-    value: f64,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpsertProjectProbeArgs {
-    project: String,
-    probe_id: Option<String>,
-    name: String,
-    kind: String,
-    feed_public_id: Option<String>,
-    query: String,
-    threshold: Option<ProbeThresholdArg>,
-    window_seconds: Option<i32>,
-    severity: Option<String>,
-    #[serde(default = "default_true")]
-    enabled: bool,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeleteProjectProbeArgs {
-    project: String,
-    probe_id: Option<String>,
-    name: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -916,12 +654,21 @@ struct CancelSlotArgs {
     slot_id: String,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetScheduleEnabledArgs {
+    public_id: String,
+    enabled: bool,
+}
+
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct McpTargetOutput {
     pub(crate) public_id: String,
     pub(crate) name: String,
     pub(crate) kind: String,
     pub(crate) enabled: bool,
+    pub(crate) admissibility_status: Option<String>,
+    pub(crate) admissibility_reason: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1146,6 +893,12 @@ pub(crate) struct McpWorkerBudgetLimitOutput {
     pub(crate) memory_mib: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpNixDaemonMemoryOutput {
+    pub(crate) limit_mib: u32,
+    pub(crate) room_mib: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
@@ -1163,6 +916,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) supports_budget_leasing: bool,
     pub(crate) owner_budget: Option<String>,
     pub(crate) budget_limit: Option<McpWorkerBudgetLimitOutput>,
+    pub(crate) nix_daemon_memory: Option<McpNixDaemonMemoryOutput>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -1300,6 +1054,8 @@ pub(crate) struct McpFuzzTargetOutput {
     pub(crate) memory_mib: i32,
     pub(crate) default_duration_seconds: i32,
     pub(crate) enabled: bool,
+    pub(crate) admissibility_status: Option<String>,
+    pub(crate) admissibility_reason: Option<String>,
     pub(crate) updated_at: String,
 }
 
@@ -1357,6 +1113,7 @@ pub(crate) struct McpMutationRunOutput {
     pub(crate) project_public_id: String,
     pub(crate) project_slug: String,
     pub(crate) target_name: String,
+    pub(crate) tool: String,
     pub(crate) job_name: String,
     pub(crate) head_sha: String,
     pub(crate) state: String,
@@ -1443,84 +1200,10 @@ pub(crate) struct CancelSlotOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
-pub(crate) struct McpProbeThresholdOutput {
-    pub(crate) comparator: String,
-    pub(crate) value: f64,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct McpProjectObservabilityOutput {
-    pub(crate) namespace: String,
-    pub(crate) service_names: Vec<String>,
-    pub(crate) loki_selector: Option<String>,
-    pub(crate) effective_loki_selector: String,
-    pub(crate) tempo_service: Option<String>,
-    pub(crate) enabled: bool,
-    pub(crate) created_at: String,
-    pub(crate) updated_at: String,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct McpProjectProbeOutput {
-    pub(crate) public_id: String,
-    pub(crate) name: String,
-    pub(crate) kind: String,
-    pub(crate) feed_public_id: String,
-    pub(crate) feed_type: String,
-    pub(crate) datasource_uid: String,
-    pub(crate) data_source: String,
-    pub(crate) query: String,
-    pub(crate) threshold: Option<McpProbeThresholdOutput>,
-    pub(crate) window_seconds: i32,
-    pub(crate) severity: String,
-    pub(crate) enabled: bool,
-    pub(crate) created_at: String,
-    pub(crate) updated_at: String,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct McpFeedOutput {
-    pub(crate) public_id: String,
-    pub(crate) name: String,
-    #[serde(rename = "type")]
-    pub(crate) feed_type: String,
-    pub(crate) datasource_uid: String,
-    pub(crate) data_source: String,
-    pub(crate) enabled: bool,
-    pub(crate) missing_since: Option<String>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct GetProjectObservabilityOutput {
-    pub(crate) project_public_id: String,
-    pub(crate) project_slug: String,
-    pub(crate) observability: Option<McpProjectObservabilityOutput>,
-    pub(crate) probes: Vec<McpProjectProbeOutput>,
-    pub(crate) feeds: Vec<McpFeedOutput>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct SetProjectObservabilityOutput {
-    pub(crate) project_public_id: String,
-    pub(crate) project_slug: String,
-    pub(crate) observability: McpProjectObservabilityOutput,
-    pub(crate) actor: String,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct UpsertProjectProbeOutput {
-    pub(crate) project_public_id: String,
-    pub(crate) project_slug: String,
-    pub(crate) probe: McpProjectProbeOutput,
-    pub(crate) created: bool,
-    pub(crate) actor: String,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct DeleteProjectProbeOutput {
-    pub(crate) project_public_id: String,
-    pub(crate) project_slug: String,
-    pub(crate) deleted_probe: McpProjectProbeOutput,
+pub(crate) struct SetScheduleEnabledOutput {
+    pub(crate) schedule: McpScheduleOutput,
+    pub(crate) removed_future_slots_count: u16,
+    pub(crate) materialized_slots_count: u16,
     pub(crate) actor: String,
 }
 
@@ -1668,7 +1351,7 @@ fn map_slot_view(view: &features::schedules::SlotView) -> McpSlotOutput {
         view.project_public_id,
         &view.project_slug,
         view.schedule_public_id,
-        view.run_public_id,
+        view.run.as_ref().map(|run| run.public_id),
     )
 }
 
@@ -1709,63 +1392,6 @@ fn map_slot_conflict(conflict: &features::schedules::SlotConflict) -> McpSlotCon
                 .as_ref()
                 .map(|slot| format_timestamp(slot.window.ends_at())),
         },
-    }
-}
-
-fn map_observability_row(
-    row: &database::queries::observability::ProjectObservabilityRow,
-    effective_loki_selector: String,
-) -> McpProjectObservabilityOutput {
-    McpProjectObservabilityOutput {
-        namespace: row.namespace.as_str().to_owned(),
-        service_names: row
-            .service_names_list()
-            .into_iter()
-            .map(database::types::observability::ObservabilityServiceName::into_string)
-            .collect(),
-        loki_selector: row.loki_selector.as_ref().map(|selector| selector.as_str().to_owned()),
-        effective_loki_selector,
-        tempo_service: row.tempo_service.as_ref().map(|service| service.as_str().to_owned()),
-        enabled: row.enabled,
-        created_at: format_timestamp(row.created_at),
-        updated_at: format_timestamp(row.updated_at),
-    }
-}
-
-fn map_feed(found: &database::queries::data_sources::FeedRef) -> McpFeedOutput {
-    McpFeedOutput {
-        public_id: found.feed.public_id.to_string(),
-        name: found.feed.name.as_str().to_owned(),
-        feed_type: found.feed.feed_type.label().to_owned(),
-        datasource_uid: found.feed.uid.as_str().to_owned(),
-        data_source: found.source.name.as_str().to_owned(),
-        enabled: found.source.enabled,
-        missing_since: found.feed.missing_since.map(format_timestamp),
-    }
-}
-
-fn map_probe(
-    saved: &database::queries::observability::ProjectProbeWithFeed,
-) -> McpProjectProbeOutput {
-    let row = &saved.probe;
-    McpProjectProbeOutput {
-        public_id: row.public_id.to_string(),
-        name: row.name.as_str().to_owned(),
-        kind: row.kind.as_str().to_owned(),
-        feed_public_id: saved.feed.feed.public_id.to_string(),
-        feed_type: saved.feed.feed.feed_type.label().to_owned(),
-        datasource_uid: saved.feed.feed.uid.as_str().to_owned(),
-        data_source: saved.feed.source.name.as_str().to_owned(),
-        query: row.query.as_str().to_owned(),
-        threshold: row.threshold().map(|t| McpProbeThresholdOutput {
-            comparator: t.comparator().as_symbol().to_owned(),
-            value: t.value(),
-        }),
-        window_seconds: row.window_seconds.get(),
-        severity: row.severity.as_str().to_owned(),
-        enabled: row.enabled,
-        created_at: format_timestamp(row.created_at),
-        updated_at: format_timestamp(row.updated_at),
     }
 }
 
@@ -1836,23 +1462,6 @@ pub(crate) fn parse_project_filter(
             ToolCallError::InvalidArguments(format!("project must be a slug or UUIDv7: {error}"))
         },
     )
-}
-
-async fn project_within_reach(
-    pool: &database::Pool,
-    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
-    asked: Option<&str>,
-) -> Result<Option<features::mcp::ProjectFilter>, ToolCallError> {
-    let asked = asked.map(parse_project_filter).transpose()?;
-    match features::mcp::within_reach(pool, token.reach(), asked)
-        .await
-        .map_err(ToolCallError::Database)?
-    {
-        features::mcp::WithinReachOutcome::Within(project) => Ok(project),
-        features::mcp::WithinReachOutcome::ProjectNotFound => {
-            Err(ToolCallError::NotFound("project not found".to_owned()))
-        },
-    }
 }
 
 fn parse_branch_ref(raw: &str) -> Result<database::types::GitRefName, ToolCallError> {
@@ -2068,20 +1677,11 @@ pub(crate) async fn execute(
     token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
     kind: ToolKind,
     raw_arguments: serde_json::Value,
-) -> Result<crate::mcp::integrations::Output, ToolCallError> {
-    if let ToolKind::Integration(_) | ToolKind::Inbox(_) = kind
-        && kind.refusal(Caller::of(token)).is_some()
-    {
-        return Err(ToolCallError::Forbidden);
-    }
-    if let ToolKind::Integration(tool) = kind {
-        let arguments = object_arguments(raw_arguments)?;
-        return crate::mcp::integrations::execute(state, token, tool, arguments).await;
-    }
+) -> Result<String, ToolCallError> {
     if let ToolKind::Inbox(tool) = kind {
         return crate::mcp::inbox::execute(state, tool, object_arguments(raw_arguments)?).await;
     }
-    execute_json(state, token, kind, raw_arguments).await.map(Into::into)
+    execute_json(state, token, kind, raw_arguments).await.map(|output| output.to_string())
 }
 
 fn object_arguments(raw: serde_json::Value) -> Result<serde_json::Value, ToolCallError> {
@@ -2102,29 +1702,16 @@ async fn execute_json(
     if let ToolKind::Write(tool) = kind {
         return execute_write(state, token, tool, raw_arguments).await;
     }
-    if kind.refusal(Caller::of(token)).is_some() {
-        return Err(ToolCallError::Forbidden);
-    }
     let arguments = object_arguments(raw_arguments)?;
     match kind {
-        ToolKind::Write(_) => unreachable!("write tools dispatched before reads"),
-        ToolKind::Integration(_) | ToolKind::Inbox(_) => {
-            unreachable!("integrations and the inbox are dispatched before reads")
-        },
-        ToolKind::Signal(tool) => crate::mcp::signals::execute(state, token, tool, arguments).await,
+        ToolKind::Write(_) | ToolKind::Inbox(_) => unreachable!("already dispatched"),
         ToolKind::ListProjects => {
             let args: ListProjectsArgs = parse_args(arguments)?;
             let after = parse_optional_positive_id(args.after, "after")?;
             let limit = parse_page_limit(args.limit)?;
-            let page = features::mcp::list_projects(
-                pool,
-                token.reach(),
-                args.include_disabled,
-                after,
-                limit,
-            )
-            .await
-            .map_err(ToolCallError::Database)?;
+            let page = features::mcp::list_projects(pool, args.include_disabled, after, limit)
+                .await
+                .map_err(ToolCallError::Database)?;
             let output = ListProjectsOutput {
                 projects: page
                     .projects
@@ -2142,11 +1729,18 @@ async fn execute_json(
                         targets: item
                             .targets
                             .into_iter()
-                            .map(|target| McpTargetOutput {
-                                public_id: target.public_id.to_string(),
-                                name: target.name.into_string(),
-                                kind: target.kind.as_str().to_owned(),
-                                enabled: target.enabled,
+                            .map(|target| {
+                                let admissibility = item.admissibility.get(&target.id);
+                                McpTargetOutput {
+                                    public_id: target.public_id.to_string(),
+                                    name: target.name.into_string(),
+                                    kind: target.kind.as_str().to_owned(),
+                                    enabled: target.enabled,
+                                    admissibility_status: admissibility
+                                        .map(|entry| entry.status().to_owned()),
+                                    admissibility_reason: admissibility
+                                        .and_then(|entry| entry.reason().map(str::to_owned)),
+                                }
                             })
                             .collect(),
                         created_at: format_timestamp(item.project.created_at),
@@ -2159,7 +1753,7 @@ async fn execute_json(
         },
         ToolKind::ListRuns => {
             let args: ListRunsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let ref_name = args.branch.as_deref().map(parse_branch_ref).transpose()?;
             let state = args
                 .state
@@ -2196,10 +1790,7 @@ async fn execute_json(
         ToolKind::GetRun => {
             let args: GetRunArgs = parse_args(arguments)?;
             let lookup = parse_run_lookup(&args.run_id)?;
-            match features::mcp::get_run(pool, token.reach(), lookup)
-                .await
-                .map_err(ToolCallError::Database)?
-            {
+            match features::mcp::get_run(pool, lookup).await.map_err(ToolCallError::Database)? {
                 features::mcp::GetRunOutcome::NotFound => {
                     Err(ToolCallError::NotFound("run not found".to_owned()))
                 },
@@ -2346,7 +1937,7 @@ async fn execute_json(
             let args: JobLogArgs = parse_args(arguments)?;
             let lookup = parse_job_lookup(&args.job_id)?;
             let request = parse_job_log_request(&args)?;
-            match features::mcp::job_log(pool, token.reach(), lookup, request, args.timestamps)
+            match features::mcp::job_log(pool, lookup, request, args.timestamps)
                 .await
                 .map_err(ToolCallError::Database)?
             {
@@ -2354,14 +1945,6 @@ async fn execute_json(
                     Err(ToolCallError::NotFound("job not found".to_owned()))
                 },
                 features::mcp::JobLogOutcome::Found { job_id, job_public_id, page } => {
-                    let recorded = features::mcp::record_job_log_read(pool, token, job_id, &page);
-                    let recorded = recorded.await.map_err(ToolCallError::Database)?;
-                    if recorded == features::mcp::LogReadOutcome::TooMany {
-                        return Err(ToolCallError::InvalidArguments(format!(
-                            "an analysis reads at most {} pages of job logs",
-                            database::queries::job_log_reads::PER_TOKEN_MAX
-                        )));
-                    }
                     let output = map_job_log_output(*job_id, job_public_id.to_string(), page);
                     Ok(encode_output(output))
                 },
@@ -2457,6 +2040,13 @@ async fn execute_json(
                                 memory_mib: limit.memory_mib_u32(),
                             }
                         });
+                    let nix_daemon_memory =
+                        item.worker.nix_daemon_memory().map_err(ToolCallError::Database)?.map(
+                            |daemon| McpNixDaemonMemoryOutput {
+                                limit_mib: daemon.limit_mib(),
+                                room_mib: daemon.room_mib(),
+                            },
+                        );
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2472,6 +2062,7 @@ async fn execute_json(
                             .owner_budget
                             .map(|applies| applies.as_str().to_owned()),
                         budget_limit,
+                        nix_daemon_memory,
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker
@@ -2517,7 +2108,7 @@ async fn execute_json(
         },
         ToolKind::ListCrashes => {
             let args: ListCrashesArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_crashes(pool, project, before_id, limit)
@@ -2538,7 +2129,7 @@ async fn execute_json(
         },
         ToolKind::ListSchedules => {
             let args: ListSchedulesArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let capacity_unit = args
                 .capacity_unit
                 .as_deref()
@@ -2612,7 +2203,7 @@ async fn execute_json(
         },
         ToolKind::ListFuzzTargetsAndRuns => {
             let args: ListFuzzTargetsAndRunsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_job_id = parse_optional_positive_id(args.before_job_id, "before_job_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_fuzz_targets_and_runs(
@@ -2630,6 +2221,7 @@ async fn execute_json(
                 },
                 features::mcp::ListFuzzTargetsAndRunsOutcome::Listed {
                     targets,
+                    admissibility,
                     recent_runs,
                     crashes,
                     next_before_job_id,
@@ -2637,16 +2229,23 @@ async fn execute_json(
                     let output = ListFuzzTargetsAndRunsOutput {
                         targets: targets
                             .into_iter()
-                            .map(|row| McpFuzzTargetOutput {
-                                public_id: row.target.public_id.to_string(),
-                                project_public_id: row.project_public_id.to_string(),
-                                project_slug: row.project_slug.into_string(),
-                                name: row.target.name.into_string(),
-                                cpu_millicores: *row.target.cpu_millicores,
-                                memory_mib: *row.target.memory_mib,
-                                default_duration_seconds: *row.target.default_duration_seconds,
-                                enabled: row.target.enabled,
-                                updated_at: format_timestamp(row.target.updated_at),
+                            .map(|row| {
+                                let entry = admissibility.get(&row.target.id);
+                                McpFuzzTargetOutput {
+                                    public_id: row.target.public_id.to_string(),
+                                    project_public_id: row.project_public_id.to_string(),
+                                    project_slug: row.project_slug.into_string(),
+                                    name: row.target.name.into_string(),
+                                    cpu_millicores: *row.target.cpu_millicores,
+                                    memory_mib: *row.target.memory_mib,
+                                    default_duration_seconds: *row.target.default_duration_seconds,
+                                    enabled: row.target.enabled,
+                                    admissibility_status: entry
+                                        .map(|value| value.status().to_owned()),
+                                    admissibility_reason: entry
+                                        .and_then(|value| value.reason().map(str::to_owned)),
+                                    updated_at: format_timestamp(row.target.updated_at),
+                                }
                             })
                             .collect(),
                         recent_runs: recent_runs
@@ -2685,7 +2284,7 @@ async fn execute_json(
         },
         ToolKind::ListMutationRuns => {
             let args: ListMutationRunsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_job_id = parse_optional_positive_id(args.before_job_id, "before_job_id")?;
             let limit = parse_page_limit(args.limit)?;
             let survivors_per_run = parse_survivors_per_run(args.survivors_per_run)?;
@@ -2714,6 +2313,7 @@ async fn execute_json(
                                 project_public_id: row.project_public_id.to_string(),
                                 project_slug: row.project_slug.into_string(),
                                 target_name: row.target_name,
+                                tool: row.tool.as_str().to_owned(),
                                 job_name: row.job.name.into_string(),
                                 head_sha: row.head_sha.to_string(),
                                 state: row.job.state.as_str().to_owned(),
@@ -2755,7 +2355,7 @@ async fn execute_json(
         },
         ToolKind::ListInsights => {
             let args: ListInsightsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let state = args
                 .state
                 .as_deref()
@@ -2766,16 +2366,9 @@ async fn execute_json(
                 .transpose()?;
             let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
-            match features::mcp::list_insights(
-                pool,
-                token.reach(),
-                project,
-                state,
-                before_id,
-                limit,
-            )
-            .await
-            .map_err(ToolCallError::Database)?
+            match features::mcp::list_insights(pool, project, state, before_id, limit)
+                .await
+                .map_err(ToolCallError::Database)?
             {
                 features::mcp::ListInsightsOutcome::ProjectNotFound => {
                     Err(ToolCallError::NotFound("project not found".to_owned()))
@@ -2793,6 +2386,10 @@ async fn execute_json(
                                         row.github_repo.as_str()
                                     )
                                 });
+                                let title = features::insights::shown_title(
+                                    &row.project_slug,
+                                    row.title.as_str(),
+                                );
                                 McpInsightOutput {
                                     id: *row.id,
                                     public_id: row.public_id.to_string(),
@@ -2805,7 +2402,7 @@ async fn execute_json(
                                     scope_value: row
                                         .scope_value
                                         .map(database::types::NonEmptyText::into_string),
-                                    title: row.title.as_str().to_owned(),
+                                    title,
                                     action: row.action.as_str().to_owned(),
                                     status: row.state.as_str().to_owned(),
                                     baseline_value: row.baseline_value,
@@ -2839,38 +2436,6 @@ async fn execute_json(
                             })
                             .collect(),
                         next_before_id: next_before_id.map(|id| *id),
-                    };
-                    Ok(encode_output(output))
-                },
-            }
-        },
-        ToolKind::GetProjectObservability => {
-            let args: GetProjectObservabilityArgs = parse_args(arguments)?;
-            let Some(project) = project_within_reach(pool, token, Some(&args.project)).await?
-            else {
-                unreachable!("a named project stays named within reach");
-            };
-            match features::mcp::get_project_observability(pool, project)
-                .await
-                .map_err(ToolCallError::Database)?
-            {
-                features::observability::GetProjectObservabilityOutcome::ProjectNotFound => {
-                    Err(ToolCallError::NotFound("project not found".to_owned()))
-                },
-                features::observability::GetProjectObservabilityOutcome::Found(view) => {
-                    let observability = view.observability.as_ref().map(|configured| {
-                        map_observability_row(
-                            &configured.row,
-                            configured.effective_loki_selector.clone(),
-                        )
-                    });
-                    let probes = view.probes.iter().map(map_probe).collect();
-                    let output = GetProjectObservabilityOutput {
-                        project_public_id: view.project_public_id.to_string(),
-                        project_slug: view.project_slug.into_string(),
-                        observability,
-                        probes,
-                        feeds: view.feeds.iter().map(map_feed).collect(),
                     };
                     Ok(encode_output(output))
                 },
@@ -2957,148 +2522,15 @@ fn parse_write(
                 slot_public_id,
             }))
         },
-        features::mcp::WriteTool::SetProjectObservability => {
-            let args: SetProjectObservabilityArgs = parse_write_args(arguments)?;
-            let project = parse_write_project(&args.project)?;
-            let namespace = args
-                .namespace
-                .trim()
-                .parse::<database::types::observability::KubernetesNamespace>()
-                .map_err(|error| Some(format!("namespace: {error}")))?;
-            let service_names =
-                database::types::observability::ObservabilityServiceNames::parse_list(
-                    &args.service_names,
-                )
-                .map_err(|error| Some(format!("service_names: {error}")))?;
-            let loki_selector = args
-                .loki_selector
-                .as_deref()
-                .map(database::types::observability::ObservabilityLokiSelector::parse_trimmed)
-                .transpose()
-                .map_err(|error| Some(format!("loki_selector: {error}")))?;
-            let tempo_service = args
-                .tempo_service
-                .as_deref()
-                .map(|raw| {
-                    raw.trim().parse::<database::types::observability::ObservabilityServiceName>()
-                })
-                .transpose()
-                .map_err(|error| Some(format!("tempo_service: {error}")))?;
-            Ok(features::mcp::WriteRequest::SetProjectObservability(Box::new(
-                features::mcp::SetProjectObservabilityWrite {
-                    project,
-                    request: features::observability::SetProjectObservabilityRequest {
-                        namespace,
-                        service_names,
-                        loki_selector,
-                        tempo_service,
-                        enabled: args.enabled,
-                    },
-                },
-            )))
-        },
-        features::mcp::WriteTool::UpsertProjectProbe => {
-            let args: UpsertProjectProbeArgs = parse_write_args(arguments)?;
-            let project = parse_write_project(&args.project)?;
-            let probe_public_id = args
-                .probe_id
-                .as_deref()
-                .map(|raw| {
-                    raw.trim()
-                        .parse::<database::types::Uuidv7>()
-                        .map_err(|error| Some(format!("probe_id must be a UUIDv7: {error}")))
-                })
-                .transpose()?;
-            let name = args
-                .name
-                .trim()
-                .parse::<database::types::sentinel::SentinelProbeName>()
-                .map_err(|error| Some(format!("name: {error}")))?;
-            let kind = args
-                .kind
-                .trim()
-                .parse::<database::types::observability::ProjectProbeKind>()
-                .map_err(|error| Some(format!("kind: {error}")))?;
-            let feed = match args.feed_public_id.as_deref() {
-                Some(raw) => features::observability::FeedChoice::PublicId(
-                    raw.trim().parse::<database::types::Uuidv7>().map_err(|error| {
-                        Some(format!("feed_public_id must be a UUIDv7: {error}"))
-                    })?,
-                ),
-                None => features::observability::FeedChoice::Default,
-            };
-            let query =
-                database::types::observability::ObservabilityProbeQuery::parse_trimmed(&args.query)
-                    .map_err(|error| Some(format!("query: {error}")))?;
-            let threshold = args
-                .threshold
-                .map(|raw| {
-                    let comparator =
-                        database::types::observability::ProbeThresholdComparator::parse_input(
-                            &raw.comparator,
-                        )
-                        .map_err(|error| Some(format!("threshold.comparator: {error}")))?;
-                    database::types::observability::ProbeThreshold::try_new(comparator, raw.value)
-                        .map_err(|error| Some(format!("threshold: {error}")))
-                })
-                .transpose()?;
-            let window_seconds = match args.window_seconds {
-                Some(raw) => database::types::observability::ObservabilityWindowSeconds::new(raw)
-                    .map_err(|error| Some(format!("window_seconds: {error}")))?,
-                None => database::types::observability::ObservabilityWindowSeconds::DEFAULT,
-            };
-            let severity = match args.severity.as_deref() {
-                Some(raw) => raw
-                    .trim()
-                    .parse::<database::types::observability::ProjectProbeSeverity>()
-                    .map_err(|error| Some(format!("severity: {error}")))?,
-                None => database::types::observability::ProjectProbeSeverity::Warning,
-            };
-            Ok(features::mcp::WriteRequest::UpsertProjectProbe(Box::new(
-                features::mcp::UpsertProjectProbeWrite {
-                    project,
-                    request: features::observability::UpsertProjectProbeRequest {
-                        probe_public_id,
-                        name,
-                        feed,
-                        draft: features::observability::ProbeDraft {
-                            kind,
-                            query,
-                            threshold,
-                            window_seconds,
-                            severity,
-                        },
-                        enabled: args.enabled,
-                    },
-                },
-            )))
-        },
-        features::mcp::WriteTool::DeleteProjectProbe => {
-            let args: DeleteProjectProbeArgs = parse_write_args(arguments)?;
-            let project = parse_write_project(&args.project)?;
-            let probe = match (args.probe_id.as_deref(), args.name.as_deref()) {
-                (Some(raw_id), None) => features::observability::ProbeLookup::PublicId(
-                    raw_id
-                        .trim()
-                        .parse::<database::types::Uuidv7>()
-                        .map_err(|error| Some(format!("probe_id must be a UUIDv7: {error}")))?,
-                ),
-                (None, Some(raw_name)) => features::observability::ProbeLookup::Name(
-                    raw_name
-                        .trim()
-                        .parse::<database::types::sentinel::SentinelProbeName>()
-                        .map_err(|error| Some(format!("name: {error}")))?,
-                ),
-                (Some(_), Some(_)) => {
-                    return Err(Some("provide either probe_id or name, not both".to_owned()));
-                },
-                (None, None) => {
-                    return Err(Some("probe_id or name is required".to_owned()));
-                },
-            };
-            Ok(features::mcp::WriteRequest::DeleteProjectProbe(Box::new(
-                features::mcp::DeleteProjectProbeWrite { project, probe },
-            )))
+        features::mcp::WriteTool::SetScheduleEnabled => {
+            let args: SetScheduleEnabledArgs = parse_write_args(arguments)?;
+            let public_id = args
+                .public_id
+                .parse::<database::types::Uuidv7>()
+                .map_err(|error| Some(format!("public_id must be a UUIDv7: {error}")))?;
+            Ok(features::mcp::WriteRequest::SetScheduleEnabled(
+                features::mcp::SetScheduleEnabledWrite { public_id, enabled: args.enabled },
+            ))
         },
         features::mcp::WriteTool::TriggerRun
         | features::mcp::WriteTool::RerunJob
@@ -3239,47 +2671,26 @@ async fn execute_write(
             let output = CancelSlotOutput { slot: map_slot_view(&slot), actor };
             Ok(encode_output(output))
         },
-        Ok(features::mcp::WriteOutcome::ObservabilitySaved {
-            project_public_id,
-            project_slug,
-            observability,
-            effective_loki_selector,
-            actor,
-        }) => {
-            let output = SetProjectObservabilityOutput {
-                project_public_id: project_public_id.to_string(),
-                project_slug: project_slug.into_string(),
-                observability: map_observability_row(&observability, effective_loki_selector),
-                actor,
+        Ok(features::mcp::WriteOutcome::ScheduleToggled { schedule, slots, actor }) => {
+            let (removed_future_slots_count, materialized_slots_count) = match slots {
+                features::schedules::ScheduleToggleSlots::Enabled { materialized_count } => {
+                    assert!(schedule.schedule.enabled);
+                    (0, materialized_count)
+                },
+                features::schedules::ScheduleToggleSlots::Disabled { removed_future_count } => {
+                    assert!(!schedule.schedule.enabled);
+                    (removed_future_count, 0)
+                },
             };
-            Ok(encode_output(output))
-        },
-        Ok(features::mcp::WriteOutcome::ProbeUpserted {
-            project_public_id,
-            project_slug,
-            probe,
-            created,
-            actor,
-        }) => {
-            let output = UpsertProjectProbeOutput {
-                project_public_id: project_public_id.to_string(),
-                project_slug: project_slug.into_string(),
-                probe: map_probe(&probe),
-                created,
-                actor,
-            };
-            Ok(encode_output(output))
-        },
-        Ok(features::mcp::WriteOutcome::ProbeDeleted {
-            project_public_id,
-            project_slug,
-            probe,
-            actor,
-        }) => {
-            let output = DeleteProjectProbeOutput {
-                project_public_id: project_public_id.to_string(),
-                project_slug: project_slug.into_string(),
-                deleted_probe: map_probe(&probe),
+            let output = SetScheduleEnabledOutput {
+                schedule: map_schedule_row(
+                    &schedule.schedule,
+                    schedule.project_public_id,
+                    &schedule.project_slug,
+                    schedule.last_run.as_deref(),
+                ),
+                removed_future_slots_count,
+                materialized_slots_count,
                 actor,
             };
             Ok(encode_output(output))
@@ -3396,10 +2807,6 @@ mod tests {
             super::ToolKind::Write(features::mcp::WriteTool::TriggerRun),
             super::ToolKind::Write(features::mcp::WriteTool::CreateSchedule),
             super::ToolKind::Write(features::mcp::WriteTool::BookSlot),
-            super::ToolKind::Write(features::mcp::WriteTool::SetProjectObservability),
-            super::ToolKind::Write(features::mcp::WriteTool::UpsertProjectProbe),
-            super::ToolKind::Write(features::mcp::WriteTool::DeleteProjectProbe),
-            super::ToolKind::GetProjectObservability,
         ] {
             let schema = super::tool_input_schema(kind);
             assert_eq!(schema["properties"]["project"], required_project);
@@ -3598,5 +3005,41 @@ mod tests {
             .expect_err("invalid project should fail")
             .expect("invalid project should include detail");
         assert!(project_err.starts_with("project must be a slug or UUIDv7: "), "got {project_err}");
+    }
+
+    #[test]
+    fn set_schedule_enabled_parses_strict_uuidv7_and_boolean() {
+        let valid = serde_json::json!({
+            "public_id": "01900000-0000-7000-8000-000000000030",
+            "enabled": false
+        });
+        let parsed = super::parse_write(features::mcp::WriteTool::SetScheduleEnabled, &valid)
+            .expect("valid arguments should parse");
+        match parsed {
+            features::mcp::WriteRequest::SetScheduleEnabled(req) => {
+                assert_eq!(req.public_id.to_string(), "01900000-0000-7000-8000-000000000030");
+                assert!(!req.enabled);
+            },
+            _ => panic!("expected SetScheduleEnabled"),
+        }
+
+        for invalid in [
+            serde_json::json!({ "public_id": "not-a-uuid", "enabled": true }),
+            serde_json::json!({ "public_id": "01900000-0000-7000-8000-000000000030" }),
+            serde_json::json!({
+                "public_id": "01900000-0000-7000-8000-000000000030",
+                "enabled": "false"
+            }),
+            serde_json::json!({
+                "public_id": "01900000-0000-7000-8000-000000000030",
+                "enabled": true,
+                "extra": 1
+            }),
+        ] {
+            assert!(
+                super::parse_write(features::mcp::WriteTool::SetScheduleEnabled, &invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 }

@@ -1,0 +1,38 @@
+id: no-line-breaks-in-site-meta
+snapshots:
+  "<meta name=\"description\" content=\"Connect a project and\n  run a check.\">\n":
+    labels:
+    - source: |-
+        Connect a project and
+          run a check.
+      style: primary
+      start: 34
+      end: 70
+    - source: meta
+      style: secondary
+      start: 1
+      end: 5
+    - source: |-
+        <meta name="description" content="Connect a project and
+          run a check.">
+      style: secondary
+      start: 0
+      end: 72
+  "<meta property=\"og:description\" content=\"Connect a project and\n  run a check.\" />\n":
+    labels:
+    - source: |-
+        Connect a project and
+          run a check.
+      style: primary
+      start: 41
+      end: 77
+    - source: meta
+      style: secondary
+      start: 1
+      end: 5
+    - source: |-
+        <meta property="og:description" content="Connect a project and
+          run a check." />
+      style: secondary
+      start: 0
+      end: 81

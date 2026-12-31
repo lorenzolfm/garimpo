@@ -481,8 +481,12 @@ mod tests {
             readings: &[(crate::pressure::Signal, u32)],
         ) -> bool {
             self.now += crate::pressure::CHECK_EVERY;
-            let readings = readings.iter().copied().collect();
-            self.workstation.apply(self.now, owner_active, &readings, &self.gate, &self.jobs)
+            let readings = readings.iter().map(|&(signal, value)| (signal, value.into())).collect();
+            self.see(owner_active, &readings)
+        }
+
+        fn see(&self, owner_active: Option<bool>, readings: &crate::pressure::Readings) -> bool {
+            self.workstation.apply(self.now, owner_active, readings, &self.gate, &self.jobs)
         }
 
         fn leave(&mut self) {
@@ -494,6 +498,10 @@ mod tests {
 
         fn hold_kind(&self) -> Option<crate::proto::WorkerGateKind> {
             self.gate.current_veto().map(|veto| veto.kind)
+        }
+
+        fn reason(&self) -> String {
+            self.gate.current_veto().unwrap().reason
         }
     }
 
@@ -643,18 +651,91 @@ mod tests {
     async fn a_hold_ends_after_a_minute_below_the_clear_line() {
         let mut machine = Machine::new(crate::workstation::PresentBudget::NoJobs);
         machine.leave();
-        machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 80)]);
-        assert_eq!(machine.hold_kind(), Some(crate::proto::WorkerGateKind::Disk));
+        machine.check(Some(false), &[(crate::pressure::Signal::CpuStall, 50)]);
+        assert_eq!(machine.hold_kind(), Some(crate::proto::WorkerGateKind::Pressure));
         for _ in 0..20 {
-            machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 78)]);
+            machine.check(Some(false), &[(crate::pressure::Signal::CpuStall, 40)]);
         }
         assert!(machine.gate.is_vetoed(), "just below the hold line is not clear");
         for _ in 0..12 {
-            machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 77)]);
+            machine.check(Some(false), &[(crate::pressure::Signal::CpuStall, 39)]);
         }
-        assert!(machine.gate.is_vetoed());
-        machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 77)]);
+        assert_eq!(
+            machine.reason(),
+            "programs waited for the CPU 39% of 10 s, limit 50%, jobs again after 60 s below 40%"
+        );
+        machine.check(Some(false), &[(crate::pressure::Signal::CpuStall, 39)]);
         assert!(!machine.gate.is_vetoed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disk_hold_shows_the_disk_as_it_is_and_ends_at_the_first_check_with_space() {
+        let mut machine = Machine::new(crate::workstation::PresentBudget::NoJobs);
+        machine.leave();
+        let mut see_disk = |used_mib: u64, available_mib: u64| {
+            let mib = 1024 * 1024;
+            let filesystem =
+                crate::nix_gc::DiskUsage::from_counts(used_mib * mib, available_mib * mib);
+            let state_dir = std::path::Path::new("/var/lib/garimpo-worker");
+            let disk = crate::headroom::fuller_disk(state_dir, |_| Ok(filesystem)).unwrap();
+            let readings = [
+                (crate::pressure::Signal::DiskUsed, disk),
+                (crate::pressure::Signal::CpuStall, 49.into()),
+            ];
+            machine.now += crate::pressure::CHECK_EVERY;
+            let asks_for_heartbeat = machine.see(Some(false), &readings.into());
+            (asks_for_heartbeat, machine.gate.current_veto().map(|veto| veto.reason))
+        };
+        let held = |reason: &str| Some(reason.to_owned());
+        assert_eq!(
+            see_disk(752_000, 154_521),
+            (true, held("disk 83% full, limit 80% (/nix/store)"))
+        );
+        assert_eq!(
+            see_disk(730_000, 176_521),
+            (false, held("disk 81% full, limit 80% (/nix/store)"))
+        );
+        assert_eq!(
+            see_disk(707_000, 199_521),
+            (false, held("disk 78% full, limit 80%, jobs again below 78% (/nix/store)"))
+        );
+        assert_eq!(see_disk(589_000, 317_521), (true, None), "65% full, as df says");
+        let wake = tokio::sync::Notify::new();
+        assert!(machine.gate.check_before_lease(&wake).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_signal_near_its_limit_does_not_prolong_the_hold_of_another() {
+        let mut machine = Machine::new(crate::workstation::PresentBudget::NoJobs);
+        machine.leave();
+        let cpu_and_disk = |cpu, disk| {
+            [(crate::pressure::Signal::CpuStall, cpu), (crate::pressure::Signal::DiskUsed, disk)]
+        };
+        machine.check(Some(false), &cpu_and_disk(50, 79));
+        for _ in 0..12 {
+            machine.check(Some(false), &cpu_and_disk(0, 79));
+            assert_eq!(machine.hold_kind(), Some(crate::proto::WorkerGateKind::Pressure));
+        }
+        machine.check(Some(false), &cpu_and_disk(0, 79));
+        assert_eq!(machine.hold_kind(), None);
+
+        machine.check(Some(false), &cpu_and_disk(50, 80));
+        assert_eq!(machine.hold_kind(), Some(crate::proto::WorkerGateKind::Disk));
+        machine.check(Some(false), &cpu_and_disk(0, 77));
+        assert_eq!(machine.hold_kind(), Some(crate::proto::WorkerGateKind::Pressure));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_whose_signal_cannot_be_read_any_more_ends_after_a_minute() {
+        let mut machine = Machine::new(crate::workstation::PresentBudget::NoJobs);
+        machine.leave();
+        machine.check(Some(false), &[(crate::pressure::Signal::DiskUsed, 83)]);
+        for _ in 0..12 {
+            machine.check(Some(false), &[]);
+            assert_eq!(machine.reason(), "disk 83% full, limit 80%");
+        }
+        machine.check(Some(false), &[]);
+        assert_eq!(machine.hold_kind(), None);
     }
 
     #[test]

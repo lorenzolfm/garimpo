@@ -17,7 +17,7 @@ const RETRY_SCHEDULE: PollSchedule = PollSchedule::exponential(
 const OUTAGE_MAX: std::time::Duration = std::time::Duration::from_mins(5);
 const START_GRACE: std::time::Duration = std::time::Duration::from_secs(1)
     .saturating_mul(runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS);
-const DIR_ENTRIES_MAX: usize = 100_000;
+pub const DIR_ENTRIES_MAX: usize = 100_000;
 const LOG_READ_CHUNKS_MAX: usize = 1_024;
 const LOG_CHUNK_BYTES: usize = 65_536;
 const PARSED_LOG_BYTES_MAX: usize = 2 * 1024 * 1024;
@@ -81,6 +81,21 @@ pub struct CollectedCrash {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorpusScan {
+    pub files: usize,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeExecutionOutcome {
+    pub handle: String,
+    pub state: runner::JobState,
+    pub stopped_by: Option<crate::process::StopCause>,
+    pub logs: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamedBatchReport {
     pub handle: String,
@@ -90,6 +105,7 @@ pub struct StreamedBatchReport {
     pub corpus_dir: String,
     pub corpus_files: usize,
     pub corpus_total_bytes: u64,
+    pub corpus_scan_truncated: bool,
     pub crashes: Vec<CollectedCrash>,
     pub libfuzzer_report: Option<artifacts::libfuzzer::LibFuzzerReport>,
 }
@@ -163,6 +179,8 @@ pub struct BatchExecutionReport {
     pub logs: String,
     pub corpus_dir: String,
     pub corpus_files: usize,
+    #[serde(default)]
+    pub corpus_scan_truncated: bool,
     pub crashes: Vec<RecordedCrash>,
     pub libfuzzer_report: Option<artifacts::libfuzzer::LibFuzzerReport>,
 }
@@ -173,6 +191,7 @@ pub enum BatchError {
     Layout(artifacts::layout::PathError),
     Io { context: &'static str, source: std::io::Error },
     InvalidSpec(String),
+    InvalidMutationReport(String),
     UnsafePath(String),
     LimitExceeded(&'static str),
     PollLimitExceeded,
@@ -186,6 +205,7 @@ impl std::fmt::Display for BatchError {
             Self::Layout(error) => std::fmt::Display::fmt(error, formatter),
             Self::Io { context, source } => write!(formatter, "{context}: {source}"),
             Self::InvalidSpec(message) => write!(formatter, "invalid batch spec: {message}"),
+            Self::InvalidMutationReport(message) => formatter.write_str(message),
             Self::UnsafePath(message) => write!(formatter, "unsafe batch artifact path: {message}"),
             Self::LimitExceeded(message) => write!(formatter, "batch limit exceeded: {message}"),
             Self::PollLimitExceeded => {
@@ -203,6 +223,7 @@ impl std::error::Error for BatchError {
             Self::Layout(error) => Some(error),
             Self::Io { source, .. } => Some(source),
             Self::InvalidSpec(_)
+            | Self::InvalidMutationReport(_)
             | Self::UnsafePath(_)
             | Self::LimitExceeded(_)
             | Self::PollLimitExceeded
@@ -637,6 +658,7 @@ impl Outage {
 enum PollEnd {
     Finished(runner::JobState),
     Stopped(crate::process::StopCause),
+    SubDeadlineReached,
     OutOfTime,
 }
 
@@ -752,6 +774,7 @@ async fn poll_until_terminal<R: runner::Runner>(
     handle: &runner::JobHandle,
     schedule: PollSchedule,
     mut leased: Option<LeasedPollContext<'_>>,
+    sub_deadline: Option<tokio::time::Instant>,
 ) -> Result<(runner::JobState, Option<crate::process::StopCause>), BatchError> {
     schedule.assert_valid();
     let budget = poll_budget(spec.deadline_seconds);
@@ -820,10 +843,16 @@ async fn poll_until_terminal<R: runner::Runner>(
             },
             Err(error) => return Err(BatchError::Runner(error)),
         };
-        let Some(remaining) = poll_deadline.checked_duration_since(now) else {
+        let (effective_deadline, expired_end) = match sub_deadline {
+            Some(limit) if limit <= poll_deadline => (limit, PollEnd::SubDeadlineReached),
+            _ => (poll_deadline, PollEnd::OutOfTime),
+        };
+        let Some(remaining) = effective_deadline.checked_duration_since(now) else {
+            end = expired_end;
             break;
         };
         if remaining.is_zero() {
+            end = expired_end;
             break;
         }
         let wake_at = now + wait.min(remaining);
@@ -832,12 +861,24 @@ async fn poll_until_terminal<R: runner::Runner>(
             end = PollEnd::Stopped(cause);
             break;
         }
+        if let Some(limit) = sub_deadline
+            && tokio::time::Instant::now() >= limit
+        {
+            end = PollEnd::SubDeadlineReached;
+            break;
+        }
     }
 
-    let (state, stopped_by) = match end {
-        PollEnd::Finished(state) => (state, None),
+    let (state, stopped_by, already_cancelled) = match end {
+        PollEnd::Finished(state) => (state, None, false),
         PollEnd::Stopped(cause) => {
-            (stop_job(backend, spec, handle, cause, leased.as_mut()).await?, Some(cause))
+            (stop_job(backend, spec, handle, cause, leased.as_mut()).await?, Some(cause), true)
+        },
+        PollEnd::SubDeadlineReached => {
+            if let Err(cancel_error) = backend.cancel(handle).await {
+                tracing::warn!(%cancel_error, %handle, "corpus merge cancel at deadline failed");
+            }
+            (runner::JobState::TimedOut, None, true)
         },
         PollEnd::OutOfTime => {
             backend.cancel(handle).await.map_err(BatchError::Runner)?;
@@ -845,9 +886,74 @@ async fn poll_until_terminal<R: runner::Runner>(
         },
     };
     if let Some(block) = start.timed_out_before_start(&state) {
+        if already_cancelled {
+            return Err(BatchError::NeverStarted(block));
+        }
         return Err(abandon_unstarted(backend, handle, block).await);
     }
     Ok((state, stopped_by))
+}
+
+pub async fn execute_merge_job<R: runner::Runner>(
+    backend: &R,
+    spec: &runner::RunSpec,
+    data_root: &std::path::Path,
+    staging_rel: &artifacts::layout::RelativePath,
+    schedule: PollSchedule,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Result<MergeExecutionOutcome, BatchError> {
+    schedule.assert_valid();
+    let prepare_root = data_root.to_path_buf();
+    let prepare_staging = staging_rel.as_str().to_owned();
+    tokio::task::spawn_blocking(move || {
+        verify_no_symlink_components(&prepare_root, &prepare_staging)?;
+        std::fs::create_dir_all(prepare_root.join(&prepare_staging))
+            .map_err(|source| BatchError::Io { context: "create corpus merge staging dir", source })
+    })
+    .await
+    .map_err(|error| BatchError::Io {
+        context: "join corpus merge staging dir creation",
+        source: std::io::Error::other(error),
+    })??;
+
+    let merge_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(u64::from(spec.deadline_seconds.get()));
+    let (handle, stopped_early) = submit_leased(backend, spec, logs, stopper).await?;
+    let mut log_failures = LogReadFailures::new(handle.clone());
+    let mut log_bytes = Vec::new();
+    let mut log_offset = 0_u64;
+    let mut leased = LeasedPollContext {
+        logs,
+        stopper,
+        log_failures: &mut log_failures,
+        log_bytes: &mut log_bytes,
+        log_offset: &mut log_offset,
+    };
+    let (state, stopped_by) = if let Some(cause) = stopped_early {
+        (stop_job(backend, spec, &handle, cause, Some(&mut leased)).await?, Some(cause))
+    } else {
+        poll_until_terminal(backend, spec, &handle, schedule, Some(leased), Some(merge_deadline))
+            .await?
+    };
+
+    let drain_chunks =
+        if stopped_by.is_some() { ABANDON_LOG_DRAIN_CHUNKS_MAX } else { LOG_READ_CHUNKS_MAX };
+    if let Err(error) =
+        pump_available_logs(backend, &handle, &mut log_offset, &mut log_bytes, logs, drain_chunks)
+            .await
+    {
+        log_failures.record(error);
+    }
+    log_failures.emit();
+
+    let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
+    Ok(MergeExecutionOutcome {
+        handle: handle.as_str().to_owned(),
+        state,
+        stopped_by,
+        logs: logs_text,
+    })
 }
 
 pub async fn execute_leased_batch_job<R: runner::Runner>(
@@ -875,7 +981,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     let (state, stopped_by) = if let Some(cause) = stopped_early {
         (stop_job(backend, spec, &handle, cause, Some(&mut leased)).await?, Some(cause))
     } else {
-        poll_until_terminal(backend, spec, &handle, schedule, Some(leased)).await?
+        poll_until_terminal(backend, spec, &handle, schedule, Some(leased), None).await?
     };
 
     let abandoned = matches!(
@@ -906,6 +1012,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
             corpus_dir: dirs.corpus.as_str().to_owned(),
             corpus_files: 0,
             corpus_total_bytes: 0,
+            corpus_scan_truncated: false,
             crashes: Vec::new(),
             libfuzzer_report: None,
         });
@@ -923,14 +1030,14 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     let scan_root = data_root.to_path_buf();
     let scan_corpus_rel = dirs.corpus.as_str().to_owned();
     let scan_crashes_rel = dirs.crashes.as_str().to_owned();
-    let (corpus_files, corpus_total_bytes, crashes) = tokio::task::spawn_blocking(move || {
+    let (corpus_scan, crashes) = tokio::task::spawn_blocking(move || {
         verify_no_symlink_components(&scan_root, &scan_corpus_rel)?;
         verify_no_symlink_components(&scan_root, &scan_crashes_rel)?;
         let corpus_path = scan_root.join(&scan_corpus_rel);
-        let (corpus_files, corpus_total_bytes) = scan_corpus_dir(&corpus_path)?;
+        let corpus_scan = scan_corpus_dir(&corpus_path)?;
         let crashes =
             collect_crashes(&scan_root, &scan_root.join(&scan_crashes_rel), fallback_kind)?;
-        Ok::<_, BatchError>((corpus_files, corpus_total_bytes, crashes))
+        Ok::<_, BatchError>((corpus_scan, crashes))
     })
     .await
     .map_err(|error| BatchError::Io {
@@ -944,8 +1051,9 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         stopped_by,
         logs: logs_text,
         corpus_dir: dirs.corpus.as_str().to_owned(),
-        corpus_files,
-        corpus_total_bytes,
+        corpus_files: corpus_scan.files,
+        corpus_total_bytes: corpus_scan.total_bytes,
+        corpus_scan_truncated: corpus_scan.truncated,
         crashes,
         libfuzzer_report,
     })
@@ -958,7 +1066,7 @@ async fn collect_after_submit<R: runner::Runner>(
     data_root: &std::path::Path,
     schedule: PollSchedule,
 ) -> Result<BatchExecutionReport, BatchError> {
-    let (state, _) = poll_until_terminal(backend, spec, &handle, schedule, None).await?;
+    let (state, _) = poll_until_terminal(backend, spec, &handle, schedule, None, None).await?;
 
     let mut log_bytes = Vec::new();
     let mut offset = 0_u64;
@@ -984,7 +1092,7 @@ async fn collect_after_submit<R: runner::Runner>(
     verify_no_symlink_components(data_root, dirs.crashes.as_str())?;
 
     let corpus_path = data_root.join(dirs.corpus.as_str());
-    let corpus_files = count_regular_files(&corpus_path)?;
+    let corpus_scan = scan_corpus_dir(&corpus_path)?;
     let crashes = scan_crashes(data_root, &data_root.join(dirs.crashes.as_str()))?;
     let libfuzzer_report = if spec.kind == runner::RunKind::Fuzz {
         Some(artifacts::libfuzzer::parse_log(&logs))
@@ -997,13 +1105,14 @@ async fn collect_after_submit<R: runner::Runner>(
         state,
         logs,
         corpus_dir: dirs.corpus.as_str().to_owned(),
-        corpus_files,
+        corpus_files: corpus_scan.files,
+        corpus_scan_truncated: corpus_scan.truncated,
         crashes,
         libfuzzer_report,
     })
 }
 
-fn verify_no_symlink_components(
+pub(crate) fn verify_no_symlink_components(
     data_root: &std::path::Path,
     relative_path: &str,
 ) -> Result<(), BatchError> {
@@ -1033,7 +1142,7 @@ fn verify_no_symlink_components(
     Ok(())
 }
 
-fn read_bounded_utf8_file(
+pub(crate) fn read_bounded_utf8_file(
     path: &std::path::Path,
     max_bytes: usize,
     context: &'static str,
@@ -1095,9 +1204,11 @@ fn read_bounded_regular_file(
     Ok(bytes)
 }
 
+#[derive(Debug)]
 pub(crate) struct MutationArtifacts {
     pub directory: String,
     pub outcomes: Option<Vec<u8>>,
+    pub inventory: Option<Vec<u8>>,
     pub report: artifacts::mutants::MutationReport,
     pub total: Option<u64>,
 }
@@ -1108,12 +1219,31 @@ pub(crate) fn ran_out_of_memory(state: &runner::JobState) -> bool {
 }
 
 #[must_use]
-pub(crate) fn died_early(state: &runner::JobState) -> bool {
+pub(crate) fn died_early_for_tool(
+    tool: project_config::MutationTool,
+    state: &runner::JobState,
+) -> bool {
     ran_out_of_memory(state)
-        || matches!(
-            state,
-            runner::JobState::Failed { exit_code, .. } if !matches!(exit_code, Some(2..=4))
-        )
+        || match tool {
+            project_config::MutationTool::CargoMutants => matches!(
+                state,
+                runner::JobState::Failed { exit_code, .. } if !matches!(exit_code, Some(2..=4))
+            ),
+            project_config::MutationTool::Stryker => {
+                matches!(state, runner::JobState::Failed { .. })
+            },
+        }
+}
+
+pub(crate) fn mutation_tool_for_spec(
+    spec: &runner::RunSpec,
+) -> Result<project_config::MutationTool, BatchError> {
+    match spec.env.get("GARIMPO_MUTATION_TOOL") {
+        None => Ok(project_config::MutationTool::CargoMutants),
+        Some(value) => project_config::MutationTool::parse(value).ok_or_else(|| {
+            BatchError::InvalidSpec(format!("unknown GARIMPO_MUTATION_TOOL `{value}`"))
+        }),
+    }
 }
 
 pub(crate) fn collect_mutation(
@@ -1123,6 +1253,7 @@ pub(crate) fn collect_mutation(
     allow_missing_outcomes: bool,
 ) -> Result<MutationArtifacts, BatchError> {
     assert_eq!(spec.kind, runner::RunKind::Mutation);
+    let tool = mutation_tool_for_spec(spec)?;
     let directory = validate_spec_layout(spec)?.reports;
     let read = |name: &str, limit: usize| {
         let relative = format!("{directory}/{name}");
@@ -1135,7 +1266,6 @@ pub(crate) fn collect_mutation(
             Err(error) => Err(error),
         }
     };
-    let outcomes = read("outcomes.json", CRASH_ARTIFACT_BYTES_MAX)?;
     let empty = || artifacts::mutants::MutationReport {
         caught: 0,
         unviable: 0,
@@ -1143,30 +1273,104 @@ pub(crate) fn collect_mutation(
         baseline_failed: false,
         missed_mutants: Vec::new(),
     };
-    let mut report = match outcomes.as_deref() {
+    if tool == project_config::MutationTool::Stryker {
+        let mutation_dir = match spec.env.get("GARIMPO_MUTATION_DIR") {
+            None => None,
+            Some(raw) => {
+                Some(project_config::normalize_priority_path_prefix(raw).ok_or_else(|| {
+                    BatchError::InvalidSpec(format!(
+                        "stryker: invalid GARIMPO_MUTATION_DIR `{raw}`"
+                    ))
+                })?)
+            },
+        };
+        let bytes = read("mutation-report.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)?;
+        let (mut report, total, outcomes) = match bytes {
+            Some(bytes) => {
+                let json = std::str::from_utf8(&bytes).map_err(|error| {
+                    BatchError::InvalidMutationReport(format!("stryker: {error}"))
+                })?;
+                match artifacts::mutants::parse_stryker_report_json(json) {
+                    Ok(report) => {
+                        let total = Some(report.total());
+                        let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
+                        (report, total, outcomes)
+                    },
+                    Err(artifacts::mutants::MutantsParseError::InvalidJson(error))
+                        if interrupted && error.is_eof() =>
+                    {
+                        tracing::warn!(%error, "stryker report truncated during stop");
+                        (empty(), None, None)
+                    },
+                    Err(error) => {
+                        return Err(BatchError::InvalidMutationReport(format!("stryker: {error}")));
+                    },
+                }
+            },
+            None if interrupted || allow_missing_outcomes => (empty(), None, None),
+            None => {
+                return Err(BatchError::InvalidMutationReport(
+                    "stryker: missing mutation-report.json".to_owned(),
+                ));
+            },
+        };
+        if let Some(dir) = mutation_dir {
+            for mutant in &mut report.missed_mutants {
+                if mutant.package.is_none() {
+                    mutant.package = Some(dir.clone());
+                }
+                let prefixed = format!("{dir}/{}", mutant.file);
+                mutant.file =
+                    artifacts::layout::RelativePath::parse(&prefixed).map_err(|error| {
+                        BatchError::InvalidMutationReport(format!("stryker: {error}"))
+                    })?;
+            }
+        }
+        let base_size = serde_json::to_vec(&report)
+            .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?
+            .len();
+        if base_size > CRASH_ARTIFACT_BYTES_MAX {
+            return Err(BatchError::LimitExceeded("mutation report exceeds size limit"));
+        }
+        return Ok(MutationArtifacts {
+            directory: directory.to_string(),
+            inventory: None,
+            outcomes,
+            report,
+            total,
+        });
+    }
+    let raw_outcomes = read("outcomes.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)?;
+    let (mut report, outcomes) = match raw_outcomes {
         Some(bytes) => {
-            let json = std::str::from_utf8(bytes)
-                .map_err(|error| BatchError::InvalidSpec(error.to_string()))?;
+            let json = std::str::from_utf8(&bytes)
+                .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?;
             match artifacts::mutants::parse_outcomes_json(json) {
-                Ok(report) => report,
+                Ok(report) => {
+                    let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
+                    (report, outcomes)
+                },
                 Err(artifacts::mutants::MutantsParseError::InvalidJson(error))
                     if interrupted && error.is_eof() =>
                 {
                     tracing::warn!(%error, "mutation outcomes truncated during stop");
-                    empty()
+                    let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
+                    (empty(), outcomes)
                 },
-                Err(error) => return Err(BatchError::InvalidSpec(error.to_string())),
+                Err(error) => return Err(BatchError::InvalidMutationReport(error.to_string())),
             }
         },
-        None if interrupted || allow_missing_outcomes => empty(),
-        None => return Err(BatchError::InvalidSpec("missing outcomes.json".to_owned())),
+        None if interrupted || allow_missing_outcomes => (empty(), None),
+        None => return Err(BatchError::InvalidMutationReport("missing outcomes.json".to_owned())),
     };
     let total = match read("mutants.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)? {
         Some(bytes) => match serde_json::from_slice::<Vec<serde::de::IgnoredAny>>(&bytes) {
             Ok(inventory) => {
                 let count = u64::try_from(inventory.len()).unwrap_or_else(|_| unreachable!());
                 if count < report.total() {
-                    return Err(BatchError::InvalidSpec("more outcomes than mutants".to_owned()));
+                    return Err(BatchError::InvalidMutationReport(
+                        "more outcomes than mutants".to_owned(),
+                    ));
                 }
                 Some(count)
             },
@@ -1175,14 +1379,16 @@ pub(crate) fn collect_mutation(
                 None
             },
             Err(error) => {
-                return Err(BatchError::InvalidSpec(format!("invalid mutants.json: {error}")));
+                return Err(BatchError::InvalidMutationReport(format!(
+                    "invalid mutants.json: {error}"
+                )));
             },
         },
         None if interrupted => None,
         None => Some(report.total()),
     };
     let base_size = serde_json::to_vec(&report)
-        .map_err(|error| BatchError::InvalidSpec(error.to_string()))?
+        .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?
         .len();
     let mut remaining = CRASH_ARTIFACT_BYTES_MAX
         .checked_sub(base_size)
@@ -1208,7 +1414,7 @@ pub(crate) fn collect_mutation(
             };
             let diff = String::from_utf8_lossy(&bytes).into_owned();
             let encoded = serde_json::to_vec(&diff)
-                .map_err(|error| BatchError::InvalidSpec(error.to_string()))?;
+                .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?;
             let Some(left) = remaining.checked_sub(encoded.len()) else {
                 tracing::warn!(%path, "encoded mutation diff exceeds remaining report budget");
                 break;
@@ -1218,10 +1424,19 @@ pub(crate) fn collect_mutation(
         }
     }
     assert!(total.is_none_or(|count| report.total() <= count));
-    Ok(MutationArtifacts { directory: directory.to_string(), outcomes, report, total })
+    let inventory = read("inventory.json", CRASH_ARTIFACT_BYTES_MAX)?;
+    Ok(MutationArtifacts { directory: directory.to_string(), inventory, outcomes, report, total })
 }
 
-fn scan_corpus_dir(dir: &std::path::Path) -> Result<(usize, u64), BatchError> {
+pub(crate) fn scan_corpus_dir(dir: &std::path::Path) -> Result<CorpusScan, BatchError> {
+    scan_corpus_dir_with_limit(dir, DIR_ENTRIES_MAX)
+}
+
+pub(crate) fn scan_corpus_dir_with_limit(
+    dir: &std::path::Path,
+    limit: usize,
+) -> Result<CorpusScan, BatchError> {
+    assert!(limit > 0);
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1231,7 +1446,9 @@ fn scan_corpus_dir(dir: &std::path::Path) -> Result<(usize, u64), BatchError> {
                 )));
             }
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CorpusScan { files: 0, total_bytes: 0, truncated: false });
+        },
         Err(source) => {
             return Err(BatchError::Io { context: "stat corpus directory", source });
         },
@@ -1240,12 +1457,15 @@ fn scan_corpus_dir(dir: &std::path::Path) -> Result<(usize, u64), BatchError> {
     let mut total_bytes = 0_u64;
     let mut entries = std::fs::read_dir(dir)
         .map_err(|source| BatchError::Io { context: "read corpus directory", source })?;
-    for _ in 0..DIR_ENTRIES_MAX {
+    for _ in 0..limit {
         let Some(entry) = entries.next() else {
-            return Ok((count, total_bytes));
+            return Ok(CorpusScan { files: count, total_bytes, truncated: false });
         };
         let entry =
             entry.map_err(|source| BatchError::Io { context: "read corpus entry", source })?;
+        if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
         let file_type = entry
             .file_type()
             .map_err(|source| BatchError::Io { context: "stat corpus entry", source })?;
@@ -1257,14 +1477,15 @@ fn scan_corpus_dir(dir: &std::path::Path) -> Result<(usize, u64), BatchError> {
             total_bytes = total_bytes.saturating_add(metadata.len());
         }
     }
-    if entries.next().is_some() {
-        return Err(BatchError::LimitExceeded("corpus directory entry count exceeds maximum"));
-    }
-    Ok((count, total_bytes))
-}
-
-fn count_regular_files(dir: &std::path::Path) -> Result<usize, BatchError> {
-    scan_corpus_dir(dir).map(|(count, _)| count)
+    let truncated = match entries.next() {
+        Some(Ok(_)) => true,
+        Some(Err(source)) => {
+            return Err(BatchError::Io { context: "read corpus entry", source });
+        },
+        None => false,
+    };
+    assert!(count <= limit);
+    Ok(CorpusScan { files: count, total_bytes, truncated })
 }
 
 fn infer_crash_kind(
@@ -1585,6 +1806,98 @@ mod tests {
     }
 
     #[test]
+    fn collect_mutation_stryker_reads_mutation_report_and_rejects_missing_or_pending() {
+        let mut spec = sample_spec(30);
+        spec.kind = runner::RunKind::Mutation;
+        spec.env.insert("GARIMPO_MUTATION_TOOL".to_owned(), "stryker".to_owned());
+        spec.env.insert("GARIMPO_MUTATION_DIR".to_owned(), "frontend".to_owned());
+        let root = std::env::temp_dir().join(spec.run_id.to_string());
+        let directory = crate::batch::validate_spec_layout(&spec).unwrap().reports;
+        let dir = root.join(directory.as_str());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing_err = crate::batch::collect_mutation(&root, &spec, false, false).unwrap_err();
+        assert!(missing_err.to_string().contains("stryker: missing mutation-report.json"));
+
+        let interrupted_empty = crate::batch::collect_mutation(&root, &spec, true, false).unwrap();
+        assert_eq!(interrupted_empty.total, None);
+        assert_eq!(interrupted_empty.report.total(), 0);
+        assert!(interrupted_empty.outcomes.is_none());
+
+        let mut bad_tool_spec = spec.clone();
+        bad_tool_spec.env.insert("GARIMPO_MUTATION_TOOL".to_owned(), "unknown".to_owned());
+        assert!(crate::batch::collect_mutation(&root, &bad_tool_spec, false, false).is_err());
+
+        let mut bad_dir_spec = spec.clone();
+        bad_dir_spec.env.insert("GARIMPO_MUTATION_DIR".to_owned(), "../escape".to_owned());
+        assert!(crate::batch::collect_mutation(&root, &bad_dir_spec, false, false).is_err());
+
+        let report_path = dir.join("mutation-report.json");
+        std::fs::write(
+            &report_path,
+            r#"{
+                "schemaVersion": "1",
+                "files": {
+                    "src/lib/math.ts": {
+                        "mutants": [
+                            {
+                                "mutatorName": "ArithmeticOperator",
+                                "replacement": "a - b",
+                                "location": {
+                                    "start": { "line": 3, "column": 12 },
+                                    "end": { "line": 3, "column": 17 }
+                                },
+                                "status": "Killed"
+                            },
+                            {
+                                "mutatorName": "ConditionalExpression",
+                                "replacement": "true",
+                                "location": {
+                                    "start": { "line": 7, "column": 4 },
+                                    "end": { "line": 7, "column": 10 }
+                                },
+                                "status": "Survived"
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let collected = crate::batch::collect_mutation(&root, &spec, false, false).unwrap();
+        assert_eq!(collected.total, Some(2));
+        assert_eq!(collected.report.caught, 1);
+        assert_eq!(collected.report.missed(), 1);
+        assert_eq!(collected.report.missed_mutants[0].file.as_str(), "frontend/src/lib/math.ts");
+        assert_eq!(collected.report.missed_mutants[0].package.as_deref(), Some("frontend"));
+
+        std::fs::write(
+            &report_path,
+            r#"{
+                "schemaVersion": "1",
+                "files": {
+                    "src/lib/math.ts": {
+                        "mutants": [{
+                            "mutatorName": "BooleanLiteral",
+                            "replacement": "false",
+                            "location": {
+                                "start": { "line": 1, "column": 1 },
+                                "end": { "line": 1, "column": 5 }
+                            },
+                            "status": "Pending"
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let pending_err = crate::batch::collect_mutation(&root, &spec, true, false).unwrap_err();
+        assert!(pending_err.to_string().contains("stryker"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn mutation_before_baseline_keeps_inventory_and_rejects_unsafe_files() {
         let mut spec = sample_spec(30);
         spec.kind = runner::RunKind::Mutation;
@@ -1598,7 +1911,10 @@ mod tests {
         assert_eq!(partial.total, Some(2));
         assert_eq!(partial.report.total(), 0);
         assert!(partial.outcomes.is_none());
-        assert!(crate::batch::collect_mutation(&root, &spec, false, false).is_err());
+        let missing = crate::batch::collect_mutation(&root, &spec, false, false).unwrap_err();
+        assert!(matches!(missing, crate::batch::BatchError::InvalidMutationReport(_)));
+        assert_eq!(missing.to_string(), "missing outcomes.json");
+        assert!(!missing.to_string().contains("invalid batch spec"));
         std::fs::remove_file(&inventory).unwrap();
         let zero_diff = crate::batch::collect_mutation(&root, &spec, false, true).unwrap();
         assert_eq!(zero_diff.total, Some(0));
@@ -1610,7 +1926,9 @@ mod tests {
         let partial = crate::batch::collect_mutation(&root, &spec, true, false).unwrap();
         assert_eq!(partial.total, None);
         assert_eq!(partial.outcomes.unwrap(), br#"{"outcomes":["#);
-        assert!(crate::batch::collect_mutation(&root, &spec, false, false).is_err());
+        let truncated = crate::batch::collect_mutation(&root, &spec, false, false).unwrap_err();
+        assert!(matches!(truncated, crate::batch::BatchError::InvalidMutationReport(_)));
+        assert!(!truncated.to_string().contains("invalid batch spec"));
         std::fs::remove_file(&outcomes).unwrap();
         std::os::unix::fs::symlink(&inventory, &outcomes).unwrap();
         assert!(matches!(
@@ -2807,5 +3125,54 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[tokio::test]
+    async fn fuzz_run_keeps_stats_and_crashes_when_corpus_exceeds_scan_limit() {
+        let dir = crate::nix::TempDirGuard::create("garimpo-worker-over-limit-fuzz").unwrap();
+        let spec = sample_spec(30);
+        let corpus_dir =
+            dir.path().join(format!("projects/{}/corpus/{}", spec.project_slug, spec.target_name));
+        let crashes_dir =
+            dir.path().join(format!("projects/{}/crashes/{}", spec.project_slug, spec.run_id));
+        std::fs::create_dir_all(&corpus_dir).unwrap();
+        std::fs::create_dir_all(&crashes_dir).unwrap();
+        for index in 0..=crate::batch::DIR_ENTRIES_MAX {
+            std::fs::write(corpus_dir.join(format!("f-{index:06}")), b"a").unwrap();
+        }
+        std::fs::write(crashes_dir.join("crash-deadbeef"), b"boom").unwrap();
+
+        let log_line =
+            b"#4096\tDONE   cov: 4594 ft: 9100 corp: 100001/100Kb exec/s: 2048 rss: 128Mb\n"
+                .to_vec();
+        let backend = ScriptedBatchRunner::new(
+            vec![ScriptedPoll::State(runner::JobState::Succeeded)],
+            vec![ScriptedLogRead::Ok(log_line, true)],
+        );
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(60),
+            tokio::spawn(std::future::pending()),
+        );
+        let report = crate::batch::execute_leased_batch_job(
+            &backend,
+            &spec,
+            dir.path(),
+            crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(5)),
+            &logs,
+            &mut stopper,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.state, runner::JobState::Succeeded);
+        assert!(report.corpus_scan_truncated);
+        assert_eq!(report.corpus_files, crate::batch::DIR_ENTRIES_MAX);
+        assert_eq!(report.crashes.len(), 1);
+        assert_eq!(report.crashes[0].payload, b"boom");
+        let stats = report.libfuzzer_report.unwrap().stats.unwrap();
+        assert_eq!(stats.executions, 4096);
+        assert_eq!(stats.coverage_edges, 4594);
     }
 }

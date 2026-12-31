@@ -133,6 +133,14 @@ struct MockGithubRepo {
     archived: bool,
 }
 
+#[derive(Debug, Clone)]
+struct MockCheckRun {
+    id: i64,
+    name: String,
+    head_sha: String,
+    external_id: Option<String>,
+}
+
 struct MockGithubState {
     queued_response: tokio::sync::Mutex<()>,
     in_progress_response: tokio::sync::Mutex<()>,
@@ -146,11 +154,14 @@ struct MockGithubState {
     rate_limit_repo_lookup: std::sync::atomic::AtomicBool,
     token_per_installation: std::sync::atomic::AtomicBool,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
+    timeout_first_check_run_create_after_creating: std::sync::atomic::AtomicBool,
     fail_first_clone_token: std::sync::atomic::AtomicBool,
     fail_first_contents_fetch: std::sync::atomic::AtomicBool,
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    created_check_runs: tokio::sync::Mutex<Vec<MockCheckRun>>,
+    open_pulls: tokio::sync::Mutex<Vec<serde_json::Value>>,
     pull_request_labels: tokio::sync::Mutex<std::collections::BTreeMap<u64, Vec<String>>>,
     hook: webhook_recovery::MockHook,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
@@ -176,11 +187,16 @@ impl MockGithubState {
             rate_limit_repo_lookup: std::sync::atomic::AtomicBool::new(false),
             token_per_installation: std::sync::atomic::AtomicBool::new(false),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
+            timeout_first_check_run_create_after_creating: std::sync::atomic::AtomicBool::new(
+                false,
+            ),
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
             fail_first_contents_fetch: std::sync::atomic::AtomicBool::new(false),
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            created_check_runs: tokio::sync::Mutex::new(Vec::new()),
+            open_pulls: tokio::sync::Mutex::new(Vec::new()),
             pull_request_labels: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             hook: webhook_recovery::MockHook::default(),
             verifier,
@@ -258,6 +274,38 @@ async fn mock_github_handler(
             )
                 .into_response(),
         };
+    }
+
+    if method == axum::http::Method::POST
+        && path == "/graphql"
+        && parsed["query"].as_str().is_some_and(|query| query.contains("pullRequests("))
+    {
+        assert_eq!(auth, "Bearer ghs_short_lived_clone_token_ci_read_only");
+        let variables = &parsed["variables"];
+        assert_eq!(variables["owner"], "lorenzolfm");
+        assert_eq!(variables["repo"], "garimpo");
+        let size = usize::try_from(variables["size"].as_u64().unwrap()).unwrap();
+        let after = variables["after"].as_str().map_or(0, |v| v.parse::<u64>().unwrap());
+        let pulls = state.open_pulls.lock().await;
+        let mut remaining = pulls.iter().filter(|pull| pull["number"].as_u64().unwrap() > after);
+        let nodes: Vec<_> = remaining
+            .by_ref()
+            .take(size)
+            .map(|pull| {
+                serde_json::json!({
+                    "number": pull["number"],
+                    "headRefOid": pull["head"]["sha"],
+                    "updatedAt": pull["updated_at"],
+                    "body": pull["body"],
+                })
+            })
+            .collect();
+        let end = nodes.last().map(|node| node["number"].to_string());
+        return axum::Json(serde_json::json!({"data":{"repository":{"pullRequests":{
+            "nodes": nodes,
+            "pageInfo":{"hasNextPage":remaining.next().is_some(), "endCursor":end}
+        }}}}))
+        .into_response();
     }
 
     if method == axum::http::Method::GET
@@ -475,6 +523,52 @@ async fn mock_github_handler(
             .into_response();
     }
 
+    if method == axum::http::Method::GET
+        && let Some(rest) = path.strip_prefix("/repos/")
+        && let Some((_, commit_part)) = rest.split_once("/commits/")
+        && let Some(head_sha) = commit_part.strip_suffix("/check-runs")
+    {
+        if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                auth.starts_with("Bearer ghs_checks_token_inst_"),
+                "unexpected check-runs auth header: {auth}"
+            );
+        } else {
+            assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        }
+        let check_name = uri.query().and_then(|query| {
+            query.split('&').find_map(|pair| {
+                pair.strip_prefix("check_name=").map(|encoded| {
+                    encoded.replace("%20", " ").replace("%2F", "/").replace("%2f", "/")
+                })
+            })
+        });
+        let matching: Vec<serde_json::Value> = state
+            .created_check_runs
+            .lock()
+            .await
+            .iter()
+            .filter(|run| {
+                run.head_sha == head_sha
+                    && check_name.as_deref().is_none_or(|wanted| run.name == wanted)
+            })
+            .map(|run| {
+                serde_json::json!({
+                    "id": run.id,
+                    "external_id": run.external_id,
+                })
+            })
+            .collect();
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "total_count": matching.len(),
+                "check_runs": matching,
+            })),
+        )
+            .into_response();
+    }
+
     if method == axum::http::Method::POST && path.ends_with("/check-runs") {
         if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
@@ -495,6 +589,18 @@ async fn mock_github_handler(
             drop(tokio::time::timeout(WAIT_MAX, state.queued_response.lock()).await.unwrap());
         }
         let id = state.next_check_run_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        state.created_check_runs.lock().await.push(MockCheckRun {
+            id,
+            name: parsed["name"].as_str().unwrap_or_default().to_owned(),
+            head_sha: parsed["head_sha"].as_str().unwrap_or_default().to_owned(),
+            external_id: parsed["external_id"].as_str().map(ToOwned::to_owned),
+        });
+        if state
+            .timeout_first_check_run_create_after_creating
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+        }
         return (axum::http::StatusCode::CREATED, axum::Json(serde_json::json!({ "id": id })))
             .into_response();
     }
@@ -633,25 +739,16 @@ impl WalkingHarness {
             commit: features::admin_logs::RunningCommit::NONE,
             run_watch,
             job_logs_watch,
+            job_logs: features::job_logs::new().0,
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             repo_file_fetcher: Some(fetcher),
             issue_opener: Some(opener),
-            data_source_connector: std::sync::Arc::new(
-                garimpo::data_sources::GrafanaConnector::new(
-                    garimpo::github::client::SharedTls::default(),
-                ),
-            ),
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
@@ -678,7 +775,6 @@ impl WalkingHarness {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
             notifications: None,
-            sentinel: None,
         };
 
         let mut tasks = stop::Tasks::new();
@@ -848,6 +944,18 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
     )
     .await
     .unwrap();
+    for (id, trigger_event) in [(5, "idle"), (6, "schedule"), (7, "manual")] {
+        db.execute(
+            "INSERT INTO runs \
+             (public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version, \
+              created_at, started_at, finished_at, updated_at) \
+             VALUES ($1::text::uuid, $2, $3::text::run_trigger_event, 'refs/heads/stable', \
+                     repeat('a', 40), 'alice', 'failed', 1, now(), now(), now(), now())",
+            &[&format!("018f0000-0000-7000-8000-{id:012}"), &public.id, &trigger_event],
+        )
+        .await
+        .unwrap();
+    }
 
     for path in [
         "/badges/demo.svg",
@@ -1368,7 +1476,6 @@ async fn deliver_from_another_reporter(
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
         notifications: None,
-        sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
     Box::pin(database::within(
@@ -5700,6 +5807,12 @@ async fn spawn_test_worker(
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: nix_eval_jobs_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -6036,14 +6149,25 @@ async fn succeed_leased_job(
     completed.into_inner().run.unwrap().state()
 }
 
-async fn report_steps(
-    worker: &mut WorkerClient,
-    bearer: &str,
-    head_tree: &str,
-    steps: &[(&str, &[&str], u8)],
-) -> Vec<crate::proto::Job> {
-    let eval = start_leased_job(worker, bearer).await;
-    let jobs = steps
+fn check_input(name: &str, spec: &serde_json::Value) -> crate::proto::NewJobInput {
+    crate::proto::NewJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindInput {
+            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+        }),
+        depends_on: Vec::new(),
+        required_arch: Some(crate::proto::WorkerArchInput {
+            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+        }),
+        required_labels: vec!["homelab-2".to_owned()],
+        spec_json: spec.to_string(),
+        max_attempts: Some(1),
+        reuse_key: None,
+    }
+}
+
+fn step_inputs(steps: &[(&str, &[&str], u8)]) -> Vec<crate::proto::NewJobInput> {
+    steps
         .iter()
         .map(|&(name, needs, key)| crate::proto::NewJobInput {
             name: name.to_owned(),
@@ -6059,16 +6183,51 @@ async fn report_steps(
             max_attempts: Some(1),
             reuse_key: Some(vec![key; 32]),
         })
-        .collect();
+        .collect()
+}
+
+async fn report_steps(
+    worker: &mut WorkerClient,
+    bearer: &str,
+    head_tree: &str,
+    steps: &[(&str, &[&str], u8)],
+) -> Vec<crate::proto::Job> {
+    let eval = start_leased_job(worker, bearer).await;
     let request = crate::proto::ReportEvalJobsRequest {
         eval_job_id: eval.job.as_ref().unwrap().id,
         lease_id: eval.lease_id,
-        jobs,
+        jobs: step_inputs(steps),
         head_tree: Some(head_tree.to_owned()),
     };
     let reported = worker.report_eval_jobs(bearer_request(request, bearer)).await.unwrap();
     succeed_leased_job(worker, bearer, &eval).await;
     reported.into_inner().jobs
+}
+
+#[tokio::test]
+async fn a_repeated_evaluation_that_drops_a_dependency_is_refused_by_name() {
+    let harness = WalkingHarness::start(false).await;
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+    accepted_run_id(&push_commit(&harness, "main", &"c".repeat(40)).await);
+    let eval = start_leased_job(&mut worker, &bearer).await;
+    let mut report = crate::proto::ReportEvalJobsRequest {
+        eval_job_id: eval.job.as_ref().unwrap().id,
+        lease_id: eval.lease_id,
+        jobs: step_inputs(&[("test", &[], 1), ("release", &["test"], 2)]),
+        head_tree: None,
+    };
+    for _ in 0..2 {
+        let reported = worker.report_eval_jobs(bearer_request(report.clone(), &bearer)).await;
+        assert_eq!(reported.unwrap().into_inner().jobs.len(), 2);
+    }
+    report.jobs[1].depends_on.clear();
+    let refused = worker.report_eval_jobs(bearer_request(report, &bearer)).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        refused.message(),
+        "reported jobs differ from those that the run already has: `release` no longer depends on \
+         `test`"
+    );
 }
 
 #[tokio::test]
@@ -6161,27 +6320,13 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
     let eval = wait_for_lease(&mut worker, &bearer).await.unwrap();
     let eval_id = eval.job.unwrap().id;
     start_push_job(&mut worker, &bearer, eval_id, eval.lease_id).await;
-    let check = |name: &str, spec: serde_json::Value| crate::proto::NewJobInput {
-        name: name.to_owned(),
-        kind: Some(crate::proto::JobKindInput {
-            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
-        }),
-        depends_on: Vec::new(),
-        required_arch: Some(crate::proto::WorkerArchInput {
-            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-        }),
-        required_labels: vec!["homelab-2".to_owned()],
-        spec_json: spec.to_string(),
-        max_attempts: Some(1),
-        reuse_key: None,
-    };
     let boot = "checks.x86_64-linux.boot";
     let mut report = crate::proto::ReportEvalJobsRequest {
         eval_job_id: eval_id,
         lease_id: eval.lease_id,
         jobs: vec![
-            check("lint", serde_json::json!({ "flake_attr": "checks.x86_64-linux.lint" })),
-            check("boot", serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
+            check_input("lint", &serde_json::json!({ "flake_attr": "checks.x86_64-linux.lint" })),
+            check_input("boot", &serde_json::json!({ "flake_attr": boot, "skip_reason": "other" })),
         ],
         head_tree: None,
     };
@@ -6322,6 +6467,99 @@ async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
     daemon_stop.cancel();
     daemon_task.await.unwrap();
     drop(std::fs::remove_dir_all(&temp));
+}
+
+#[tokio::test]
+async fn nix_daemon_loss_requeues_a_single_attempt_check_and_step_without_failing_the_push() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let run_id = accepted_run_id(&push_commit(&harness, "main", &"a".repeat(40)).await);
+    let eval = start_leased_job(&mut worker, &bearer).await;
+    let mut jobs = vec![check_input(
+        "lints",
+        &serde_json::json!({ "flake_attr": "checks.x86_64-linux.lints" }),
+    )];
+    jobs.extend(step_inputs(&[("package-linux", &["lints"], 1)]));
+    let report = crate::proto::ReportEvalJobsRequest {
+        eval_job_id: eval.job.as_ref().unwrap().id,
+        lease_id: eval.lease_id,
+        jobs,
+        head_tree: Some("7".repeat(40)),
+    };
+    drop(worker.report_eval_jobs(bearer_request(report, &bearer)).await.unwrap());
+    succeed_leased_job(&mut worker, &bearer, &eval).await;
+
+    let cases = [
+        ("lints", crate::proto::JobKind::NixBuild, "nix-store --serve: unexpected end of file"),
+        (
+            "package-linux",
+            crate::proto::JobKind::Step,
+            "Nix daemon disconnected unexpectedly (maybe it crashed?)",
+        ),
+    ];
+    for (name, kind, summary) in cases {
+        let first = start_leased_job(&mut worker, &bearer).await;
+        let job = first.job.unwrap();
+        assert_eq!(job.name, name);
+        assert_eq!(job.kind(), kind);
+        assert_eq!((job.attempt, job.max_attempts), (1, 1));
+        let request = crate::proto::CompleteJobRequest {
+            job_id: job.id,
+            lease_id: first.lease_id,
+            outcome: Some(crate::proto::complete_job_request::Outcome::InfraFailed(
+                crate::proto::JobInfraFailedInput {
+                    summary_markdown: Some(summary.to_owned()),
+                    network_failure: false,
+                    out_of_memory: false,
+                },
+            )),
+            stats: None,
+            summary_json: None,
+        };
+        let response = worker.complete_job(bearer_request(request, &bearer)).await.unwrap();
+        let queued = response.into_inner().job.unwrap();
+        assert_eq!(queued.state(), crate::proto::JobState::Queued);
+        assert_eq!(queued.id, job.id);
+        assert_eq!((queued.attempt, queued.max_attempts), (1, 2));
+
+        let retry = start_leased_job(&mut worker, &bearer).await;
+        let next = retry.job.as_ref().unwrap();
+        assert_eq!(next.id, job.id);
+        assert_eq!((next.attempt, next.max_attempts), (2, 2));
+        succeed_leased_job(&mut worker, &bearer, &retry).await;
+    }
+
+    let run = control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(run.run.unwrap().state(), crate::proto::RunState::Succeeded);
+    for (name, _, summary) in cases {
+        let job = run.jobs.iter().find(|job| job.name == name).unwrap();
+        assert_eq!(job.state(), crate::proto::JobState::Succeeded);
+        assert_eq!(job.earlier_attempts.len(), 1);
+        let earlier = &job.earlier_attempts[0];
+        assert_eq!(earlier.attempt, 1);
+        assert_eq!(earlier.line.as_deref(), Some(summary));
+        assert_eq!(earlier.retry(), crate::proto::JobRetryKind::Automatic);
+        assert_eq!(earlier.cause(), crate::proto::FailureCause::Infrastructure);
+    }
+    let expected = ["garimpo / lints", "garimpo / package-linux", "garimpo / all"];
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let checks = harness.mock_state.recorded().await;
+            for check in &checks {
+                assert_ne!(check.body["conclusion"], "failure", "{}", check.body["name"]);
+            }
+            if expected.iter().all(|&name| {
+                checks.iter().any(|check| {
+                    check.body["name"] == name && check.body["conclusion"] == "success"
+                })
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("both retried jobs and the aggregate check should report success");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6698,6 +6936,12 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: eval_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -6948,34 +7192,14 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                 eval_job_id,
                 lease_id: leased_eval.lease_id,
                 jobs: vec![
-                    crate::proto::NewJobInput {
-                        name: "fmtRust".to_owned(),
-                        kind: Some(crate::proto::JobKindInput {
-                            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
-                        }),
-                        depends_on: Vec::new(),
-                        required_arch: Some(crate::proto::WorkerArchInput {
-                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                        }),
-                        required_labels: vec!["homelab-2".to_owned()],
-                        spec_json: r#"{"flake_attr":"checks.x86_64-linux.fmtRust"}"#.to_owned(),
-                        max_attempts: Some(1),
-                        reuse_key: None,
-                    },
-                    crate::proto::NewJobInput {
-                        name: "clippy".to_owned(),
-                        kind: Some(crate::proto::JobKindInput {
-                            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
-                        }),
-                        depends_on: Vec::new(),
-                        required_arch: Some(crate::proto::WorkerArchInput {
-                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                        }),
-                        required_labels: vec!["homelab-2".to_owned()],
-                        spec_json: r#"{"flake_attr":"checks.x86_64-linux.clippy"}"#.to_owned(),
-                        max_attempts: Some(1),
-                        reuse_key: None,
-                    },
+                    check_input(
+                        "fmtRust",
+                        &serde_json::json!({ "flake_attr": "checks.x86_64-linux.fmtRust" }),
+                    ),
+                    check_input(
+                        "clippy",
+                        &serde_json::json!({ "flake_attr": "checks.x86_64-linux.clippy" }),
+                    ),
                     crate::proto::NewJobInput {
                         name: "lint".to_owned(),
                         kind: Some(crate::proto::JobKindInput {
@@ -7073,21 +7297,19 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                 crate::proto::JobSucceededInput { summary_markdown: Some("ok".to_owned()) },
             )
         };
-        drop(
-            worker
-                .complete_job(bearer_request(
-                    crate::proto::CompleteJobRequest {
-                        job_id: job.id,
-                        lease_id: child.lease_id,
-                        outcome: Some(outcome),
-                        stats: None,
-                        summary_json: None,
-                    },
-                    &bearer,
-                ))
-                .await
-                .unwrap(),
-        );
+        let request = crate::proto::CompleteJobRequest {
+            job_id: job.id,
+            lease_id: child.lease_id,
+            outcome: Some(outcome),
+            stats: None,
+            summary_json: None,
+        };
+        let completed = worker.complete_job(bearer_request(request, &bearer)).await.unwrap();
+        if job.name == "fmtRust" {
+            let failed = completed.into_inner().job.unwrap();
+            assert_eq!(failed.state(), crate::proto::JobState::Failed);
+            assert_eq!((failed.attempt, failed.max_attempts), (1, 1));
+        }
     }
 
     let expected_names = [
@@ -7309,11 +7531,18 @@ github_repo_id = 7003
     )
     .await
     .unwrap();
-    let features::projects::GetProjectOutcome::Found { project: elo_proj, targets: elo_targets } =
-        elo
+    let features::projects::GetProjectOutcome::Found {
+        project: elo_proj,
+        targets: elo_targets,
+        admissibility,
+    } = elo
     else {
         panic!("expected elo project");
     };
+    assert_eq!(admissibility.len(), elo_targets.len());
+    for target in &elo_targets {
+        assert_eq!(admissibility[&target.id], features::batch::BatchTargetAdmissibility::Unknown);
+    }
     assert_eq!(elo_proj.config_sync_error, None);
     assert_eq!(elo_proj.config_sync_error_at, None);
     let elo_names: std::collections::BTreeSet<&str> =
@@ -7334,7 +7563,7 @@ github_repo_id = 7003
         )
         .await
         .unwrap();
-        let features::projects::GetProjectOutcome::Found { project, targets } = found else {
+        let features::projects::GetProjectOutcome::Found { project, targets, .. } = found else {
             panic!("expected {slug} project");
         };
         assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");
@@ -7992,7 +8221,6 @@ async fn prepare_config_sync(
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
         notifications: None,
-        sentinel: None,
     };
     Box::pin(database::within(
         features::github::SyncProjectConfig::TRANSACTIONS,
@@ -8315,6 +8543,114 @@ visibility = \"private\"
     .await
     .unwrap();
     assert_eq!(enqueued_again, 0);
+}
+
+#[tokio::test]
+async fn boot_syncs_schedule_only_configs_that_an_older_server_refused() {
+    const SLUGS: [&str; 2] = ["never-synced", "once-synced"];
+    let harness = WalkingHarness::start(false).await;
+    let pool = harness.public_db.pool();
+    let raw_projects = format!(
+        "\
+[defaults]
+installation_id = {INSTALLATION_ID}
+trusted_authors = [\"lorenzolfm\"]
+
+[[projects]]
+slug = \"never-synced\"
+repo = \"lorenzolfm/never-synced\"
+github_repo_id = 515161
+
+[[projects]]
+slug = \"once-synced\"
+repo = \"lorenzolfm/once-synced\"
+github_repo_id = 515162
+"
+    );
+    let declared = features::ci_projects::parse_projects_toml(&raw_projects).unwrap();
+    let reconciled = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_declared_projects(&pool, declared),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reconciled, features::ci_projects::ReconcileDeclaredOutcome::Reconciled(_)));
+    let with_target = sample_project_garimpo_toml("once-synced", &["frame"]);
+    let synced = database::within(
+        database::Budget::of(1),
+        features::projects::sync_config(&pool, "once-synced".parse().unwrap(), &with_target),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(synced, features::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+    let mut ids = Vec::new();
+    for slug in SLUGS {
+        let scheduled = format!(
+            "{}[[triggers.schedules]]\nname = \"nightly\"\ncron = \"0 1 * * *\"\n",
+            sample_project_garimpo_toml(slug, &[]),
+        );
+        harness.mock_state.files.lock().await.insert(
+            (format!("lorenzolfm/{slug}"), "garimpo.toml".to_owned(), "main".to_owned()),
+            scheduled,
+        );
+        let refused = database::within(
+            database::Budget::of(1),
+            pool.write(async |connection| {
+                let slug = slug.parse().unwrap();
+                let project =
+                    database::queries::projects::get_by_slug(connection, &slug).await?.unwrap();
+                database::queries::projects::record_config_sync_error(
+                    connection,
+                    project.id,
+                    "config must declare at least one fuzz_targets or mutation_targets entry",
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+        ids.push(refused.id);
+    }
+
+    let enqueue = || {
+        database::within(
+            database::Budget::of(1),
+            features::projects::enqueue_unsynced_config_syncs(&pool),
+        )
+    };
+    assert_eq!(enqueue().await.unwrap(), 2);
+
+    let mut target_counts = Vec::new();
+    for id in ids {
+        wait_until_handled::<features::github::SyncProjectConfig>(
+            &pool,
+            "project_id",
+            &id.to_string(),
+        )
+        .await;
+        let (project, targets, schedules) = database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                let project =
+                    database::queries::projects::get_by_id(connection, id).await?.unwrap();
+                let targets =
+                    database::queries::projects::list_targets_for_project(connection, id).await?;
+                let schedules =
+                    database::queries::ci_schedules::list_for_project(connection, id).await?;
+                Ok((project, targets, schedules))
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(project.config_sync_error, None, "{}", &*project.slug);
+        assert_eq!(schedules.len(), 1, "{}", &*project.slug);
+        assert_eq!(schedules[0].name.as_deref(), Some("nightly"));
+        assert!(targets.iter().all(|target| !target.enabled), "{targets:?}");
+        target_counts.push(targets.len());
+    }
+    assert_eq!(target_counts, [0, 1]);
+    assert_eq!(enqueue().await.unwrap(), 0);
 }
 
 async fn mcp_router(harness: &WalkingHarness) -> axum::Router {
@@ -9056,12 +9392,23 @@ default_labels = ["homelab-2"]
     }
 }
 
-fn run_comment(number: u64, sender: &str, kind: &str, body: &str) -> serde_json::Value {
+fn run_comment(
+    number: u64,
+    sender: &str,
+    kind: &str,
+    body: &str,
+    seconds: i64,
+) -> serde_json::Value {
+    let created_at = time::OffsetDateTime::from_unix_timestamp(seconds)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
     serde_json::json!({
         "action": "created",
         "issue": { "number": number, "state": "open", "pull_request": {} },
         "comment": {
             "body": body,
+            "created_at": created_at,
             "author_association": "OWNER",
             "user": { "login": sender, "type": kind }
         },
@@ -9079,6 +9426,17 @@ async fn deliver_comment(
     comment: &serde_json::Value,
 ) -> serde_json::Value {
     deliver_webhook(harness, "issue_comment", serde_json::to_vec(comment).unwrap()).await
+}
+
+async fn vouched_by_person(harness: &WalkingHarness, run_id: i64) -> bool {
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .query_one("SELECT vouched_by_person IS NOT NULL FROM runs WHERE id = $1", &[&run_id])
+        .await
+        .unwrap()
+        .get(0)
 }
 
 async fn read_run(control: &mut ControlClient, run_id: i64) -> crate::proto::Run {
@@ -9144,16 +9502,19 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
     assert_run_held(&mut control, second).await;
     wait_for_held_check(&harness, second).await;
 
+    let created = read_run(&mut control, second).await.created_at.unwrap().seconds;
+    let after = created + 1;
     let command = "/garimpo run";
-    let mut reader = run_comment(10, HELD_PERSON, "User", command);
+    let mut reader = run_comment(10, HELD_PERSON, "User", command, after);
     reader["comment"]["author_association"] = serde_json::json!("CONTRIBUTOR");
-    let mut edited = run_comment(10, HELD_PERSON, "User", command);
+    let mut edited = run_comment(10, HELD_PERSON, "User", command, after);
     edited["action"] = serde_json::json!("edited");
     for refused in [
-        run_comment(10, HELD_BOT, "Bot", command),
-        run_comment(10, "outsider", "User", command),
-        run_comment(10, HELD_PERSON, "User", "please /garimpo run"),
-        run_comment(11, HELD_PERSON, "User", command),
+        run_comment(10, HELD_PERSON, "User", command, created - 1),
+        run_comment(10, HELD_BOT, "Bot", command, after),
+        run_comment(10, "outsider", "User", command, after),
+        run_comment(10, HELD_PERSON, "User", "please /garimpo run", after),
+        run_comment(11, HELD_PERSON, "User", command, after),
         reader,
         edited,
     ] {
@@ -9161,11 +9522,12 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
         assert_run_held(&mut control, second).await;
     }
 
-    let comment = run_comment(10, HELD_PERSON, "User", command);
+    let comment = run_comment(10, HELD_PERSON, "User", command, after);
     assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), second);
     let released = assert_run_queued(&mut control, second).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
     assert!(released.activity.unwrap().released_at.is_some());
+    assert!(vouched_by_person(&harness, second).await);
     assert_ignored(&deliver_comment(&harness, &comment).await);
 
     let third = push(HELD_BOT, "3").await;
@@ -9216,7 +9578,8 @@ async fn a_run_comment_whose_transaction_conflicts_then_deadlocks_still_starts_t
         .await
         .unwrap();
 
-    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run");
+    let created = read_run(&mut control, run_id).await.created_at.unwrap().seconds;
+    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run", created + 1);
     assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), run_id);
 
     let tried = client.query_one("SELECT last_value FROM deliveries_tried", &[]).await.unwrap();
@@ -9265,6 +9628,7 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
     assert_eq!(response["result"]["isError"], false, "{response}");
     let released = assert_run_queued(&mut control, runs[0]).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
+    assert!(vouched_by_person(&harness, runs[0]).await);
     for run_id in &runs {
         let response = crate::serve::mcp_tests::call_tool(
             &router,
@@ -9317,12 +9681,38 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
     assert_eq!(started.id, runs[1]);
     let released = assert_run_queued(&mut control, runs[1]).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
+    assert!(vouched_by_person(&harness, runs[1]).await);
     assert_eq!(harness.count_runs(&mut control, project_id).await, runs.len());
 
     declare_held_project(&harness, "gate", true).await;
     for run_id in &runs {
         assert_run_queued(&mut control, *run_id).await;
     }
+}
+
+#[tokio::test]
+async fn a_person_who_reopens_a_bots_pull_request_starts_its_held_run_without_vouching() {
+    let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    declare_held_project(&harness, "gate", true).await;
+    let head_sha = "1".repeat(40);
+    let pushed = push_to_pull_request(&harness, 10, HELD_BOT, &head_sha).await;
+    let run_id = accepted_run_id(&pushed);
+    assert_run_held(&mut control, run_id).await;
+
+    let head_repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": HELD_PERSON } });
+    let base = "b".repeat(40);
+    let body = pr_payload(REPO_ID, &head_repo, HELD_PERSON, HELD_BOT, 10, &head_sha, &base);
+    let mut reopened: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    reopened["action"] = serde_json::json!("reopened");
+    reopened["sender"] = serde_json::json!({ "login": HELD_PERSON, "type": "User" });
+    let response =
+        deliver_webhook(&harness, "pull_request", serde_json::to_vec(&reopened).unwrap()).await;
+    assert_deduplicated(&response, run_id);
+
+    assert_run_queued(&mut control, run_id).await;
+    assert!(!vouched_by_person(&harness, run_id).await);
 }
 
 #[tokio::test]
@@ -9410,4 +9800,130 @@ async fn push_webhook_with_skip_ci_directive_is_ignored_and_logged() {
         Some("commit message skip-ci directive"),
     );
     assert_eq!(recorded.get::<_, Option<i64>>(4), None);
+}
+
+#[tokio::test]
+async fn check_run_retry_after_timeout_reconciles_existing_check_run_by_external_id() {
+    let harness = WalkingHarness::start(false).await;
+    harness
+        .mock_state
+        .timeout_first_check_run_create_after_creating
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+
+    let head_sha = "c".repeat(40);
+    let body = push_payload(REPO_ID, "lorenzolfm", "main", &head_sha);
+    let signature = sign_webhook(WEBHOOK_SECRET, &body);
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-reconcile-timeout"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &signature),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded
+                .iter()
+                .any(|req| req.method == "PATCH" && req.path.ends_with("/check-runs/9000"))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let recorded = harness.mock_state.recorded().await;
+    let eval_posts: Vec<_> = recorded
+        .iter()
+        .filter(|req| {
+            req.method == "POST"
+                && req.path.ends_with("/check-runs")
+                && req.body["name"] == "garimpo / nix-eval"
+        })
+        .collect();
+    let list_path = format!("/repos/lorenzolfm/garimpo/commits/{head_sha}/check-runs");
+    let lists: Vec<_> =
+        recorded.iter().filter(|req| req.method == "GET" && req.path == list_path).collect();
+    let patches: Vec<_> = recorded
+        .iter()
+        .filter(|req| req.method == "PATCH" && req.path.ends_with("/check-runs/9000"))
+        .collect();
+    assert_eq!(eval_posts.len(), 1, "expected only one POST for nix-eval: {eval_posts:?}");
+    assert!(!lists.is_empty(), "expected GET commits/{{sha}}/check-runs on retry");
+    assert_eq!(patches.len(), 1, "expected PATCH on recovered check run 9000: {patches:?}");
+    let created_eval_count = harness
+        .mock_state
+        .created_check_runs
+        .lock()
+        .await
+        .iter()
+        .filter(|run| run.name == "garimpo / nix-eval")
+        .count();
+    assert_eq!(created_eval_count, 1);
+}
+
+#[tokio::test]
+async fn in_progress_reconciles_existing_check_run_after_queued_timeout_and_skip() {
+    let harness = WalkingHarness::start(false).await;
+    harness
+        .mock_state
+        .timeout_first_check_run_create_after_creating
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let head_sha = "d".repeat(40);
+    let accepted = push_commit(&harness, "main", &head_sha).await;
+    let job_id = accepted["job_id"].as_i64().unwrap();
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            if !harness.mock_state.created_check_runs.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    tokio::time::timeout(WAIT_MAX * 2, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.path.ends_with("/check-runs/9000")
+                    && req.body["status"] == "in_progress"
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let created_eval_count = harness
+        .mock_state
+        .created_check_runs
+        .lock()
+        .await
+        .iter()
+        .filter(|run| run.name == "garimpo / nix-eval")
+        .count();
+    assert_eq!(created_eval_count, 1);
 }

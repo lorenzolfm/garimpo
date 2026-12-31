@@ -1,0 +1,25 @@
+[package]
+name = "database_schema"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[dependencies]
+blind_index = { workspace = true }
+database_runtime = { workspace = true }
+diesel = { workspace = true }
+nix_cache_core = { workspace = true }
+seal = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+time = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+
+[dev-dependencies]
+blind_index = { workspace = true, features = ["testing"] }
+database_runtime = { workspace = true, features = ["testing"] }
+seal = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

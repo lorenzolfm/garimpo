@@ -14,13 +14,13 @@ one-time pairing token and enabling `services.garimpo-worker` with a role preset
 | `availabilityGate.maxRootDiskPercent` | unchanged | `85` (stops running job) |
 | `availabilityGate.leaseMaxRootDiskPercent` | unchanged | `80` (refuses new leases) |
 | `nixGc` (`min-free` / `max-free`) | `16 GiB` / `48 GiB`, GC at `75%` -> `70%` | `16 GiB` / `48 GiB`, GC at `75%` -> `70%` |
-| NixOS CPU/IO priority | `CPUWeight = 100`, `IOWeight = 100`, `Nice = 0` | `CPUWeight = 10`, `IOWeight = 10`, `Nice = 19`, `idle` scheduling |
+| NixOS CPU/IO priority | `CPUWeight = 100`, `IOWeight = 100`, `Nice = 0` | `CPUWeight = 10`, `IOWeight = 10`, `Nice = 10`, `other` / `best-effort` |
 | NixOS `schedule.enable` | `false` | `false` (retries via availability gate timer) |
 | macOS `mode` | `"daemon"` (`launchd.daemons`) | `"agent"` (`launchd.user.agents`) |
 | macOS `alwaysOn` | `true` (`caffeinate -s -i`) | `false` |
 | macOS QoS & Nix caps | `Standard`, `Nice = 0`, uncapped Nix | `Background`, `Nice = 19`, `LowPriorityIO`, `nixCores = 4`, `nixMaxJobs = 1` |
 | macOS gate defaults | disabled | AC power (`pmset`), 10m idle (`ioreg`), 80% lease / 85% stop disk |
-| With `ownerBudgets.away` | not needed | `CPUWeight = "idle"`, own Nix daemon, no disk or idle gate |
+| With `ownerBudgets.away` | not needed | `CPUWeight = 10`, own Nix daemon, no disk or idle gate |
 
 Leave `preset = null` (the default) to keep every option at its plain module default.
 Any option set by a preset can be overridden directly in your host config.
@@ -114,7 +114,7 @@ services.garimpo-worker = {
 
 - Leave out `present` to take no jobs while the owner is there.
 - `pressure.<signal> = { hold = …; shed = …; }` changes a limit.
-- Builds go through `garimpo-nix-daemon.service`, at idle priority and inside `resources.memoryMax`.
+- Builds go through `garimpo-nix-daemon.service`, at low priority and inside `resources.memoryMax`.
 - The compositor must tell logind when the session is idle. GNOME does. For Hyprland or Sway, run
   `swayidle -w idlehint 600`. Without it, the owner always counts as present.
 - `garimpo-worker-ctl pause [2h]`, `resume` and `status` work without `sudo` for `owner`.
@@ -212,6 +212,51 @@ services.garimpo-worker = {
 `ownerBudgets`, `pressure`, `owner` and `garimpo-worker-ctl` work as on NixOS. The gate then keeps
 only the AC power check. Builds go through a second `nix-daemon` that launchd runs at background
 priority. macOS can't cap the memory of builds, so keep the budgets well below the Mac's memory.
+
+### Off-cluster workstation options
+
+Workstations running outside the Kubernetes cluster can configure Nix build caps, an external
+binary cache origin, fail-closed gRPC socket binding, and per-job sleep inhibition declaratively
+without patching `garimpo-worker`:
+
+```nix
+services.garimpo-worker = {
+  enable = true;
+  preset = "workstation";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  cacheUrl = "https://cache.tail174781.ts.net";
+  tokenFile = "/etc/garimpo-worker/token";
+  caffeinatePerJob = true;
+  resources = {
+    nixCores = 4;
+    nixMaxJobs = 1;
+  };
+};
+```
+
+- **Nix build limits (`resources.nixCores`, `resources.nixMaxJobs`)**: Passed as `--nix-cores` and
+  `--nix-max-jobs` (and read from `GARIMPO_WORKER_NIX_CORES` / `GARIMPO_WORKER_NIX_MAX_JOBS`).
+  `garimpo-worker` injects `cores` and `max-jobs` into each non-deploy job's `NIX_CONFIG` whether
+  or not a binary cache is leased, without forwarding the host's `NIX_CONFIG`. `nixCores` acts as
+  an upper bound: server-assigned `assigned_cores` can lower `cores` for both `NIX_CONFIG` and
+  `nix build --cores`, never raise it.
+- **External binary cache origin (`cacheUrl`)**: Passed as `--cache-url` (or
+  `GARIMPO_WORKER_CACHE_URL`). Must be an `http://` or `https://` origin without credentials, path,
+  query, or fragment. Rewrites the scheme and authority of both leased `cache_substituter.url` and
+  served machine cache URLs while preserving `/cache/<name>`, `/machines/<machine>`, trusted public
+  keys, and `require-sigs = true`. If the worker's user isn't in the daemon's `trusted-users`,
+  use the same origin for the `url` of each entry in `caches`.
+- **Fail-closed bound gRPC (`bindInterface`, `bindAddress`)**: Passed as `--bind-interface` and
+  `--bind-address` (or at runtime via `GARIMPO_WORKER_BIND_INTERFACE` and
+  `GARIMPO_WORKER_BIND_ADDRESS`, so wrapper launchers can resolve dynamic tunnel interfaces such as
+  `utun4` at start time). Every gRPC connect and reconnect binds outbound sockets via `IP_BOUND_IF`
+  (macOS) or `SO_BINDTODEVICE` (Linux) and the configured local IP, failing closed without falling
+  back to the default route if the interface or address is unavailable. A variable that is set but
+  empty stops the worker at start, so a launcher that finds no tunnel can't connect outside it.
+- **Per-job idle sleep inhibition (`caffeinatePerJob`)**: macOS-only, off by default. When enabled,
+  the worker spawns `caffeinate -i` (`--caffeinate-per-job <caffeinatePath>`) only while a job is
+  running, until its logs and result are reported, so battery-powered laptops can sleep between
+  jobs. It ends with the worker if the worker is killed, and leaves `alwaysOn` unchanged.
 
 Rebuild with `sudo darwin-rebuild switch` and confirm the host appears on `/machines`.
 

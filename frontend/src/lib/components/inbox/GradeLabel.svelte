@@ -2,7 +2,7 @@
   import { INBOX_GRADES, labelIn, type InboxGradeName } from "$lib/inbox";
   import InboxIcon from "./InboxIcon.svelte";
 
-  let { grade, reason }: { grade: InboxGradeName; reason: string } = $props();
+  let { grade, reason }: { grade: InboxGradeName; reason?: string } = $props();
 
   const TONES: Record<InboxGradeName, string> = {
     critical: "text-status-error-text",

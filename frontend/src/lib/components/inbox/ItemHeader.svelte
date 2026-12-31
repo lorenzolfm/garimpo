@@ -1,72 +1,141 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { tick } from "svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import Timestamp from "$lib/components/Timestamp.svelte";
-  import {
-    Button,
-    ChoiceInput,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
-  import {
-    COMEBACKS_WINDOW,
-    INBOX_GRADES,
-    INBOX_KINDS,
-    activityText,
-    comebacksText,
-    itemHref,
-    labelIn,
-    placeText,
-    stateText,
-  } from "$lib/inbox";
+  import Button from "$lib/components/ui/Button.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { INBOX_GRADES, INBOX_KINDS, itemHref, labelIn, placeText, stateText } from "$lib/inbox";
   import {
     ARCHIVE_NOTE_MAX_LENGTH,
     ARCHIVE_REASONS,
+    archiveAfterSubmit,
     canArchive,
     canSnooze,
+    restoreArchiveTriggerFocus,
+    shouldDismissArchiveOnKey,
     type ArchiveReasonName,
+    type HeaderPendingAction,
     type ItemView,
     type NeighbourView,
   } from "$lib/inbox-item";
-  import { SNOOZE_LENGTHS } from "$lib/sentinel";
+  import { assertInvariant } from "$lib/invariant";
+  import { SNOOZE_LENGTHS } from "$lib/inbox-item";
   import GradeLabel from "./GradeLabel.svelte";
+  import ItemAnswers from "./ItemAnswers.svelte";
 
   interface Props {
     item: ItemView;
     now: number;
     onsource: (id: string) => void;
+    onsolution: (index: number) => void;
   }
 
-  let { item, now, onsource }: Props = $props();
+  let { item, now, onsource, onsolution }: Props = $props();
 
   const uid = $props.id();
   let isArchiving = $state(false);
-  let isPending = $state(false);
+  let pending = $state<HeaderPendingAction>("none");
   let reason = $state<ArchiveReasonName | null>(null);
+  let note = $state("");
+  let archiveButton = $state<HTMLButtonElement>();
 
   const member = $derived(item.member);
-  const place = $derived(
-    placeText({ ...member, sharesCause: false, startedAt: null, problems: 1, members: [member] }),
-  );
-  const sources = $derived(new Map(item.sources.map((source) => [source.id, source])));
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const isArchiveAvailable = $derived(canArchive(member));
+  const isArchiveOpen = $derived(isArchiveAvailable && isArchiving);
+  const isPending = $derived(pending !== "none");
+  const isArchivingPending = $derived(pending === "archive");
+  const place = $derived(placeText({ members: [member] }));
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
   const arrow =
     "inline-flex min-h-11 min-w-11 items-center justify-center rounded-control border " +
-    "border-border-default text-fg-secondary sm:min-h-9 sm:min-w-9";
+    "border-border-control text-fg-secondary sm:min-h-9 sm:min-w-9";
 
-  function submitting() {
-    isPending = true;
-    return async ({ update }: { update: (options: { reset: boolean }) => Promise<void> }) => {
+  $effect(() => {
+    if (!isArchiveAvailable && pending !== "archive" && isArchiving) {
+      isArchiving = false;
+    }
+  });
+
+  const submittingAction: SubmitFunction = ({ cancel }) => {
+    if (isPending) {
+      cancel();
+      return;
+    }
+    pending = "action";
+    return async ({ update }) => {
       try {
         await update({ reset: false });
-        isArchiving = false;
       } finally {
-        isPending = false;
+        assertInvariant(pending === "action", "submittingAction must own pending state");
+        pending = "none";
       }
     };
+  };
+
+  const submittingArchive: SubmitFunction = ({ cancel }) => {
+    if (isPending || !isArchiveOpen) {
+      cancel();
+      return;
+    }
+    pending = "archive";
+    return async ({ result, update }) => {
+      let shouldRestoreFocus = false;
+      try {
+        await update({ reset: false });
+        assertInvariant(isArchiving, "archive disclosure must stay open during submission");
+        const next = archiveAfterSubmit({ isOpen: isArchiving, reason, note }, result.type);
+        isArchiving = next.isOpen;
+        reason = next.reason;
+        note = next.note;
+        shouldRestoreFocus = result.type === "success";
+      } finally {
+        assertInvariant(pending === "archive", "submittingArchive must own pending state");
+        pending = "none";
+      }
+      if (shouldRestoreFocus) {
+        await tick();
+        if (
+          !isArchiveOpen &&
+          (typeof document === "undefined" ||
+            document.activeElement === null ||
+            document.activeElement === document.body)
+        ) {
+          restoreArchiveTriggerFocus(archiveButton);
+        }
+      }
+    };
+  };
+
+  function toggleArchive() {
+    if (isPending || !isArchiveAvailable) {
+      return;
+    }
+    isArchiving = !isArchiving;
+  }
+
+  async function closeArchiveAndRestoreFocus() {
+    if (isPending || !isArchiveOpen) {
+      return;
+    }
+    isArchiving = false;
+    await tick();
+    if (!isArchiveOpen) {
+      restoreArchiveTriggerFocus(archiveButton);
+    }
+  }
+
+  function handleArchiveKeydown(event: KeyboardEvent) {
+    if (!shouldDismissArchiveOnKey(event, isArchiveOpen, pending)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void closeArchiveAndRestoreFocus();
   }
 </script>
 
@@ -76,7 +145,7 @@
       href={itemHref(found)}
       aria-label={`${name}: ${found.title}`}
       title={`${name} (${key}): ${found.title}`}
-      class={[arrow, "hover:border-border-strong hover:text-fg-primary"]}
+      class={[arrow, "hover:border-fg-secondary hover:text-fg-primary"]}
     >
       <span aria-hidden="true">{sign}</span>
     </a>
@@ -108,73 +177,52 @@
     <StatusBadge tone="neutral" label={stateText(member)} size="sm" live={false} />
     {#if place}<span class="font-mono wrap-anywhere">{place}</span>{/if}
     {#if member.startedAt}
-      <span>Issued <Timestamp iso={member.startedAt} /></span>
+      <span>found <RelativeTime iso={member.startedAt} {now} /></span>
     {/if}
     {#if member.changedAt}
-      <span>last activity <RelativeTime iso={member.changedAt} {now} text={activityText} /></span>
+      <span>last activity <RelativeTime iso={member.changedAt} {now} /></span>
     {/if}
     {#if member.stoppedAt}
-      <span>stopped <RelativeTime iso={member.stoppedAt} {now} text={activityText} /></span>
-    {/if}
-    {#if member.comebacks > 0}
-      <span>{comebacksText(member.comebacks)} {COMEBACKS_WINDOW}</span>
+      <span>stopped <RelativeTime iso={member.stoppedAt} {now} /></span>
     {/if}
   </div>
 
-  <div class="space-y-3">
+  <div class="space-y-4">
     <h1
       id="page-title"
       class="text-xl font-semibold tracking-tight wrap-anywhere text-fg-primary sm:text-2xl"
     >
       {member.title}
     </h1>
-    <div class="max-w-3xl space-y-2 leading-relaxed">
-      {#each item.claims as claim}
-        <p class="whitespace-pre-wrap wrap-anywhere">
-          {claim.text}
-          {#each claim.sourceIds as id (id)}
-            {@const source = sources.get(id)}
-            {#if source}
-              <Button
-                variant="plain"
-                aria-label={`Source: ${source.label}`}
-                onclick={() => onsource(id)}
-                class="ml-1 inline-flex min-h-6 items-center rounded-full border
-                       border-border-default px-2 align-baseline text-xs text-accent
-                       hover:border-accent"
-              >
-                {source.label}
-              </Button>
-            {/if}
-          {/each}
-        </p>
-      {/each}
-    </div>
-    <p class="text-sm text-fg-secondary">
-      {labelIn(INBOX_GRADES, member.grade)} because {member.reason}
-    </p>
+    <ItemAnswers {item} {onsource} {onsolution} />
+    {#if member.reason !== item.whyItMatters}
+      <p class="text-sm text-fg-secondary">
+        {labelIn(INBOX_GRADES, member.grade)} priority: {member.reason}
+      </p>
+    {/if}
   </div>
 
   <div class="flex flex-wrap items-center gap-2 sm:justify-end">
-    {#if canArchive(member)}
+    {#if isArchiveAvailable}
       <Button
+        bind:element={archiveButton}
         variant="secondary"
         size="sm"
-        class="min-h-11 sm:min-h-9"
-        aria-expanded={isArchiving}
-        aria-controls={isArchiving ? `${uid}-archive` : undefined}
-        onclick={() => (isArchiving = !isArchiving)}
+        disabled={isPending}
+        aria-expanded={isArchiveOpen}
+        aria-controls={isArchiveOpen ? `${uid}-archive` : undefined}
+        onclick={toggleArchive}
+        onkeydown={handleArchiveKeydown}
       >
         Archive
       </Button>
     {/if}
-    <form method="POST" action="?/heart" use:enhance={submitting}>
+    <form method="POST" action="?/heart" use:enhance={submittingAction}>
       <HiddenInput name="hearted" value={item.isHearted ? "0" : "1"} />
       <Button
         type="submit"
         variant="secondary"
         size="sm"
-        class="min-h-11 sm:min-h-9"
         disabled={isPending}
         aria-pressed={item.isHearted}
       >
@@ -182,24 +230,11 @@
         Useful
       </Button>
     </form>
-    {#if item.canUnmute}
-      <form method="POST" action="?/unmute" use:enhance={submitting}>
-        <Button
-          type="submit"
-          variant="secondary"
-          size="sm"
-          class="min-h-11 sm:min-h-9"
-          disabled={isPending}
-        >
-          Unmute
-        </Button>
-      </form>
-    {/if}
     {#if canSnooze(member)}
       <form
         method="POST"
         action="?/snooze"
-        use:enhance={submitting}
+        use:enhance={submittingAction}
         class="flex items-center gap-2"
       >
         <label for={`${uid}-hours`} class="sr-only">Snooze for</label>
@@ -208,25 +243,19 @@
             <option value={hours}>{label}</option>
           {/each}
         </SelectInput>
-        <Button
-          type="submit"
-          variant="secondary"
-          size="sm"
-          class="min-h-11 sm:min-h-9"
-          disabled={isPending}
-        >
-          Snooze
-        </Button>
+        <Button type="submit" variant="secondary" size="sm" disabled={isPending}>Snooze</Button>
       </form>
     {/if}
   </div>
 
-  {#if isArchiving}
+  {#if isArchiveOpen}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <form
       id={`${uid}-archive`}
       method="POST"
       action="?/archive"
-      use:enhance={submitting}
+      use:enhance={submittingArchive}
+      onkeydown={handleArchiveKeydown}
       class="space-y-4 rounded-control border border-border-subtle bg-surface-subtle p-4"
     >
       <fieldset class="space-y-2">
@@ -250,18 +279,19 @@
       <TextInput
         name="note"
         label="More (optional)"
+        bind:value={note}
         maxlength={ARCHIVE_NOTE_MAX_LENGTH}
         autocomplete="off"
       />
       <div class="flex flex-wrap gap-2">
-        <Button type="submit" size="sm" class="min-h-11 sm:min-h-9" disabled={isPending}>
-          {isPending ? "Archiving…" : "Archive it"}
+        <Button type="submit" size="sm" disabled={isPending}>
+          {isArchivingPending ? "Archiving…" : "Archive it"}
         </Button>
         <Button
           variant="secondary"
           size="sm"
-          class="min-h-11 sm:min-h-9"
-          onclick={() => (isArchiving = false)}
+          disabled={isPending}
+          onclick={() => void closeArchiveAndRestoreFocus()}
         >
           Cancel
         </Button>

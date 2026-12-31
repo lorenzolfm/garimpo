@@ -1,26 +1,10 @@
 import { assertInvariant } from "$lib/invariant";
 
 export type NavSectionIcon =
-  | "overview"
-  | "inbox"
-  | "projects"
-  | "machines"
-  | "runs"
-  | "schedule"
-  | "performance"
-  | "data-sources"
-  | "admin";
+  "overview" | "inbox" | "projects" | "machines" | "runs" | "schedule" | "performance" | "admin";
 
 export type NavSectionHref =
-  | "/"
-  | "/inbox"
-  | "/projects"
-  | "/machines"
-  | "/runs"
-  | "/schedule"
-  | "/performance"
-  | "/data-sources"
-  | "/admin";
+  "/" | "/inbox" | "/projects" | "/machines" | "/runs" | "/schedule" | "/performance" | "/admin";
 
 export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "d" | "a";
 
@@ -40,6 +24,7 @@ export const CHORD_TIMEOUT_MS = 1000;
 export const CHORD_TIMEOUT_MS_MAX = 10_000;
 export const NAV_SECTIONS_MAX = 32;
 export const EXTERNAL_MODAL_ELEMENTS_MAX = 64;
+export const SCROLL_LOCK_DEPTH_MAX = 16;
 
 const LOWERCASE_CHORD_KEY_PATTERN = /^[a-z]$/;
 
@@ -59,16 +44,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     icon: "inbox",
     tier: "primary",
     chordKey: "b",
-    keywords: [
-      "loops",
-      "suggestions",
-      "review",
-      "sentinel",
-      "findings",
-      "insights",
-      "alerts",
-      "act now",
-    ],
+    keywords: ["review", "insights", "act now"],
     owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
   },
   {
@@ -115,15 +91,6 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     chordKey: "f",
     keywords: ["benchmarks", "trends", "metrics"],
     owns: (id: string) => id === "/performance",
-  },
-  {
-    href: "/data-sources",
-    label: "Data sources",
-    icon: "data-sources",
-    tier: "secondary",
-    chordKey: "d",
-    keywords: ["grafana", "loki", "prometheus", "tempo", "observability"],
-    owns: (id: string) => id === "/data-sources",
   },
   {
     href: "/admin",
@@ -283,6 +250,129 @@ export function filterQuickJumpSections(
     }
     return section.keywords.some((keyword) => keyword.toLowerCase().includes(normalized));
   });
+}
+
+export function resolveQuickJumpOptionIndex(
+  currentIndex: number | null,
+  count: number,
+  key: string,
+): number | null {
+  assertInvariant(Number.isInteger(count), `count must be an integer, got ${count}`);
+  assertInvariant(count >= 0, `count must be non-negative, got ${count}`);
+  assertInvariant(typeof key === "string", "key must be a string");
+  if (currentIndex !== null) {
+    assertInvariant(
+      Number.isInteger(currentIndex),
+      `currentIndex must be an integer or null, got ${currentIndex}`,
+    );
+    assertInvariant(
+      currentIndex >= 0,
+      `currentIndex must be non-negative or null, got ${currentIndex}`,
+    );
+  }
+  if (count === 0) {
+    return null;
+  }
+  let nextIndex: number | null = null;
+  if (key === "ArrowDown") {
+    nextIndex = currentIndex === null ? 0 : (Math.min(currentIndex, count - 1) + 1) % count;
+  } else if (key === "ArrowUp") {
+    nextIndex =
+      currentIndex === null ? count - 1 : (Math.min(currentIndex, count - 1) - 1 + count) % count;
+  } else if (key === "Home") {
+    nextIndex = 0;
+  } else if (key === "End") {
+    nextIndex = count - 1;
+  }
+  if (nextIndex !== null) {
+    assertInvariant(nextIndex >= 0, `resolved option index must be >= 0, got ${nextIndex}`);
+    assertInvariant(
+      nextIndex < count,
+      `resolved option index ${nextIndex} out of bounds for ${count}`,
+    );
+  }
+  return nextIndex;
+}
+
+export function formatQuickJumpResultCount(count: number, query: string): string {
+  assertInvariant(Number.isInteger(count), `count must be an integer, got ${count}`);
+  assertInvariant(count >= 0, `count must be non-negative, got ${count}`);
+  assertInvariant(typeof query === "string", "query must be a string");
+  if (query.trim().length > 0) {
+    return `${count} matching`;
+  }
+  return count === 1 ? "1 section" : `${count} sections`;
+}
+
+export interface ScrollLockElementLike {
+  style: { overflow: string };
+}
+
+export interface ScrollLockDocumentLike {
+  documentElement?: ScrollLockElementLike | null;
+  body?: ScrollLockElementLike | null;
+}
+
+interface DocumentScrollLockEntry {
+  count: number;
+  html: ScrollLockElementLike | null;
+  body: ScrollLockElementLike | null;
+  prevHtmlOverflow: string;
+  prevBodyOverflow: string;
+}
+
+const activeDocumentScrollLocks = new WeakMap<ScrollLockDocumentLike, DocumentScrollLockEntry>();
+
+export function lockDocumentScroll(doc: ScrollLockDocumentLike | null | undefined): () => void {
+  if (!doc) {
+    return () => {};
+  }
+  let entry = activeDocumentScrollLocks.get(doc);
+  if (entry === undefined) {
+    const html = doc.documentElement ?? null;
+    const body = doc.body ?? null;
+    entry = {
+      count: 1,
+      html,
+      body,
+      prevHtmlOverflow: html ? html.style.overflow : "",
+      prevBodyOverflow: body ? body.style.overflow : "",
+    };
+    activeDocumentScrollLocks.set(doc, entry);
+  } else {
+    assertInvariant(entry.count >= 1, `scroll lock count must be >= 1, got ${entry.count}`);
+    assertInvariant(
+      entry.count < SCROLL_LOCK_DEPTH_MAX,
+      `scroll lock depth reached limit ${SCROLL_LOCK_DEPTH_MAX}`,
+    );
+    entry.count += 1;
+  }
+  if (entry.html) {
+    entry.html.style.overflow = "hidden";
+  }
+  if (entry.body) {
+    entry.body.style.overflow = "hidden";
+  }
+  let released = false;
+  return () => {
+    if (released) {
+      return;
+    }
+    released = true;
+    const current = activeDocumentScrollLocks.get(doc);
+    assertInvariant(current !== undefined, "releasing scroll lock with no active document entry");
+    assertInvariant(current.count >= 1, `scroll lock count must be >= 1, got ${current.count}`);
+    current.count -= 1;
+    if (current.count === 0) {
+      activeDocumentScrollLocks.delete(doc);
+      if (current.html) {
+        current.html.style.overflow = current.prevHtmlOverflow;
+      }
+      if (current.body) {
+        current.body.style.overflow = current.prevBodyOverflow;
+      }
+    }
+  };
 }
 
 export interface KeyboardShortcutRouterOptions<TimerId = ReturnType<typeof setTimeout>> {

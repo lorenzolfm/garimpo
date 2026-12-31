@@ -248,7 +248,7 @@ pub fn build_job_manifest(
     assert_eq!(labels_map.len(), CANONICAL_JOB_LABEL_COUNT);
     let labels = serde_json::Value::Object(labels_map);
 
-    let env_entries: Vec<serde_json::Value> = crate::spec::build_runtime_env(
+    let mut env_entries: Vec<serde_json::Value> = crate::spec::build_runtime_env(
         spec,
         crate::spec::RuntimeEnvPaths {
             home: "/tmp".to_owned(),
@@ -259,6 +259,14 @@ pub fn build_job_manifest(
     .into_iter()
     .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
     .collect();
+
+    let worker_uid = rustix::process::geteuid().as_raw();
+    if worker_uid != uid && worker_uid != 0 {
+        env_entries.push(serde_json::json!({
+            "name": crate::spec::ENV_KEY_WORKER_UID,
+            "value": worker_uid.to_string(),
+        }));
+    }
 
     let mut container = serde_json::Map::new();
     container.insert("name".to_owned(), serde_json::json!(RUNNER_CONTAINER_NAME));
@@ -462,6 +470,18 @@ mod tests {
         assert_eq!(container["command"], serde_json::json!(["/usr/local/bin/fuzz"]));
         assert_eq!(container["args"], serde_json::json!(["--max-total-time=3600"]));
 
+        let worker_uid = rustix::process::geteuid().as_raw();
+        let reader = container["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "GARIMPO_WORKER_UID");
+        if worker_uid == 0 || worker_uid == 65_532 {
+            assert!(reader.is_none());
+        } else {
+            assert_eq!(reader.unwrap()["value"], worker_uid.to_string());
+        }
+
         let container_security = &container["securityContext"];
         assert_eq!(container_security["runAsNonRoot"], true);
         assert_eq!(container_security["runAsUser"], 65_532);
@@ -602,7 +622,9 @@ mod tests {
             );
         }
 
-        for reserved in ["GARIMPO_RUN_ID", "GARIMPO_DATA_DIR", "TMPDIR", "HOME"] {
+        for reserved in
+            ["GARIMPO_WORKER_UID", "GARIMPO_RUN_ID", "GARIMPO_DATA_DIR", "TMPDIR", "HOME"]
+        {
             let mut bad_env = sample_spec();
             bad_env.env.insert(reserved.to_owned(), "override".to_owned());
             assert!(

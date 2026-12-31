@@ -1,17 +1,15 @@
 pub mod cache;
+pub mod console_probe;
 pub mod cron;
 pub mod crons;
-pub mod data_sources;
 pub mod files;
 pub mod github;
-pub mod integrations;
 pub mod messages;
 pub mod metrics;
 pub mod notifications;
 pub mod outbox;
 pub mod pull_request_sync;
 pub mod reaper;
-pub mod sentinel;
 pub mod watch;
 pub mod webhook_recovery;
 

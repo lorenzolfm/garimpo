@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
@@ -17,11 +17,7 @@ let render;
 let page;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   backendStatus = /** @type {typeof backendStatus} */ (
     await vite.ssrLoadModule("/src/lib/backend-status.ts")
@@ -111,6 +107,7 @@ describe("overview state derivation", () => {
     const checking = backendStatus.deriveOverviewState(undefined, true);
     assert.equal(checking.kind, "checking");
     assert.deepEqual(checking.badge, { tone: "neutral", label: "Checking control plane…" });
+    assert.equal(backendStatus.overviewBadgeState(checking), "in-progress");
 
     const connected = backendStatus.deriveOverviewState(
       backendStatus.makeBackendConnectedStatus(),
@@ -119,6 +116,13 @@ describe("overview state derivation", () => {
     assert.equal(connected.kind, "connected");
     assert.equal(connected.checking, false);
     assert.deepEqual(connected.badge, { tone: "ok", label: "Control plane connected" });
+    assert.equal(backendStatus.overviewBadgeState(connected), "online");
+
+    const recheckingConnected = backendStatus.deriveOverviewState(
+      backendStatus.makeBackendConnectedStatus(),
+      true,
+    );
+    assert.equal(backendStatus.overviewBadgeState(recheckingConnected), "in-progress");
 
     const errorStatus = backendStatus.makeBackendErrorStatus("timeout");
     const disconnected = backendStatus.deriveOverviewState(errorStatus, false);
@@ -126,12 +130,14 @@ describe("overview state derivation", () => {
     assert.equal(disconnected.checking, false);
     assert.equal(disconnected.status, errorStatus);
     assert.deepEqual(disconnected.badge, { tone: "error", label: "Connection timed out" });
+    assert.equal(backendStatus.overviewBadgeState(disconnected), "failed");
 
     const retrying = backendStatus.deriveOverviewState(errorStatus, true);
     assert.equal(retrying.kind, "error");
     assert.equal(retrying.checking, true);
     assert.equal(retrying.status, errorStatus);
     assert.deepEqual(retrying.badge, { tone: "neutral", label: "Checking control plane…" });
+    assert.equal(backendStatus.overviewBadgeState(retrying), "in-progress");
   });
 });
 

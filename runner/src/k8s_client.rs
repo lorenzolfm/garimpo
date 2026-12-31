@@ -77,11 +77,22 @@ impl std::fmt::Debug for BearerToken {
 
 #[derive(Clone)]
 enum K8sTransport {
+    #[cfg(feature = "testing")]
     Http,
     Https {
         server_name: rustls_pki_types::ServerName<'static>,
         tls: std::sync::Arc<rustls::ClientConfig>,
     },
+}
+
+impl K8sTransport {
+    const fn is_tls(&self) -> bool {
+        match self {
+            Self::Https { .. } => true,
+            #[cfg(feature = "testing")]
+            Self::Http => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -95,17 +106,13 @@ impl std::fmt::Debug for K8sEndpoint {
         formatter
             .debug_struct("K8sEndpoint")
             .field("authority", &self.authority)
-            .field("tls", &matches!(self.transport, K8sTransport::Https { .. }))
+            .field("tls", &self.transport.is_tls())
             .finish()
     }
 }
 
 impl K8sEndpoint {
-    fn build(
-        host: &str,
-        port: u16,
-        tls: Option<std::sync::Arc<rustls::ClientConfig>>,
-    ) -> Result<Self, crate::error::RunnerError> {
+    fn parse_authority(host: &str, port: u16) -> Result<String, crate::error::RunnerError> {
         let Some(port) = std::num::NonZeroU16::new(port) else {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "port",
@@ -120,19 +127,33 @@ impl K8sEndpoint {
                 reason: format!("invalid HTTP Host header '{authority}': {error}"),
             });
         }
-        let transport =
-            match tls {
-                Some(tls_config) => {
-                    let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
-                        .map_err(|error| crate::error::RunnerError::Tls {
-                            message: format!("invalid server name '{host}': {error}"),
-                        })?;
-                    K8sTransport::Https { server_name, tls: tls_config }
-                },
-                None => K8sTransport::Http,
-            };
         assert_ne!(authority, "");
-        Ok(Self { authority, transport })
+        Ok(authority)
+    }
+
+    fn https(
+        host: &str,
+        port: u16,
+        tls: std::sync::Arc<rustls::ClientConfig>,
+    ) -> Result<Self, crate::error::RunnerError> {
+        let authority = Self::parse_authority(host, port)?;
+        let server_name =
+            rustls_pki_types::ServerName::try_from(host.to_owned()).map_err(|error| {
+                crate::error::RunnerError::Tls {
+                    message: format!("invalid server name '{host}': {error}"),
+                }
+            })?;
+        let endpoint = Self { authority, transport: K8sTransport::Https { server_name, tls } };
+        assert!(endpoint.transport.is_tls());
+        Ok(endpoint)
+    }
+
+    #[cfg(feature = "testing")]
+    fn http(host: &str, port: u16) -> Result<Self, crate::error::RunnerError> {
+        let authority = Self::parse_authority(host, port)?;
+        let endpoint = Self { authority, transport: K8sTransport::Http };
+        assert!(!endpoint.transport.is_tls());
+        Ok(endpoint)
     }
 
     fn authority(&self) -> &str {
@@ -209,6 +230,7 @@ pub struct K8sClient {
     endpoint: K8sEndpoint,
     token: BearerToken,
     config: crate::k8s_manifest::K8sRunnerConfig,
+    #[cfg(feature = "testing")]
     request_timeout: std::time::Duration,
     submit_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pool: ConnectionPool,
@@ -308,11 +330,12 @@ impl K8sClient {
         config.validate()?;
         let token = BearerToken::parse(bearer_token)?;
         let tls_config = build_tls_config(ca_cert_pem)?;
-        let endpoint = K8sEndpoint::build(host, port, Some(std::sync::Arc::new(tls_config)))?;
+        let endpoint = K8sEndpoint::https(host, port, std::sync::Arc::new(tls_config))?;
         Ok(Self {
             endpoint,
             token,
             config,
+            #[cfg(feature = "testing")]
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             submit_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             pool: ConnectionPool::new(),
@@ -320,6 +343,7 @@ impl K8sClient {
         })
     }
 
+    #[cfg(feature = "testing")]
     pub fn new_http(
         host: &str,
         port: u16,
@@ -328,7 +352,7 @@ impl K8sClient {
     ) -> Result<Self, crate::error::RunnerError> {
         config.validate()?;
         let token = BearerToken::parse(bearer_token)?;
-        let endpoint = K8sEndpoint::build(host, port, None)?;
+        let endpoint = K8sEndpoint::http(host, port)?;
         Ok(Self {
             endpoint,
             token,
@@ -340,6 +364,7 @@ impl K8sClient {
         })
     }
 
+    #[cfg(feature = "testing")]
     pub fn with_request_timeout(
         mut self,
         timeout: std::time::Duration,
@@ -351,6 +376,7 @@ impl K8sClient {
             });
         }
         self.request_timeout = timeout;
+        assert!(!self.request_timeout.is_zero());
         Ok(self)
     }
 
@@ -395,20 +421,24 @@ impl K8sClient {
         accept: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(http::StatusCode, bytes::Bytes), crate::error::RunnerError> {
+        #[cfg(feature = "testing")]
+        let request_timeout = self.request_timeout;
+        #[cfg(not(feature = "testing"))]
+        let request_timeout = DEFAULT_REQUEST_TIMEOUT;
         assert!(path_and_query.starts_with('/'));
-        assert!(!self.request_timeout.is_zero());
+        assert!(!request_timeout.is_zero());
 
         let authority = self.endpoint.authority();
         let body_bytes = body.map(bytes::Bytes::from);
 
         tokio::time::timeout(
-            self.request_timeout,
+            request_timeout,
             self.execute_http1(authority, &method, path_and_query, accept, body_bytes.as_ref()),
         )
         .await
         .map_err(|_elapsed| crate::error::RunnerError::Http {
             context: "kubernetes api request",
-            message: format!("timed out after {:?}", self.request_timeout),
+            message: format!("timed out after {request_timeout:?}"),
         })?
     }
 
@@ -469,6 +499,7 @@ impl K8sClient {
                     })?;
                 handshake_stream(tls_stream).await
             },
+            #[cfg(feature = "testing")]
             K8sTransport::Http => handshake_stream(tcp).await,
         }
     }
@@ -1091,9 +1122,16 @@ fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
         };
         for container in status.container_statuses.iter().take(POD_CONTAINERS_MAX) {
             if let Some(terminated) =
-                container.state.as_ref().and_then(|state| state.terminated.as_ref())
+                container.state.as_ref().and_then(|state| state.terminated.as_ref()).or_else(|| {
+                    container.last_state.as_ref().and_then(|state| state.terminated.as_ref())
+                })
             {
-                let reason = terminated.reason.clone().or_else(|| terminated.message.clone());
+                let reason = terminated
+                    .reason
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| terminated.message.as_deref().filter(|text| !text.is_empty()))
+                    .map(str::to_owned);
                 if container.name.as_deref() == Some(crate::k8s_manifest::RUNNER_CONTAINER_NAME) {
                     return (terminated.exit_code, reason);
                 }
@@ -1103,9 +1141,9 @@ fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
             }
         }
         if fallback_pod_reason.is_none()
-            && let Some(reason) = &status.reason
+            && let Some(reason) = status.reason.as_deref().filter(|text| !text.is_empty())
         {
-            fallback_pod_reason = Some(reason.clone());
+            fallback_pod_reason = Some(reason.to_owned());
         }
     }
 
@@ -1185,6 +1223,8 @@ struct K8sPodStatus {
 struct K8sContainerStatus {
     name: Option<String>,
     state: Option<K8sContainerState>,
+    #[serde(rename = "lastState")]
+    last_state: Option<K8sContainerState>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1242,23 +1282,31 @@ mod tests {
 
     #[test]
     fn endpoint_formats_ipv6_and_ipv4_authorities_and_rejects_bad_hosts() {
-        let ipv4 = crate::k8s_client::K8sEndpoint::build("10.96.0.1", 443, None).unwrap();
+        let ipv4 = crate::k8s_client::K8sEndpoint::http("10.96.0.1", 443).unwrap();
         assert_eq!(ipv4.authority(), "10.96.0.1:443");
         let ipv4_debug = format!("{ipv4:?}");
         assert!(ipv4_debug.contains("10.96.0.1:443"));
         assert!(ipv4_debug.contains("tls: false"));
 
-        let ipv6 = crate::k8s_client::K8sEndpoint::build("fd00::1", 6443, None).unwrap();
+        let tls = std::sync::Arc::new(
+            crate::k8s_client::build_tls_config(TEST_CA_PEM.as_bytes()).unwrap(),
+        );
+        let https = crate::k8s_client::K8sEndpoint::https("10.96.0.1", 443, tls).unwrap();
+        assert_eq!(https.authority(), "10.96.0.1:443");
+        let https_debug = format!("{https:?}");
+        assert!(https_debug.contains("10.96.0.1:443"));
+        assert!(https_debug.contains("tls: true"));
+
+        let ipv6 = crate::k8s_client::K8sEndpoint::http("fd00::1", 6443).unwrap();
         assert_eq!(ipv6.authority(), "[fd00::1]:6443");
 
-        let dns =
-            crate::k8s_client::K8sEndpoint::build("kubernetes.default.svc", 443, None).unwrap();
+        let dns = crate::k8s_client::K8sEndpoint::http("kubernetes.default.svc", 443).unwrap();
         assert_eq!(dns.authority(), "kubernetes.default.svc:443");
 
         for bad in ["", "[::1]", "bad/host", "evil@host", "host:443", "host\r\n"] {
-            assert!(crate::k8s_client::K8sEndpoint::build(bad, 443, None).is_err(), "{bad:?}");
+            assert!(crate::k8s_client::K8sEndpoint::http(bad, 443).is_err(), "{bad:?}");
         }
-        assert!(crate::k8s_client::K8sEndpoint::build("127.0.0.1", 0, None).is_err());
+        assert!(crate::k8s_client::K8sEndpoint::http("127.0.0.1", 0).is_err());
     }
 
     #[test]
@@ -1338,6 +1386,7 @@ mod tests {
                                 message: None,
                             }),
                         }),
+                        last_state: None,
                     },
                     crate::k8s_client::K8sContainerStatus {
                         name: Some("runner".to_owned()),
@@ -1349,12 +1398,63 @@ mod tests {
                                 message: None,
                             }),
                         }),
+                        last_state: None,
                     },
                 ],
             }),
         }];
         assert_eq!(
             crate::k8s_client::extract_pod_failure(&pods),
+            (Some(137), Some("OOMKilled".to_owned())),
+        );
+
+        let last_state_pods = vec![crate::k8s_client::K8sPod {
+            metadata: None,
+            status: Some(crate::k8s_client::K8sPodStatus {
+                phase: Some("Failed".to_owned()),
+                reason: None,
+                conditions: Vec::new(),
+                container_statuses: vec![crate::k8s_client::K8sContainerStatus {
+                    name: Some("runner".to_owned()),
+                    state: None,
+                    last_state: Some(crate::k8s_client::K8sContainerState {
+                        waiting: None,
+                        terminated: Some(crate::k8s_client::K8sContainerTerminated {
+                            exit_code: Some(137),
+                            reason: Some("OOMKilled".to_owned()),
+                            message: None,
+                        }),
+                    }),
+                }],
+            }),
+        }];
+        assert_eq!(
+            crate::k8s_client::extract_pod_failure(&last_state_pods),
+            (Some(137), Some("OOMKilled".to_owned())),
+        );
+
+        let empty_reason_pods = vec![crate::k8s_client::K8sPod {
+            metadata: None,
+            status: Some(crate::k8s_client::K8sPodStatus {
+                phase: Some("Failed".to_owned()),
+                reason: Some(String::new()),
+                conditions: Vec::new(),
+                container_statuses: vec![crate::k8s_client::K8sContainerStatus {
+                    name: Some("runner".to_owned()),
+                    state: None,
+                    last_state: Some(crate::k8s_client::K8sContainerState {
+                        waiting: None,
+                        terminated: Some(crate::k8s_client::K8sContainerTerminated {
+                            exit_code: Some(137),
+                            reason: Some(String::new()),
+                            message: Some("OOMKilled".to_owned()),
+                        }),
+                    }),
+                }],
+            }),
+        }];
+        assert_eq!(
+            crate::k8s_client::extract_pod_failure(&empty_reason_pods),
             (Some(137), Some("OOMKilled".to_owned())),
         );
     }

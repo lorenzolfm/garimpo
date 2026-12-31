@@ -42,6 +42,6 @@ in both this repository and `lorenzolfm/homelab` to catch additions since this l
   selectors, network policies, sealed secrets, volume mounts, `projects.yaml`, batch jobs and
   worker deployments. Preserve the Postgres database, roles and backups in `apps/postgres/`.
 - [ ] Check telemetry service names, metric prefixes, Alloy routing, Grafana dashboards and alerts,
-  Sentinel issue markers, the `garimpo-mcp` realm, local orchestrator instructions and clone
+  the `garimpo-mcp` realm, local orchestrator instructions and clone
   remotes.
 - [ ] Smoke-test login, a PR, a push, worker pickup and deployment before removing old routes.

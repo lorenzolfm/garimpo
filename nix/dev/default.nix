@@ -5,6 +5,7 @@
   clippyRun,
   clippyFuzzRun,
   clippyGated,
+  clippyIsolatedWorkersMax,
   isolatedCrates,
   testRun,
   doctestLimit,
@@ -35,6 +36,7 @@ let
         clippyRun
         clippyFuzzRun
         clippyGated
+        clippyIsolatedWorkersMax
         isolatedCrates
         testRun
         doctestLimit

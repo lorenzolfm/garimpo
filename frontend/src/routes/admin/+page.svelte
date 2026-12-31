@@ -1,18 +1,15 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    SectionHeading,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-    type StatusTone,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { createGuardedEnhance } from "$lib/form-submit";
   import { formatDuration, shortId } from "$lib/format";
-  import { assertNever } from "$lib/invariant";
+  import { assertInvariant, assertNever } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import type { ActionData, PageData } from "./$types";
 
@@ -21,6 +18,20 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let togglingKey = $state<string | null>(null);
+
+  function toggleCronEnhance(cronKey: string) {
+    assertInvariant(cronKey.trim().length > 0, "cronKey must be non-empty");
+    return createGuardedEnhance({
+      isPending: () => togglingKey !== null,
+      onStart: () => {
+        togglingKey = cronKey;
+      },
+      onFinish: () => {
+        assertInvariant(togglingKey === cronKey, "toggleCronEnhance must own togglingKey");
+        togglingKey = null;
+      },
+    });
+  }
 
   const cronColumns: DataTableColumns = [
     { label: "Cron Key" },
@@ -86,7 +97,7 @@
         <a
           href="/admin/password"
           class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-accent transition-colors hover:text-accent-hover"
+                 text-fg-primary underline underline-offset-4 hover:decoration-2"
         >
           Change password &rarr;
         </a>
@@ -133,7 +144,7 @@
         <a
           href="/admin/totp"
           class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-accent transition-colors hover:text-accent-hover"
+                 text-fg-primary underline underline-offset-4 hover:decoration-2"
         >
           {data.totpEnabled ? "Manage TOTP" : "Set up TOTP"} &rarr;
         </a>
@@ -172,7 +183,7 @@
         <a
           href="/admin/passkeys"
           class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-accent transition-colors hover:text-accent-hover"
+                 text-fg-primary underline underline-offset-4 hover:decoration-2"
         >
           Manage passkeys &rarr;
         </a>
@@ -270,24 +281,14 @@
               {/if}
             </td>
             <td class="px-4 py-3.5 text-right">
-              <form
-                method="POST"
-                action="?/toggleCron"
-                use:enhance={() => {
-                  togglingKey = cron.key;
-                  return async ({ update }) => {
-                    togglingKey = null;
-                    await update();
-                  };
-                }}
-              >
+              <form method="POST" action="?/toggleCron" use:enhance={toggleCronEnhance(cron.key)}>
                 <input type="hidden" name="key" value={cron.key} />
                 <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
                 <Button
                   type="submit"
                   variant="secondary"
                   size="sm"
-                  disabled={isToggling}
+                  disabled={togglingKey !== null}
                   aria-label={isToggling
                     ? `Saving... cron ${cron.key}`
                     : isEnabled
@@ -335,7 +336,7 @@
       <a
         href="/admin/permissions"
         class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-               text-accent transition-colors hover:text-accent-hover"
+               text-fg-primary underline underline-offset-4 hover:decoration-2"
       >
         Manage permissions &rarr;
       </a>
@@ -363,7 +364,7 @@
           Showing the first {data.permissions.items.length} grants; more records exist.
         </AlertBanner>
       {/if}
-      <DataTable caption="Granted Permissions" columns={permissionColumns}>
+      <DataTable caption="Granted Permissions" columns={permissionColumns} stickyLastColumn>
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
           <tr class="transition-colors hover:bg-surface-subtle">
             <td class="px-4 py-3.5 text-xs font-medium text-fg-primary">

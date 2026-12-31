@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -22,11 +22,7 @@ let MarkdownSummary;
 let RunSummaryPanel;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   markdownLib = /** @type {typeof markdownLib} */ (
     await vite.ssrLoadModule("/src/lib/markdown.ts")
@@ -121,15 +117,32 @@ describe("markdown GFM tables and safe links", () => {
         embedded: true,
       },
     });
-    assert.match(body, /<div class="relative overflow-x-auto[^"]*">\s*<table/);
+    assert.match(
+      body,
+      new RegExp(
+        '<div[^>]*role="region"[^>]*aria-label="Summary table"[^>]*' +
+          'class="peer relative overflow-x-auto ' +
+          '[^"]*\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>' +
+          '\\s*<div class="w-fit min-w-full">[^]*?<table',
+      ),
+    );
+    assert.doesNotMatch(body, /\btabindex=/, "a region that doesn't overflow is no tab stop");
+    assert.match(body, /data-scroll-fade="start" data-visible="false"/);
+    assert.match(body, /data-scroll-fade="end" data-visible="false"/);
     assert.match(
       body,
       /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Summary table\s*<\/caption>/,
     );
     assert.match(body, /<th[^>]*scope="col"[^>]*>[\s\S]*Suite/);
     assert.match(body, /text-right tabular-nums/);
-    assert.match(body, /href="https:\/\/preview\.example\.com\/"/);
-    assert.match(body, /rel="noopener noreferrer"/);
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="https://preview\\.example\\.com/"[^>]*target="_blank"[^>]*' +
+          'rel="noopener noreferrer"[^>]*class="relative [^"]*"[^>]*>[\\s\\S]*preview[\\s\\S]*' +
+          '<span[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*> \\(opens in new tab\\)<\\/span><\\/a>',
+      ),
+    );
     assert.ok(!body.includes("<script>alert(1)</script>"));
     assert.ok(!body.includes('href="data:'));
 
@@ -140,10 +153,62 @@ describe("markdown GFM tables and safe links", () => {
         tableCaption: "Unit Coverage",
       },
     }).body;
+    assert.match(customCaptionBody, /<div[^>]*role="region"[^>]*aria-label="Unit Coverage"[^>]*>/);
     assert.match(
       customCaptionBody,
       /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Unit Coverage\s*<\/caption>/,
     );
+  });
+
+  it("gives each table and code block a distinct label", () => {
+    const table = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+    /** @param {string[]} parts */
+    const labels = (...parts) =>
+      markdownLib
+        .labelRegions(markdownLib.parseMarkdown(parts.join("\n\n")), "Summary table")
+        .flatMap((block) => ("label" in block ? [block.label] : []));
+
+    assert.deepEqual(labels("Just text"), []);
+    assert.deepEqual(labels(table), ["Summary table"]);
+    assert.deepEqual(labels(table, "text", table), ["Summary table 1", "Summary table 2"]);
+    assert.deepEqual(
+      labels("## `worker`  **Coverage** [x](https://example.com)", table, "## Results", table),
+      ["worker Coverage x", "Results"],
+    );
+    assert.deepEqual(labels("## Results", table, "##  ", table), ["Results", "Summary table"]);
+    assert.deepEqual(
+      labels("## Results", table, "## Results", table, "## Results 1", table),
+      ["Results 2", "Results 3", "Results 1"],
+      "a heading keeps its own text when a numbered label would repeat it",
+    );
+    assert.deepEqual(
+      labels("```rust\na\n```", "```\nb\n```", "```rust\nc\n```", "~~~ sh \nd\n~~~"),
+      ["rust code block 1", "Code block", "rust code block 2", "sh code block"],
+    );
+    assert.deepEqual(labels("## rust code block", table, "```rust\na\n```"), [
+      "rust code block 1",
+      "rust code block 2",
+    ]);
+  });
+
+  it("renders each label as the name of the region and the caption of the table", () => {
+    const { body } = render(MarkdownSummary, {
+      props: {
+        content: "## Results\n\n| A |\n| --- |\n| 1 |\n\n| B |\n| --- |\n| 2 |\n\n```rust\nx\n```",
+        embedded: true,
+      },
+    });
+    const regions = [...body.matchAll(/role="region" aria-label="([^"]*)"/g)];
+    assert.deepEqual(
+      regions.map((match) => match[1]),
+      ["Results 1", "Results 2", "rust code block"],
+    );
+    const captions = [...body.matchAll(/<caption[^>]*>([^<]*)<\/caption>/g)];
+    assert.deepEqual(
+      captions.map((match) => match[1]),
+      ["Results 1", "Results 2"],
+    );
+    assert.match(body, /aria-label="rust code block"[^]*?<pre[^>]*><code>x<\/code><\/pre>/);
   });
 
   it("demotes embedded headings to h4/h5/h6 and keeps standalone headings at h2/h3/h4", () => {
@@ -394,7 +459,7 @@ describe("run summary rollup and panel", () => {
       if (card.includes('data-annotation-context="coverage-report"')) {
         assert.match(jumpButtons[0], /aria-label="Jump to job test:unit"/);
         assert.match(collapseButtons[0], /aria-label="Collapse Coverage Report for test:unit"/);
-        assert.match(jumpButtons[0], /border-accent\/70!/);
+        assert.match(jumpButtons[0], /border-fg-primary!/);
         assert.match(jumpButtons[0], /aria-current="true"/);
         assert.match(
           card,
@@ -402,7 +467,7 @@ describe("run summary rollup and panel", () => {
         );
         assert.match(card, /<th[^>]*scope="col"/);
       } else {
-        assert.doesNotMatch(card, /border-accent\/70!/);
+        assert.doesNotMatch(card, /border-fg-primary!/);
         assert.doesNotMatch(card, /aria-current/);
       }
       if (card.includes('data-annotation-context="step-summary"')) {

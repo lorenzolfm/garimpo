@@ -387,6 +387,12 @@ message ListMutationJobsRequest {
   }
 }
 
+enum MutationTool {
+  MUTATION_TOOL_UNSPECIFIED = 0;
+  MUTATION_TOOL_CARGO_MUTANTS = 1;
+  MUTATION_TOOL_STRYKER = 2;
+}
+
 message MutationJob {
   int64 job_id = 1;
   int64 run_id = 2;
@@ -394,6 +400,7 @@ message MutationJob {
   JobState state = 4;
   optional uint32 shard_index = 5;
   optional uint32 shard_count = 6;
+  optional MutationTool tool = 7;
 }
 
 message ListMutationJobsResponse {
@@ -469,4 +476,6 @@ message GetMutationReportResponse {
   repeated SurvivingMutantCluster cosmetic_clusters = 11;
   uint64 actionable_survivors = 12;
   uint64 cosmetic_survivors = 13;
+  optional MutationTool tool = 14;
+  optional bool survivors_truncated = 15;
 }

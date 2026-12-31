@@ -1,9 +1,16 @@
+import { formatDuration } from "$lib/format";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { isStrictUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
 
 export type CrashFilterTab = "unacknowledged" | "acknowledged";
 export type CrashKindName = "panic" | "asan" | "oom" | "timeout" | "leak" | "slow_unit" | "crash";
+export type AcknowledgeStateKind = "idle" | "confirming" | "submitting";
+export type CrashListFilters = {
+  readonly target: string;
+  readonly kind: string;
+};
 
 export type CrashPayloadPreviewView = {
   hexDump: string;
@@ -67,6 +74,9 @@ export type TargetLastRunView = {
   previous: PreviousFuzzRunView | null;
 };
 
+export type TargetAdmissibilityView =
+  { status: "admissible" | "unknown" } | { status: "inadmissible"; reason: string };
+
 export type FuzzTargetSummaryView = {
   publicId: string;
   name: string;
@@ -74,6 +84,7 @@ export type FuzzTargetSummaryView = {
   cpuMillicores: number;
   memoryMib: number;
   defaultDurationSeconds: number;
+  admissibility: TargetAdmissibilityView | null;
   lastRun: TargetLastRunView | null;
 };
 
@@ -184,6 +195,163 @@ export function parseCrashFilterTab(raw: string | null | undefined): CrashFilter
     return "acknowledged";
   }
   return "unacknowledged";
+}
+
+export function parseCrashListFilters(
+  searchParams: Pick<URLSearchParams, "get">,
+): CrashListFilters {
+  assertInvariant(typeof searchParams.get === "function", "searchParams must implement get");
+  const target = searchParams.get("target")?.trim() ?? "";
+  const kind = (searchParams.get("kind")?.trim() ?? "").toLowerCase();
+  assertInvariant(target === target.trim(), "parsed target filter must be trimmed");
+  assertInvariant(kind === kind.trim().toLowerCase(), "parsed kind filter must be normalized");
+  return { target, kind };
+}
+
+export function buildFuzzingHref(
+  slug: string,
+  options: {
+    crashes?: CrashFilterTab;
+    target?: string;
+    kind?: string;
+  } = {},
+): string {
+  assertInvariant(isValidProjectSlug(slug), `invalid project slug for fuzzing href: ${slug}`);
+  const params = new URLSearchParams();
+  if (options.crashes !== undefined) {
+    assertInvariant(
+      options.crashes === "unacknowledged" || options.crashes === "acknowledged",
+      `unexpected crash filter tab: ${String(options.crashes)}`,
+    );
+    params.set("crashes", options.crashes);
+  }
+  const target = options.target?.trim() ?? "";
+  if (target.length > 0) {
+    params.set("target", target);
+  }
+  const kind = (options.kind?.trim() ?? "").toLowerCase();
+  if (kind.length > 0) {
+    params.set("kind", kind);
+  }
+  const query = params.toString();
+  const basePath = `/projects/${slug}/fuzzing`;
+  const href = query.length > 0 ? `${basePath}?${query}` : basePath;
+  assertInvariant(href.startsWith(basePath), "fuzzing href must stay under project fuzzing path");
+  return href;
+}
+
+export function buildFuzzingFilterUrl(
+  currentUrl: Pick<URL, "href">,
+  filters: CrashListFilters,
+): URL {
+  assertInvariant(
+    typeof currentUrl.href === "string" && currentUrl.href.length > 0,
+    "currentUrl.href must be non-empty",
+  );
+  const next = new URL(currentUrl.href);
+  const target = filters.target.trim();
+  const kind = filters.kind.trim().toLowerCase();
+  if (target.length > 0) {
+    next.searchParams.set("target", target);
+  } else {
+    next.searchParams.delete("target");
+  }
+  if (kind.length > 0) {
+    next.searchParams.set("kind", kind);
+  } else {
+    next.searchParams.delete("kind");
+  }
+  assertInvariant(
+    (next.searchParams.get("target") ?? "") === target,
+    "synced URL target parameter must match filter",
+  );
+  assertInvariant(
+    (next.searchParams.get("kind") ?? "") === kind,
+    "synced URL kind parameter must match filter",
+  );
+  return next;
+}
+
+export function shouldDismissAcknowledgeConfirmOnEscape(input: {
+  ackState: AcknowledgeStateKind;
+  key: string;
+  isComposing: boolean;
+  defaultPrevented: boolean;
+  externalDialogOpen: boolean;
+}): boolean {
+  assertInvariant(typeof input.key === "string", "key must be a string");
+  assertInvariant(typeof input.isComposing === "boolean", "isComposing must be a boolean");
+  if (input.key !== "Escape") {
+    return false;
+  }
+  if (input.isComposing || input.defaultPrevented || input.externalDialogOpen) {
+    return false;
+  }
+  switch (input.ackState) {
+    case "confirming":
+      return true;
+    case "idle":
+    case "submitting":
+      return false;
+    default:
+      return assertNever(input.ackState, "AcknowledgeStateKind");
+  }
+}
+
+export function formatTargetCpu(cpuMillicores: number | null): string {
+  if (cpuMillicores === null || !Number.isFinite(cpuMillicores) || cpuMillicores < 0) {
+    return "—";
+  }
+  const normalizedMillicores = cpuMillicores === 0 ? 0 : cpuMillicores;
+  const cores = (normalizedMillicores / 1000).toLocaleString("en-US", {
+    maximumFractionDigits: 3,
+    useGrouping: false,
+  });
+  const formatted = `${cores} CPU`;
+  assertInvariant(!formatted.startsWith("-"), `formatted CPU must not be negative: ${formatted}`);
+  assertInvariant(formatted.endsWith(" CPU"), `formatted CPU must include unit: ${formatted}`);
+  return formatted;
+}
+
+export function formatTargetMemory(memoryMib: number | null): string {
+  if (memoryMib === null || !Number.isFinite(memoryMib) || memoryMib < 0) {
+    return "—";
+  }
+  const roundedMib = Math.round(memoryMib);
+  const normalizedMib = roundedMib === 0 ? 0 : roundedMib;
+  let formatted: string;
+  if (normalizedMib >= 1024) {
+    const gib = (normalizedMib / 1024).toLocaleString("en-US", {
+      maximumFractionDigits: 1,
+      useGrouping: false,
+    });
+    formatted = `${gib} GiB`;
+  } else {
+    formatted = `${normalizedMib} MiB`;
+  }
+  assertInvariant(
+    !formatted.startsWith("-"),
+    `formatted memory must not be negative: ${formatted}`,
+  );
+  assertInvariant(
+    formatted.endsWith(" GiB") || formatted.endsWith(" MiB"),
+    `formatted memory must include unit: ${formatted}`,
+  );
+  return formatted;
+}
+
+export function formatTargetResources(
+  target: Pick<FuzzTargetSummaryView, "cpuMillicores" | "memoryMib" | "defaultDurationSeconds">,
+): string {
+  const formatted =
+    `${formatTargetCpu(target.cpuMillicores)} · ` +
+    `${formatTargetMemory(target.memoryMib)} · ` +
+    `${formatDuration(target.defaultDurationSeconds)}`;
+  assertInvariant(
+    formatted.includes(" · "),
+    "formatted target resources must join all resource segments",
+  );
+  return formatted;
 }
 
 export function sanitizeDownloadFilename(raw: string): string {

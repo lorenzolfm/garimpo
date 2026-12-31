@@ -477,9 +477,3 @@ export function scanLogGroups(
     open.push(group);
   }
 }
-
-export function buildLogGroups(lines: readonly LogLine[]): LogGroup[] {
-  const groups = new Map<string, MutableLogGroup>();
-  scanLogGroups(lines, groups, { open: [], overflow: 0 }, new Set());
-  return [...groups.values()];
-}

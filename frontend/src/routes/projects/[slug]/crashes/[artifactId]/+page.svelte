@@ -1,32 +1,37 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
+  import { afterNavigate } from "$app/navigation";
   import { tick } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    DataTable,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
-  import type { DataTableColumns } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     acknowledgeConfirmPrompt,
     crashKindTone,
     formatBytes,
+    formatCount,
     sanitizeDownloadFilename,
     shortCommit,
+    shouldDismissAcknowledgeConfirmOnEscape,
+    type AcknowledgeStateKind,
   } from "$lib/fuzz";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
+  import { formatCrashShareSummary } from "$lib/share-summary";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  let acknowledging = $state(false);
-  let confirmingAck = $state(false);
+  let ackState = $state<AcknowledgeStateKind>("idle");
+  let activeMutationToken = 0;
 
   const ackTriggerId = "acknowledge-crash";
   const ackCancelId = "cancel-acknowledge-crash";
+  const ackBannerLinkId = "crash-acknowledged-link";
+  const backLinkId = "crash-back-to-fuzzing";
 
   const report = $derived(data.report);
   const artifactPublicId = $derived(report.artifactPublicId);
@@ -37,6 +42,14 @@
   const downloadFilename = $derived(sanitizeDownloadFilename(report.filename));
   const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
   const hasPayload = $derived(report.payloadPreview !== null);
+  const shareableSummary = $derived(
+    formatCrashShareSummary({
+      project: data.project,
+      targetName: report.targetName,
+      kind: report.kind,
+      commitSha: report.commitSha,
+    }),
+  );
 
   const occurrenceColumns: DataTableColumns = [
     { label: "Run" },
@@ -45,32 +58,74 @@
     { label: "Found", align: "right" },
   ];
 
+  afterNavigate(() => {
+    activeMutationToken += 1;
+    ackState = "idle";
+  });
+
   $effect(() => {
     void artifactPublicId;
     void groupAcknowledged;
-    confirmingAck = false;
+    if (ackState === "confirming") {
+      ackState = "idle";
+    }
   });
 
   async function openConfirm() {
-    confirmingAck = true;
+    if (ackState === "submitting") {
+      return;
+    }
+    const token = activeMutationToken;
+    const currentArtifactId = artifactPublicId;
+    ackState = "confirming";
     await tick();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      artifactPublicId !== currentArtifactId ||
+      ackState !== "confirming"
+    ) {
+      return;
+    }
     document.getElementById(ackCancelId)?.focus();
   }
 
   async function cancelConfirm() {
-    confirmingAck = false;
+    if (ackState !== "confirming") {
+      return;
+    }
+    const token = activeMutationToken;
+    const currentArtifactId = artifactPublicId;
+    ackState = "idle";
     await tick();
+    if (
+      typeof document === "undefined" ||
+      token !== activeMutationToken ||
+      artifactPublicId !== currentArtifactId ||
+      ackState !== "idle"
+    ) {
+      return;
+    }
     document.getElementById(ackTriggerId)?.focus();
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.key !== "Escape") {
+    if (typeof document === "undefined") {
       return;
     }
-    if (confirmingAck && !acknowledging) {
-      event.preventDefault();
-      void cancelConfirm();
+    if (
+      !shouldDismissAcknowledgeConfirmOnEscape({
+        ackState,
+        key: event.key,
+        isComposing: event.isComposing,
+        defaultPrevented: event.defaultPrevented,
+        externalDialogOpen: hasExternalOpenDialog(document, null),
+      })
+    ) {
+      return;
     }
+    event.preventDefault();
+    void cancelConfirm();
   }
 </script>
 
@@ -79,6 +134,7 @@
 <div class="space-y-6">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <a
+      id={backLinkId}
       href={groupAcknowledged
         ? `/projects/${slug}/fuzzing?crashes=acknowledged`
         : `/projects/${slug}/fuzzing`}
@@ -96,6 +152,7 @@
     <AlertBanner tone="ok">
       Crash acknowledged. It is now listed under
       <a
+        id={ackBannerLinkId}
         href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
         class="ml-1 font-mono font-semibold underline underline-offset-2"
       >
@@ -131,6 +188,20 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
+        {#if shareableSummary}
+          <CopyButton
+            value={shareableSummary}
+            label="Copy shareable summary"
+            ariaLabels={{
+              idle: `Copy shareable summary for ${report.targetName} crash`,
+              copied: `Copied shareable summary for ${report.targetName} crash`,
+              failed: `Copy failed for shareable summary for ${report.targetName} crash`,
+            }}
+            statusMessage="Copied shareable summary"
+            variant="secondary"
+            size="sm"
+          />
+        {/if}
         {#if hasPayload}
           <Button
             href={downloadHref}
@@ -144,21 +215,62 @@
         {/if}
 
         {#if !groupAcknowledged}
-          {#if confirmingAck}
+          {#if ackState !== "idle"}
             <span class="text-xs text-fg-secondary">
               {acknowledgeConfirmPrompt(occurrenceCount)}
             </span>
             <form
               method="POST"
               action="?/acknowledge"
-              use:enhance={() => {
-                acknowledging = true;
-                return async ({ update }) => {
+              use:enhance={({ cancel }) => {
+                if (ackState === "submitting") {
+                  cancel();
+                  return;
+                }
+                const token = ++activeMutationToken;
+                const submittedArtifactId = artifactPublicId;
+                ackState = "submitting";
+                return async ({ result, update }) => {
                   try {
+                    if (token !== activeMutationToken || artifactPublicId !== submittedArtifactId) {
+                      return;
+                    }
                     await update();
                   } finally {
-                    acknowledging = false;
-                    confirmingAck = false;
+                    if (token === activeMutationToken && artifactPublicId === submittedArtifactId) {
+                      ackState = "idle";
+                    }
+                  }
+                  if (
+                    result.type === "redirect" ||
+                    token !== activeMutationToken ||
+                    artifactPublicId !== submittedArtifactId
+                  ) {
+                    return;
+                  }
+                  await tick();
+                  if (
+                    typeof document === "undefined" ||
+                    token !== activeMutationToken ||
+                    artifactPublicId !== submittedArtifactId
+                  ) {
+                    return;
+                  }
+                  if (result.type === "success") {
+                    const ackLink = document.getElementById(ackBannerLinkId);
+                    if (ackLink instanceof HTMLElement) {
+                      ackLink.focus();
+                      return;
+                    }
+                    const backLink = document.getElementById(backLinkId);
+                    if (backLink instanceof HTMLElement) {
+                      backLink.focus();
+                    }
+                    return;
+                  }
+                  const ackTrigger = document.getElementById(ackTriggerId);
+                  if (ackTrigger instanceof HTMLButtonElement && !ackTrigger.disabled) {
+                    ackTrigger.focus();
                   }
                 };
               }}
@@ -168,9 +280,9 @@
                 variant="primary"
                 size="sm"
                 class="min-h-9"
-                disabled={acknowledging}
+                disabled={ackState === "submitting"}
               >
-                {acknowledging ? "Acknowledging…" : "Confirm acknowledge"}
+                {ackState === "submitting" ? "Acknowledging…" : "Confirm acknowledge"}
               </Button>
             </form>
             <Button
@@ -179,7 +291,7 @@
               variant="secondary"
               size="sm"
               class="min-h-9"
-              disabled={acknowledging}
+              disabled={ackState === "submitting"}
               onclick={cancelConfirm}
             >
               Cancel
@@ -212,7 +324,7 @@
             href={report.commitUrl}
             rel="noreferrer"
             target="_blank"
-            class="text-accent hover:text-accent-hover hover:underline"
+            class="text-fg-primary underline underline-offset-2 hover:decoration-2"
           >
             {shortCommit(report.commitSha)}
           </a>
@@ -223,7 +335,7 @@
         <dd class="mt-1 font-mono">
           <a
             href={`/runs/${report.runId}#job-${report.jobId}`}
-            class="text-accent hover:text-accent-hover hover:underline"
+            class="text-fg-primary underline underline-offset-2 hover:decoration-2"
           >
             Run #{report.runId} · Job #{report.jobId}
           </a>
@@ -356,7 +468,7 @@
         No stack trace was captured for this crash. Check the
         <a
           href={`/runs/${report.runId}#job-${report.jobId}`}
-          class="text-accent underline underline-offset-2 hover:text-accent-hover"
+          class="text-fg-primary underline underline-offset-2 hover:decoration-2"
         >
           full job log
         </a>.
@@ -434,8 +546,13 @@
         Occurrences
       </h2>
       <span class="font-mono text-xs text-fg-muted">
-        {report.occurrences.length}
-        {report.occurrences.length === 1 ? "occurrence" : "occurrences"} with this signature
+        {#if report.occurrences.length < occurrenceCount}
+          Showing {formatCount(report.occurrences.length)} of {formatCount(occurrenceCount)}
+          occurrences with this signature
+        {:else}
+          {formatCount(occurrenceCount)}
+          {occurrenceCount === 1 ? "occurrence" : "occurrences"} with this signature
+        {/if}
       </span>
     </div>
     <DataTable
@@ -448,7 +565,7 @@
           <td class="px-4 py-2.5 font-mono text-xs">
             <a
               href={`/runs/${occurrence.runId}#job-${occurrence.jobId}`}
-              class="font-medium text-accent hover:text-accent-hover hover:underline"
+              class="font-medium text-fg-primary underline underline-offset-2 hover:decoration-2"
             >
               Run #{occurrence.runId}
             </a>
@@ -457,6 +574,7 @@
             {:else}
               <a
                 href={`/projects/${slug}/crashes/${occurrence.artifactPublicId}`}
+                aria-label={`Inspect crash occurrence from run #${occurrence.runId}`}
                 class="ml-2 text-[11px] text-fg-secondary underline underline-offset-2
                        hover:text-fg-primary"
               >

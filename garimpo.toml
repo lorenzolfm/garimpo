@@ -2,7 +2,7 @@
 slug = "garimpo"
 repo_url = "https://github.com/lorenzolfm/garimpo"
 default_branch = "main"
-description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform"
+description = "Self-hosted CI, fuzzing, and binary cache platform"
 
 [triggers]
 on_push = false
@@ -297,7 +297,6 @@ scope = [
   "--package",
   "seal",
   "--package",
-  "sentinel",
   "--package",
   "stop",
   "--package",

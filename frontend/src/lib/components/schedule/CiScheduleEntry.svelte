@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { assertNever } from "$lib/invariant";
   import {
     ciCalendarFrequentStatus,
     ciCalendarRunStatus,
     formatDateTimeInZone,
     formatMinuteOfDay,
+    isDifferentTimeZone,
     isValidIanaTimeZone,
     type CiCalendarEntry,
     type CiCalendarStatus,
@@ -40,47 +42,55 @@
   });
   const time = $derived(entry.kind === "run" ? formatMinuteOfDay(entry.minuteOfDay) : null);
   const cron = $derived(entry.label === entry.cronExpression ? null : entry.cronExpression);
-  const accessibleLabel = $derived(
-    `CI schedule ${[entry.label, entry.projectSlug, time ?? cron].filter(Boolean).join(", ")} ` +
-      `on ${dayLabel}: ${status.label}`,
-  );
   const scheduleTime = $derived(
     entry.kind === "run" &&
-      entry.timeZone !== browserTimeZone &&
+      isDifferentTimeZone(entry.timeZone, browserTimeZone) &&
       isValidIanaTimeZone(entry.timeZone)
       ? `${formatDateTimeInZone(entry.scheduledAt, entry.timeZone)} ${entry.timeZone}`
       : null,
   );
+  const accessibleLabel = $derived.by(() => {
+    switch (entry.kind) {
+      case "run": {
+        const heading = [entry.label, entry.projectSlug, time].filter(Boolean).join(", ");
+        const details = [status.label, cron, scheduleTime].filter(Boolean).join(", ");
+        return `CI schedule ${heading} on ${dayLabel}: ${details}`;
+      }
+      case "frequent": {
+        const heading = [entry.label, entry.projectSlug, cron].filter(Boolean).join(", ");
+        return `CI schedule ${heading} on ${dayLabel}: ${status.label}`;
+      }
+      default:
+        return assertNever(entry);
+    }
+  });
   const hoverText = $derived(
     [entry.label, entry.projectSlug, cron, scheduleTime, status.label]
       .filter((part) => part !== null)
       .join(" · "),
   );
   const boxClass = $derived([
-    "block rounded-md border border-dashed border-border-strong text-fg-primary",
-    compact ? "px-1.5 py-1" : "min-h-11 px-3 py-2",
-    href !== null && "transition-colors hover:border-accent/60 hover:bg-accent/8",
+    "block min-h-11 rounded-md border border-dashed border-border-control text-fg-primary",
+    compact ? "px-2 py-1.5" : "px-3 py-2",
+    href !== null && "transition-colors hover:border-fg-primary hover:bg-surface-elevated",
   ]);
 </script>
 
 {#snippet content()}
   <span class="flex min-w-0 items-baseline gap-1.5">
     {#if time !== null}
-      <span class={["shrink-0 font-mono font-semibold", compact ? "text-[11px]" : "text-xs"]}>
+      <span class="shrink-0 font-mono text-xs font-semibold">
         {time}
       </span>
     {:else}
-      <span aria-hidden="true" class="shrink-0 font-mono text-[11px] text-fg-muted">↻</span>
+      <span aria-hidden="true" class="shrink-0 font-mono text-xs text-fg-muted">↻</span>
     {/if}
-    <span class={["truncate font-medium", compact ? "text-[11px]" : "text-sm"]}>
+    <span class={["truncate font-medium", compact ? "text-xs" : "text-sm"]}>
       {entry.label}
     </span>
   </span>
   <span
-    class={[
-      "mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 font-mono text-fg-secondary",
-      compact ? "text-[10px]" : "text-xs",
-    ]}
+    class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 font-mono text-xs text-fg-secondary"
   >
     <span class="max-w-full truncate">{entry.projectSlug}</span>
     <span class="min-w-0">
@@ -94,6 +104,22 @@
       <span>{status.label}</span>
     </span>
   </span>
+  {#if cron !== null || scheduleTime !== null}
+    <span
+      class={[
+        "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs",
+        "text-fg-secondary",
+        compact ? "mt-0.5" : "mt-1",
+      ]}
+    >
+      {#if cron !== null}
+        <span class="min-w-0 wrap-anywhere">{cron}</span>
+      {/if}
+      {#if scheduleTime !== null}
+        <span class="min-w-0 wrap-anywhere">{scheduleTime}</span>
+      {/if}
+    </span>
+  {/if}
 {/snippet}
 
 {#if href !== null}
@@ -101,7 +127,7 @@
     {@render content()}
   </a>
 {:else}
-  <div title={hoverText} class={boxClass}>
+  <div role="group" aria-label={accessibleLabel} title={hoverText} class={boxClass}>
     {@render content()}
   </div>
 {/if}
