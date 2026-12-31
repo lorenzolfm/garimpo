@@ -64,17 +64,71 @@
     form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
   );
   let removing = $state(false);
+  let pendingRemoveFocus: { removedId: string; adjacentId: string | null } | null = null;
+  let lastHandledRemovedForm: ActionData = null;
 
-  const removeEnhance = createGuardedEnhance({
-    isPending: () => removing,
-    onStart: () => {
-      removing = true;
-    },
-    onFinish: () => {
-      assertInvariant(removing, "removeEnhance must own removing state");
-      removing = false;
-    },
-    updateOptions: { refreshAll: true },
+  function removeEnhance(credentialId: string) {
+    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
+    return createGuardedEnhance({
+      isPending: () => removing,
+      onStart: () => {
+        const items = data.passkeys.ok ? data.passkeys.items : [];
+        const index = items.findIndex((item) => item.credentialId === credentialId);
+        const adjacentId =
+          index === -1
+            ? null
+            : (items[index + 1]?.credentialId ?? items[index - 1]?.credentialId ?? null);
+        pendingRemoveFocus = { removedId: credentialId, adjacentId };
+        removing = true;
+      },
+      onFinish: () => {
+        assertInvariant(removing, "removeEnhance must own removing state");
+        removing = false;
+        if (!form?.removed) {
+          pendingRemoveFocus = null;
+        }
+      },
+      updateOptions: { refreshAll: true },
+    });
+  }
+
+  $effect(() => {
+    const currentForm = form;
+    if (!currentForm?.removed || removing) {
+      return;
+    }
+    if (currentForm === lastHandledRemovedForm || pendingRemoveFocus === null) {
+      return;
+    }
+    lastHandledRemovedForm = currentForm;
+    const { adjacentId } = pendingRemoveFocus;
+    pendingRemoveFocus = null;
+    let cancelled = false;
+    void tick().then(() => {
+      if (
+        cancelled ||
+        form !== currentForm ||
+        activeRemoveId !== null ||
+        typeof document === "undefined"
+      ) {
+        return;
+      }
+      const remainingIds = data.passkeys.ok
+        ? data.passkeys.items.map((item) => item.credentialId)
+        : [];
+      const nextId =
+        adjacentId !== null && remainingIds.includes(adjacentId)
+          ? adjacentId
+          : (remainingIds[0] ?? null);
+      const target =
+        nextId !== null
+          ? document.getElementById(`rm-trigger-${nextId}`)
+          : document.getElementById("passkeyName");
+      target?.focus();
+    });
+    return () => {
+      cancelled = true;
+    };
   });
 
   onMount(() => {
@@ -277,7 +331,7 @@
                   id={removeFormId}
                   method="POST"
                   action="?/remove"
-                  use:enhance={removeEnhance}
+                  use:enhance={removeEnhance(passkey.credentialId)}
                   class="space-y-3 rounded-control border border-border-subtle bg-surface-header/70
                          p-4"
                 >

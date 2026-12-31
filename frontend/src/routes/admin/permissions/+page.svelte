@@ -61,6 +61,7 @@
         kind: "revoke";
         publicId: string;
         method: PermissionedAdminMethod;
+        rowIndex: number;
       };
 
   const permissionColumns: DataTableColumns = [
@@ -97,6 +98,7 @@
   let pendingAction = $state<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
   let stepUpTriggerEl: HTMLElement | null = null;
+  let closeFocusGeneration = 0;
   const stepUpModalLoader = createLazyComponentController<StepUpModalComponent>({
     label: "verification dialog",
     load: () => import("$lib/components/StepUpModal.svelte"),
@@ -109,6 +111,7 @@
   );
 
   onDestroy(() => {
+    closeFocusGeneration += 1;
     stepUpModalLoader.dispose();
   });
 
@@ -121,6 +124,7 @@
   });
 
   function captureStepUpTrigger() {
+    closeFocusGeneration += 1;
     if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
       stepUpTriggerEl = document.activeElement;
     } else {
@@ -128,15 +132,54 @@
     }
   }
 
+  function resolveNextRevokeFocusTarget(revokedIndex: number): HTMLElement | null {
+    if (typeof document === "undefined") {
+      return null;
+    }
+    const activeIndices: number[] = [];
+    if (data.permissions.status === "ok") {
+      for (let i = 0; i < data.permissions.items.length; i += 1) {
+        const perm = data.permissions.items[i];
+        if (perm.status.kind === "active" && isPermissionedAdminMethod(perm.method)) {
+          activeIndices.push(i);
+        }
+      }
+    }
+    const nextIndex =
+      activeIndices.find((i) => i >= revokedIndex) ?? activeIndices[activeIndices.length - 1];
+    if (nextIndex !== undefined) {
+      const button = document.getElementById(`revoke-perm-${nextIndex}`);
+      if (button instanceof HTMLButtonElement && !button.disabled) {
+        return button;
+      }
+    }
+    return document.getElementById("rpc-method");
+  }
+
   function closePendingAction() {
     const trigger = stepUpTriggerEl;
+    const closedAction = pendingAction;
     stepUpTriggerEl = null;
     pendingAction = null;
     stepUpModalLoader.resetFailed();
-    if (trigger !== null) {
+    const generation = ++closeFocusGeneration;
+    if (trigger !== null || closedAction?.kind === "revoke") {
       void tick().then(() => {
-        if (pendingAction === null && trigger.isConnected && document.activeElement !== trigger) {
-          trigger.focus();
+        if (
+          generation !== closeFocusGeneration ||
+          pendingAction !== null ||
+          typeof document === "undefined"
+        ) {
+          return;
+        }
+        if (trigger !== null && trigger.isConnected) {
+          if (document.activeElement !== trigger) {
+            trigger.focus();
+          }
+          return;
+        }
+        if (closedAction?.kind === "revoke") {
+          resolveNextRevokeFocusTarget(closedAction.rowIndex)?.focus();
         }
       });
     }
@@ -242,7 +285,7 @@
     };
   }
 
-  function openRevokeModal(method: PermissionedAdminMethod) {
+  function openRevokeModal(method: PermissionedAdminMethod, rowIndex: number) {
     if (!canOpenRevokeModal) {
       return;
     }
@@ -252,6 +295,7 @@
       kind: "revoke",
       publicId: data.targetPublicId,
       method,
+      rowIndex,
     };
   }
 
@@ -394,8 +438,8 @@
         <Button type="submit" variant="primary" size="sm">Inspect</Button>
         <a
           href="/admin/permissions"
-          class="ml-1 text-xs text-fg-secondary underline underline-offset-4 transition-colors
-                 hover:text-fg-primary"
+          class="ml-1 inline-flex min-h-11 items-center text-xs text-fg-secondary underline
+                 underline-offset-4 transition-colors hover:text-fg-primary sm:min-h-9"
         >
           Reset to self
         </a>
@@ -484,11 +528,12 @@
                 {@const revokeLabel =
                   `Revoke ${permissionLabel(method)} for ` + shortId(data.targetPublicId)}
                 <Button
+                  id={`revoke-perm-${idx}`}
                   variant="danger"
                   size="sm"
                   disabled={!canOpenRevokeModal}
                   aria-label={revokeLabel}
-                  onclick={() => openRevokeModal(method)}
+                  onclick={() => openRevokeModal(method, idx)}
                 >
                   Revoke
                 </Button>
@@ -577,6 +622,8 @@
               type="datetime-local"
               size="sm"
               mono
+              aria-invalid={expiryPreview.kind === "invalid" ? "true" : undefined}
+              aria-describedby="custom-expiry-feedback"
               bind:value={customExpiryLocal}
               oninput={() => {
                 nowTick = Date.now();
@@ -586,6 +633,8 @@
         {/if}
 
         <p
+          id="custom-expiry-feedback"
+          role={expiryPreview.kind === "invalid" ? "alert" : undefined}
           class={expiryPreview.kind !== "invalid"
             ? "font-mono text-[11px] text-fg-muted"
             : "text-xs text-status-error-text"}

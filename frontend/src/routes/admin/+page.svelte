@@ -96,8 +96,8 @@
       <div>
         <a
           href="/admin/password"
-          class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-fg-primary underline underline-offset-4 hover:decoration-2"
+          class="inline-flex min-h-11 items-center rounded-sm font-mono text-xs font-medium
+                 text-fg-primary underline underline-offset-4 hover:decoration-2 sm:min-h-9"
         >
           Change password &rarr;
         </a>
@@ -143,8 +143,8 @@
       <div>
         <a
           href="/admin/totp"
-          class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-fg-primary underline underline-offset-4 hover:decoration-2"
+          class="inline-flex min-h-11 items-center rounded-sm font-mono text-xs font-medium
+                 text-fg-primary underline underline-offset-4 hover:decoration-2 sm:min-h-9"
         >
           {data.totpEnabled ? "Manage TOTP" : "Set up TOTP"} &rarr;
         </a>
@@ -182,8 +182,8 @@
       <div>
         <a
           href="/admin/passkeys"
-          class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-                 text-fg-primary underline underline-offset-4 hover:decoration-2"
+          class="inline-flex min-h-11 items-center rounded-sm font-mono text-xs font-medium
+                 text-fg-primary underline underline-offset-4 hover:decoration-2 sm:min-h-9"
         >
           Manage passkeys &rarr;
         </a>
@@ -255,7 +255,7 @@
         <p class="text-sm text-fg-secondary">No background crons are registered.</p>
       </SurfaceCard>
     {:else}
-      <DataTable caption="Background Crons" columns={cronColumns}>
+      <DataTable caption="Background Crons" columns={cronColumns} stickyLastColumn>
         {#each data.crons.items as cron (cron.key)}
           {@const isEnabled = cron.state.kind === "changed" && cron.state.enabled}
           {@const badge = cronStatusBadge(cron.state)}
@@ -335,8 +335,8 @@
       </div>
       <a
         href="/admin/permissions"
-        class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
-               text-fg-primary underline underline-offset-4 hover:decoration-2"
+        class="inline-flex min-h-11 items-center rounded-sm font-mono text-xs font-medium
+               text-fg-primary underline underline-offset-4 hover:decoration-2 sm:min-h-9"
       >
         Manage permissions &rarr;
       </a>
@@ -364,7 +364,7 @@
           Showing the first {data.permissions.items.length} grants; more records exist.
         </AlertBanner>
       {/if}
-      <DataTable caption="Granted Permissions" columns={permissionColumns} stickyLastColumn>
+      <DataTable caption="Granted Permissions" columns={permissionColumns}>
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
           <tr class="transition-colors hover:bg-surface-subtle">
             <td class="px-4 py-3.5 text-xs font-medium text-fg-primary">

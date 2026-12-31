@@ -23,6 +23,8 @@
 
   let persistedEnrollment = $state.raw<EnrollmentData | null>(null);
   let lastFocusedEnrollment: EnrollmentData | null = null;
+  let lastFocusedRecoveryForm: ActionData = null;
+  let lastFocusedRemovedForm: ActionData = null;
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let pendingAction = $state<PendingTotpAction>("idle");
 
@@ -100,6 +102,56 @@
       cancelled = true;
     };
   });
+
+  $effect(() => {
+    const currentForm = form;
+    if (!currentForm?.recoveryCodes) {
+      lastFocusedRecoveryForm = null;
+      return;
+    }
+    if (currentForm === lastFocusedRecoveryForm) {
+      return;
+    }
+    lastFocusedRecoveryForm = currentForm;
+    let cancelled = false;
+    void tick().then(() => {
+      if (!cancelled && form === currentForm && typeof document !== "undefined") {
+        document.getElementById("copyRecoveryCodes")?.focus();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    const currentForm = form;
+    if (!currentForm?.removed || pendingAction !== "idle") {
+      if (!currentForm?.removed) {
+        lastFocusedRemovedForm = null;
+      }
+      return;
+    }
+    if (currentForm === lastFocusedRemovedForm) {
+      return;
+    }
+    lastFocusedRemovedForm = currentForm;
+    let cancelled = false;
+    void tick().then(() => {
+      if (
+        !cancelled &&
+        form === currentForm &&
+        !totpEnabled &&
+        pendingAction === "idle" &&
+        typeof document !== "undefined"
+      ) {
+        document.getElementById("startTotpEnrollment")?.focus();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
 </script>
 
 <div class="mx-auto max-w-2xl space-y-6">
@@ -113,6 +165,7 @@
           </p>
         </div>
         <CopyButton
+          id="copyRecoveryCodes"
           value={form.recoveryCodes.join("\n")}
           label="Copy all"
           statusMessage="Recovery codes copied"
@@ -161,6 +214,7 @@
 
       <form method="POST" action="?/enrol" use:enhance={enrolEnhance}>
         <Button
+          id="startTotpEnrollment"
           type="submit"
           variant={activeEnrollment ? "secondary" : "primary"}
           disabled={pendingAction !== "idle"}

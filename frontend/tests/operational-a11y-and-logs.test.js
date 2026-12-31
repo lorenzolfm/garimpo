@@ -355,15 +355,15 @@ describe("operational contrast and target sizes", () => {
     assert.doesNotMatch(body, /\btext-zinc-600\b/);
     assertSingleControl(body, "a", "Change password →", {
       attrs: { href: "/admin/password" },
-      classes: ["min-h-9"],
+      classes: ["min-h-11", "sm:min-h-9"],
     });
     assertSingleControl(body, "a", "Manage TOTP →", {
       attrs: { href: "/admin/totp" },
-      classes: ["min-h-9"],
+      classes: ["min-h-11", "sm:min-h-9"],
     });
     assertSingleControl(body, "a", "Manage passkeys →", {
       attrs: { href: "/admin/passkeys" },
-      classes: ["min-h-9"],
+      classes: ["min-h-11", "sm:min-h-9"],
     });
     assert.match(body, /text-fg-muted[^>]*>Never changed<\/span>/);
   });
