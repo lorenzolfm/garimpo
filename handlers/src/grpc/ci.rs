@@ -7457,8 +7457,6 @@ mod tests {
             repo_file_fetcher: None,
             issue_opener: None,
             data_source_connector: std::sync::Arc::new(UnusedConnector),
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
