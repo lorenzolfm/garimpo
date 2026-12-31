@@ -10,13 +10,11 @@ axum = { workspace = true }
 blind_index = { workspace = true }
 database = { workspace = true }
 features = { workspace = true }
-integrations = { workspace = true }
 password = { workspace = true }
 project_config = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 seal = { workspace = true }
-sentinel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 stop = { workspace = true }

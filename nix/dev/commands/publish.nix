@@ -87,7 +87,6 @@
       image:garimpo \
       webImage:garimpo-web \
       workerImage:garimpo-worker \
-      analystImage:garimpo-analyst \
       fuzzImage:garimpo-fuzz; do
       attr="''${pair%%:*}"
       name="''${pair#*:}"

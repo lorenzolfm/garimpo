@@ -4326,3 +4326,98 @@ async fn send_many_rejects_more_than_send_batch_max_payloads() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn defer_expiring_on_final_try_satisfies_outbox_state_for_multi_and_single_try_policies() {
+    let setup = Setup::new().await.unwrap();
+    let ttl = database::queries::outbox::TimeToLive::new(std::time::Duration::from_secs(2));
+    let delay = std::time::Duration::from_secs(2);
+    let reason = database::queries::outbox::OutboxError::cut("waiting for prerequisite");
+
+    let multi_id = setup
+        .send_under(
+            ADDRESS,
+            serde_json::json!({ "case": "multi" }),
+            database::queries::outbox::Kind::Expiring(ttl),
+            policy(2, 100, 100),
+        )
+        .await
+        .unwrap();
+    let first_claim = setup.claim(&[ADDRESS]).await.unwrap();
+    assert_eq!(first_claim.messages.len(), 1);
+    let put_back = setup.fail(first_claim.messages[0].hold(), "transient").await.unwrap();
+    assert!(matches!(put_back, database::queries::outbox::PutBack::Retry { .. }));
+
+    setup.at(microseconds(std::time::Duration::from_millis(500)));
+    let second_claim = setup.claim(&[ADDRESS]).await.unwrap();
+    assert_eq!(second_claim.messages.len(), 1);
+    assert_eq!(second_claim.messages[0].tries().get(), 2);
+    let multi_hold = second_claim.messages[0].hold();
+    let multi_deferred = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::defer(connection, multi_hold, delay, &reason).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(multi_deferred, database::queries::outbox::DeferredBack::Expired);
+    let multi_row = setup.row(multi_id).await.unwrap();
+    assert_eq!(multi_row.attempts, 1);
+    assert!(multi_row.expired_at.is_some());
+    assert!(multi_row.dead_at.is_none());
+    assert_eq!(multi_row.last_error.as_deref(), Some("waiting for prerequisite"));
+
+    let lost = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::defer(connection, multi_hold, delay, &reason).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(lost, database::queries::outbox::DeferredBack::Lost);
+
+    setup.at(microseconds(std::time::Duration::from_secs(10)));
+    let single_id = setup
+        .send_under(
+            OTHER,
+            serde_json::json!({ "case": "single" }),
+            database::queries::outbox::Kind::Expiring(ttl),
+            policy(1, 100, 100),
+        )
+        .await
+        .unwrap();
+    let single_claim = setup.claim(&[OTHER]).await.unwrap();
+    assert_eq!(single_claim.messages.len(), 1);
+    assert_eq!(single_claim.messages[0].tries().get(), 1);
+    let single_hold = single_claim.messages[0].hold();
+    setup.at(microseconds(std::time::Duration::from_millis(10_500)));
+    let single_deferred = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::defer(connection, single_hold, delay, &reason).await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(single_deferred, database::queries::outbox::DeferredBack::Deferred { .. }));
+    let waiting_row = setup.row(single_id).await.unwrap();
+    assert_eq!(waiting_row.attempts, 0);
+    assert!(waiting_row.expired_at.is_none());
+    assert!(waiting_row.available_at < waiting_row.expires_at.unwrap());
+
+    setup.at(waiting_row.available_at);
+    let late_claim = setup.claim(&[OTHER]).await.unwrap();
+    assert_eq!(late_claim.messages.len(), 1);
+    let late_hold = late_claim.messages[0].hold();
+    setup.at(waiting_row.expires_at.unwrap());
+    let late_expired = setup
+        .database
+        .write(async |connection| {
+            database::queries::outbox::defer(connection, late_hold, delay, &reason).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(late_expired, database::queries::outbox::DeferredBack::Expired);
+    let expired_row = setup.row(single_id).await.unwrap();
+    assert_eq!(expired_row.attempts, 1);
+    assert_eq!(expired_row.expired_at, waiting_row.expires_at);
+}

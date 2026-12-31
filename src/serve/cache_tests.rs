@@ -527,21 +527,11 @@ impl CacheGrpcHarness {
             accessible_repo_lister: None,
             repo_file_fetcher: None,
             issue_opener: None,
-            data_source_connector: std::sync::Arc::new(
-                garimpo::data_sources::GrafanaConnector::new(
-                    garimpo::github::client::SharedTls::default(),
-                ),
-            ),
-            signal_reader: None,
-            integrations: None,
             cache_url: enable_store.then(|| "http://cache.test".to_owned()),
             nar_writer,
             nar_reader,
             cache_upload_limiter: std::sync::Arc::new(limiter),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),

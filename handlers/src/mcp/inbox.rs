@@ -46,7 +46,6 @@ pub(crate) struct InboxItemOutput {
     pub(crate) id: String,
     pub(crate) url: String,
     pub(crate) title: String,
-    pub(crate) subject: Option<String>,
     pub(crate) project: Option<String>,
     pub(crate) grade: &'static str,
     pub(crate) grade_reason: String,
@@ -71,7 +70,6 @@ pub(crate) struct InboxRowOutput {
     #[serde(flatten)]
     pub(crate) item: InboxItemOutput,
     pub(crate) recommended_fix: Option<String>,
-    pub(crate) note: Option<String>,
     pub(crate) problems_total: u32,
     pub(crate) problems: Vec<InboxMemberOutput>,
 }
@@ -107,7 +105,6 @@ pub(crate) struct ListInboxOutput {
     pub(crate) counts: InboxCountsOutput,
     pub(crate) failed_sources: Vec<&'static str>,
     pub(crate) sources_truncated: bool,
-    pub(crate) sentinel_paused: bool,
     pub(crate) act_now_total: u32,
     pub(crate) act_now: Vec<InboxRowOutput>,
     pub(crate) groups: Vec<InboxGroupOutput>,
@@ -142,27 +139,16 @@ pub(crate) struct InboxPromptOutput {
 }
 
 #[derive(serde::Serialize)]
-pub(crate) struct InboxProposedCheckOutput {
-    pub(crate) title: String,
-    pub(crate) source: &'static str,
-    pub(crate) query: String,
-    pub(crate) comparison: &'static str,
-    pub(crate) threshold: f64,
-}
-
-#[derive(serde::Serialize)]
 pub(crate) struct InboxSolutionOutput {
     pub(crate) option: usize,
     pub(crate) recommended: bool,
     pub(crate) chosen: bool,
-    pub(crate) from_runbook: bool,
     pub(crate) title: String,
     pub(crate) summary: String,
     pub(crate) impact: InboxRatingOutput,
     pub(crate) scope: InboxRatingOutput,
     pub(crate) risk: InboxRatingOutput,
     pub(crate) prompt: InboxPromptOutput,
-    pub(crate) checks: Vec<InboxProposedCheckOutput>,
 }
 
 #[derive(serde::Serialize)]
@@ -215,7 +201,6 @@ pub(crate) struct InboxCheckOutput {
     pub(crate) title: String,
     pub(crate) role: &'static str,
     pub(crate) source: String,
-    pub(crate) query: String,
     pub(crate) comparison: &'static str,
     pub(crate) threshold: f64,
     pub(crate) window_minutes: u32,
@@ -291,9 +276,8 @@ pub(crate) struct GetInboxItemOutput {
     pub(crate) what_is_wrong: String,
     pub(crate) why_it_matters: Option<String>,
     pub(crate) problem: Vec<InboxClaimOutput>,
-    pub(crate) stopped_note: Option<String>,
-    pub(crate) solutions_from: &'static str,
     pub(crate) no_solutions: Option<String>,
+    pub(crate) solutions_from: &'static str,
     pub(crate) solutions: Vec<InboxSolutionOutput>,
     pub(crate) evidence_prompt: Option<InboxPromptOutput>,
     pub(crate) evidence: Vec<InboxEvidenceOutput>,
@@ -305,17 +289,16 @@ pub(crate) struct GetInboxItemOutput {
 
 const fn kind_name(kind: features::inbox::item::Kind) -> &'static str {
     match kind {
-        features::inbox::item::Kind::Finding => "finding",
         features::inbox::item::Kind::Insight => "insight",
     }
 }
 
-const fn grade_name(grade: sentinel::grade::Grade) -> &'static str {
+const fn grade_name(grade: features::grade::Grade) -> &'static str {
     match grade {
-        sentinel::grade::Grade::Low => "low",
-        sentinel::grade::Grade::Medium => "medium",
-        sentinel::grade::Grade::High => "high",
-        sentinel::grade::Grade::Critical => "critical",
+        features::grade::Grade::Low => "low",
+        features::grade::Grade::Medium => "medium",
+        features::grade::Grade::High => "high",
+        features::grade::Grade::Critical => "critical",
     }
 }
 
@@ -335,15 +318,11 @@ pub(crate) const fn state_name(state: features::inbox::item::State) -> &'static 
         features::inbox::item::State::CheckNow => "check_now",
         features::inbox::item::State::CantTell => "cant_tell",
         features::inbox::item::State::Suggested => "suggested",
-        features::inbox::item::State::Held => "held",
-        features::inbox::item::State::Filing => "filing",
         features::inbox::item::State::Filed => "filed",
         features::inbox::item::State::Measuring => "measuring",
         features::inbox::item::State::Verifying => "verifying",
         features::inbox::item::State::Fixed => "fixed",
         features::inbox::item::State::Snoozed => "snoozed",
-        features::inbox::item::State::Muted => "muted",
-        features::inbox::item::State::Closed => "closed",
         features::inbox::item::State::Stopped => "stopped",
         features::inbox::item::State::Resolved => "resolved",
         features::inbox::item::State::Dismissed => "dismissed",
@@ -352,20 +331,17 @@ pub(crate) const fn state_name(state: features::inbox::item::State) -> &'static 
 
 const fn origin_name(origin: features::inbox::detail::Origin) -> &'static str {
     match origin {
-        features::inbox::detail::Origin::Investigation => "investigation",
-        features::inbox::detail::Origin::Model => "model",
-        features::inbox::detail::Origin::Runbook => "runbook",
         features::inbox::detail::Origin::Rules => "rules",
         features::inbox::detail::Origin::Evidence => "evidence",
     }
 }
 
-const fn verdict_name(verdict: sentinel::check::Verdict) -> &'static str {
+const fn verdict_name(verdict: features::check::Verdict) -> &'static str {
     match verdict {
-        sentinel::check::Verdict::Fixed => "fixed",
-        sentinel::check::Verdict::NotFixed => "not_fixed",
-        sentinel::check::Verdict::Worse => "worse",
-        sentinel::check::Verdict::CantTell => "cant_tell",
+        features::check::Verdict::Fixed => "fixed",
+        features::check::Verdict::NotFixed => "not_fixed",
+        features::check::Verdict::Worse => "worse",
+        features::check::Verdict::CantTell => "cant_tell",
     }
 }
 
@@ -379,26 +355,24 @@ const fn stage_name(stage: features::fixes::view::Stage) -> &'static str {
     }
 }
 
-const fn role_name(role: sentinel::check::Role) -> &'static str {
+const fn role_name(role: features::check::Role) -> &'static str {
     match role {
-        sentinel::check::Role::Problem => "problem",
-        sentinel::check::Role::Guard => "guard",
-        sentinel::check::Role::Traffic => "traffic",
+        features::check::Role::Problem => "problem",
     }
 }
 
-const fn level_name(level: sentinel::solution::Level) -> &'static str {
+const fn level_name(level: features::solution::Level) -> &'static str {
     match level {
-        sentinel::solution::Level::Low => "low",
-        sentinel::solution::Level::Medium => "medium",
-        sentinel::solution::Level::High => "high",
+        features::solution::Level::Low => "low",
+        features::solution::Level::Medium => "medium",
+        features::solution::Level::High => "high",
     }
 }
 
 pub(crate) const fn summary(tool: InboxTool) -> &'static str {
     match tool {
         InboxTool::List => {
-            "List the inbox, the same rows as its page in the web app: findings and insights, \
+            "List the inbox, the same rows as its page in the web app: CI insights, \
              ranked and grouped by goal, with what a person sees of each one. \
              Filters by project, kind, grade, tray (default needs_you) and state. Critical rows \
              that aren't done or snoozed come in act_now on the first page, whatever the filters, \
@@ -408,9 +382,8 @@ pub(crate) const fn summary(tool: InboxTool) -> &'static str {
         InboxTool::Get => {
             "Fetch one inbox item by the kind and id of list_inbox: its problem, its solutions \
              with impact, scope, risk and the prompt of each one, its evidence, its activity, and \
-             the plan and verdict of the check after the deploy. A prompt is a proposal that a \
-             person must approve. If stopped_note isn't null, the problem stopped and no prompt \
-             has work left. Only a person can start, snooze, archive or grade an item, on \
+             the plan and verdict of the check after the merge. A prompt is a proposal that a \
+             person must approve. Only a person can start, snooze, archive or grade an item, on \
              its page."
         },
     }
@@ -434,7 +407,7 @@ pub(crate) fn tool_input_schema(tool: InboxTool) -> serde_json::Value {
                 },
                 "grade": {
                     "type": "string",
-                    "enum": sentinel::grade::Grade::ALL.map(grade_name),
+                    "enum": features::grade::Grade::ALL.map(grade_name),
                     "description": "Filter by grade."
                 },
                 "tray": {
@@ -505,7 +478,7 @@ fn parse_list(
     let grade = args
         .grade
         .as_deref()
-        .map(|raw| one_of("grade", sentinel::grade::Grade::ALL, grade_name, raw))
+        .map(|raw| one_of("grade", features::grade::Grade::ALL, grade_name, raw))
         .transpose()?;
     let state = args
         .state
@@ -599,7 +572,6 @@ fn map_item(item: features::inbox::item::Item, base_url: Option<&str>) -> InboxI
         url: absolute(base_url, &item.id.path()),
         id: item.id.text(),
         title: item.title,
-        subject: item.subject,
         project: item.project,
         grade: grade_name(item.grade),
         grade_reason: item.reason,
@@ -631,7 +603,6 @@ fn map_row(row: features::inbox::view::Row, base_url: Option<&str>) -> InboxRowO
     InboxRowOutput {
         item: InboxItemOutput {
             title: short(row.title),
-            subject: head.subject.map(short),
             grade: grade_name(row.grade),
             grade_reason: short(row.reason),
             state_note: head.state_note.map(short),
@@ -639,7 +610,6 @@ fn map_row(row: features::inbox::view::Row, base_url: Option<&str>) -> InboxRowO
             ..head
         },
         recommended_fix: row.fix.map(short),
-        note: row.note.map(short),
         problems_total: row.problems,
         problems,
     }
@@ -650,7 +620,7 @@ pub(crate) fn map_inbox(
     tray: features::inbox::item::Tray,
     base_url: Option<&str>,
 ) -> ListInboxOutput {
-    let features::inbox::Inbox { view, missing, is_cut, paused, checks: _ } = inbox;
+    let features::inbox::Inbox { view, missing, is_cut, checks: _ } = inbox;
     let count = |wanted: features::inbox::item::Tray| {
         view.counts.iter().find(|(tray, _)| *tray == wanted).map_or(0, |(_, count)| *count)
     };
@@ -665,7 +635,6 @@ pub(crate) fn map_inbox(
         },
         failed_sources: missing.into_iter().map(kind_name).collect(),
         sources_truncated: is_cut,
-        sentinel_paused: paused,
         act_now_total: view.act_now_total,
         act_now: view.act_now.into_iter().map(|row| map_row(row, base_url)).collect(),
         groups: view
@@ -721,28 +690,12 @@ fn map_solution(
         option: offer.option,
         recommended: offer.option == recommended,
         chosen: Some(offer.option) == chosen,
-        from_runbook: offer.is_runbook,
         title: cuts.text(format!("{part}.title"), offer.title, SHORT_TEXT_BYTES_MAX),
         summary: cuts.text(format!("{part}.summary"), offer.summary, TEXT_BYTES_MAX),
         impact: map_rating(offer.impact, format!("{part}.impact.note"), cuts),
         scope: map_rating(offer.scope, format!("{part}.scope.note"), cuts),
         risk: map_rating(offer.risk, format!("{part}.risk.note"), cuts),
         prompt: map_prompt(offer.draft, &format!("{part}.prompt"), cuts),
-        checks: offer
-            .checks
-            .into_iter()
-            .enumerate()
-            .map(|(at, check)| {
-                let part = format!("{part}.checks[{at}]");
-                InboxProposedCheckOutput {
-                    title: cuts.text(format!("{part}.title"), check.title, SHORT_TEXT_BYTES_MAX),
-                    source: check.source.label(),
-                    query: cuts.text(format!("{part}.query"), check.query, TEXT_BYTES_MAX),
-                    comparison: check.comparison.as_str(),
-                    threshold: check.threshold,
-                }
-            })
-            .collect(),
     }
 }
 
@@ -818,7 +771,7 @@ fn map_events(
         .collect()
 }
 
-fn map_plan(plan: sentinel::check::Plan, cuts: &mut Cuts) -> InboxCheckPlanOutput {
+fn map_plan(plan: features::check::Plan, cuts: &mut Cuts) -> InboxCheckPlanOutput {
     InboxCheckPlanOutput {
         starts: features::fixes::plan::starts(&plan),
         watch_hours: plan.watch_hours,
@@ -832,7 +785,6 @@ fn map_plan(plan: sentinel::check::Plan, cuts: &mut Cuts) -> InboxCheckPlanOutpu
                     role: role_name(check.role),
                     source: check.place.label().to_owned(),
                     title: cuts.text(format!("{part}.title"), check.title, SHORT_TEXT_BYTES_MAX),
-                    query: cuts.text(format!("{part}.query"), check.query, TEXT_BYTES_MAX),
                     comparison: check.comparison.as_str(),
                     threshold: check.threshold,
                     window_minutes: check.window_minutes,
@@ -858,9 +810,9 @@ fn map_reading(
     cuts: &mut Cuts,
 ) -> InboxReadingOutput {
     let (value, problem) = match cell.reading {
-        sentinel::check::Reading::Found(value) => (Some(value), None),
-        sentinel::check::Reading::Quiet => (None, Some("nothing was found".to_owned())),
-        sentinel::check::Reading::Unreadable(why) => {
+        features::check::Reading::Found(value) => (Some(value), None),
+        features::check::Reading::Quiet => (None, Some("nothing was found".to_owned())),
+        features::check::Reading::Unreadable(why) => {
             (None, Some(cuts.text(part, why, SHORT_TEXT_BYTES_MAX)))
         },
     };
@@ -960,7 +912,6 @@ pub(crate) fn map_detail(
     let item = map_item(detail.item, base_url);
     let item = InboxItemOutput {
         title: cuts.text("title", item.title, SHORT_TEXT_BYTES_MAX),
-        subject: item.subject.map(|text| cuts.text("subject", text, SHORT_TEXT_BYTES_MAX)),
         grade_reason: cuts.text("grade_reason", item.grade_reason, TEXT_BYTES_MAX),
         state_note: item.state_note.map(|text| cuts.text("state_note", text, TEXT_BYTES_MAX)),
         ..item
@@ -974,11 +925,6 @@ pub(crate) fn map_detail(
             evidence_ids: claim.sources,
         })
         .collect();
-    let stopped_note = match detail.start {
-        features::inbox::detail::Start::Ready(ready) => ready.fixed_text,
-        features::inbox::detail::Start::Queued | features::inbox::detail::Start::Blocked(_) => None,
-    };
-    let stopped_note = stopped_note.map(|text| cuts.text("stopped_note", text, PROMPT_BYTES_MAX));
     let mut offers = detail.offers.into_iter();
     let (solutions, evidence_prompt) = match detail.origin {
         features::inbox::detail::Origin::Evidence => {
@@ -988,10 +934,7 @@ pub(crate) fn map_detail(
                 evidence.map(|offer| map_prompt(offer.draft, "evidence_prompt", &mut cuts));
             (Vec::new(), prompt)
         },
-        features::inbox::detail::Origin::Investigation
-        | features::inbox::detail::Origin::Model
-        | features::inbox::detail::Origin::Runbook
-        | features::inbox::detail::Origin::Rules => {
+        features::inbox::detail::Origin::Rules => {
             let solutions = offers.enumerate().map(|(index, offer)| {
                 map_solution(index, offer, detail.recommended, detail.chosen, &mut cuts)
             });
@@ -1014,7 +957,6 @@ pub(crate) fn map_detail(
             .matters
             .map(|text| cuts.text("why_it_matters", text, TEXT_BYTES_MAX)),
         problem,
-        stopped_note,
         solutions_from: origin_name(detail.origin),
         no_solutions,
         solutions,
@@ -1041,20 +983,20 @@ pub(crate) async fn execute(
     state: &crate::mcp::McpState,
     tool: InboxTool,
     raw: serde_json::Value,
-) -> Result<crate::mcp::integrations::Output, crate::mcp::tools::ToolCallError> {
+) -> Result<String, crate::mcp::tools::ToolCallError> {
     let pool = &state.database;
     let around = state.inbox.around();
     match tool {
         InboxTool::List => {
             let asked = parse_list(&arguments(raw)?)?;
             let tray = asked.tray;
-            match Box::pin(features::inbox::list(pool, around.config, asked))
+            match Box::pin(features::inbox::list(pool, asked))
                 .await
                 .map_err(crate::mcp::tools::ToolCallError::Database)?
             {
                 features::inbox::ListOutcome::Listed(inbox) => {
                     let listed = map_inbox(*inbox, tray, around.base_url);
-                    Ok(crate::mcp::integrations::Output::of(&listed))
+                    Ok(crate::mcp::inbox::encode(&listed))
                 },
                 features::inbox::ListOutcome::ProjectNotFound => {
                     let message = "project not found".to_owned();
@@ -1070,7 +1012,7 @@ pub(crate) async fn execute(
             {
                 features::inbox::detail::GetAloneOutcome::Found(detail) => {
                     let shown = map_detail(*detail, around.base_url);
-                    Ok(crate::mcp::integrations::Output::of(&shown))
+                    Ok(crate::mcp::inbox::encode(&shown))
                 },
                 features::inbox::detail::GetAloneOutcome::NotFound => {
                     let message = "inbox item not found".to_owned();
@@ -1083,3 +1025,8 @@ pub(crate) async fn execute(
 
 #[cfg(test)]
 mod tests;
+
+fn encode(output: &impl serde::Serialize) -> String {
+    serde_json::to_string(output)
+        .unwrap_or_else(|error| unreachable!("a tool output serializes: {error}"))
+}

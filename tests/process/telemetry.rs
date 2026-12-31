@@ -535,14 +535,12 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "batch-scheduler-tick",
         "check-fixes",
         "ci-schedule-tick",
-        "enqueue-analyses",
         "expire-passkey-challenges",
         "expire-totp-enrolments",
         "follow-issues",
         "prune-cron-runs",
         "prune-webhook-payloads",
         "reflect-insights",
-        "sentinel-sweep",
     ];
     switcher.on(&keys).await.unwrap();
     switcher.switch("track-suggestions", true).await.unwrap();

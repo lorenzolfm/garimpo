@@ -714,26 +714,13 @@ impl features::fixes::tracking::IssueTracker for MergedAt {
     }
 }
 
-impl features::fixes::Releases for MergedAt {
-    fn contains_commit<'a>(
-        &'a self,
-        _: &'a database::types::GithubLogin,
-        _: &'a database::types::GithubRepoName,
-        _: Option<database::types::PositiveBigint>,
-        _: &'a database::types::Commit,
-        version: &'a database::types::fixes::RunningVersion,
-    ) -> features::fixes::Comparing<'a> {
-        unreachable!("a CI change isn't deployed as {}", version.as_str())
-    }
-}
-
 #[tokio::test]
 async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
     for (has_enough_runs, seconds_after, expected) in [
-        (true, 200, sentinel::check::Verdict::NotFixed),
-        (true, 400, sentinel::check::Verdict::Worse),
-        (true, 50, sentinel::check::Verdict::Fixed),
-        (false, 400, sentinel::check::Verdict::NotFixed),
+        (true, 200, features::check::Verdict::NotFixed),
+        (true, 400, features::check::Verdict::Worse),
+        (true, 50, features::check::Verdict::Fixed),
+        (false, 400, features::check::Verdict::NotFixed),
     ] {
         let test_db = database::testing::test_database().await;
         let t0 = time::OffsetDateTime::from_unix_timestamp(1_796_000_000).unwrap();
@@ -789,8 +776,7 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
             panic!("the project exists");
         };
         let id = features::inbox::item::ItemId::Insight(insight.id);
-        let around =
-            features::inbox::detail::Around { config: None, base_url: None, can_file: true };
+        let around = features::inbox::detail::Around { base_url: None, can_file: true };
         let preparing = features::fixes::acts::prepare(&pool, around, id.clone(), None);
         let prepared = Box::pin(database::within(database::Budget::of(1), preparing)).await;
         let features::fixes::acts::PrepareOutcome::Prepared(prepared) = prepared.unwrap() else {
@@ -808,14 +794,7 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
 
         let merged = MergedAt(day(6));
         let look = async || {
-            let sources = features::fixes::Sources {
-                pool: &pool,
-                config: None,
-                eyes: None,
-                github: Some(&merged),
-                signals: None,
-                integrations: None,
-            };
+            let sources = features::fixes::Sources { pool: &pool, github: Some(&merged) };
             let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
             let looking = features::fixes::watch::look_at_due(sources, || false);
             let looked = Box::pin(database::within(budget, looking)).await.unwrap();
@@ -846,14 +825,15 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
             database::queries::fixes::watches_of(connection, &of).await
         });
         let watch = database::within(database::Budget::of(1), reading).await.unwrap().remove(0);
+        assert_eq!(watch.merge.as_ref().map(|m| m.at), Some(day(6)));
+        assert_eq!(watch.deployed().map(|d| d.at), Some(day(6)));
         let database::queries::fixes::Phase::Judged { judged, .. } = &watch.phase else {
             panic!("{watch:?}");
         };
         let verdict = features::fixes::verdict_from_db(judged.verdict);
         let reason: &str = &judged.reason;
         assert_eq!(verdict, expected, "{reason}");
-        let before =
-            if has_enough_runs { "200 just before the deploy" } else { "100 at the start" };
+        let before = if has_enough_runs { "200 just before the merge" } else { "100 at the start" };
         let before = format!("{before}, {seconds_after} now.");
         assert!(reason.contains(&before), "{reason}");
         close.close();
@@ -2856,7 +2836,7 @@ async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
 }
 
 #[tokio::test]
-async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding() {
+async fn repeated_sweeps_update_one_insight_for_each_crash_mutant_and_slow_check() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
     let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(10)));
@@ -3083,33 +3063,6 @@ async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding()
         .await
         .unwrap();
 
-    client
-        .execute(
-            "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title, \
-             state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at, \
-             hold_reason, evidence_json, first_seen, last_seen, absent_sweeps, updated_at) \
-             VALUES \
-             ('a1b2c3d4e5f60708', 'loki-errors', 'logs', 'garimpo', 'warning', \
-              'Repeated DB timeout logs', 'open', 'lorenzolfm/garimpo', 301, \
-              'https://github.com/lorenzolfm/garimpo/issues/301', to_timestamp($1), \
-              to_timestamp($1), NULL, \
-              '{\"kind\":\"logs\",\"lines_query\":\"{service=\\\"garimpo\\\"} |= \\\"ERROR\\\"\",\
-              \"current\":80.0,\"baseline\":2.0,\"sampled\":40,\
-              \"templates\":[{\"template\":\"db timeout\",\"count\":30}]}'::jsonb, \
-              to_timestamp($1), to_timestamp($1), 0, to_timestamp($1)), \
-             ('1122334455667788', 'tempo-spans', 'metric', 'garimpo', 'warning', \
-              'Slow GetRun trace span', 'held', NULL, NULL, NULL, NULL, NULL, \
-              'awaiting operator triage', \
-              '{\"kind\":\"metric\",\"datasource_uid\":\"tempo\",\
-              \"query\":\"traces_spanmetrics_duration_p95\",\"value\":1250.0,\
-              \"threshold\":500.0,\"span_name\":\"ControlService/GetRun\",\
-              \"p95_ms\":1250.0}'::jsonb, \
-              to_timestamp($1), to_timestamp($1), 0, to_timestamp($1))",
-            &[&base_now_secs],
-        )
-        .await
-        .unwrap();
-
     let first_sweep = match database::within(
         database::Budget::of(features::insights::suggest::SWEEP_PROJECT_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_project_suggestions(
@@ -3165,7 +3118,7 @@ async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding()
         database::types::insights::InsightSignalKind::Mutation,
         database::types::insights::InsightSignalKind::Metrics,
     ];
-    assert_eq!(kinds, own.into(), "the two Sentinel findings stay findings");
+    assert_eq!(kinds, own.into());
     for insight in &all_insights {
         assert!((2..=3).contains(&insight.options.as_slice().len()));
         assert_ne!(insight.evidence.summary(), "");

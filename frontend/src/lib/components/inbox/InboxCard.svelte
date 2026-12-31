@@ -60,9 +60,6 @@
   </span>
   <span class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary sm:ml-auto">
     <span>Suggested <b class="font-mono text-fg-primary">{group.suggested}</b></span>
-    {#if group.held > 0}
-      <span>Held <b class="font-mono text-fg-primary">{group.held}</b></span>
-    {/if}
     <span>In progress <b class="font-mono text-fg-primary">{group.inProgress}</b></span>
   </span>
 {/snippet}

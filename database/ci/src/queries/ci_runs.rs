@@ -5040,9 +5040,12 @@ async fn find_eligible_jobs(
                 .filter(crate::schema::slots::ends_at.lt(min_slot_end));
             let slot_worker =
                 database_schema::sql_functions::slot_worker_name(crate::schema::jobs::run_id);
+            let idle_worker = crate::schema::jobs::spec_json
+                .retrieve_as_text(crate::queries::schedules::IDLE_SPEC_CAPACITY_UNIT_KEY);
             let batch = eligible()
                 .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
                 .filter(slot_worker.is_null().or(slot_worker.eq(worker.name.as_str())))
+                .filter(idle_worker.is_null().or(idle_worker.eq(worker.name.as_str())))
                 .filter(diesel::dsl::not(diesel::dsl::exists(expired_fuzz_slot)));
             assert_eq!(lock, CandidateLock::Unlocked);
             if yield_to_ready_ci {
@@ -6175,6 +6178,8 @@ async fn lease_job_inner(
                         }
                         let why = if candidate.placement.slot_worker.is_some() {
                             "its slot names this worker"
+                        } else if candidate.placement.idle_worker.is_some() {
+                            "its idle window names this worker"
                         } else {
                             "first able batch worker"
                         };
@@ -10089,35 +10094,6 @@ async fn read_log_page(
             query = query
                 .filter(crate::schema::job_log_chunks::created_at.between(start, job.finished_at));
         }
-    }
-    let rows = query.load_up_to(connection, limit).await?;
-    Ok(rows.into_iter().map(JobLogChunk::from).collect())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LogSpan {
-    pub job_id: crate::types::JobId,
-    pub after: Option<time::OffsetDateTime>,
-    pub until: time::OffsetDateTime,
-}
-
-pub async fn read_log_span(
-    connection: &mut crate::ReadConnection<'_>,
-    span: LogSpan,
-    after_seq: Option<crate::types::NonNegativeBigint>,
-    limit: std::num::NonZeroU16,
-) -> Result<Vec<JobLogChunk>, crate::Error> {
-    let mut query = crate::schema::job_log_chunks::table
-        .filter(crate::schema::job_log_chunks::job_id.eq(span.job_id))
-        .filter(crate::schema::job_log_chunks::created_at.le(span.until))
-        .order(crate::schema::job_log_chunks::seq.asc())
-        .select(JobLogChunkRow::as_select())
-        .into_boxed();
-    if let Some(after) = span.after {
-        query = query.filter(crate::schema::job_log_chunks::created_at.gt(after));
-    }
-    if let Some(seq) = after_seq {
-        query = query.filter(crate::schema::job_log_chunks::seq.gt(seq));
     }
     let rows = query.load_up_to(connection, limit).await?;
     Ok(rows.into_iter().map(JobLogChunk::from).collect())

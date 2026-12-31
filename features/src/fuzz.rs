@@ -83,6 +83,7 @@ pub struct TargetLastRun {
 pub struct FuzzTargetSummary {
     pub target: database::queries::projects::TargetRow,
     pub last_run: Option<TargetLastRun>,
+    pub admissibility: crate::batch::BatchTargetAdmissibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -556,6 +557,13 @@ pub async fn get_project_fuzzing(
             .filter(|target| target.kind == database::types::JobKind::Fuzz)
             .collect();
 
+        let mut admissibility_by_target =
+            crate::batch::evaluate_targets_admissibility_for_projects(
+                connection,
+                fuzz_targets.iter(),
+            )
+            .await?;
+
         let fuzz_jobs =
             database::queries::fuzz::list_fuzz_jobs_for_project(connection, project.id).await?;
         let crash_artifacts =
@@ -668,7 +676,10 @@ pub async fn get_project_fuzzing(
                     previous,
                 })
             });
-            target_summaries.push(FuzzTargetSummary { target, last_run });
+            let admissibility = admissibility_by_target
+                .remove(&target.id)
+                .unwrap_or_else(|| unreachable!("every fuzz target was evaluated"));
+            target_summaries.push(FuzzTargetSummary { target, last_run, admissibility });
         }
 
         let mut groups: std::collections::BTreeMap<String, GroupAccumulator> =
@@ -1141,75 +1152,4 @@ fn reproduce(
     )
     .unwrap_or_else(|_| unreachable!("report_target and crash_path are pre-validated"));
     Reproduction { reproducer_command, inline_reproducer_script: None, regression_test }
-}
-
-pub(crate) struct CrashSignals {
-    pub signals: Vec<sentinel::finding::TestSignal>,
-    pub incomplete: bool,
-}
-
-pub(crate) async fn crash_signals(
-    connection: &mut database::ReadConnection<'_>,
-    project: &database::queries::projects::ProjectRow,
-    targets: &[database::queries::projects::TargetRow],
-) -> Result<CrashSignals, database::Error> {
-    let artifacts = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
-        connection, project.id,
-    )
-    .await?;
-    let mut incomplete = artifacts.more_after().is_some();
-    let artifacts = artifacts.into_rows();
-    let targets_by_id = targets.iter().map(|row| (row.id, row.name.as_str().to_owned())).collect();
-    let ids: Vec<_> = artifacts.iter().map(|row| row.job_id).collect();
-    let jobs: std::collections::BTreeMap<_, _> =
-        database::queries::fuzz::list_jobs_by_ids(connection, &ids)
-            .await?
-            .into_iter()
-            .map(|row| (row.id, row))
-            .collect();
-    let ids: Vec<_> = jobs.values().map(|row| row.run_id).collect();
-    let runs: std::collections::BTreeMap<_, _> =
-        database::queries::fuzz::list_runs_by_ids(connection, &ids)
-            .await?
-            .into_iter()
-            .map(|row| (row.id, row))
-            .collect();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut signals = Vec::new();
-    for artifact in artifacts {
-        let Some(job) = jobs.get(&artifact.job_id) else {
-            incomplete = true;
-            continue;
-        };
-        if job.kind != database::types::JobKind::Fuzz {
-            continue;
-        }
-        let Some(run) = runs.get(&job.run_id) else {
-            incomplete = true;
-            continue;
-        };
-        let resolved = resolve_crash_meta(&artifact, job, &targets_by_id, None);
-        if !seen.insert(resolved.signature.clone()) {
-            continue;
-        }
-        let payload = if usize::try_from(*artifact.size_bytes)
-            .is_ok_and(|size| size <= artifacts::report::DEFAULT_PREVIEW_BYTES_MAX)
-        {
-            database::queries::runs::artifact_payload(connection, &artifact).await?
-        } else {
-            None
-        };
-        let report = reproduce(project, run, &artifact, &resolved, payload.as_deref());
-        signals.push(sentinel::finding::TestSignal::Crash {
-            target: resolved.target_name,
-            crash_kind: resolved.kind.as_str().to_owned(),
-            commit: run.head_sha.to_string(),
-            signature: resolved.signature,
-            reproducer: report.inline_reproducer_script.unwrap_or(report.reproducer_command),
-            regression_test: report.regression_test,
-        });
-    }
-    assert_eq!(signals.len(), seen.len());
-    assert!(signals.len() <= usize::from(database::queries::fuzz::PROJECT_CRASHES_MAX));
-    Ok(CrashSignals { signals, incomplete })
 }

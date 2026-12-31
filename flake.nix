@@ -38,7 +38,6 @@
           pkgs = import nixpkgs {
             inherit system;
             overlays = [ rust-overlay.overlays.default ];
-            config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
           };
 
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
@@ -169,7 +168,6 @@
 
           ciServerArgs = "--package garimpo --bin garimpo";
           ciWorkerArgs = "--package garimpo-worker --bin garimpo-worker";
-          ciAnalystArgs = "--package garimpo-analyst --bin garimpo-analyst";
 
           deps = craneLib.buildDepsOnly (
             common
@@ -177,7 +175,6 @@
               buildPhaseCargoCommand = ''
                 cargoWithProfile build --locked ${ciServerArgs}
                 cargoWithProfile build --locked ${ciWorkerArgs}
-                cargoWithProfile build --locked ${ciAnalystArgs}
               '';
               doCheck = false;
             }
@@ -314,25 +311,6 @@
             }
           );
 
-          ciAnalyst = craneLib.buildPackage (
-            common
-            // onlyCratesOf "garimpo-analyst" sources.analyst
-            // {
-              pname = "garimpo-analyst";
-              cargoArtifacts = deps;
-              cargoExtraArgs = "--locked ${ciAnalystArgs}";
-              doCheck = false;
-
-              meta = {
-                description = "Pull-based runner that analyzes projects for garimpo";
-                homepage = "https://github.com/lorenzolfm/garimpo";
-                license = pkgs.lib.licenses.asl20;
-                mainProgram = "garimpo-analyst";
-                platforms = systems;
-              };
-            }
-          );
-
           binary = pkgs.lib.getExe ciServer;
 
           checkImage =
@@ -439,11 +417,6 @@
           };
 
           weeklyScript = import ./nix/weekly-check.nix {
-            inherit pkgs;
-            root = ./.;
-          };
-
-          sentinelProbes = import ./nix/sentinel-probes.nix {
             inherit pkgs;
             root = ./.;
           };
@@ -1432,9 +1405,14 @@
             nativeBuildInputs = [ pkgs.protobuf ];
             buildPhase = ''
               runHook preBuild
-              npm run check
-              npm run format:check
-              npm test
+              npm run sync
+              (
+                ${import ./nix/side-by-side.nix}
+                start check npm run check:only
+                start format npm run format:check
+                start test npm run test:only
+                finish "webCheck failed"
+              )
               runHook postBuild
             '';
             installPhase = ''
@@ -1469,8 +1447,6 @@
           services = [
             ciServer
             ciWorker
-            ciAnalyst
-            checked.analystImage.claude
             web
             webRuntime
             pkgs.cacert
@@ -1710,17 +1686,6 @@
                 inherit (ciWorker) meta;
               };
 
-              analystImage = import ./nix/analyst-image.nix {
-                inherit pkgs checkImage revision;
-                analyst = ciAnalyst;
-              };
-
-              analystApiImage = import ./nix/analyst-image.nix {
-                inherit pkgs checkImage revision;
-                analyst = ciAnalyst;
-                harness = "api";
-              };
-
               fuzzImage = import ./nix/fuzz-image.nix {
                 inherit
                   pkgs
@@ -1750,7 +1715,6 @@
 
               images = {
                 garimpo = serverImage;
-                garimpo-analyst = analystImage.image;
                 garimpo-web = webImage;
                 garimpo-worker = workerImage.image;
               };
@@ -1783,7 +1747,6 @@
                 inherit dev serviceClosures web;
                 garimpo = ciServer;
                 garimpo-worker = ciWorker;
-                garimpo-analyst = ciAnalyst;
                 default = ciServer;
                 runnerEntrypoint = runnerEntrypointBundle.package;
               }
@@ -1791,8 +1754,6 @@
                 image = serverImage;
                 inherit webImage;
                 workerImage = workerImage.image;
-                analystImage = analystImage.image;
-                analystApiImage = analystApiImage.image;
                 fuzzImage = fuzzImage.image;
                 mutantsImage = mutantsImage.image;
               }
@@ -1802,8 +1763,6 @@
             in
             {
               inherit
-                analystApiImage
-                analystImage
                 batchImages
                 deployBundle
                 fuzzImage
@@ -1820,9 +1779,6 @@
             inherit (moduleChecks) quickstart quickstartFlags;
             inherit serviceClosures;
             workerImage = checked.workerImage.check;
-            analystImage = checked.analystImage.check;
-            analystApiImage = checked.analystApiImage.image;
-            analystApiImageCheck = checked.analystApiImage.check;
           }
           // pkgs.lib.optionalAttrs deploys { inherit (checked.deployBundle) deploy; };
 
@@ -1852,7 +1808,6 @@
 
           rustBuilds = {
             garimpo = ciServer;
-            garimpo-analyst = ciAnalyst;
             garimpo-worker = ciWorker;
           }
           // clippyChecks
@@ -1888,14 +1843,51 @@
             root = ./.;
           };
 
+          checkedProgram =
+            {
+              package,
+              src,
+              args,
+              env ? { },
+            }:
+            assert pkgs.lib.assertMsg (
+              builtins.isString package && package != ""
+            ) "checkedProgram: package must be a non-empty string";
+            assert pkgs.lib.assertMsg (
+              builtins.isString args && args != ""
+            ) "checkedProgram: args must be a non-empty string";
+            assert pkgs.lib.assertMsg (
+              builtins.isAttrs env && !(env ? src) && !(env ? postPatch)
+            ) "checkedProgram: env must be an attribute set without src or postPatch";
+            craneLib.mkCargoDerivation (
+              common
+              // onlyCratesOf package src
+              // env
+              // {
+                pname = "${package}-check";
+                cargoArtifacts = checkedDeps;
+                buildPhaseCargoCommand = cargoCheck args;
+                doCheck = false;
+                doInstallCargoArtifacts = false;
+              }
+            );
+
           filters = import ./nix/filters.nix {
             inherit pkgs files;
             jobs = checks // lint.passthru;
             programs = {
               inherit web;
-              analyst = ciAnalyst;
               server = ciServer;
-              worker = ciWorker;
+            };
+            checkedPrograms = {
+              worker = checkedProgram {
+                package = "garimpo-worker";
+                src = sources.worker;
+                args = ciWorkerArgs;
+                env = {
+                  GARIMPO_WORKER_BUILD = workerBuild;
+                };
+              };
             };
             fuzzTested = testedOn "--package fuzz";
           };
@@ -1947,7 +1939,6 @@
             inherit
               lint
               migrations
-              sentinelProbes
               testOnlyQueries
               webCheck
               workerDeploy

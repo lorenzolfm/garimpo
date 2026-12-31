@@ -3,14 +3,13 @@ pub(crate) struct Inbox {
 }
 
 fn positive(number: database::types::PositiveInteger) -> u32 {
-    crate::grpc::analyses::unsigned(*number)
+    crate::grpc::inbox::unsigned(*number)
 }
 
 impl Inbox {
     fn around(&self) -> features::inbox::detail::Around<'_> {
         let opener = self.state.issue_opener.as_deref();
         features::inbox::detail::Around {
-            config: self.state.sentinel_config.as_ref(),
             base_url: opener.and_then(features::insights::IssueOpener::details_base_url),
             can_file: opener.is_some(),
         }
@@ -19,7 +18,7 @@ impl Inbox {
     async fn watch(
         &self,
         id: features::inbox::item::ItemId,
-        plan: Option<sentinel::check::Plan>,
+        plan: Option<features::check::Plan>,
         solution: Option<database::types::NonEmptyText>,
         by: database::types::Uuidv7,
     ) {
@@ -57,18 +56,18 @@ impl Inbox {
                 changed @ features::fixes::plan::BadPlan::Changed,
             ) => return Err(tonic::Status::failed_precondition(changed.to_string())),
             features::fixes::acts::PrepareOutcome::BadPlan(bad) => {
-                return Err(crate::grpc::analyses::invalid("plan", bad));
+                return Err(crate::grpc::inbox::invalid("plan", bad));
             },
         };
         let solution = crate::grpc::inbox::detail::parse_note(&request.solution_title)?;
         let option = usize::try_from(request.option)
-            .map_err(|error| crate::grpc::analyses::invalid("option", error))?;
+            .map_err(|error| crate::grpc::inbox::invalid("option", error))?;
         let draft = request
             .text
             .map(|text| features::brief::Draft::parse(&text.title, &text.body))
             .transpose()
-            .map_err(|error| crate::grpc::analyses::invalid("text", error))?;
-        let needs_text = || crate::grpc::analyses::invalid("text", "must be given");
+            .map_err(|error| crate::grpc::inbox::invalid("text", error))?;
+        let needs_text = || crate::grpc::inbox::invalid("text", "must be given");
         let status = |error: database::Error| crate::grpc::database_status(&error);
         let opener = self.state.issue_opener.as_deref();
         if is_again {
@@ -87,36 +86,6 @@ impl Inbox {
             return Ok(crate::proto::StartInboxItemResponse { outcome: Some(filed) });
         }
         let (issue_number, issue_url) = match id.clone() {
-            features::inbox::item::ItemId::Finding(fingerprint) => {
-                let config = self
-                    .state
-                    .sentinel_config
-                    .as_ref()
-                    .ok_or_else(crate::grpc::sentinel::not_configured)?;
-                let digest = request.digest.map(features::sentinel::suggestions::TextDigest::from);
-                let filing = match draft {
-                    Some(draft) => {
-                        let digest = digest.ok_or_else(|| {
-                            crate::grpc::analyses::invalid("digest", "must be given")
-                        })?;
-                        let solution = solution.clone();
-                        let written =
-                            features::sentinel::filing::Written { draft, digest, solution };
-                        features::sentinel::suggestions::FilingRequest::Written(Box::new(written))
-                    },
-                    None => features::sentinel::suggestions::FilingRequest::Shown(digest),
-                };
-                let config = std::sync::Arc::clone(config);
-                let outcome =
-                    features::sentinel::file_issue(pool, config, fingerprint, filing, Some(by))
-                        .await
-                        .map_err(status)?;
-                let (_, action) = crate::grpc::sentinel::queued(outcome)?;
-                self.watch(id, plan, solution, by).await;
-                let queued =
-                    crate::proto::start_inbox_item_response::Outcome::QueuedActionId(*action.id);
-                return Ok(crate::proto::StartInboxItemResponse { outcome: Some(queued) });
-            },
             features::inbox::item::ItemId::Insight(id) => {
                 let draft = draft.ok_or_else(needs_text)?;
                 let found = features::insights::handoff(
@@ -167,7 +136,6 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
     const ARCHIVE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const SET_INBOX_HEART_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const SNOOZE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const UNMUTE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const CHECK_FIX_NOW_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const OVERRULE_FIX_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const ANSWER_FIX_ISSUE_TRANSACTIONS: database::Budget = database::Budget::of(4);
@@ -178,8 +146,7 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
     ) -> Result<tonic::Response<crate::proto::ListInboxResponse>, tonic::Status> {
         crate::grpc::audited::authorize(&self.state, request.metadata()).await?;
         let query = crate::grpc::inbox::parse_query(request.into_inner())?;
-        let config = self.state.sentinel_config.as_ref();
-        let inbox = features::inbox::inbox(&self.state.database, config, &query)
+        let inbox = features::inbox::inbox(&self.state.database, &query)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::grpc::inbox::proto_inbox(inbox)))
@@ -295,7 +262,6 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
             "solution_title": body.solution_title,
             "issue_title": body.text.as_ref().map(|text| text.title.as_str()),
             "issue_body": body.text.as_ref().map(|text| text.body.as_str()),
-            "digest": body.digest,
             "plan": body.plan.as_ref().map(crate::grpc::inbox::fix::audited_plan),
         });
         crate::grpc::audited::write_as(
@@ -381,49 +347,15 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
             crate::grpc::audited::method!(Inbox, "SnoozeInboxItem"),
             &audit_body,
             |by| async move {
-                let features::inbox::item::ItemId::Finding(fingerprint) =
-                    crate::grpc::inbox::parse_ref(&body.item)?
-                else {
-                    return Err(crate::grpc::analyses::invalid("item", "only a finding can wait"));
-                };
-                let length = crate::grpc::sentinel::parse_snooze(body.hours)?;
+                let id = crate::grpc::inbox::parse_ref(&body.item)?;
+                let hours = database::queries::inbox::SnoozeHours::new(body.hours)
+                    .map_err(|error| crate::grpc::inbox::invalid("hours", error))?;
                 let pool = &self.state.database;
-                let outcome = features::inbox::deeds::snooze(pool, fingerprint, length, Some(by))
+                let outcome = features::inbox::deeds::snooze(pool, id, hours, Some(by))
                     .await
                     .map_err(|error| crate::grpc::database_status(&error))?;
                 did(outcome)?;
                 Ok(crate::proto::SnoozeInboxItemResponse {})
-            },
-        )
-        .await
-    }
-
-    async fn unmute_inbox_item(
-        &self,
-        request: tonic::Request<crate::grpc::whole::public::UnmuteInboxItemRequest>,
-    ) -> Result<tonic::Response<crate::proto::UnmuteInboxItemResponse>, tonic::Status> {
-        let (metadata, _, body) = request.into_parts();
-        let audit_body = serde_json::json!({ "item": audited_ref(&body.item) });
-        crate::grpc::audited::write_as(
-            &self.state,
-            &metadata,
-            crate::grpc::audited::method!(Inbox, "UnmuteInboxItem"),
-            &audit_body,
-            |by| async move {
-                let features::inbox::item::ItemId::Finding(fingerprint) =
-                    crate::grpc::inbox::parse_ref(&body.item)?
-                else {
-                    return Err(crate::grpc::analyses::invalid(
-                        "item",
-                        "only a finding can be muted",
-                    ));
-                };
-                let pool = &self.state.database;
-                let outcome = features::inbox::deeds::unmute(pool, fingerprint, Some(by))
-                    .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
-                did(outcome)?;
-                Ok(crate::proto::UnmuteInboxItemResponse {})
             },
         )
         .await
@@ -442,9 +374,7 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
-                let config = self.state.sentinel_config.as_ref();
-                let asking =
-                    features::fixes::acts::check_now(&self.state.database, config, id, Some(by));
+                let asking = features::fixes::acts::check_now(&self.state.database, id, Some(by));
                 let outcome =
                     Box::pin(asking).await.map_err(|error| crate::grpc::database_status(&error))?;
                 did(outcome)?;

@@ -7,6 +7,8 @@
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import { formatTargetResources } from "$lib/fuzz";
   import { itemHref, kindHref } from "$lib/inbox";
   import {
     buildClusterInsightDraft,
@@ -50,6 +52,63 @@
       {/if}
     {/snippet}
   </ScheduledRunsSection>
+
+  {#if data.targets === null}
+    <AlertBanner tone="warning">
+      Could not load mutation targets. Their batch lane limits are unavailable.
+    </AlertBanner>
+  {:else if data.targets.length > 0}
+    <section aria-labelledby="mutation-targets-heading" class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2
+          id="mutation-targets-heading"
+          class="text-lg font-semibold tracking-tight text-fg-primary"
+        >
+          Mutation targets
+        </h2>
+        <span class="font-mono text-xs text-fg-muted">
+          {data.targets.length}
+          {data.targets.length === 1 ? "target" : "targets"}
+        </span>
+      </div>
+
+      <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle bg-surface">
+        {#each data.targets as target (target.publicId)}
+          <li class="px-4 py-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-mono text-sm font-semibold text-fg-primary">{target.name}</span>
+              {#if !target.enabled}
+                <span
+                  class="rounded-control border border-status-neutral-border
+                         bg-status-neutral-bg px-1.5 py-0.5 font-mono text-[11px]
+                         text-status-neutral-text"
+                >
+                  disabled
+                </span>
+              {/if}
+              {#if target.admissibility?.status === "inadmissible"}
+                <StatusBadge
+                  tone="warning"
+                  label="not admissible"
+                  size="sm"
+                  live={false}
+                  title={target.admissibility.reason}
+                />
+              {/if}
+            </div>
+            <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
+              {formatTargetResources(target)}
+            </p>
+            {#if target.admissibility?.status === "inadmissible"}
+              <p class="mt-1 text-xs text-status-warning-text">
+                {target.admissibility.reason}
+              </p>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
 
   <div class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
