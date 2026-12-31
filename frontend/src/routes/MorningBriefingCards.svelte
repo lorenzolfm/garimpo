@@ -46,6 +46,10 @@
     "hover:border-fg-secondary hover:bg-surface-elevated";
   const rowTitleClass =
     "line-clamp-2 break-words text-sm font-medium text-fg-primary group-hover:underline";
+  const capacityCellClass =
+    "min-w-0 rounded-control border border-border-subtle bg-surface-subtle px-2 py-2 " +
+    "text-center sm:px-1";
+  const capacityLabelClass = "font-mono text-xs text-fg-muted uppercase";
 
   function failureBadgeLabel(count: number): string {
     return `${count} recent ${count === 1 ? "failure" : "failures"}`;
@@ -72,22 +76,24 @@
 </script>
 
 {#snippet inlineError(problem: string, retryLabel: string)}
-  {#snippet retryAction()}
-    <Button
-      type="button"
-      variant="secondary"
-      size="sm"
-      onclick={onRetry}
-      disabled={retrying}
-      aria-label={retryLabel}
-      class="min-h-9 disabled:cursor-wait disabled:opacity-70"
-    >
-      {retrying ? "Retrying…" : "Retry"}
-    </Button>
-  {/snippet}
-  <AlertBanner tone="error" class="mt-3.5" action={onRetry ? retryAction : undefined}>
-    <p class="text-xs leading-relaxed">{problem}</p>
-  </AlertBanner>
+  <div class="mt-3.5 space-y-2.5">
+    <AlertBanner tone="error">
+      <p class="text-xs leading-relaxed">{problem}</p>
+    </AlertBanner>
+    {#if onRetry}
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        onclick={onRetry}
+        disabled={retrying}
+        aria-label={retryLabel}
+        class="disabled:cursor-wait disabled:opacity-70"
+      >
+        {retrying ? "Retrying…" : "Retry"}
+      </Button>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet fallbackCopy()}
@@ -171,11 +177,8 @@
             {/if}
 
             <dl class="grid grid-cols-2 gap-1.5 sm:grid-cols-5 md:grid-cols-3">
-              <div
-                class="min-w-0 rounded-control border border-border-subtle bg-surface-subtle px-2
-                       py-2 text-center sm:px-1"
-              >
-                <dt class="font-mono text-xs text-fg-muted uppercase">Online</dt>
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Online</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -185,11 +188,8 @@
                   {cap.online}
                 </dd>
               </div>
-              <div
-                class="min-w-0 rounded-control border border-border-subtle bg-surface-subtle px-2
-                       py-2 text-center sm:px-1"
-              >
-                <dt class="font-mono text-xs text-fg-muted uppercase">Gated</dt>
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Gated</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -199,11 +199,8 @@
                   {cap.gated}
                 </dd>
               </div>
-              <div
-                class="min-w-0 rounded-control border border-border-subtle bg-surface-subtle px-2
-                       py-2 text-center sm:px-1"
-              >
-                <dt class="font-mono text-xs text-fg-muted uppercase">Draining</dt>
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Draining</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -213,11 +210,8 @@
                   {cap.draining}
                 </dd>
               </div>
-              <div
-                class="min-w-0 rounded-control border border-border-subtle bg-surface-subtle px-2
-                       py-2 text-center sm:px-1"
-              >
-                <dt class="font-mono text-xs text-fg-muted uppercase">Paused</dt>
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Paused</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -227,11 +221,8 @@
                   {cap.paused}
                 </dd>
               </div>
-              <div
-                class="col-span-2 min-w-0 rounded-control border border-border-subtle
-                       bg-surface-subtle px-2 py-2 text-center sm:col-span-1 sm:px-1"
-              >
-                <dt class="font-mono text-xs text-fg-muted uppercase">Offline</dt>
+              <div class={[capacityCellClass, "col-span-2 sm:col-span-1"]}>
+                <dt class={capacityLabelClass}>Offline</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",

@@ -766,7 +766,7 @@ describe("MorningBriefingCards SSR", () => {
     assert.doesNotMatch(body, /title="garimpo"/);
     assert.match(
       body,
-      /class="[^"]*\bline-clamp-2\b[^"]*\bbreak-words\b[^"]*"[^>]*>[\s\S]*?Fuzz crash/,
+      /<p class="[^"]*\bline-clamp-2\b[^"]*\bbreak-words\b[^"]*">\s*Fuzz crash\s*<\/p>/,
     );
     const statusRegions = body.match(/role="status"/g) ?? [];
     assert.equal(statusRegions.length, 1);
@@ -805,8 +805,11 @@ describe("MorningBriefingCards SSR", () => {
       );
     }
     assert.match(body, /No open insights/);
-    assert.match(body, /Schedule unavailable\./);
-    assert.match(body, /role="alert"[^>]*>[\s\S]*?Schedule unavailable\./);
+    assert.match(
+      body.replace(/<!--[^>]*-->/g, ""),
+      /<div role="alert"[^>]*>\s*<p[^>]*>Schedule unavailable\.<\/p>\s*<\/div>\s*<button/,
+      "expected Retry outside the alert, whose text would change on each automatic refresh",
+    );
     const errorStatusRegions = body.match(/role="status"/g) ?? [];
     assert.equal(errorStatusRegions.length, 1);
     assert.match(body, /aria-label="Retry loading scheduled windows"/);
@@ -907,7 +910,7 @@ describe("MorningBriefingCards SSR", () => {
     assert.doesNotMatch(body, /title="parse error at line 14/);
     assert.match(
       body,
-      /<p[^>]*class="[^"]*\bbreak-words\b[^"]*"[^>]*>[\s\S]*?parse error at line 14/,
+      /<p class="[^"]*\bbreak-words\b[^"]*">\s*parse error at line 14 unknown field/,
     );
   });
 
