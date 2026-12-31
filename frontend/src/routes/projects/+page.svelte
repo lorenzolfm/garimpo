@@ -24,6 +24,7 @@
     GITHUB_APP_SETTINGS_URL,
     STARTER_CI_TEMPLATES,
     formatConfigSyncErrorPreview,
+    fullConfigSyncErrorIfTruncated,
     hasConfigSyncError,
     normalizeDefaultBranch,
     projectStatus,
@@ -242,7 +243,8 @@
 
 {#snippet disclosureChevron()}
   <svg
-    class="h-4 w-4 shrink-0 text-fg-secondary transition-transform group-open:rotate-180"
+    class="h-4 w-4 shrink-0 text-fg-secondary transition-transform
+           in-[details[open]>summary]:rotate-180"
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
@@ -374,11 +376,9 @@
           {@const syncErrorPreview = project.enabled
             ? formatConfigSyncErrorPreview(project.configSyncError)
             : null}
-          {@const fullSyncError = project.enabled ? (project.configSyncError?.trim() ?? "") : ""}
-          {@const hasTruncatedSyncError =
-            syncErrorPreview !== null &&
-            fullSyncError.length > 0 &&
-            fullSyncError.replace(/\s+/g, " ") !== syncErrorPreview}
+          {@const fullSyncError = project.enabled
+            ? fullConfigSyncErrorIfTruncated(project.configSyncError)
+            : null}
           <li class="space-y-3 px-6 py-5">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="min-w-0 space-y-1.5">
@@ -499,7 +499,7 @@
                 {#if syncErrorPreview}
                   <div class="space-y-1.5 text-xs">
                     <div class="flex min-w-0 items-baseline gap-2">
-                      <p class="min-w-0 truncate font-mono text-status-error-text">
+                      <p class="min-w-0 font-mono text-status-error-text">
                         {syncErrorPreview}
                       </p>
                       <a
@@ -510,8 +510,8 @@
                         View details
                       </a>
                     </div>
-                    {#if hasTruncatedSyncError}
-                      <details class="group">
+                    {#if fullSyncError !== null}
+                      <details>
                         <summary
                           class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center
                                  justify-between gap-2 font-medium text-fg-secondary
@@ -594,12 +594,7 @@
       </SurfaceCard>
 
       <SurfaceCard as="div" padding="sm">
-        <details
-          id="starter-ci-config"
-          class="group"
-          bind:this={starterCiDetails}
-          bind:open={starterCiOpen}
-        >
+        <details id="starter-ci-config" bind:this={starterCiDetails} bind:open={starterCiOpen}>
           <summary
             class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center justify-between
                    gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider
@@ -766,7 +761,7 @@
   </div>
 
   <SurfaceCard as="section" padding="sm">
-    <details class="group" bind:this={localFormDetails} bind:open={localFormOpen}>
+    <details bind:this={localFormDetails} bind:open={localFormOpen}>
       <summary
         class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center justify-between
                gap-2 text-sm font-medium text-fg-primary [&::-webkit-details-marker]:hidden"
@@ -895,7 +890,7 @@
           trust policy "trusted authors only: the owner, no forks".
         </p>
 
-        <details class="group border-t border-border-subtle pt-3" bind:open={advancedOpen}>
+        <details class="border-t border-border-subtle pt-3" bind:open={advancedOpen}>
           <summary
             class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center justify-between
                    gap-2 text-xs font-medium text-fg-secondary hover:text-fg-primary

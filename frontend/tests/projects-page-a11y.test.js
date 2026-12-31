@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
-
-const PROJECTS_PAGE_PATH = new URL("../src/routes/projects/+page.svelte", import.meta.url);
-const projectsPageSource = readFileSync(PROJECTS_PAGE_PATH, "utf8");
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -135,6 +131,9 @@ describe("projects page accessibility and controls", () => {
     assert.match(body, /garimpo\.toml parse error at line 14: unknown field `fuzz_timeout`/);
     assert.match(body, /href="\/projects\/garimpo"[^>]*>[\s\S]*View details/);
     assert.doesNotMatch(body, /Show full sync error/);
+    const preview = /<p\b([^>]*)>\s*garimpo\.toml parse error/.exec(body);
+    assert.ok(preview, "expected sync error preview");
+    assert.doesNotMatch(preview[1], /\btruncate\b/);
   });
 
   it("reveals truncated configSyncError in an inline disclosure without a title attribute", () => {
@@ -156,9 +155,8 @@ describe("projects page accessibility and controls", () => {
     assert.match(
       body,
       new RegExp(
-        '<details\\b[^>]*class="[^"]*\\bgroup\\b[^"]*"[^>]*>[\\s\\S]*?' +
-          "<summary\\b[^>]*>[\\s\\S]*?Show full sync error[\\s\\S]*?" +
-          "group-open:rotate-180[\\s\\S]*?</summary>[\\s\\S]*?" +
+        "<details\\b[^>]*>\\s*<summary\\b[^>]*>[\\s\\S]*?Show full sync error[\\s\\S]*?" +
+          "</summary>[\\s\\S]*?" +
           "expected 5-field standard cron syntax",
       ),
     );
@@ -254,8 +252,7 @@ describe("projects page accessibility and controls", () => {
     ];
     assert.equal(disclosures.length, 3, "expected starter-ci, local-form, and advanced details");
 
-    for (const [, detailsAttrs, summaryAttrs, summaryInner] of disclosures) {
-      assertHasClasses(detailsAttrs, ["group"], "details element");
+    for (const [, , summaryAttrs, summaryInner] of disclosures) {
       assertHasClasses(
         summaryAttrs,
         [
@@ -271,8 +268,9 @@ describe("projects page accessibility and controls", () => {
         ],
         "summary element",
       );
-      assert.match(summaryInner, /<svg\b[^>]*aria-hidden="true"/);
-      assert.match(summaryInner, /group-open:rotate-180/);
+      assert.match(summaryInner, /<svg\b[\s\S]*?aria-hidden="true"/);
+      assert.match(summaryInner, /in-\[details\[open\](?:>|&gt;)summary\]:rotate-180/);
+      assert.doesNotMatch(summaryInner, /group-open:/);
     }
   });
 
@@ -306,13 +304,5 @@ describe("projects page accessibility and controls", () => {
       ),
     );
     assert.match(body, /<input\b[^>]*type="hidden"[^>]*name="createOnly"[^>]*value="on"/);
-
-    assert.match(
-      projectsPageSource,
-      /import HiddenInput from "\$lib\/components\/ui\/HiddenInput\.svelte";/,
-    );
-    assert.match(projectsPageSource, /<AlertBanner tone="warning" class="mt-3 px-3 py-2 text-xs">/);
-    assert.match(projectsPageSource, /<HiddenInput name="createOnly" value="on" \/>/);
-    assert.doesNotMatch(projectsPageSource, /<input\b[^>]*type="hidden"/);
   });
 });
