@@ -129,8 +129,10 @@
   });
   const lineColWidth = $derived(`${Math.max(3.5, String(summary.lineCount).length + 0.5)}ch`);
   const pageIndex = $derived(Math.min(pinnedPage ?? summary.lastPage, summary.lastPage));
+  const isTailPage = $derived(pageIndex === summary.lastPage);
+  const tailRevision = $derived(isTailPage ? summary.tailRevision : -1);
   const lines = $derived.by(() => {
-    void summary;
+    void tailRevision;
     return pages.read(pageIndex);
   });
   const groupExpansion = $derived.by<GroupExpansion>(() => {
@@ -145,8 +147,16 @@
     }
     return expansion;
   });
+  const pageHasTailGroup = $derived.by(() => {
+    if (isTailPage) {
+      return true;
+    }
+    void summary.lastPage;
+    return pages.hasGroupSpanningToTail(pageIndex);
+  });
+  const pageNodesRevision = $derived(pageHasTailGroup ? summary.tailRevision : -1);
   const pageNodes = $derived.by<PageNode[]>(() => {
-    void summary;
+    void pageNodesRevision;
     const roots: PageNode[] = [];
     const stack: PageGroupNode[] = [];
     const pushNode = (node: PageNode) => {

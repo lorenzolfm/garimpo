@@ -254,12 +254,18 @@ export function groupByJob(chunks: DecodedChunk[]): Map<string, JobLog> {
   return grouped;
 }
 
+export function isErrorPlainText(stream: LogStreamName, plain: string): boolean {
+  if (stream === "system" || plain.length === 0) {
+    return false;
+  }
+  return ERROR_LINE_PATTERNS.some((pattern) => pattern.test(plain));
+}
+
 export function isErrorLogLine(stream: LogStreamName, text: string): boolean {
   if (stream === "system" || text.length === 0) {
     return false;
   }
-  const plain = stripAnsi(text);
-  return plain.length > 0 && ERROR_LINE_PATTERNS.some((pattern) => pattern.test(plain));
+  return isErrorPlainText(stream, stripAnsi(text));
 }
 
 function stripTrailingCarriageReturn(text: string): string {
@@ -272,6 +278,7 @@ export function appendLogLines(
   text: string,
   lineOffset = 0,
   receivedAt?: string,
+  plainLines?: string[],
 ): void {
   if (text === "") {
     return;
@@ -286,6 +293,14 @@ export function appendLogLines(
     const index = continues ? lines.length - 1 : lines.length;
     const combined = continues ? last.text + rawPart : rawPart;
     const lineText = hasNewline ? stripTrailingCarriageReturn(combined) : combined;
+    let isError = false;
+    if (plainLines !== undefined) {
+      const plain = lineText.length === 0 ? "" : stripAnsi(lineText);
+      plainLines[index] = plain;
+      isError = isErrorPlainText(stream, plain);
+    } else {
+      isError = isErrorLogLine(stream, lineText);
+    }
     const at = continues ? last.receivedAt : receivedAt;
     lines[index] = {
       ...(at && { receivedAt: at }),
@@ -293,7 +308,7 @@ export function appendLogLines(
       stream,
       text: lineText,
       terminated: hasNewline,
-      isError: isErrorLogLine(stream, lineText),
+      isError,
     };
 
     if (!hasNewline) {
@@ -367,12 +382,11 @@ export function parseLineFragment(hash: string): LogLineFragment | null {
   return { jobId, line };
 }
 
-export function parseLogGroupMarker(stream: LogStreamName, text: string): LogGroupMarker | null {
-  if (stream === "system" || text.length === 0) {
-    return null;
-  }
-  const plain = stripAnsi(text);
-  if (plain.length === 0) {
+export function parseLogGroupMarkerPlain(
+  stream: LogStreamName,
+  plain: string,
+): LogGroupMarker | null {
+  if (stream === "system" || plain.length === 0) {
     return null;
   }
   const githubStart = GITHUB_GROUP_START_PATTERN.exec(plain);
@@ -406,6 +420,13 @@ export function parseLogGroupMarker(stream: LogStreamName, text: string): LogGro
   return null;
 }
 
+export function parseLogGroupMarker(stream: LogStreamName, text: string): LogGroupMarker | null {
+  if (stream === "system" || text.length === 0) {
+    return null;
+  }
+  return parseLogGroupMarkerPlain(stream, stripAnsi(text));
+}
+
 export const LOG_GROUP_DEPTH_MAX = 32;
 
 export type LogGroupStack = {
@@ -413,67 +434,87 @@ export type LogGroupStack = {
   overflow: number;
 };
 
+export function scanLogGroupLine(
+  line: LogLine,
+  groups: Map<string, MutableLogGroup>,
+  stack: LogGroupStack,
+  ends: Set<number>,
+  plain?: string,
+): void {
+  const { open } = stack;
+  const marker =
+    plain !== undefined
+      ? parseLogGroupMarkerPlain(line.stream, plain)
+      : parseLogGroupMarker(line.stream, line.text);
+  if (marker?.kind === "start" && marker.syntax === "buildkite") {
+    const previous = open.findIndex((group) => group.syntax === "buildkite");
+    if (previous !== -1) {
+      for (const group of open.splice(previous)) {
+        group.closed = true;
+      }
+      stack.overflow = 0;
+    }
+  }
+
+  if (marker?.kind === "end") {
+    const top = open.at(-1);
+    if (stack.overflow > 0) {
+      stack.overflow--;
+    } else if (top?.syntax === "github") {
+      for (const group of open) {
+        group.endLine = line.number;
+      }
+      top.closed = true;
+      open.pop();
+      ends.add(line.number);
+      return;
+    }
+  }
+
+  for (const group of open) {
+    group.lineCount++;
+    group.endLine = line.number;
+    group.hasError ||= line.isError;
+  }
+  if (marker?.kind !== "start") {
+    return;
+  }
+  if (open.length === LOG_GROUP_DEPTH_MAX) {
+    if (marker.syntax === "github") {
+      stack.overflow++;
+    }
+    return;
+  }
+  const group: MutableLogGroup = {
+    id: `group-${line.number}`,
+    title: marker.title,
+    syntax: marker.syntax,
+    startLine: line.number,
+    endLine: line.number,
+    defaultExpanded: marker.defaultExpanded,
+    hasError: line.isError,
+    lineCount: 0,
+    closed: false,
+    parentId: open.at(-1)?.id ?? null,
+  };
+  groups.set(group.id, group);
+  open.push(group);
+}
+
 export function scanLogGroups(
   lines: readonly LogLine[],
   groups: Map<string, MutableLogGroup>,
   stack: LogGroupStack,
   ends: Set<number>,
+  plainLines?: readonly string[],
 ): void {
-  const { open } = stack;
-  for (const line of lines) {
-    const marker = parseLogGroupMarker(line.stream, line.text);
-    if (marker?.kind === "start" && marker.syntax === "buildkite") {
-      const previous = open.findIndex((group) => group.syntax === "buildkite");
-      if (previous !== -1) {
-        for (const group of open.splice(previous)) {
-          group.closed = true;
-        }
-        stack.overflow = 0;
-      }
-    }
-
-    if (marker?.kind === "end") {
-      const top = open.at(-1);
-      if (stack.overflow > 0) {
-        stack.overflow--;
-      } else if (top?.syntax === "github") {
-        for (const group of open) {
-          group.endLine = line.number;
-        }
-        top.closed = true;
-        open.pop();
-        ends.add(line.number);
-        continue;
-      }
-    }
-
-    for (const group of open) {
-      group.lineCount++;
-      group.endLine = line.number;
-      group.hasError ||= line.isError;
-    }
-    if (marker?.kind !== "start") {
-      continue;
-    }
-    if (open.length === LOG_GROUP_DEPTH_MAX) {
-      if (marker.syntax === "github") {
-        stack.overflow++;
-      }
-      continue;
-    }
-    const group: MutableLogGroup = {
-      id: `group-${line.number}`,
-      title: marker.title,
-      syntax: marker.syntax,
-      startLine: line.number,
-      endLine: line.number,
-      defaultExpanded: marker.defaultExpanded,
-      hasError: line.isError,
-      lineCount: 0,
-      closed: false,
-      parentId: open.at(-1)?.id ?? null,
-    };
-    groups.set(group.id, group);
-    open.push(group);
+  for (let index = 0; index < lines.length; index += 1) {
+    scanLogGroupLine(
+      lines[index],
+      groups,
+      stack,
+      ends,
+      plainLines !== undefined ? plainLines[index] : undefined,
+    );
   }
 }

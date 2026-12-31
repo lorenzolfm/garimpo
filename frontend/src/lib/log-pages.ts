@@ -2,10 +2,11 @@ import { stripAnsi } from "$lib/ansi";
 import { assertInvariant } from "$lib/invariant";
 import { MAX_HIGHLIGHT_MATCHES, searchLogLines } from "$lib/log-search";
 import {
+  appendLogLines,
   appendSegment,
   indexLogLines,
   parsePageAnsiRuns,
-  scanLogGroups,
+  scanLogGroupLine,
   type LogGroup,
   type LogGroupStack,
   type LogLine,
@@ -23,6 +24,7 @@ export type LogPagesSummary = {
   readonly firstError: number | null;
   readonly errorLines: readonly number[];
   readonly errorCount: number;
+  readonly tailRevision: number;
 };
 
 export function resolveActiveErrorIndex(
@@ -132,14 +134,26 @@ export class LogPages {
   readonly #committedStack: LogGroupStack = { open: [], overflow: 0 };
   readonly #committedEnds = new Set<number>();
   readonly #committedErrors: number[] = [];
-  readonly #tailEnds = new Set<number>();
-  #tailGroups = new Map<string, MutableLogGroup>();
+  readonly #tailFinalizedEnds = new Set<number>();
+  readonly #partialGroups = new Map<string, MutableLogGroup>();
+  readonly #partialEnds = new Set<number>();
+  #tailFinalizedGroups = new Map<string, MutableLogGroup>();
+  #tailFinalizedStack: LogGroupStack = { open: [], overflow: 0 };
+  #tailFinalizedErrors: number[] = [];
+  #tailFinalizedErrorCount = 0;
+  #tailFinalizedCount = 0;
+  #partialEnd: number | null = null;
 
   #cursor: Position = { segment: 0, offset: 0 };
   #lineCount = 0;
   #committedErrorCount = 0;
   #partial: LogSegment["stream"] | null = null;
   #tail: LogLine[] = [];
+  #tailPlain: string[] = [];
+  #tailRevision = 0;
+  #tailSnapshot: readonly LogLine[] = [];
+  #tailSnapshotRevision = 0;
+  #summary: LogPagesSummary | null = null;
   #query = "";
   #counts: number[] = [];
 
@@ -148,64 +162,65 @@ export class LogPages {
   }
 
   update(): LogPagesSummary {
+    let changed = false;
     for (let segment = this.#cursor.segment; segment < this.#segments.length; segment++) {
-      const { stream, text } = this.#segments[segment];
+      const { stream, text, receivedAt } = this.#segments[segment];
       let offset = segment === this.#cursor.segment ? this.#cursor.offset : 0;
       while (offset < text.length) {
-        if (this.#partial !== stream) {
-          if (this.#lineCount === this.#starts.length * LOG_PAGE_LINES) {
-            const completed = this.#starts.length - 1;
-            this.#starts.push({ segment, offset });
-            const lines = this.#readPage(completed);
-            this.#startStyles.push(
-              parsePageAnsiRuns(lines, this.#startStyles[completed]).endStyles,
-            );
-            scanLogGroups(lines, this.#committedGroups, this.#committedStack, this.#committedEnds);
-            this.#startGroupIds.push(this.#committedStack.open.map((group) => group.id));
-            for (const line of lines) {
-              if (line.isError) {
-                this.#committedErrorCount += 1;
-                if (this.#committedErrors.length < LOG_ERROR_LINES_MAX) {
-                  const prev = this.#committedErrors.at(-1) ?? 0;
-                  assertInvariant(
-                    line.number > prev,
-                    `committed error line ${line.number} must exceed previous ${prev}`,
-                  );
-                  this.#committedErrors.push(line.number);
-                }
+        const pageStartOffset = offset;
+        let pageEndOffset = offset;
+        let startedNewPage = false;
+        while (offset < text.length) {
+          if (this.#partial !== stream) {
+            if (this.#lineCount === this.#starts.length * LOG_PAGE_LINES) {
+              if (pageEndOffset > pageStartOffset) {
+                this.#appendTailSlice(
+                  stream,
+                  text.slice(pageStartOffset, pageEndOffset),
+                  receivedAt,
+                );
               }
+              const completed = this.#starts.length - 1;
+              this.#starts.push({ segment, offset });
+              this.#commitTailPage(completed);
+              startedNewPage = true;
+              break;
             }
+            this.#lineCount++;
           }
-          this.#lineCount++;
+          const end = text.indexOf("\n", offset);
+          this.#partial = end === -1 ? stream : null;
+          offset = end === -1 ? text.length : end + 1;
+          pageEndOffset = offset;
         }
-        const end = text.indexOf("\n", offset);
-        this.#partial = end === -1 ? stream : null;
-        offset = end === -1 ? text.length : end + 1;
+        if (!startedNewPage && pageEndOffset > pageStartOffset) {
+          this.#appendTailSlice(stream, text.slice(pageStartOffset, pageEndOffset), receivedAt);
+        }
+        changed = true;
       }
       this.#cursor = { segment, offset };
     }
-    const lastPage = this.#starts.length - 1;
-    this.#tail = this.#readPage(lastPage);
-    this.#tailGroups = new Map<string, MutableLogGroup>();
-    this.#tailEnds.clear();
-    const open = this.#committedStack.open.map((group) => ({ ...group }));
-    for (const group of open) {
-      this.#tailGroups.set(group.id, group);
+    if (!changed && this.#summary !== null) {
+      return this.#summary;
     }
-    const tailStack = { open, overflow: this.#committedStack.overflow };
-    scanLogGroups(this.#tail, this.#tailGroups, tailStack, this.#tailEnds);
-    const errorLines = [...this.#committedErrors];
-    let errorCount = this.#committedErrorCount;
-    for (const line of this.#tail) {
-      if (line.isError) {
+    if (changed) {
+      this.#tailRevision += 1;
+    }
+    this.#refreshPartialTail();
+    const lastPage = this.#starts.length - 1;
+    const errorLines = [...this.#committedErrors, ...this.#tailFinalizedErrors];
+    let errorCount = this.#committedErrorCount + this.#tailFinalizedErrorCount;
+    if (this.#tailFinalizedCount < this.#tail.length) {
+      const partialLine = this.#tail[this.#tailFinalizedCount];
+      if (partialLine.isError) {
         errorCount += 1;
         if (errorLines.length < LOG_ERROR_LINES_MAX) {
           const prev = errorLines.at(-1) ?? 0;
           assertInvariant(
-            line.number > prev,
-            `tail error line ${line.number} must exceed previous ${prev}`,
+            partialLine.number > prev,
+            `tail error line ${partialLine.number} must exceed previous ${prev}`,
           );
-          errorLines.push(line.number);
+          errorLines.push(partialLine.number);
         }
       }
     }
@@ -222,17 +237,147 @@ export class LogPages {
       (errorCount === 0) === (firstError === null),
       "firstError presence must agree with errorCount",
     );
-    return {
+    this.#summary = {
       lastPage,
       lineCount: this.#lineCount,
       firstError,
       errorLines,
       errorCount,
+      tailRevision: this.#tailRevision,
     };
+    return this.#summary;
+  }
+
+  #appendTailSlice(stream: LogSegment["stream"], text: string, receivedAt?: string): void {
+    const page = this.#starts.length - 1;
+    appendLogLines(this.#tail, stream, text, page * LOG_PAGE_LINES, receivedAt, this.#tailPlain);
+    const tailLength = this.#tail.length;
+    const newFinalized =
+      tailLength === 0 || this.#tail[tailLength - 1].terminated ? tailLength : tailLength - 1;
+    this.#foldFinalizedTailLines(newFinalized);
+  }
+
+  #foldFinalizedTailLines(targetCount: number): void {
+    for (let index = this.#tailFinalizedCount; index < targetCount; index += 1) {
+      const line = this.#tail[index];
+      scanLogGroupLine(
+        line,
+        this.#tailFinalizedGroups,
+        this.#tailFinalizedStack,
+        this.#tailFinalizedEnds,
+        this.#tailPlain[index],
+      );
+      if (line.isError) {
+        this.#tailFinalizedErrorCount += 1;
+        if (this.#committedErrors.length + this.#tailFinalizedErrors.length < LOG_ERROR_LINES_MAX) {
+          const prev = this.#tailFinalizedErrors.at(-1) ?? this.#committedErrors.at(-1) ?? 0;
+          assertInvariant(
+            line.number > prev,
+            `tail error line ${line.number} must exceed previous ${prev}`,
+          );
+          this.#tailFinalizedErrors.push(line.number);
+        }
+      }
+    }
+    this.#tailFinalizedCount = targetCount;
+  }
+
+  #refreshPartialTail(): void {
+    this.#partialGroups.clear();
+    this.#partialEnd = null;
+    if (this.#tailFinalizedCount >= this.#tail.length) {
+      return;
+    }
+    const partialLine = this.#tail[this.#tailFinalizedCount];
+    const partialPlain = this.#tailPlain[this.#tailFinalizedCount];
+    const open = this.#tailFinalizedStack.open.map((group) => ({ ...group }));
+    for (const group of open) {
+      this.#partialGroups.set(group.id, group);
+    }
+    this.#partialEnds.clear();
+    scanLogGroupLine(
+      partialLine,
+      this.#partialGroups,
+      { open, overflow: this.#tailFinalizedStack.overflow },
+      this.#partialEnds,
+      partialPlain,
+    );
+    if (this.#partialEnds.size > 0) {
+      this.#partialEnd = partialLine.number;
+    }
+  }
+
+  #commitTailPage(completed: number): void {
+    assertInvariant(
+      this.#tail.length === LOG_PAGE_LINES,
+      `committed page ${completed} expected ${LOG_PAGE_LINES} lines, got ${this.#tail.length}`,
+    );
+    if (this.#tailFinalizedCount < this.#tail.length) {
+      this.#foldFinalizedTailLines(this.#tail.length);
+    }
+    this.#startStyles.push(parsePageAnsiRuns(this.#tail, this.#startStyles[completed]).endStyles);
+    for (const [id, group] of this.#tailFinalizedGroups) {
+      this.#committedGroups.set(id, group);
+    }
+    this.#committedStack.open = this.#tailFinalizedStack.open;
+    this.#committedStack.overflow = this.#tailFinalizedStack.overflow;
+    this.#startGroupIds.push(this.#committedStack.open.map((group) => group.id));
+    for (const endLine of this.#tailFinalizedEnds) {
+      this.#committedEnds.add(endLine);
+    }
+    this.#committedErrorCount += this.#tailFinalizedErrorCount;
+    for (const lineNumber of this.#tailFinalizedErrors) {
+      if (this.#committedErrors.length < LOG_ERROR_LINES_MAX) {
+        const prev = this.#committedErrors.at(-1) ?? 0;
+        assertInvariant(
+          lineNumber > prev,
+          `committed error line ${lineNumber} must exceed previous ${prev}`,
+        );
+        this.#committedErrors.push(lineNumber);
+      }
+    }
+
+    this.#tail = [];
+    this.#tailPlain = [];
+    this.#tailFinalizedCount = 0;
+    this.#tailFinalizedGroups = new Map<string, MutableLogGroup>();
+    this.#tailFinalizedEnds.clear();
+    this.#tailFinalizedErrors = [];
+    this.#tailFinalizedErrorCount = 0;
+    this.#partialGroups.clear();
+    this.#partialEnd = null;
+    const open = this.#committedStack.open.map((group) => ({ ...group }));
+    for (const group of open) {
+      this.#tailFinalizedGroups.set(group.id, group);
+    }
+    this.#tailFinalizedStack = { open, overflow: this.#committedStack.overflow };
   }
 
   read(page: number): readonly LogLine[] {
-    return page === this.#starts.length - 1 ? this.#tail : this.#readPage(page);
+    if (page === this.#starts.length - 1) {
+      if (this.#tailSnapshotRevision !== this.#tailRevision) {
+        this.#tailSnapshot = this.#tail.slice();
+        this.#tailSnapshotRevision = this.#tailRevision;
+      }
+      return this.#tailSnapshot;
+    }
+    return this.#readPage(page);
+  }
+
+  hasGroupSpanningToTail(page: number): boolean {
+    if (page >= this.#starts.length - 1) {
+      return true;
+    }
+    const nextIds = this.#startGroupIds[page + 1];
+    if (nextIds === undefined || nextIds.length === 0) {
+      return false;
+    }
+    for (const id of nextIds) {
+      if (this.#tailFinalizedGroups.has(id)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   startStyles(page: number): StreamStyles {
@@ -244,31 +389,50 @@ export class LogPages {
   }
 
   group(id: string): LogGroup | undefined {
-    return this.#tailGroups.get(id) ?? this.#committedGroups.get(id);
+    return (
+      this.#partialGroups.get(id) ??
+      this.#tailFinalizedGroups.get(id) ??
+      this.#committedGroups.get(id)
+    );
   }
 
   *groups(): Iterable<LogGroup> {
     for (const [id, group] of this.#committedGroups) {
-      yield this.#tailGroups.get(id) ?? group;
+      yield this.#partialGroups.get(id) ?? this.#tailFinalizedGroups.get(id) ?? group;
     }
-    for (const [id, group] of this.#tailGroups) {
+    for (const [id, group] of this.#tailFinalizedGroups) {
       if (!this.#committedGroups.has(id)) {
+        yield this.#partialGroups.get(id) ?? group;
+      }
+    }
+    for (const [id, group] of this.#partialGroups) {
+      if (!this.#committedGroups.has(id) && !this.#tailFinalizedGroups.has(id)) {
         yield group;
       }
     }
   }
 
   isGroupEnd(line: number): boolean {
-    return this.#tailEnds.has(line) || this.#committedEnds.has(line);
+    return (
+      line === this.#partialEnd ||
+      this.#tailFinalizedEnds.has(line) ||
+      this.#committedEnds.has(line)
+    );
   }
 
   searchableLines(lines: readonly LogLine[]) {
-    return lines.map((line) => {
+    const useTailPlain =
+      (lines === this.#tail ||
+        (lines === this.#tailSnapshot && this.#tailSnapshotRevision === this.#tailRevision)) &&
+      lines.length === this.#tailPlain.length;
+    return lines.map((line, index) => {
       if (this.isGroupEnd(line.number)) {
         return { plainText: "" };
       }
       const header = this.group(`group-${line.number}`);
-      return { plainText: header?.title ?? stripAnsi(line.text) };
+      return {
+        plainText: header?.title ?? (useTailPlain ? this.#tailPlain[index] : stripAnsi(line.text)),
+      };
     });
   }
 
