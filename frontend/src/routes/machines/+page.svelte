@@ -21,6 +21,7 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TabList from "$lib/components/ui/TabList.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { rowFailureFocusTargetId } from "$lib/machine-focus";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
     CODE_PROJECTS_INPUT_MAX,
@@ -339,8 +340,8 @@
       ? failure
       : null,
   );
-  const rowError = $derived(
-    failure && failure.action !== "pair" && !activeEditErrors ? failure.problem : null,
+  const rowFailure = $derived(
+    failure && failure.action !== "pair" && !activeEditErrors ? failure : null,
   );
   const controlsActive = $derived(activeRow !== null || pending !== null);
 
@@ -1044,7 +1045,11 @@
                     {/if}
                   </div>
                   {#if cliSnippet}
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                     <pre
+                      tabindex="0"
+                      role="region"
+                      aria-label="Linux CLI command"
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
                              p-3 font-mono text-xs text-fg-primary"><code>{cliSnippet}</code></pre>
                   {:else}
@@ -1087,7 +1092,11 @@
                       class="font-mono"
                     />
                   </div>
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                   <pre
+                    tabindex="0"
+                    role="region"
+                    aria-label="Store pairing token with sops command"
                     class="overflow-x-auto rounded-control border border-border-default bg-canvas
                            p-3 font-mono text-xs text-fg-primary"><code>{sopsCommand}</code></pre>
                 </div>
@@ -1110,7 +1119,11 @@
                     {/if}
                   </div>
                   {#if setupSnippets}
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                     <pre
+                      tabindex="0"
+                      role="region"
+                      aria-label={`NixOS host configuration (${onboardingPreset})`}
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.nixos}</code
@@ -1185,7 +1198,11 @@
                     {/if}
                   </div>
                   {#if setupSnippets}
+                    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                     <pre
+                      tabindex="0"
+                      role="region"
+                      aria-label={`nix-darwin configuration (${onboardingPreset})`}
                       class="overflow-x-auto rounded-control border border-border-default bg-canvas
                              p-3 font-mono text-xs text-fg-primary"><code
                         >{setupSnippets.darwin}</code
@@ -1241,7 +1258,11 @@
                       <p class="font-medium text-fg-primary">
                         1. Keep on AC power and disable idle AC sleep:
                       </p>
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                       <pre
+                        tabindex="0"
+                        role="region"
+                        aria-label="macOS AC power and idle sleep commands"
                         class="overflow-x-auto rounded-control border border-border-default
                                bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
                           >{MACOS_ALWAYS_ON_AC_COMMANDS}</code
@@ -1251,7 +1272,11 @@
                       <p class="font-medium text-fg-primary">
                         2. Optional closed-lid (clamshell) operation without an external display:
                       </p>
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                       <pre
+                        tabindex="0"
+                        role="region"
+                        aria-label="macOS closed-lid clamshell command"
                         class="overflow-x-auto rounded-control border border-border-default
                                bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
                           >{MACOS_ALWAYS_ON_CLAMSHELL_COMMAND}</code
@@ -1265,7 +1290,11 @@
                       <p class="font-medium text-fg-primary">
                         3. Verify sleep assertions and launchd state:
                       </p>
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                       <pre
+                        tabindex="0"
+                        role="region"
+                        aria-label="macOS sleep assertions and launchd verification commands"
                         class="overflow-x-auto rounded-control border border-border-default
                                bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
                           >{MACOS_ALWAYS_ON_VERIFY_COMMANDS}</code
@@ -1287,16 +1316,18 @@
     </section>
   {/if}
 
-  {#if rowError}
+  {#if rowFailure}
     <AlertBanner tone="error">
-      {rowError}
+      {rowFailure.problem}
       {#snippet action()}
         <Button
           type="button"
           variant="secondary"
           size="sm"
           onclick={() => {
+            const targetId = rowFailureFocusTargetId(rowFailure, data.workers);
             failure = null;
+            void focusElementById(targetId);
           }}
           class="font-mono"
         >
@@ -1645,10 +1676,10 @@
                   disabled={busy}
                   aria-expanded={isEditing}
                   aria-controls={`edit-row-${worker.id}`}
-                  aria-label={`Edit ${worker.name}`}
+                  aria-label={isEditing ? `Cancel edit for ${worker.name}` : `Edit ${worker.name}`}
                   class="font-mono"
                 >
-                  Edit
+                  {isEditing ? "Cancel edit" : "Edit"}
                 </Button>
 
                 <Button
@@ -1853,6 +1884,9 @@
         {:else if row?.kind === "edit" && isEditing}
           {@const isOwnerManaged = worker.ownerBudget != null}
           {@const isDeployWorker = pairingWorkerMode(row.labels) === "deploy"}
+          {@const effectiveSchedulingMode: SchedulingMode = isDeployWorker
+            ? "fixed"
+            : row.schedulingMode}
           {@const hasSavedBudget = worker.budget != null}
           {@const schedulingOptions: readonly SegmentedToggleOption<SchedulingMode>[] = [
             { value: "fixed", label: "Fixed slots" },
@@ -1886,7 +1920,7 @@
                 <HiddenInput name="originalLabels" value={row.originalLabels} />
                 <HiddenInput name="originalCodeRule" value={row.originalCodeRule} />
                 <HiddenInput name="originalCodeProjects" value={row.originalCodeProjects} />
-                <HiddenInput name="schedulingMode" value={row.schedulingMode} />
+                <HiddenInput name="schedulingMode" value={effectiveSchedulingMode} />
                 <HiddenInput name="originalSchedulingMode" value={row.originalSchedulingMode} />
                 <HiddenInput
                   name="originalBudgetCoresMillicores"
@@ -1912,7 +1946,12 @@
                     tone="strong"
                     options={schedulingOptions}
                     disabled={busy}
-                    bind:value={row.schedulingMode}
+                    value={effectiveSchedulingMode}
+                    onchange={(mode) => {
+                      if (row?.kind === "edit") {
+                        row.schedulingMode = mode;
+                      }
+                    }}
                   />
                   <div class="flex flex-wrap items-center gap-4">
                     <div class="flex items-center gap-2">
@@ -1929,6 +1968,9 @@
                         bind:value={row.slots}
                         aria-invalid={activeEditErrors?.fieldErrors.maxConcurrency
                           ? "true"
+                          : undefined}
+                        aria-describedby={activeEditErrors?.fieldErrors.maxConcurrency
+                          ? `edit-slots-error-${worker.id}`
                           : undefined}
                         class="max-w-20"
                       />
@@ -1948,6 +1990,9 @@
                         maxlength={LABELS_INPUT_MAX}
                         bind:value={row.labels}
                         aria-invalid={activeEditErrors?.fieldErrors.labels ? "true" : undefined}
+                        aria-describedby={activeEditErrors?.fieldErrors.labels
+                          ? `edit-labels-error-${worker.id}`
+                          : undefined}
                         class="max-w-64"
                       />
                     </div>
@@ -1977,6 +2022,9 @@
                           maxlength={CODE_PROJECTS_INPUT_MAX}
                           bind:value={row.codeProjects}
                           aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
+                          aria-describedby={activeEditErrors?.fieldErrors.codeRule
+                            ? `edit-code-rule-error-${worker.id}`
+                            : undefined}
                           class="max-w-64"
                         />
                       {/if}
@@ -1999,8 +2047,13 @@
                            bg-surface-subtle px-3 py-2.5"
                   >
                     <p class="text-xs text-fg-secondary">
-                      Budget limits are managed in this workstation's own configuration. You can
-                      still switch between fixed slots and budget leasing above.
+                      Budget limits are managed in this workstation's own configuration.
+                      {#if isDeployWorker}
+                        Deploy workers cannot keep a budget. Remove the owner budgets there, then
+                        clear the saved budget here before saving.
+                      {:else}
+                        You can still switch between fixed slots and budget leasing above.
+                      {/if}
                     </p>
                     {#if worker.budget}
                       <dl class="grid grid-cols-2 gap-3 font-mono text-xs sm:grid-cols-4">
@@ -2039,6 +2092,9 @@
                       aria-invalid={activeEditErrors?.fieldErrors.budgetCoresMillicores
                         ? "true"
                         : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetCoresMillicores
+                        ? `edit-budget-cores-error-${worker.id}`
+                        : undefined}
                     />
                     <TextInput
                       id={`edit-budget-memory-${worker.id}`}
@@ -2053,6 +2109,9 @@
                       bind:value={row.budgetMemoryMib}
                       aria-invalid={activeEditErrors?.fieldErrors.budgetMemoryMib
                         ? "true"
+                        : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetMemoryMib
+                        ? `edit-budget-memory-error-${worker.id}`
                         : undefined}
                     />
                     <TextInput
@@ -2069,6 +2128,9 @@
                       aria-invalid={activeEditErrors?.fieldErrors.budgetMaxJobs
                         ? "true"
                         : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetMaxJobs
+                        ? `edit-budget-max-jobs-error-${worker.id}`
+                        : undefined}
                     />
                     <TextInput
                       id={`edit-budget-floor-${worker.id}`}
@@ -2084,10 +2146,19 @@
                       aria-invalid={activeEditErrors?.fieldErrors.budgetMemoryFloorMib
                         ? "true"
                         : undefined}
+                      aria-describedby={activeEditErrors?.fieldErrors.budgetMemoryFloorMib
+                        ? `edit-budget-floor-error-${worker.id}`
+                        : undefined}
                     />
                   </div>
                   {#if isDeployWorker}
-                    <p class="text-xs text-fg-muted">Deploy workers cannot use budget leasing.</p>
+                    <p class="text-xs text-fg-muted">
+                      {#if hasSavedBudget}
+                        Deploy workers use fixed slots. Clear the saved budget before saving.
+                      {:else}
+                        Deploy workers use fixed slots and cannot use budget leasing.
+                      {/if}
+                    </p>
                   {/if}
                 {/if}
 
@@ -2158,31 +2229,31 @@
                   )}
                   <div role="alert" class="space-y-1 text-xs text-status-error-text">
                     {#if maxConcurrency}
-                      <p>{maxConcurrency}</p>
+                      <p id={`edit-slots-error-${worker.id}`}>{maxConcurrency}</p>
                     {/if}
                     {#if labels}
-                      <p>{labels}</p>
+                      <p id={`edit-labels-error-${worker.id}`}>{labels}</p>
                     {/if}
                     {#if codeRule}
-                      <p>{codeRule}</p>
+                      <p id={`edit-code-rule-error-${worker.id}`}>{codeRule}</p>
                     {/if}
                     {#if schedulingMode}
-                      <p>{schedulingMode}</p>
+                      <p id={`edit-scheduling-mode-error-${worker.id}`}>{schedulingMode}</p>
                     {/if}
                     {#if budgetCoresMillicores}
-                      <p>{budgetCoresMillicores}</p>
+                      <p id={`edit-budget-cores-error-${worker.id}`}>{budgetCoresMillicores}</p>
                     {/if}
                     {#if budgetMemoryMib}
-                      <p>{budgetMemoryMib}</p>
+                      <p id={`edit-budget-memory-error-${worker.id}`}>{budgetMemoryMib}</p>
                     {/if}
                     {#if budgetMaxJobs}
-                      <p>{budgetMaxJobs}</p>
+                      <p id={`edit-budget-max-jobs-error-${worker.id}`}>{budgetMaxJobs}</p>
                     {/if}
                     {#if budgetMemoryFloorMib}
-                      <p>{budgetMemoryFloorMib}</p>
+                      <p id={`edit-budget-floor-error-${worker.id}`}>{budgetMemoryFloorMib}</p>
                     {/if}
                     {#if !hasFieldError}
-                      <p>{activeEditErrors.problem}</p>
+                      <p id={`edit-error-${worker.id}`}>{activeEditErrors.problem}</p>
                     {/if}
                   </div>
                 {/if}
@@ -2451,7 +2522,11 @@
                 class="font-mono"
               />
             </div>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre
+              tabindex="0"
+              role="region"
+              aria-label="Signing key generation commands"
               class="overflow-x-auto rounded-control border border-border-default bg-canvas
                      p-3 font-mono text-xs text-fg-primary"><code>{publisherKeygenCommand}</code
               ></pre>
@@ -2477,7 +2552,11 @@
                 class="font-mono"
               />
             </div>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre
+              tabindex="0"
+              role="region"
+              aria-label="Nix daemon signing settings"
               class="overflow-x-auto rounded-control border border-border-default bg-canvas
                      p-3 font-mono text-xs text-fg-primary"><code>{publisherDaemonConfig}</code
               ></pre>
@@ -2508,7 +2587,11 @@
                 class="font-mono"
               />
             </div>
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
             <pre
+              tabindex="0"
+              role="region"
+              aria-label="Publisher registration command"
               class="overflow-x-auto rounded-control border border-border-default bg-canvas
                      p-3 font-mono text-xs text-fg-primary"><code>{publisherRegisterCommand}</code
               ></pre>
@@ -2537,7 +2620,11 @@
               {/if}
             </div>
             {#if publisherSetupPublishCommand}
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
               <pre
+                tabindex="0"
+                role="region"
+                aria-label="garimpo-worker publish command"
                 class="overflow-x-auto rounded-control border border-border-default bg-canvas
                        p-3 font-mono text-xs text-fg-primary"><code
                   >{publisherSetupPublishCommand}</code
