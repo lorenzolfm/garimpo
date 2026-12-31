@@ -118,6 +118,7 @@ impl LocalNarStore {
         }
     }
 
+    #[cfg(feature = "testing")]
     pub fn nar_exists(
         &self,
         nar_sha256: &database::types::Sha256Digest,
@@ -217,6 +218,7 @@ impl LocalNarStore {
         ))
     }
 
+    #[cfg(feature = "testing")]
     pub fn write_compressed_nar_bytes(
         &self,
         nar_sha256: &database::types::Sha256Digest,
