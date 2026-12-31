@@ -1888,14 +1888,56 @@
             root = ./.;
           };
 
+          checkedProgram =
+            {
+              package,
+              src,
+              args,
+              env ? { },
+            }:
+            assert pkgs.lib.assertMsg (
+              builtins.isString package && package != ""
+            ) "checkedProgram: package must be a non-empty string";
+            assert pkgs.lib.assertMsg (
+              builtins.isString args && args != ""
+            ) "checkedProgram: args must be a non-empty string";
+            assert pkgs.lib.assertMsg (
+              builtins.isAttrs env && !(env ? src) && !(env ? postPatch)
+            ) "checkedProgram: env must be an attribute set without src or postPatch";
+            craneLib.mkCargoDerivation (
+              common
+              // onlyCratesOf package src
+              // env
+              // {
+                pname = "${package}-check";
+                cargoArtifacts = checkedDeps;
+                buildPhaseCargoCommand = cargoCheck args;
+                doCheck = false;
+                doInstallCargoArtifacts = false;
+              }
+            );
+
           filters = import ./nix/filters.nix {
             inherit pkgs files;
             jobs = checks // lint.passthru;
             programs = {
               inherit web;
-              analyst = ciAnalyst;
               server = ciServer;
-              worker = ciWorker;
+            };
+            checkedPrograms = {
+              analyst = checkedProgram {
+                package = "garimpo-analyst";
+                src = sources.analyst;
+                args = ciAnalystArgs;
+              };
+              worker = checkedProgram {
+                package = "garimpo-worker";
+                src = sources.worker;
+                args = ciWorkerArgs;
+                env = {
+                  GARIMPO_WORKER_BUILD = workerBuild;
+                };
+              };
             };
             fuzzTested = testedOn "--package fuzz";
           };
