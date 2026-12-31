@@ -1,3 +1,26 @@
+<script module lang="ts">
+  export function formatFailureTraceAriaLabel(displayName: string): string {
+    return displayName.length > 0 ? `Failure trace for ${displayName}` : "Failure trace";
+  }
+
+  export function handleFailureFilterKeydown(
+    event: Pick<KeyboardEvent, "key" | "isComposing" | "stopPropagation"> & {
+      readonly currentTarget: Pick<HTMLInputElement, "blur">;
+    },
+    currentQuery: string,
+  ): string {
+    if (event.isComposing || event.key !== "Escape") {
+      return currentQuery;
+    }
+    if (currentQuery !== "") {
+      event.stopPropagation();
+      return "";
+    }
+    event.currentTarget.blur();
+    return currentQuery;
+  }
+</script>
+
 <script lang="ts">
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
@@ -100,6 +123,10 @@
     }
     expandedIndices = next;
   }
+
+  function onFilterKeydown(event: KeyboardEvent & { currentTarget: HTMLInputElement }) {
+    failureQuery = handleFailureFilterKeydown(event, failureQuery);
+  }
 </script>
 
 {#snippet warningsAlert()}
@@ -168,7 +195,7 @@
   disclosure={report.suites.length > 1
     ? {
         label: `Suites (${report.suites.length})`,
-        meta: `${report.suites.length} suites`,
+        meta: totalDuration !== null ? `${totalDuration} total` : undefined,
         content: suiteBreakdown,
       }
     : undefined}
@@ -193,18 +220,21 @@
   {#if report.failures.length > 0}
     <div class="space-y-2.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h4 class="font-mono text-xs font-semibold text-status-error-text tabular-nums">
-          Failing tests ({failureCountSummary})
-        </h4>
+        <div role="status">
+          <h4 class="font-mono text-xs font-semibold text-status-error-text tabular-nums">
+            Failing tests ({failureCountSummary})
+          </h4>
+        </div>
         <div class="flex flex-wrap items-center gap-2">
           <TextInput
             type="search"
             size="sm"
             mono
             bind:value={failureQuery}
+            onkeydown={onFilterKeydown}
             placeholder="Filter failing tests..."
             aria-label="Filter failing tests"
-            class="w-full sm:w-56"
+            wrapperClass="w-full sm:w-56"
           />
           {#if report.failures.length > 1}
             <Button
@@ -225,7 +255,7 @@
           class="flex flex-wrap items-center justify-between gap-2 rounded-control border
                  border-border-subtle bg-surface-elevated/30 px-3.5 py-2.5"
         >
-          <p class="font-mono text-xs text-fg-secondary">
+          <p role="status" class="font-mono text-xs text-fg-secondary">
             {emptyFilterPrefix} match "{trimmedFailureQuery}".
           </p>
           <Button
@@ -258,10 +288,10 @@
                   <Button
                     variant="plain"
                     aria-expanded={isExpanded}
-                    aria-controls={panelId}
+                    aria-controls={isExpanded ? panelId : undefined}
                     onclick={() => toggleFailure(index)}
-                    class="flex min-w-0 flex-1 cursor-pointer items-start justify-between gap-3
-                           text-left"
+                    class="flex min-h-11 min-w-0 flex-1 cursor-pointer items-start justify-between
+                           gap-3 text-left sm:min-h-9"
                   >
                     <span class="flex min-w-0 flex-1 items-start gap-2.5">
                       <svg
@@ -368,7 +398,11 @@
                       </div>
                     {/if}
                     {#if failure.trace}
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                       <pre
+                        role="region"
+                        aria-label={formatFailureTraceAriaLabel(displayName)}
+                        tabindex="0"
                         class="max-h-96 overflow-auto rounded border border-border-subtle bg-canvas
                                p-3 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap
                                text-fg-primary">{failure.trace}</pre>
