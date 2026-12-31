@@ -821,7 +821,6 @@ dependencies = [
  "pulldown-cmark",
  "scheduler",
  "seal",
- "sentinel",
  "serde",
  "serde_json",
  "sha2",
@@ -1035,7 +1034,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "seal",
- "sentinel",
  "serde",
  "serde_json",
  "sha2",
@@ -1219,7 +1217,6 @@ dependencies = [
  "prost-types",
  "proto_build",
  "seal",
- "sentinel",
  "serde",
  "serde_json",
  "stop",
@@ -2356,19 +2353,6 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
-
-[[package]]
-name = "sentinel"
-version = "0.1.0"
-dependencies = [
- "hmac",
- "proptest",
- "serde",
- "serde_json",
- "sha2",
- "time",
- "toml",
-]
 
 [[package]]
 name = "serde"

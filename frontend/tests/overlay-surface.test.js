@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const FRONTEND_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = path.join(FRONTEND_DIR, "src");
@@ -38,10 +38,9 @@ let SlotDetailPanel;
 let SchedulePage;
 
 before(async () => {
-  vite = await createServer({
+  vite = await createTestViteServer({
     root: FRONTEND_DIR,
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));

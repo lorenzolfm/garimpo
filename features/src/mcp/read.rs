@@ -109,6 +109,10 @@ pub struct FuzzRunSummary {
 pub enum ListFuzzTargetsAndRunsOutcome {
     Listed {
         targets: Vec<database::queries::mcp_read::TargetWithProjectRow>,
+        admissibility: std::collections::BTreeMap<
+            database::types::TargetId,
+            crate::batch::BatchTargetAdmissibility,
+        >,
         recent_runs: Vec<FuzzRunSummary>,
         crashes: Vec<database::queries::mcp_read::UnacknowledgedCrashRow>,
         next_before_job_id: Option<database::types::JobId>,
@@ -463,8 +467,15 @@ pub async fn list_fuzz_targets_and_runs(
         )
         .await?;
 
+        let admissibility = crate::batch::evaluate_targets_admissibility_for_projects(
+            connection,
+            targets.iter().map(|row| &row.target),
+        )
+        .await?;
+
         Ok(ListFuzzTargetsAndRunsOutcome::Listed {
             targets,
+            admissibility,
             recent_runs,
             crashes,
             next_before_job_id,
@@ -636,18 +647,4 @@ pub async fn list_insights(
         Ok(ListInsightsOutcome::Listed { insights, next_before_id })
     })
     .await
-}
-
-pub async fn get_project_observability(
-    pool: &database::Pool,
-    project: crate::mcp::ProjectFilter,
-) -> Result<crate::observability::GetProjectObservabilityOutcome, database::Error> {
-    let lookup = match project {
-        crate::mcp::ProjectFilter::Id(id) => crate::observability::ProjectLookup::Id(id),
-        crate::mcp::ProjectFilter::Slug(slug) => crate::observability::ProjectLookup::Slug(slug),
-        crate::mcp::ProjectFilter::PublicId(id) => {
-            crate::observability::ProjectLookup::PublicId(id)
-        },
-    };
-    crate::observability::get_project_observability(pool, lookup).await
 }

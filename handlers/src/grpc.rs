@@ -1,15 +1,12 @@
 pub mod admin;
 mod audited;
 mod ci;
-mod data_sources;
 mod domain;
 mod inbox;
 
 mod machine_cache;
 mod nar_upload;
-mod observability;
 mod schedules;
-mod sentinel;
 mod whole;
 
 struct Ci;
@@ -124,9 +121,6 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let projects = crate::grpc::domain::Projects { state: state.clone() };
     let runs = crate::grpc::domain::Runs { state: state.clone() };
     let schedules = crate::grpc::schedules::Schedules { state: state.clone() };
-    let sentinel = crate::grpc::sentinel::Sentinel { state: state.clone() };
-    let data_sources = crate::grpc::data_sources::DataSources { state: state.clone() };
-    let observability = crate::grpc::observability::Observability { state: state.clone() };
     let inbox = crate::grpc::inbox::service::Inbox { state: state.clone() };
     let machine_cache = crate::grpc::machine_cache::MachineCache::new(state);
     crate::grpc::whole::public::routes(
@@ -137,9 +131,6 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
         runs,
         schedules,
         inbox,
-        sentinel,
-        data_sources,
-        observability,
         machine_cache,
     )
 }

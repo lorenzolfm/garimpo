@@ -2,7 +2,6 @@ export const PROJECT_TABS = Object.freeze([
   { id: "overview", label: "Overview" },
   { id: "fuzzing", label: "Fuzzing" },
   { id: "mutants", label: "Mutants" },
-  { id: "observability", label: "Observability" },
   { id: "notifications", label: "Notifications" },
   { id: "secrets", label: "Secrets" },
   { id: "webhooks", label: "Webhooks" },

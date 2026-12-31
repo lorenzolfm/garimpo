@@ -432,19 +432,38 @@ pub async fn list_enabled_schedules(
         .await
 }
 
-pub async fn list_enabled_schedules_for_project(
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::schedules)]
+pub struct ScheduledLane {
+    pub project_id: crate::types::ProjectId,
+    pub kind: crate::types::BatchKind,
+    pub capacity_unit: crate::types::CapacityUnitId,
+}
+
+const BATCH_KINDS: u16 = 2;
+pub const LANE_PROJECTS_MAX: u16 =
+    u16::MAX / (crate::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX * BATCH_KINDS);
+
+pub async fn list_scheduled_lanes(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
-) -> Result<Vec<ScheduleRow>, crate::Error> {
+    project_ids: &[crate::types::ProjectId],
+    units: &[crate::types::CapacityUnitId],
+) -> Result<Vec<ScheduledLane>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(LANE_PROJECTS_MAX));
+    assert!(units.len() <= usize::from(crate::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX));
+    let limit = u16::try_from(project_ids.len() * units.len() * usize::from(BATCH_KINDS))
+        .unwrap_or_else(|_| unreachable!("project batch fits the lane query limit"));
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     crate::schema::schedules::table
-        .filter(
-            crate::schema::schedules::project_id
-                .eq(project_id)
-                .and(crate::schema::schedules::enabled.eq(true)),
-        )
-        .order(crate::schema::schedules::id.asc())
-        .select(ScheduleRow::as_select())
-        .load_up_to(connection, SCHEDULES_LIMIT_MAX_NZ)
+        .filter(crate::schema::schedules::project_id.eq_any(project_ids))
+        .filter(crate::schema::schedules::enabled.eq(true))
+        .filter(crate::schema::schedules::capacity_unit.eq_any(units))
+        .select(ScheduledLane::as_select())
+        .distinct()
+        .order(crate::schema::schedules::capacity_unit.asc())
+        .load_at_most(connection, limit)
         .await
 }
 

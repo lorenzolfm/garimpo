@@ -369,7 +369,6 @@ pub async fn count_pull_requests_by_author(
 
 pub const FOLLOWED_ISSUES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(40).unwrap();
 pub const CLOSING_PULL_REQUESTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20).unwrap();
-const FOLLOWED_FOR: time::Duration = time::Duration::days(7);
 
 #[derive(
     Debug,
@@ -455,13 +454,6 @@ struct InsightIssue {
     github_issue_number: Option<crate::types::PositiveInteger>,
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::sentinel_findings)]
-struct FindingIssue {
-    issue_repo: Option<crate::types::sentinel::SentinelRepo>,
-    issue_number: Option<crate::types::PositiveBigint>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowedIssue {
     pub project_id: crate::types::ProjectId,
@@ -474,7 +466,6 @@ pub struct FollowedIssue {
 pub async fn issues_to_follow(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<FollowedIssue>, crate::Error> {
-    let recent = connection.now().get() - FOLLOWED_FOR;
     let of_insights: Vec<InsightIssue> = crate::schema::insights::table
         .filter(crate::schema::insights::github_issue_number.is_not_null())
         .filter(crate::schema::insights::state.eq_any([
@@ -485,14 +476,7 @@ pub async fn issues_to_follow(
         .select(InsightIssue::as_select())
         .load_up_to(connection, FOLLOWED_ISSUES_MAX)
         .await?;
-    let of_findings: Vec<FindingIssue> = crate::schema::sentinel_findings::table
-        .filter(crate::schema::sentinel_findings::issue_number.is_not_null())
-        .filter(crate::schema::sentinel_findings::issue_updated_at.ge(recent))
-        .order(crate::schema::sentinel_findings::issue_updated_at.desc())
-        .select(FindingIssue::as_select())
-        .load_up_to(connection, FOLLOWED_ISSUES_MAX)
-        .await?;
-    if of_insights.is_empty() && of_findings.is_empty() {
+    if of_insights.is_empty() {
         return Ok(Vec::new());
     }
     let projects: Vec<FollowedProject> = crate::schema::projects::table
@@ -503,20 +487,6 @@ pub async fn issues_to_follow(
     let mut wanted = std::collections::BTreeSet::new();
     for InsightIssue { project_id, github_issue_number } in of_insights {
         wanted.extend(github_issue_number.map(|number| (project_id, number)));
-    }
-    for FindingIssue { issue_repo, issue_number } in of_findings {
-        let number = issue_number
-            .and_then(|number| i32::try_from(*number).ok())
-            .and_then(|number| crate::types::PositiveInteger::try_from(number).ok());
-        let project = issue_repo.as_ref().and_then(|repo| repo.as_str().split_once('/')).and_then(
-            |(owner, name)| {
-                projects.iter().find(|project| {
-                    project.github_owner.as_str().eq_ignore_ascii_case(owner)
-                        && project.github_repo.as_str().eq_ignore_ascii_case(name)
-                })
-            },
-        );
-        wanted.extend(project.zip(number).map(|(project, number)| (project.id, number)));
     }
     Ok(wanted
         .into_iter()
