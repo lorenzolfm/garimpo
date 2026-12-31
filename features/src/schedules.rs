@@ -6898,7 +6898,8 @@ idle_eligible = true
                     },
                 )
                 .await?;
-                let database::queries::ci_runs::CreateRunOutcome::Created(held_run) = held else {
+                let database::queries::ci_runs::CreateWebhookRunOutcome::Created(held_run) = held
+                else {
                     panic!("expected held PR run created");
                 };
                 assert_eq!(held_run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
