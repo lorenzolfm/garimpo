@@ -11,30 +11,27 @@
 let
   inherit (pkgs) lib;
   inherit (import ./crate-dirs.nix { inherit lib root; }) crateDirsOf;
-  inputsOf =
-    crate: image:
-    lib.concatStringsSep " " (
-      crateDirsOf crate "garimpo-${crate}"
-      ++ [
-        "proto"
-        image
-        ".cargo/config.toml"
-        "Cargo.lock"
-        "Cargo.toml"
-        "flake.lock"
-        "flake.nix"
-        "rust-toolchain.toml"
-      ]
-    );
+  workerInputs = lib.concatStringsSep " " (
+    crateDirsOf "worker" "garimpo-worker"
+    ++ [
+      "proto"
+      "nix/worker-image.nix"
+      ".cargo/config.toml"
+      "Cargo.lock"
+      "Cargo.toml"
+      "flake.lock"
+      "flake.nix"
+      "rust-toolchain.toml"
+    ]
+  );
   observerInputs = [
     "worker/src/daemon_observer.rs"
     "worker/src/headroom.rs"
     "worker/src/resources.rs"
   ];
   inputs = {
-    WORKER_INPUTS = inputsOf "worker" "nix/worker-image.nix";
+    WORKER_INPUTS = workerInputs;
     OBSERVER_INPUTS = lib.concatStringsSep " " observerInputs;
-    ANALYST_INPUTS = inputsOf "analyst" "nix/analyst-image.nix";
   };
   migrationsOnlyGrow = import ./migrations-only-grow.nix { inherit pkgs; };
 

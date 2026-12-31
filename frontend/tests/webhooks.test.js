@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -28,11 +28,7 @@ let WebhookDeliveryTable;
 let webhookDeliveryTableModule;
 
 before(async () => {
-  vite = await createServer({
-    server: { middlewareMode: true },
-    appType: "custom",
-    logLevel: "error",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   webhooks = await vite.ssrLoadModule("/src/lib/webhooks.ts");
   serverWebhooks = /** @type {typeof serverWebhooks} */ (
     await vite.ssrLoadModule("/src/lib/server/webhooks.ts")

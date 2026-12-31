@@ -133,6 +133,14 @@ struct MockGithubRepo {
     archived: bool,
 }
 
+#[derive(Debug, Clone)]
+struct MockCheckRun {
+    id: i64,
+    name: String,
+    head_sha: String,
+    external_id: Option<String>,
+}
+
 struct MockGithubState {
     queued_response: tokio::sync::Mutex<()>,
     in_progress_response: tokio::sync::Mutex<()>,
@@ -146,11 +154,13 @@ struct MockGithubState {
     rate_limit_repo_lookup: std::sync::atomic::AtomicBool,
     token_per_installation: std::sync::atomic::AtomicBool,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
+    timeout_first_check_run_create_after_creating: std::sync::atomic::AtomicBool,
     fail_first_clone_token: std::sync::atomic::AtomicBool,
     fail_first_contents_fetch: std::sync::atomic::AtomicBool,
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    created_check_runs: tokio::sync::Mutex<Vec<MockCheckRun>>,
     open_pulls: tokio::sync::Mutex<Vec<serde_json::Value>>,
     pull_request_labels: tokio::sync::Mutex<std::collections::BTreeMap<u64, Vec<String>>>,
     hook: webhook_recovery::MockHook,
@@ -177,11 +187,15 @@ impl MockGithubState {
             rate_limit_repo_lookup: std::sync::atomic::AtomicBool::new(false),
             token_per_installation: std::sync::atomic::AtomicBool::new(false),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
+            timeout_first_check_run_create_after_creating: std::sync::atomic::AtomicBool::new(
+                false,
+            ),
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
             fail_first_contents_fetch: std::sync::atomic::AtomicBool::new(false),
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            created_check_runs: tokio::sync::Mutex::new(Vec::new()),
             open_pulls: tokio::sync::Mutex::new(Vec::new()),
             pull_request_labels: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             hook: webhook_recovery::MockHook::default(),
@@ -509,6 +523,52 @@ async fn mock_github_handler(
             .into_response();
     }
 
+    if method == axum::http::Method::GET
+        && let Some(rest) = path.strip_prefix("/repos/")
+        && let Some((_, commit_part)) = rest.split_once("/commits/")
+        && let Some(head_sha) = commit_part.strip_suffix("/check-runs")
+    {
+        if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                auth.starts_with("Bearer ghs_checks_token_inst_"),
+                "unexpected check-runs auth header: {auth}"
+            );
+        } else {
+            assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        }
+        let check_name = uri.query().and_then(|query| {
+            query.split('&').find_map(|pair| {
+                pair.strip_prefix("check_name=").map(|encoded| {
+                    encoded.replace("%20", " ").replace("%2F", "/").replace("%2f", "/")
+                })
+            })
+        });
+        let matching: Vec<serde_json::Value> = state
+            .created_check_runs
+            .lock()
+            .await
+            .iter()
+            .filter(|run| {
+                run.head_sha == head_sha
+                    && check_name.as_deref().is_none_or(|wanted| run.name == wanted)
+            })
+            .map(|run| {
+                serde_json::json!({
+                    "id": run.id,
+                    "external_id": run.external_id,
+                })
+            })
+            .collect();
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "total_count": matching.len(),
+                "check_runs": matching,
+            })),
+        )
+            .into_response();
+    }
+
     if method == axum::http::Method::POST && path.ends_with("/check-runs") {
         if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
@@ -529,6 +589,18 @@ async fn mock_github_handler(
             drop(tokio::time::timeout(WAIT_MAX, state.queued_response.lock()).await.unwrap());
         }
         let id = state.next_check_run_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        state.created_check_runs.lock().await.push(MockCheckRun {
+            id,
+            name: parsed["name"].as_str().unwrap_or_default().to_owned(),
+            head_sha: parsed["head_sha"].as_str().unwrap_or_default().to_owned(),
+            external_id: parsed["external_id"].as_str().map(ToOwned::to_owned),
+        });
+        if state
+            .timeout_first_check_run_create_after_creating
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+        }
         return (axum::http::StatusCode::CREATED, axum::Json(serde_json::json!({ "id": id })))
             .into_response();
     }
@@ -659,9 +731,6 @@ impl WalkingHarness {
         let fetcher: std::sync::Arc<dyn features::github::RepoFileFetcher> = cloned_fetcher;
         let cloned_opener = std::sync::Arc::clone(&github_client);
         let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned_opener;
-        let cloned_reader = std::sync::Arc::clone(&github_client);
-        let reader: std::sync::Arc<dyn features::analyses::context_files::ContextFileReader> =
-            cloned_reader;
         let trusted_senders = std::sync::Arc::new(trusted_senders);
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
@@ -674,23 +743,12 @@ impl WalkingHarness {
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             repo_file_fetcher: Some(fetcher),
-            context_file_reader: Some(reader),
             issue_opener: Some(opener),
-            data_source_connector: std::sync::Arc::new(
-                garimpo::data_sources::GrafanaConnector::new(
-                    garimpo::github::client::SharedTls::default(),
-                ),
-            ),
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
@@ -717,7 +775,6 @@ impl WalkingHarness {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
             notifications: None,
-            sentinel: None,
         };
 
         let mut tasks = stop::Tasks::new();
@@ -1407,7 +1464,6 @@ async fn deliver_from_another_reporter(
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
         notifications: None,
-        sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
     Box::pin(database::within(
@@ -7449,11 +7505,18 @@ github_repo_id = 7003
     )
     .await
     .unwrap();
-    let features::projects::GetProjectOutcome::Found { project: elo_proj, targets: elo_targets } =
-        elo
+    let features::projects::GetProjectOutcome::Found {
+        project: elo_proj,
+        targets: elo_targets,
+        admissibility,
+    } = elo
     else {
         panic!("expected elo project");
     };
+    assert_eq!(admissibility.len(), elo_targets.len());
+    for target in &elo_targets {
+        assert_eq!(admissibility[&target.id], features::batch::BatchTargetAdmissibility::Unknown);
+    }
     assert_eq!(elo_proj.config_sync_error, None);
     assert_eq!(elo_proj.config_sync_error_at, None);
     let elo_names: std::collections::BTreeSet<&str> =
@@ -7474,7 +7537,7 @@ github_repo_id = 7003
         )
         .await
         .unwrap();
-        let features::projects::GetProjectOutcome::Found { project, targets } = found else {
+        let features::projects::GetProjectOutcome::Found { project, targets, .. } = found else {
             panic!("expected {slug} project");
         };
         assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");
@@ -8132,7 +8195,6 @@ async fn prepare_config_sync(
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
         notifications: None,
-        sentinel: None,
     };
     Box::pin(database::within(
         features::github::SyncProjectConfig::TRANSACTIONS,
@@ -9712,4 +9774,130 @@ async fn push_webhook_with_skip_ci_directive_is_ignored_and_logged() {
         Some("commit message skip-ci directive"),
     );
     assert_eq!(recorded.get::<_, Option<i64>>(4), None);
+}
+
+#[tokio::test]
+async fn check_run_retry_after_timeout_reconciles_existing_check_run_by_external_id() {
+    let harness = WalkingHarness::start(false).await;
+    harness
+        .mock_state
+        .timeout_first_check_run_create_after_creating
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+
+    let head_sha = "c".repeat(40);
+    let body = push_payload(REPO_ID, "lorenzolfm", "main", &head_sha);
+    let signature = sign_webhook(WEBHOOK_SECRET, &body);
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-reconcile-timeout"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &signature),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded
+                .iter()
+                .any(|req| req.method == "PATCH" && req.path.ends_with("/check-runs/9000"))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let recorded = harness.mock_state.recorded().await;
+    let eval_posts: Vec<_> = recorded
+        .iter()
+        .filter(|req| {
+            req.method == "POST"
+                && req.path.ends_with("/check-runs")
+                && req.body["name"] == "garimpo / nix-eval"
+        })
+        .collect();
+    let list_path = format!("/repos/lorenzolfm/garimpo/commits/{head_sha}/check-runs");
+    let lists: Vec<_> =
+        recorded.iter().filter(|req| req.method == "GET" && req.path == list_path).collect();
+    let patches: Vec<_> = recorded
+        .iter()
+        .filter(|req| req.method == "PATCH" && req.path.ends_with("/check-runs/9000"))
+        .collect();
+    assert_eq!(eval_posts.len(), 1, "expected only one POST for nix-eval: {eval_posts:?}");
+    assert!(!lists.is_empty(), "expected GET commits/{{sha}}/check-runs on retry");
+    assert_eq!(patches.len(), 1, "expected PATCH on recovered check run 9000: {patches:?}");
+    let created_eval_count = harness
+        .mock_state
+        .created_check_runs
+        .lock()
+        .await
+        .iter()
+        .filter(|run| run.name == "garimpo / nix-eval")
+        .count();
+    assert_eq!(created_eval_count, 1);
+}
+
+#[tokio::test]
+async fn in_progress_reconciles_existing_check_run_after_queued_timeout_and_skip() {
+    let harness = WalkingHarness::start(false).await;
+    harness
+        .mock_state
+        .timeout_first_check_run_create_after_creating
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let head_sha = "d".repeat(40);
+    let accepted = push_commit(&harness, "main", &head_sha).await;
+    let job_id = accepted["job_id"].as_i64().unwrap();
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            if !harness.mock_state.created_check_runs.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    tokio::time::timeout(WAIT_MAX * 2, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.path.ends_with("/check-runs/9000")
+                    && req.body["status"] == "in_progress"
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let created_eval_count = harness
+        .mock_state
+        .created_check_runs
+        .lock()
+        .await
+        .iter()
+        .filter(|run| run.name == "garimpo / nix-eval")
+        .count();
+    assert_eq!(created_eval_count, 1);
 }

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
 const RUNS_DETAIL_PAGE = path.join(SRC_DIR, "routes", "runs", "[id]", "+page.svelte");
@@ -119,11 +119,7 @@ describe("runs/[id] code-splitting, lazy loader, and shard-label guards", () => 
   let runDetailLoadModule;
 
   before(async () => {
-    vite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    vite = await createTestViteServer({ appType: "custom" });
     shardLabelLib = /** @type {typeof shardLabelLib} */ (
       await vite.ssrLoadModule("/src/lib/shard-label.ts")
     );

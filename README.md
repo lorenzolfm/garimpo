@@ -481,9 +481,7 @@ Keep private snippets private. Leave this variable unset to hide private badges.
 ## MCP access
 
 Connect to `/mcp` on `MCP_SOCKET` with a bearer token. Mint a separate token for each agent.
-Use `--scope read` for inspection or `--scope write` to include the four actions below.
-Use `--scope analyst --project <slug> --ttl 4h` for an agent that studies one project: it reads
-that project's CI and its metrics, logs, and traces. See [docs/mcp.md](docs/mcp.md).
+See [MCP access and scopes](docs/mcp.md) for the read and write tools.
 
 ```sh
 garimpo admin mcp-token create --name ci-repair --scope write --ttl 7d
@@ -518,13 +516,9 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Product rename checklist](docs/rename-checklist.md)
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
-- [Loops](docs/design/009-loops.md) — standing questions about a project: an agent suggests changes with evidence and options, and a person starts each one from the inbox.
-- [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
-- [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
+- [Inbox](docs/inbox.md) covers CI insights, grades and checks after a merge.
 - [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
 - [Merge queue](docs/design/013-merge-queue.md) — a proposal, of which only the rules are built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
-- [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
-- [Integrations](docs/integrations.md) — what an agent may read about a project: its database, GitHub repository and website, with saved queries, budgets, masking and a log, and what you must provide for each.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
 - [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
 

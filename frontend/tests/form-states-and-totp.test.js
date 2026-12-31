@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SESSION_OFF = "session-totp-off";
 const SESSION_ON = "session-totp-on";
@@ -118,10 +118,7 @@ before(async () => {
   );
   process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
 
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;

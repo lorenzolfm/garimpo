@@ -29,20 +29,10 @@ pub(crate) async fn stored(
     id: &crate::inbox::item::ItemId,
 ) -> Result<Option<database::queries::inbox::Item>, database::Error> {
     Ok(match id {
-        crate::inbox::item::ItemId::Finding(fingerprint) => {
-            database::queries::sentinel::get_finding(connection, fingerprint)
-                .await?
-                .map(|row| database::queries::inbox::Item::Finding(row.fingerprint))
-        },
         crate::inbox::item::ItemId::Insight(id) => {
             database::queries::insights::get_insight_with_project(connection, *id)
                 .await?
                 .map(|found| database::queries::inbox::Item::Insight(found.insight.id))
-        },
-        crate::inbox::item::ItemId::Suggestion(public_id) => {
-            database::queries::suggestions::get(connection, *public_id).await?.map(|detail| {
-                database::queries::inbox::Item::Suggestion(detail.listed.suggestion.id)
-            })
         },
     })
 }
@@ -65,7 +55,7 @@ pub fn hearted_at(newest_first: &[database::queries::inbox::Done]) -> Option<tim
             database::queries::inbox::Deed::Unheart => Some(None),
             database::queries::inbox::Deed::Start
             | database::queries::inbox::Deed::Archive(_)
-            | database::queries::inbox::Deed::Snooze
+            | database::queries::inbox::Deed::Snooze(_)
             | database::queries::inbox::Deed::Unmute => None,
         })
         .flatten()
@@ -108,14 +98,6 @@ pub async fn set_heart(
     .await
 }
 
-fn joined(
-    reason: database::types::inbox::ArchiveReason,
-    note: Option<&database::types::NonEmptyText>,
-) -> String {
-    let reason = reason_text(reason);
-    note.map_or_else(|| reason.to_owned(), |note| format!("{reason}: {}", &**note))
-}
-
 pub async fn archive(
     pool: &database::Pool,
     id: crate::inbox::item::ItemId,
@@ -127,45 +109,17 @@ pub async fn archive(
         let Some(item) = stored(connection, &id).await? else {
             return Ok(DeedOutcome::NotFound);
         };
-        let text = joined(reason, note.as_ref());
         let is_checked = database::queries::fixes::watches_of(connection, &item)
             .await?
             .first()
             .is_some_and(|watch| !watch.is_open());
         match &id {
-            crate::inbox::item::ItemId::Finding(fingerprint) => {
-                let text = crate::sentinel::non_empty(&text)
-                    .unwrap_or_else(|| unreachable!("each reason has a name"));
-                match crate::sentinel::mute(connection, fingerprint, &text).await? {
-                    crate::sentinel::MuteOutcome::Muted { .. } => {},
-                    crate::sentinel::MuteOutcome::NotFound => return Ok(DeedOutcome::NotFound),
-                }
-            },
             crate::inbox::item::ItemId::Insight(id) => {
                 match database::queries::insights::dismiss_insight(connection, *id).await? {
                     database::queries::insights::DismissInsightOutcome::Dismissed(_) => {},
                     database::queries::insights::DismissInsightOutcome::NotOpen if is_checked => {},
                     database::queries::insights::DismissInsightOutcome::NotOpen => {
                         return Ok(DeedOutcome::NotNow("this insight isn't open"));
-                    },
-                }
-            },
-            crate::inbox::item::ItemId::Suggestion(public_id) => {
-                let text = crate::analyses::verify::prose(&text)
-                    .unwrap_or_else(|| unreachable!("each reason has a name"));
-                match database::queries::suggestions::dismiss(connection, *public_id, &text).await?
-                {
-                    database::queries::suggestions::AnswerOutcome::Answered => {},
-                    database::queries::suggestions::AnswerOutcome::NotFound => {
-                        return Ok(DeedOutcome::NotFound);
-                    },
-                    database::queries::suggestions::AnswerOutcome::WrongState(_) if is_checked => {
-                    },
-                    database::queries::suggestions::AnswerOutcome::WrongState(_) => {
-                        return Ok(DeedOutcome::NotNow("this suggestion isn't new"));
-                    },
-                    database::queries::suggestions::AnswerOutcome::BeingStarted => {
-                        return Ok(DeedOutcome::NotNow("someone is starting it now"));
                     },
                 }
             },
@@ -179,42 +133,23 @@ pub async fn archive(
 
 pub async fn snooze(
     pool: &database::Pool,
-    fingerprint: database::types::sentinel::SentinelFingerprint,
-    length: time::Duration,
-    by: By,
-) -> Result<DeedOutcome, database::Error> {
-    assert!(length.is_positive() && length <= crate::sentinel::suggestions::SNOOZE_MAX);
-    pool.write(async move |connection| {
-        let until = connection.now().get() + length;
-        match crate::sentinel::suggestions::snooze(connection, &fingerprint, until).await? {
-            crate::sentinel::suggestions::SnoozeOutcome::Snoozed { .. } => {},
-            crate::sentinel::suggestions::SnoozeOutcome::NotFound => {
-                return Ok(DeedOutcome::NotFound);
-            },
-        }
-        let item = database::queries::inbox::Item::Finding(fingerprint.clone());
-        let deed = database::queries::inbox::Deed::Snooze;
-        record(connection, &item, &deed, None, by).await?;
-        Ok(DeedOutcome::Done)
-    })
-    .await
-}
-
-pub async fn unmute(
-    pool: &database::Pool,
-    fingerprint: database::types::sentinel::SentinelFingerprint,
+    id: crate::inbox::item::ItemId,
+    hours: database::queries::inbox::SnoozeHours,
     by: By,
 ) -> Result<DeedOutcome, database::Error> {
     pool.write(async move |connection| {
-        match crate::sentinel::unmute(connection, &fingerprint).await? {
-            crate::sentinel::UnmuteOutcome::Unmuted => {},
-            crate::sentinel::UnmuteOutcome::NotMuted => {
-                return Ok(DeedOutcome::NotNow("this finding isn't muted"));
-            },
-            crate::sentinel::UnmuteOutcome::NotFound => return Ok(DeedOutcome::NotFound),
+        let Some((item, items)) = crate::inbox::find(connection, &id).await? else {
+            return Ok(DeedOutcome::NotFound);
+        };
+        if !items.iter().any(|item| {
+            matches!(
+                item.state,
+                crate::inbox::item::State::Suggested | crate::inbox::item::State::Snoozed
+            )
+        }) {
+            return Ok(DeedOutcome::NotNow("only a suggestion can wait"));
         }
-        let item = database::queries::inbox::Item::Finding(fingerprint.clone());
-        let deed = database::queries::inbox::Deed::Unmute;
+        let deed = database::queries::inbox::Deed::Snooze(hours);
         record(connection, &item, &deed, None, by).await?;
         Ok(DeedOutcome::Done)
     })

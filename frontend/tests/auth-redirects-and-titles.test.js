@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SESSION_TOKEN = "test-session-token";
 const SESSION_COOKIE = `garimpo_session=${SESSION_TOKEN}`;
@@ -137,10 +137,7 @@ before(async () => {
   );
   process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
 
-  const devServer = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  const devServer = await createTestViteServer();
   vite = devServer;
   auth = /** @type {typeof auth} */ (await devServer.ssrLoadModule("/src/lib/server/auth.ts"));
   pageTitle = /** @type {typeof pageTitle} */ (

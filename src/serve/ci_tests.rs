@@ -3410,7 +3410,7 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
         })
         .await
         .unwrap();
-    for out_of_memory in [true, false] {
+    for out_of_memory in [false, true] {
         let leased = worker_client
             .lease_job(bearer_request(
                 crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
@@ -3451,6 +3451,16 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
             "an infrastructure failure runs again"
         );
     }
+
+    let retry = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(retry.assignment.is_none(), "the only worker hit its daemon limit");
 
     meters.force_flush().unwrap();
     let snapshot = exporter.get_finished_metrics().unwrap().pop().unwrap();
@@ -4378,7 +4388,10 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
 
     let fetched_ready =
         control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
-    assert_eq!(fetched_ready.jobs[0].wait_reason, None);
+    assert_eq!(
+        fetched_ready.jobs[0].wait_reason.as_deref(),
+        Some("waiting for next worker poll on macbook")
+    );
 }
 
 #[tokio::test]

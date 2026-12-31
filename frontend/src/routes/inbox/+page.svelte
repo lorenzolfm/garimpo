@@ -49,12 +49,10 @@
 
   const CHECK_TONES: Record<CheckResultView["outcome"], AlertTone> = {
     worked: "ok",
-    skipped: "status",
     failed: "error",
   };
   const CHECK_TITLES: Record<CheckResultView["outcome"], (source: CheckedSourceName) => string> = {
     worked: (source) => `${labelIn(CHECKED_SOURCES, source)} checked`,
-    skipped: (source) => `${labelIn(CHECKED_SOURCES, source)} skipped`,
     failed: (source) => `${labelIn(CHECKED_SOURCES, source)} failed`,
   };
   const COLLAPSED_KEY = "inbox-collapsed";
@@ -87,7 +85,6 @@
   const missing = $derived(
     INBOX_KINDS.filter(({ id }) => data.missing.includes(id)).map(({ plural }) => plural),
   );
-  const findingsMissing = $derived(data.missing.includes("finding"));
   const pinned = $derived(problemsIn(data.actNow));
   const openGroup = $derived(query.group === null ? null : (data.groups[0] ?? null));
   const lastCheck = $derived(lastCheckedAt(data.checks));
@@ -181,7 +178,7 @@
           name="q"
           size="sm"
           aria-label="Search the inbox"
-          placeholder="Search titles, projects, loops…"
+          placeholder="Search titles and projects…"
           maxlength={SEARCH_MAX_LENGTH}
           value={query.search}
           wrapperClass="min-w-[12rem] flex-1 sm:max-w-[16rem]"
@@ -334,20 +331,8 @@
       {/if}
     {:else}
       <h2 id="act-now" class="sr-only">Act now</h2>
-      {#if !findingsMissing && !data.sentinelPaused}
-        <p class="text-xs text-fg-secondary">
-          {needsYouCount === 0 ? "Nothing to act on now." : "Nothing critical."}
-        </p>
-      {/if}
-    {/if}
-    {#if findingsMissing}
       <p class="text-xs text-fg-secondary">
-        Sentinel findings didn't load, so something urgent may be missing here.
-      </p>
-    {:else if data.sentinelPaused}
-      <p class="text-xs text-fg-secondary">
-        <a class={link} href={CHECKS_HREF}>Sentinel is paused</a>, so a new problem doesn't show
-        here.
+        {needsYouCount === 0 ? "Nothing to act on now." : "Nothing critical."}
       </p>
     {/if}
   </section>
@@ -419,14 +404,13 @@
             {:else if missing.length > 0}
               {missing.join(" and ")} may have more. Reload the page to try again.
             {:else if query.tray === "needs-you"}
-              Sentinel, CI insights and loops put what they find here. Open a
-              <a class={link} href="/projects">project</a> and its Loops tab to add a loop.
+              CI insights appear here.
             {:else if query.tray === "in-flight"}
               An item comes here when its issue is filed, and leaves when its pull request is ready.
             {:else if query.tray === "snoozed"}
-              A finding that you snooze waits here until its time is up.
+              An insight that you snooze waits here until its time is up.
             {:else}
-              What was fixed, dismissed or muted ends here. You can unmute a finding on its page.
+              Fixed and dismissed insights appear here.
             {/if}
           </p>
         </SurfaceCard>
@@ -454,7 +438,7 @@
         Never checked.
       {/if}
       <a class={[link, "ml-2 inline-flex min-h-11 items-center sm:min-h-0"]} href={CHECKS_HREF}>
-        Checks and learning
+        Checks
       </a>
     </p>
     {#if data.groups.length > 0}

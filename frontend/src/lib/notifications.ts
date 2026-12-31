@@ -8,6 +8,16 @@ export const SIGNING_SECRET_MAX_BYTES = 4096;
 
 export type NotificationChannelKindView = "telegram" | "webhook";
 export type NotificationEditorMode = "create" | "edit";
+export type NotificationPanelMode = "closed" | NotificationEditorMode | "delete";
+export type NotificationPanelBase =
+  | { readonly mode: "closed" }
+  | { readonly mode: "create" }
+  | { readonly mode: "edit"; readonly channelId: string }
+  | { readonly mode: "delete"; readonly channelId: string };
+export interface ScopedNotificationPanel<TPanel extends NotificationPanelBase> {
+  readonly projectId: string;
+  readonly panel: TPanel;
+}
 export type NotificationPendingAction =
   | { kind: "create" }
   | { kind: "edit" }
@@ -196,10 +206,79 @@ export interface NotificationEscapeKeyEvent {
   readonly defaultPrevented: boolean;
 }
 
-export interface NotificationEscapeDismissContext {
-  readonly panelOpen: boolean;
+export type NotificationEscapePanelContext =
+  | { readonly panelMode: "closed" | NotificationEditorMode }
+  | { readonly panelMode: "delete"; readonly focusInsideDeleteControls: boolean };
+
+export type NotificationEscapeDismissContext = NotificationEscapePanelContext & {
   readonly hasPendingAction: boolean;
   readonly hasExternalOpenDialog: boolean;
+};
+
+const NOTIFICATION_PANEL_CHANNEL_IDS_MAX = 1024;
+
+function assertNotificationPanelBase(panel: NotificationPanelBase, label: string): void {
+  assertInvariant(
+    panel.mode === "closed" ||
+      panel.mode === "create" ||
+      panel.mode === "edit" ||
+      panel.mode === "delete",
+    `unknown ${label} mode: ${String((panel as { mode?: unknown }).mode)}`,
+  );
+  if (panel.mode === "edit" || panel.mode === "delete") {
+    assertInvariant(
+      typeof panel.channelId === "string" && panel.channelId.trim().length > 0,
+      `${label}.channelId must be non-empty`,
+    );
+  }
+}
+
+export function resolveNotificationPanelState<
+  TLocal extends NotificationPanelBase,
+  TForm extends NotificationPanelBase,
+>(
+  localPanel: ScopedNotificationPanel<TLocal> | null,
+  formPanel: TForm,
+  projectId: string,
+  channelIds: readonly string[],
+): TLocal | TForm | { readonly mode: "closed" } {
+  assertInvariant(
+    typeof projectId === "string" && projectId.trim().length > 0,
+    "projectId must be non-empty",
+  );
+  assertInvariant(
+    channelIds.length <= NOTIFICATION_PANEL_CHANNEL_IDS_MAX,
+    `channelIds length ${channelIds.length} exceeds ${NOTIFICATION_PANEL_CHANNEL_IDS_MAX}`,
+  );
+  assertNotificationPanelBase(formPanel, "formPanel");
+  if (localPanel !== null) {
+    assertInvariant(
+      typeof localPanel.projectId === "string" && localPanel.projectId.trim().length > 0,
+      "localPanel.projectId must be non-empty",
+    );
+    assertNotificationPanelBase(localPanel.panel, "localPanel.panel");
+  }
+
+  const activePanel =
+    localPanel !== null && localPanel.projectId === projectId ? localPanel.panel : formPanel;
+
+  if (activePanel.mode !== "delete") {
+    return activePanel;
+  }
+
+  let channelExists = false;
+  for (let index = 0; index < channelIds.length; index += 1) {
+    const channelId = channelIds[index];
+    assertInvariant(
+      typeof channelId === "string" && channelId.trim().length > 0,
+      `channelIds[${index}] must be non-empty`,
+    );
+    if (channelId === activePanel.channelId) {
+      channelExists = true;
+    }
+  }
+
+  return channelExists ? activePanel : { mode: "closed" };
 }
 
 export function shouldDismissNotificationPanelOnKeydown(
@@ -208,8 +287,11 @@ export function shouldDismissNotificationPanelOnKeydown(
 ): boolean {
   assertInvariant(typeof event.key === "string", "keydown event.key must be a string");
   assertInvariant(
-    typeof context.panelOpen === "boolean",
-    "escape dismiss context.panelOpen must be a boolean",
+    context.panelMode === "closed" ||
+      context.panelMode === "create" ||
+      context.panelMode === "edit" ||
+      context.panelMode === "delete",
+    `unknown notification panel mode: ${String(context.panelMode)}`,
   );
   assertInvariant(
     typeof context.hasPendingAction === "boolean",
@@ -219,10 +301,13 @@ export function shouldDismissNotificationPanelOnKeydown(
     typeof context.hasExternalOpenDialog === "boolean",
     "escape dismiss context.hasExternalOpenDialog must be a boolean",
   );
-
-  if (!context.panelOpen) {
-    return false;
+  if (context.panelMode === "delete") {
+    assertInvariant(
+      typeof context.focusInsideDeleteControls === "boolean",
+      "escape dismiss context.focusInsideDeleteControls must be a boolean",
+    );
   }
+
   if (context.hasPendingAction || context.hasExternalOpenDialog) {
     return false;
   }
@@ -235,7 +320,17 @@ export function shouldDismissNotificationPanelOnKeydown(
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
     return false;
   }
-  return true;
+  switch (context.panelMode) {
+    case "closed":
+      return false;
+    case "create":
+    case "edit":
+      return true;
+    case "delete":
+      return context.focusInsideDeleteControls;
+    default:
+      return assertNever(context, "NotificationEscapeDismissContext");
+  }
 }
 
 export function editorSubmitLabel(

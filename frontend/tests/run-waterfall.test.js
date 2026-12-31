@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -16,11 +16,7 @@ let cargoTimingsComponent;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   waterfall = /** @type {typeof import("../src/lib/run-waterfall")} */ (
     await vite.ssrLoadModule("/src/lib/run-waterfall.ts")
@@ -552,7 +548,7 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /zeroize, serde_json/);
     assert.match(body, /Failed/);
     assert.match(body, /Running/);
-    assert.match(body, /9s/);
+    assert.match(body, /9\.00s/);
     assert.match(body, /4 external crate builds or checks/);
     assert.doesNotMatch(body, /in total/);
     assert.match(body, /text-status-warning-text/);

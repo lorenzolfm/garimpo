@@ -1,18 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
-const OBSERVABILITY_PAGE_PATH = new URL(
-  "../src/routes/projects/[slug]/observability/+page.svelte",
-  import.meta.url,
-);
 const SECRETS_PAGE_PATH = new URL(
   "../src/routes/projects/[slug]/secrets/+page.svelte",
   import.meta.url,
 );
 
-const observabilitySource = readFileSync(OBSERVABILITY_PAGE_PATH, "utf8");
 const secretsSource = readFileSync(SECRETS_PAGE_PATH, "utf8");
 
 /** @type {import("vite").ViteDevServer | undefined} */
@@ -20,32 +15,19 @@ let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
 /** @type {import("svelte").Component<any>} */
-let observabilityPage;
 /** @type {import("svelte").Component<any>} */
 let secretsPage;
 /** @type {typeof import("../src/lib/list-focus")} */
 let listFocus;
-/** @type {typeof import("../src/lib/observability")} */
-let observabilityLib;
 /** @type {typeof import("../src/lib/secrets")} */
 let secretsLib;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
-  observabilityPage = (
-    await vite.ssrLoadModule("/src/routes/projects/[slug]/observability/+page.svelte")
-  ).default;
   secretsPage = (await vite.ssrLoadModule("/src/routes/projects/[slug]/secrets/+page.svelte"))
     .default;
   listFocus = /** @type {typeof listFocus} */ (await vite.ssrLoadModule("/src/lib/list-focus.ts"));
-  observabilityLib = /** @type {typeof observabilityLib} */ (
-    await vite.ssrLoadModule("/src/lib/observability.ts")
-  );
   secretsLib = /** @type {typeof secretsLib} */ (await vite.ssrLoadModule("/src/lib/secrets.ts"));
 });
 
@@ -89,81 +71,6 @@ function findSubmitButton(html, expectedText) {
   assert.equal(matching.length, 1, `expected 1 submit button with text "${expectedText}"`);
   return matching[0][1];
 }
-
-/** @type {import("../src/lib/observability").ProbeFeedView} */
-const prometheusFeed = {
-  publicId: "01900000-0000-7000-8000-0000000000a1",
-  uid: "mimir",
-  name: "mimir",
-  type: "prometheus",
-  dataSourceName: "homelab",
-  usable: true,
-};
-
-const baseObservabilityData = {
-  dataSources: 1,
-  feeds: [prometheusFeed],
-  feedsProblem: null,
-  analysis: null,
-  analysisProblem: null,
-  pageTitle: "garimpo · Observability",
-  canManage: true,
-  project: {
-    publicId: "01900000-0000-7000-8000-000000000001",
-    slug: "garimpo",
-    repository: "lorenzolfm/garimpo",
-    defaultBranch: "main",
-    visibility: "public",
-    enabled: true,
-    mode: "gate",
-  },
-  fuzzTargetCount: 0,
-  unacknowledgedCrashCount: 0,
-  windowDays: 30,
-  state: { kind: "performance_error", selectedCheck: null, problem: "timeout" },
-  observability: {
-    projectPublicId: "01900000-0000-7000-8000-000000000001",
-    projectSlug: "garimpo",
-    namespace: "prod-ci",
-    serviceNames: ["garimpo"],
-    lokiSelector: null,
-    effectiveLokiSelector: '{namespace="prod-ci", service_name=~"garimpo"}',
-    tempoService: "garimpo",
-    enabled: true,
-    createdAt: "2026-12-17T00:00:00.000Z",
-    updatedAt: "2026-12-17T00:00:00.000Z",
-  },
-  probes: [
-    {
-      publicId: "01900000-0000-7000-8000-000000000091",
-      projectPublicId: "01900000-0000-7000-8000-000000000001",
-      name: "outbox-dead",
-      kind: "metrics",
-      feed: prometheusFeed,
-      query: 'garimpo_outbox{message_state="dead"}',
-      threshold: { comparator: "gt", value: 0 },
-      windowSeconds: 900,
-      severity: "critical",
-      enabled: true,
-      createdAt: "2026-12-17T00:00:00.000Z",
-      updatedAt: "2026-12-17T00:00:00.000Z",
-    },
-    {
-      publicId: "01900000-0000-7000-8000-000000000092",
-      projectPublicId: "01900000-0000-7000-8000-000000000001",
-      name: "http-5xx-rate",
-      kind: "metrics",
-      feed: prometheusFeed,
-      query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
-      threshold: { comparator: "gt", value: 0.05 },
-      windowSeconds: 300,
-      severity: "warning",
-      enabled: false,
-      createdAt: "2026-12-17T00:00:00.000Z",
-      updatedAt: "2026-12-17T00:00:00.000Z",
-    },
-  ],
-};
 
 const baseSecretsData = {
   pageTitle: "demo · Secrets",
@@ -263,141 +170,6 @@ describe("shared list delete-focus resolution", () => {
         ),
       /Invariant violation/,
     );
-  });
-});
-
-describe("observability project settings accessibility and guards", () => {
-  it("pins the probe table Actions column only when canManage is true", () => {
-    const manageable = render(observabilityPage, {
-      props: { data: baseObservabilityData, form: null },
-    }).body;
-    assert.match(manageable, /data-sticky-last-column="true"/);
-
-    const readOnly = render(observabilityPage, {
-      props: { data: { ...baseObservabilityData, canManage: false }, form: null },
-    }).body;
-    assert.doesNotMatch(readOnly, /data-sticky-last-column="true"/);
-  });
-
-  it("renders edit trigger IDs, polite live validation summary, and aria-describedby links", () => {
-    const { body } = render(observabilityPage, {
-      props: { data: baseObservabilityData, form: null },
-    });
-
-    const editTrigger1 = findElementOpenTagById(
-      body,
-      "edit-probe-trigger-01900000-0000-7000-8000-000000000091",
-    );
-    assert.equal(editTrigger1.tag, "button");
-    const editTrigger2 = findElementOpenTagById(
-      body,
-      "edit-probe-trigger-01900000-0000-7000-8000-000000000092",
-    );
-    assert.equal(editTrigger2.tag, "button");
-
-    const summary = findElementOpenTagById(body, "probe-validation-summary");
-    assert.match(summary.attrs, /\brole="status"/);
-    assert.match(summary.attrs, /\baria-live="polite"/);
-
-    const linkedControlIds = [
-      "probe-name",
-      "probe-kind",
-      "probe-feed",
-      "probe-query",
-      "probe-comparator",
-      "probe-threshold-value",
-      "probe-window-seconds",
-      "probe-severity",
-    ];
-    for (const controlId of linkedControlIds) {
-      const control = findElementOpenTagById(body, controlId);
-      assert.match(
-        control.attrs,
-        /\baria-describedby="probe-validation-summary"/,
-        `expected #${controlId} to reference probe-validation-summary`,
-      );
-    }
-  });
-
-  it("disables probe submit when draft is invalid and enables it when valid", () => {
-    const invalidBody = render(observabilityPage, {
-      props: { data: baseObservabilityData, form: null },
-    }).body;
-    const invalidSubmitAttrs = findSubmitButton(invalidBody, "Save probe");
-    assert.match(invalidSubmitAttrs, /\bdisabled(?=[\s=/>]|$)/);
-
-    const validBody = render(observabilityPage, {
-      props: {
-        data: baseObservabilityData,
-        form: {
-          probeValues: {
-            probePublicId: "",
-            name: "http-5xx-rate",
-            kind: "metrics",
-            feedPublicId: prometheusFeed.publicId,
-            query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
-            thresholdComparator: "gt",
-            thresholdValue: "0.05",
-            windowSeconds: "900",
-            severity: "warning",
-            enabled: true,
-          },
-        },
-      },
-    }).body;
-    const validSubmitAttrs = findSubmitButton(validBody, "Save probe");
-    assert.doesNotMatch(validSubmitAttrs, /\bdisabled(?=[\s=/>]|$)/);
-  });
-
-  it("enforces observability mutation guard and CRLF query parity with server", () => {
-    assert.equal(observabilityLib.canSubmitObservabilityMutation("saveProbe", null, true), true);
-    assert.equal(observabilityLib.canSubmitObservabilityMutation("saveProbe", null, false), false);
-    assert.equal(
-      observabilityLib.canSubmitObservabilityMutation("saveProbe", "saveProbe", true),
-      false,
-    );
-    assert.equal(observabilityLib.canSubmitObservabilityMutation("saveScope", null, false), true);
-    assert.equal(
-      observabilityLib.canSubmitObservabilityMutation("suggestScope", "deleteProbe", true),
-      false,
-    );
-    assert.throws(
-      () =>
-        observabilityLib.canSubmitObservabilityMutation(
-          /** @type {any} */ ("deleteProbe"),
-          null,
-          true,
-        ),
-      /Invariant violation/,
-    );
-    assert.throws(
-      () => observabilityLib.canSubmitObservabilityMutation("saveProbe", "  ", true),
-      /Invariant violation/,
-    );
-
-    const crlfDraft = observabilityLib.validateProbeDraft({
-      name: "http-5xx-rate",
-      kind: "metrics",
-      feed: prometheusFeed,
-      query: "sum(\r\n  rate(http_5xx[5m])\r\n)",
-      thresholdComparator: "gt",
-      thresholdValue: "0.05",
-      windowSeconds: "900",
-      severity: "warning",
-      enabled: true,
-    });
-    assert.equal(crlfDraft.valid, true);
-    assert.deepEqual(crlfDraft.errors, []);
-  });
-
-  it("wires submit guard, cancelEditProbe focus restoration, and delete focus helpers", () => {
-    assert.match(observabilitySource, /canSubmitObservabilityMutation\(/);
-    assert.match(observabilitySource, /async function cancelEditProbe\(\)/);
-    assert.match(observabilitySource, /edit-probe-trigger-\$\{editedId\}/);
-    assert.match(observabilitySource, /onclick=\{\(\) => void cancelEditProbe\(\)\}/);
-    assert.match(observabilitySource, /captureDeleteFocusNeighbors\(/);
-    assert.match(observabilitySource, /deleteFocusCandidateIds\(/);
-    assert.match(observabilitySource, /result\.type === "redirect"/);
   });
 });
 

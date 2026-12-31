@@ -10,7 +10,7 @@ const AGAIN: &str = "Someone started it again in garimpo, because the last fix d
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
-    pub plan: Option<sentinel::check::Plan>,
+    pub plan: Option<crate::check::Plan>,
     pub is_again: bool,
 }
 
@@ -44,7 +44,7 @@ pub async fn prepare(
     Ok(PrepareOutcome::Prepared(Box::new(Prepared { plan, is_again })))
 }
 
-fn as_json(plan: &sentinel::check::Plan) -> serde_json::Value {
+fn as_json(plan: &crate::check::Plan) -> serde_json::Value {
     assert!(plan.has_a_problem_check(), "a plan says whether the problem is gone");
     serde_json::to_value(plan).unwrap_or_else(|error| unreachable!("a plan is plain data: {error}"))
 }
@@ -60,7 +60,7 @@ pub enum OpenOutcome {
 pub async fn open(
     pool: &database::Pool,
     id: crate::inbox::item::ItemId,
-    plan: &sentinel::check::Plan,
+    plan: &crate::check::Plan,
     solution: Option<database::types::NonEmptyText>,
     by: crate::inbox::deeds::By,
 ) -> Result<OpenOutcome, database::Error> {
@@ -98,7 +98,7 @@ pub async fn open(
 async fn with_values_before(
     connection: &mut database::ReadConnection<'_>,
     watch: &database::queries::fixes::Watch,
-) -> Result<Option<sentinel::check::Plan>, database::Error> {
+) -> Result<Option<crate::check::Plan>, database::Error> {
     let Ok(mut plan) = crate::fixes::plan_of(watch) else { return Ok(None) };
     let stored = database::queries::fixes::readings(connection, watch.id).await?;
     let before = crate::fixes::watch::stage_of(
@@ -117,11 +117,9 @@ async fn with_values_before(
 
 pub async fn check_now(
     pool: &database::Pool,
-    config: Option<&std::sync::Arc<sentinel::config::Config>>,
     id: crate::inbox::item::ItemId,
     by: crate::inbox::deeds::By,
 ) -> Result<crate::inbox::deeds::DeedOutcome, database::Error> {
-    let config = config.cloned();
     pool.write(async move |connection| {
         let not_now = |why| Ok(crate::inbox::deeds::DeedOutcome::NotNow(why));
         let Some(item) = crate::inbox::deeds::stored(connection, &id).await? else {
@@ -145,8 +143,7 @@ pub async fn check_now(
             },
             Some(_) => return not_now(ALREADY_JUDGED),
             None => {
-                let plan =
-                    crate::fixes::plan::default_plan(connection, config.as_deref(), &item).await?;
+                let plan = crate::fixes::plan::default_plan(connection, &item).await?;
                 (plan.map(crate::fixes::plan::made_late), None)
             },
         };
@@ -165,7 +162,7 @@ pub async fn check_now(
 pub async fn overrule(
     pool: &database::Pool,
     id: crate::inbox::item::ItemId,
-    verdict: sentinel::check::Verdict,
+    verdict: crate::check::Verdict,
     by: crate::inbox::deeds::By,
 ) -> Result<crate::inbox::deeds::DeedOutcome, database::Error> {
     let verdict = crate::fixes::verdict_to_db(verdict);
@@ -238,10 +235,8 @@ async fn answerable(
     pool: &database::Pool,
     id: crate::inbox::item::ItemId,
     around: crate::inbox::detail::Around<'_>,
-    answer: Answer,
 ) -> Result<Result<Answerable, AnswerOutcome>, database::Error> {
     let link = crate::fixes::view::link(around.base_url, &id);
-    let config = around.config.cloned();
     pool.read(async move |connection| {
         let Some(item) = crate::inbox::deeds::stored(connection, &id).await? else {
             return Ok(Err(AnswerOutcome::NotFound));
@@ -251,23 +246,13 @@ async fn answerable(
             return Ok(Err(AnswerOutcome::NotNow(NOT_JUDGED)));
         };
         let watch = watch.id;
-        if crate::fixes::is_paused(connection, &item).await? {
-            return Ok(Err(AnswerOutcome::NotNow(crate::inbox::detail::PAUSED)));
-        }
-        if answer == Answer::Reopen
-            && crate::inbox::problem::is_started_elsewhere(connection, &id).await?
-        {
-            return Ok(Err(AnswerOutcome::NotNow(crate::inbox::problem::STARTED)));
-        }
         let target = crate::fixes::target(connection, &item).await?;
         let Some((target, number)) =
             target.and_then(|target| target.issue_number.map(|number| (target, number)))
         else {
             return Ok(Err(AnswerOutcome::NotNow(NO_ISSUE)));
         };
-        let history =
-            crate::fixes::view::history(connection, &item, link.as_deref(), config.as_ref())
-                .await?;
+        let history = crate::fixes::view::history(connection, &item, link.as_deref()).await?;
         let Some(fix) = history.fix else {
             return Ok(Err(AnswerOutcome::NotNow(NOT_JUDGED)));
         };
@@ -285,7 +270,7 @@ pub async fn answer(
     by: crate::inbox::deeds::By,
 ) -> Result<AnswerOutcome, database::Error> {
     let Some(opener) = opener else { return Ok(AnswerOutcome::NotNow(NO_GITHUB)) };
-    let found = match answerable(pool, id, around, answer).await? {
+    let found = match answerable(pool, id, around).await? {
         Ok(found) => found,
         Err(outcome) => return Ok(outcome),
     };
@@ -329,11 +314,11 @@ pub async fn again(
     opener: Option<&dyn crate::insights::IssueOpener>,
     around: crate::inbox::detail::Around<'_>,
     id: crate::inbox::item::ItemId,
-    draft: &crate::loops::brief::Draft,
+    draft: &crate::brief::Draft,
     by: crate::inbox::deeds::By,
 ) -> Result<AnswerOutcome, database::Error> {
     let Some(opener) = opener else { return Ok(AnswerOutcome::NotNow(NO_GITHUB)) };
-    let found = match answerable(pool, id, around, Answer::Reopen).await? {
+    let found = match answerable(pool, id, around).await? {
         Ok(found) => found,
         Err(outcome) => return Ok(outcome),
     };

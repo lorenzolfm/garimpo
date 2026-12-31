@@ -1,8 +1,9 @@
 import { MutationTool, type ListMutationJobsRequest } from "$lib/proto/garimpo/v1/runs";
-import { JobState } from "$lib/proto/garimpo/v1/types";
-import type { MutationToolName } from "$lib/mutants";
+import { JobKind, JobState } from "$lib/proto/garimpo/v1/types";
+import type { MutationTargetView, MutationToolName } from "$lib/mutants";
 import { isValidMutationShardCount } from "$lib/schedule";
-import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
+import { targetAdmissibilityView } from "$lib/server/fuzz";
+import { InvalidResponseError, projects, runs, unary } from "$lib/server/grpc";
 
 const REPORTS_PER_PAGE = 4;
 
@@ -97,3 +98,21 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
 }
 
 export type MutationReportView = Awaited<ReturnType<typeof mutationReports>>[number];
+
+export async function projectMutationTargets(slug: string): Promise<MutationTargetView[]> {
+  const client = projects();
+  const response = await unary(client, client.getProject, {
+    lookup: { oneofKind: "slug", slug },
+  });
+  return response.targets
+    .filter((target) => target.kind === JobKind.MUTATION)
+    .map((target) => ({
+      publicId: target.publicId,
+      name: target.name,
+      enabled: target.enabled,
+      cpuMillicores: target.cpuMillicores,
+      memoryMib: target.memoryMib,
+      defaultDurationSeconds: target.defaultDurationSeconds,
+      admissibility: targetAdmissibilityView(target.admissibility),
+    }));
+}

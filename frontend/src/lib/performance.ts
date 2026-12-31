@@ -435,14 +435,17 @@ export function resolveActiveCheck(
 export const DEFAULT_RETRY_ERROR_MESSAGE = "Retry request failed.";
 
 export const PERFORMANCE_DEPENDENCY = "garimpo:performance";
-export const PROJECT_OBSERVABILITY_DEPENDENCY = "garimpo:project-observability";
 
-export type PerformanceDependency =
-  typeof PERFORMANCE_DEPENDENCY | typeof PROJECT_OBSERVABILITY_DEPENDENCY;
+export type PerformanceDependency = typeof PERFORMANCE_DEPENDENCY;
+
+export const PERFORMANCE_ROUTE_IDS = Object.freeze({
+  [PERFORMANCE_DEPENDENCY]: "/performance",
+} as const satisfies Record<PerformanceDependency, string>);
+
+export type PerformanceRouteId = (typeof PERFORMANCE_ROUTE_IDS)[PerformanceDependency];
 
 const RETRY_ERROR_LABELS: Readonly<Record<PerformanceDependency, string>> = Object.freeze({
   [PERFORMANCE_DEPENDENCY]: "Retry performance load failed:",
-  [PROJECT_OBSERVABILITY_DEPENDENCY]: "Retry observability load failed:",
 });
 
 assertInvariant(
@@ -452,6 +455,16 @@ assertInvariant(
 
 function isPerformanceDependency(value: string): value is PerformanceDependency {
   return Object.hasOwn(RETRY_ERROR_LABELS, value);
+}
+
+export function performanceRouteId(dependency: PerformanceDependency): PerformanceRouteId {
+  assertInvariant(
+    isPerformanceDependency(dependency),
+    `unknown performance dependency: ${String(dependency)}`,
+  );
+  const routeId = PERFORMANCE_ROUTE_IDS[dependency];
+  assertInvariant(routeId.startsWith("/"), "performance route id must start with '/'");
+  return routeId;
 }
 
 export type ReadonlyUrl = Readonly<Omit<URL, "searchParams">>;
@@ -758,10 +771,6 @@ export function annotationEncoding(state: InsightStateName): AnnotationEncoding 
       throw new Error(`unexpected insight state: ${String(unexpected)}`);
     }
   }
-}
-
-export function annotationStroke(state: InsightStateName): string {
-  return annotationEncoding(state).stroke;
 }
 
 export function buildAnnotations(

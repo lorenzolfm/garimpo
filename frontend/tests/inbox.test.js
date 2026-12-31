@@ -3,11 +3,10 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const token = "test-admin-token";
-const fingerprint = "a".repeat(64);
-const suggestionId = "01900000-0000-7000-8000-000000000003";
+const insightId = "13";
 const rpc = new Server();
 
 /** @type {import("vite").ViteDevServer} */
@@ -18,11 +17,11 @@ let http;
 let origin;
 /** @type {typeof import("../src/lib/inbox")} */
 let lib;
-/** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
+/** @type {typeof import("../src/lib/proto/garimpo/v1/inbox")} */
 let proto;
 /** @type {{ method: string; request: any }[]} */
 let calls;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").ListInboxResponse} */
+/** @type {import("../src/lib/proto/garimpo/v1/inbox").ListInboxResponse} */
 let inbox;
 /** @type {{ problems: number; isPartial: boolean }} */
 let actNow;
@@ -88,13 +87,10 @@ before(async () => {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   proto = /** @type {typeof proto} */ (
-    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts")
   );
   lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/inbox.ts"));
   register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
@@ -107,11 +103,10 @@ before(async () => {
         inFlight: inbox.inFlight,
         snoozed: inbox.snoozed,
         done: inbox.done,
-        pendingByKind: { findings: 1, insights: 1, suggestions: 0 },
+        pendingByKind: { insights: 1 },
         isPartial: actNow.isPartial,
         missing: inbox.missing,
         isCut: inbox.isCut,
-        sentinelPaused: inbox.sentinelPaused,
       };
     }
     calls.push({ method, request });
@@ -141,13 +136,12 @@ after(async () => {
 });
 
 /**
- * @param {Partial<import("../src/lib/proto/garimpo/v1/loops").InboxMember>} member
+ * @param {Partial<import("../src/lib/proto/garimpo/v1/inbox").InboxMember>} member
  */
 function member(member) {
   return proto.InboxMember.create({
-    item: { kind: proto.InboxKind.FINDING, id: fingerprint },
+    item: { kind: proto.InboxKind.INSIGHT, id: insightId },
     title: "Disk is 91% full",
-    subject: "nas",
     state: proto.InboxState.SUGGESTED,
     grade: proto.InboxGrade.HIGH,
     ruledGrade: proto.InboxGrade.HIGH,
@@ -159,8 +153,8 @@ function member(member) {
 }
 
 /**
- * @param {import("../src/lib/proto/garimpo/v1/loops").InboxMember[]} members
- * @param {Partial<import("../src/lib/proto/garimpo/v1/loops").InboxRow>} [over]
+ * @param {import("../src/lib/proto/garimpo/v1/inbox").InboxMember[]} members
+ * @param {Partial<import("../src/lib/proto/garimpo/v1/inbox").InboxRow>} [over]
  */
 function row(members, over = {}) {
   const [{ title, grade, reason, startedAt }] = members;
@@ -171,7 +165,7 @@ function row(members, over = {}) {
 /**
  * @param {string} key
  * @param {string} name
- * @param {import("../src/lib/proto/garimpo/v1/loops").InboxRow[]} rows
+ * @param {import("../src/lib/proto/garimpo/v1/inbox").InboxRow[]} rows
  */
 function group(key, name, rows, rowsTotal = rows.length) {
   return proto.InboxGroup.create({
@@ -179,7 +173,6 @@ function group(key, name, rows, rowsTotal = rows.length) {
     name,
     suggested: 4,
     inProgress: 5,
-    readyForReview: 6,
     newByDay: [0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 2, 2],
     rowsTotal,
     rows,
@@ -190,23 +183,9 @@ function insight() {
   return member({
     item: { kind: proto.InboxKind.INSIGHT, id: "12" },
     title: "The lint check is slow",
-    subject: "",
     projectSlug: "elo",
     grade: proto.InboxGrade.LOW,
     ruledGrade: proto.InboxGrade.LOW,
-  });
-}
-
-function suggestion() {
-  return member({
-    item: { kind: proto.InboxKind.SUGGESTION, id: suggestionId },
-    title: "Fake the <b>clock</b>",
-    subject: "",
-    projectSlug: "elo",
-    loopName: "Trustworthy tests",
-    state: proto.InboxState.READY_FOR_REVIEW,
-    grade: proto.InboxGrade.MEDIUM,
-    ruledGrade: proto.InboxGrade.MEDIUM,
   });
 }
 
@@ -223,7 +202,6 @@ beforeEach(() => {
     groups: [
       group("reliability", "Reliability", [row([member({})])], 12),
       group("tests", "Tests", [row([insight()])]),
-      group("loop:1", "Trustworthy tests", [row([suggestion()])]),
     ],
   });
 });
@@ -247,22 +225,20 @@ async function visit(path, { cookie = "", fields } = {}) {
 const requestOf = (method) => calls.find((call) => call.method === method)?.request;
 
 describe("inbox page", () => {
-  it("lists the three kinds together, each with its kind, grade and own page", async () => {
+  it("lists insights, each with its kind, grade and own page", async () => {
     const { status: code, body } = await visit("/inbox");
     assert.equal(code, 200);
     assert.equal(calls.length, 1);
     assert.equal(requestOf("ListInbox").tray, proto.InboxTray.NEEDS_YOU);
     assert.equal(requestOf("ListInbox").grouping, proto.InboxGrouping.GOAL);
-    for (const page of [`finding/${fingerprint}`, "insight/12", `suggestion/${suggestionId}`]) {
+    for (const page of [`insight/${insightId}`, "insight/12"]) {
       assert.match(body, new RegExp(`<a[^>]*href="/inbox/${page}"`));
     }
-    for (const kind of ["Finding", "CI insight", "Suggestion"]) {
-      assert.match(body, new RegExp(`>\\s*${kind}\\s*<`));
-    }
-    for (const grade of ["High", "Medium", "Low"]) {
+    for (const grade of ["High", "Low"]) {
       assert.match(body, new RegExp(`</svg>\\s*${grade}\\s*<`));
     }
-    assert.match(body, /Fake the &lt;b>clock/);
+    inbox.groups[1].rows[0].title = "Fake the <b>clock</b>";
+    assert.match((await visit("/inbox")).body, /Fake the &lt;b>clock/);
     assert.match(body, /aria-current="page"[^>]*>\s*Needs you/);
   });
 
@@ -278,18 +254,16 @@ describe("inbox page", () => {
     assert.doesNotMatch(body, /<summary[^>]*>[\s\S]*?<h2/);
     assert.match(body, /5 new this week/);
     assert.match(body, /3 more than last week/);
-    assert.match(body, /Suggestions <b[^>]*>4</);
+    assert.match(body, /Suggested <b[^>]*>4</);
     assert.match(body, /In progress <b[^>]*>5</);
-    assert.match(body, /Ready for review <b[^>]*>6</);
     assert.match(body, /href="\/inbox\?group=reliability"[^>]*>\s*Show all 12/);
     assert.doesNotMatch(body, /Show all 1\b/);
   });
 
   it("offers Start only where a person can file, and it leads to the text to check", async () => {
     const { body } = await visit("/inbox");
-    assert.match(body, new RegExp(`href="/inbox/finding/${fingerprint}#solutions"[^>]*>\\s*Start`));
+    assert.match(body, new RegExp(`href="/inbox/insight/${insightId}#solutions"[^>]*>\\s*Start`));
     assert.match(body, /aria-label="Start: The lint check is slow"/);
-    assert.doesNotMatch(body, /aria-label="Start: Fake the/);
   });
 
   it("pins what is critical above everything and says how long it is open", async () => {
@@ -313,55 +287,13 @@ describe("inbox page", () => {
     inbox.needsYou = 0;
     inbox.groups = [];
     assert.match((await visit("/inbox")).body, /Nothing to act on now\./);
-
-    inbox.sentinelPaused = true;
-    const paused = (await visit("/inbox")).body;
-    assert.match(paused, /Sentinel is paused/);
-    assert.doesNotMatch(paused, /Nothing to act on now/);
-    assert.doesNotMatch(paused, /Nothing critical/);
   });
 
-  it("still shows the other sources when one is missing, and names it", async () => {
-    inbox.missing = [proto.InboxKind.FINDING];
-    const { status: code, body } = await visit("/inbox");
-    assert.equal(code, 200);
-    assert.match(body, /Sentinel findings didn't load/);
-    assert.match(body, /something urgent may be missing/);
-    assert.match(body, /The lint check is slow/);
-    assert.doesNotMatch(body, /Nothing to act on now/);
-  });
-
-  it("opens a row that shares a cause to its members", async () => {
-    const members = ["bazarr", "sonarr"].map((subject, index) =>
-      member({
-        item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) },
-        title: `${subject} keeps restarting`,
-        subject,
-      }),
-    );
-    inbox.groups = [
-      group("reliability", "Reliability", [
-        row(members, { title: "2 services restarting", sharesCause: true, problems: 2 }),
-      ]),
-    ];
-    const { body } = await visit("/inbox");
-    assert.match(
-      body,
-      /<button[^>]*aria-expanded="false"[^>]*>\s*<span[^>]*>\s*2 services restarting since /,
-    );
-    assert.match(body, /2 together/);
-    assert.doesNotMatch(body, /aria-label="Start: 2 services/);
-  });
-
-  it("keeps the recommended fix out of collapsed rows so rows stay single-line", async () => {
+  it("keeps the recommended fix out of collapsed rows", async () => {
     const fixed = member({ recommendedFix: "Delete <old> images" });
-    const shared = ["bazarr", "sonarr"].map((subject, index) =>
-      member({ item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) }, subject }),
-    );
     inbox.groups = [
       group("reliability", "Reliability", [
         row([fixed], { recommendedFix: "Delete <old> images" }),
-        row(shared, { sharesCause: true, problems: 2, recommendedFix: "Add a second disk" }),
         row([insight()]),
       ]),
     ];
@@ -369,60 +301,6 @@ describe("inbox page", () => {
     const [mainHtml = ""] = body.match(/<main[\s\S]*?<\/main>/) ?? [];
     assert.doesNotMatch(mainHtml, /<span[^>]*>Fix:<\/span>/);
     assert.doesNotMatch(mainHtml, /Delete &lt;old> images/);
-    assert.doesNotMatch(mainHtml, /Add a second disk/);
-    assert.match(mainHtml, /2 together/);
-  });
-
-  it("keeps correlation notes out of collapsed rows and omits since on events", async () => {
-    const members = ["api", "blog", "cart"].map((subject, index) =>
-      member({
-        item: { kind: proto.InboxKind.FINDING, id: String(index).repeat(64) },
-        title: `${subject} restarted 4 times in the last hour`,
-        subject,
-      }),
-    );
-    const note = "node-1 restarted at 09:12 UTC, just before these programs did.";
-    const title = "3 programs restarted at the same time";
-    inbox.groups = [
-      group("reliability", "Reliability", [
-        row(members, { title, sharesCause: true, isEvent: true, problems: 3, note }),
-      ]),
-    ];
-    const { body } = await visit("/inbox");
-    assert.match(body, /restarted at the same time\s*<\/span>/, "an event has no since");
-    const [found = ""] = body.match(/restarted at the same time\s*<\/span>[^]*?<\/li>/) ?? [];
-    assert.doesNotMatch(found, /node-1 restarted at 09:12 UTC/);
-    assert.doesNotMatch(found, /Fix:/);
-  });
-
-  it("counts a finding and the insight made from it as one problem", async () => {
-    const pair = row([
-      member({ grade: proto.InboxGrade.CRITICAL, state: proto.InboxState.FILED }),
-      member({
-        item: { kind: proto.InboxKind.INSIGHT, id: "12" },
-        title: "Clean the disk",
-        state: proto.InboxState.FILED,
-      }),
-    ]);
-    inbox.actNowTotal = 1;
-    inbox.actNow = [pair];
-    inbox.groups = [];
-    const { body } = await visit("/inbox?tray=in-flight");
-    assert.doesNotMatch(body, /together|Only the 1/);
-    assert.doesNotMatch(body, /aria-label="Start:/);
-    assert.match(body, /Nothing else is in flight/);
-    inbox.actNowTotal = 5;
-    assert.match((await visit("/inbox?tray=in-flight")).body, /Only the 1 that have been open/);
-  });
-
-  it("filters muted findings, so that they can still be found", async () => {
-    const { body } = await visit("/inbox?tray=done&kind=finding&state=muted");
-    const { tray, kind, state } = requestOf("ListInbox");
-    assert.deepEqual(
-      [tray, kind, state],
-      [proto.InboxTray.DONE, proto.InboxKind.FINDING, proto.InboxState.MUTED],
-    );
-    assert.match(body, /<option[^>]*value="muted"[^>]*selected/);
   });
 
   it("keeps what stopped on its own in a closed group after the list", async () => {
@@ -434,7 +312,6 @@ describe("inbox page", () => {
           state: proto.InboxState.STOPPED,
           startedAt: at("2026-12-20T03:10:00Z"),
           stoppedAt: at("2026-12-20T04:25:00Z"),
-          comebacks: 1,
         }),
       ]),
     ];
@@ -443,10 +320,9 @@ describe("inbox page", () => {
     const [group = ""] = body.match(/<details[^>]*data-group="stopped"[^]*?<\/details>/) ?? [];
     assert.doesNotMatch(group, /^<details[^>]*\sopen/, "it is closed");
     assert.match(group, /<h2[^>]*>Stopped on its own<\/h2>\s*<span[^>]*>1</);
-    assert.match(group, new RegExp(`href="/inbox/finding/${fingerprint}"[^>]*>\\s*Pool was empty`));
+    assert.match(group, new RegExp(`href="/inbox/insight/${insightId}"[^>]*>\\s*Pool was empty`));
     assert.match(group, /started\s*<time datetime="2026-12-20T03:10:00[^>]*>Dec 20, 00:10</);
     assert.match(group, /stopped\s*<time[^>]*title="2026-12-20 01:25:00 GMT-3">Dec 20, 01:25</);
-    assert.match(group, /came back once/);
     assert.doesNotMatch(group, /Start:|See everything/);
     assert.ok(body.indexOf("The lint check is slow") < body.indexOf(group));
     assert.match(body, /Needs you\s*<[^>]*>\s*3\s*</, "the count is the server's");
@@ -469,20 +345,10 @@ describe("inbox page", () => {
     });
   });
 
-  it("says how often a finding came back", async () => {
-    assert.doesNotMatch((await visit("/inbox")).body, /came back/);
-    const note = "it stopped for now, but it keeps coming back";
-    const held = { state: proto.InboxState.HELD, note, stoppedAt: ago(60), comebacks: 4 };
-    inbox.groups = [group("reliability", "Reliability", [row([member(held)])])];
-    const { body } = await visit("/inbox");
-    assert.match(body, /title="in the last 7 days"[^>]*>\s*came back 4 times\s*</);
-    assert.match(body, /Held: it stopped for now, but it keeps coming back/);
-  });
-
   it("sends the search, the filters and the page to the server and keeps them", async () => {
     inbox.groups = [group("project:elo", "elo", [row([insight()])], 230)];
     const { body } = await visit(
-      "/inbox?tray=in-flight&q=disk+full&project=elo&kind=finding&grade=high&state=filed" +
+      "/inbox?tray=in-flight&q=disk+full&project=elo&kind=insight&grade=high&state=filed" +
         "&group=project:elo&skip=50",
       { cookie: "inbox-grouping=project" },
     );
@@ -503,7 +369,7 @@ describe("inbox page", () => {
         proto.InboxTray.IN_FLIGHT,
         "disk full",
         "elo",
-        proto.InboxKind.FINDING,
+        proto.InboxKind.INSIGHT,
         proto.InboxGrade.HIGH,
         proto.InboxState.FILED,
         proto.InboxGrouping.PROJECT,
@@ -546,9 +412,9 @@ describe("inbox page", () => {
 
   it("doesn't call the inbox empty while a source is missing", async () => {
     inbox.groups = [];
-    inbox.missing = [proto.InboxKind.INSIGHT, proto.InboxKind.SUGGESTION];
+    inbox.missing = [proto.InboxKind.INSIGHT];
     const { body } = await visit("/inbox");
-    assert.match(body, /CI insights and Loop suggestions may have more/);
+    assert.match(body, /CI insights may have more/);
     assert.doesNotMatch(body, /Nothing needs you/);
   });
 
@@ -579,8 +445,8 @@ describe("inbox actions", () => {
   it("changes a grade, or goes back to the rules, and says what it is now", async () => {
     /** @param {string} grade @returns {[string, string][]} */
     const fields = (grade) => [
-      ["kind", "finding"],
-      ["id", fingerprint],
+      ["kind", "insight"],
+      ["id", insightId],
       ["grade", grade],
     ];
     const { body } = await visit("/inbox?/grade", { fields: fields("critical") });
@@ -588,7 +454,7 @@ describe("inbox actions", () => {
     const asked = requestOf("SetInboxGrade");
     assert.deepEqual(
       [asked.item.kind, asked.item.id, asked.grade],
-      [proto.InboxKind.FINDING, fingerprint, proto.InboxGrade.CRITICAL],
+      [proto.InboxKind.INSIGHT, insightId, proto.InboxGrade.CRITICAL],
     );
     calls = [];
     await visit("/inbox?/grade", { fields: fields("rules") });
@@ -671,8 +537,8 @@ describe("inbox helpers", () => {
 
   it("says since when in one zone, with the day when it isn't today", () => {
     const now = Date.parse("2026-12-24T01:00:00Z");
-    assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "America/Sao_Paulo"), "since 20:05");
-    assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "UTC"), "since Dec 23, 23:05");
+    assert.equal(lib.momentText("2026-12-23T23:05:00Z", now, "America/Sao_Paulo"), "20:05");
+    assert.equal(lib.momentText("2026-12-23T23:05:00Z", now, "UTC"), "Dec 23, 23:05");
     assert.equal(lib.momentText("2026-12-24T00:05:00Z", now, "UTC"), "00:05");
   });
 
@@ -687,11 +553,6 @@ describe("inbox helpers", () => {
     assert.equal(lib.checkName("p95_latency"), "P95 latency");
   });
 
-  it("counts the times that a finding came back in words", () => {
-    assert.equal(lib.comebacksText(1), "came back once");
-    assert.equal(lib.comebacksText(2), "came back 2 times");
-  });
-
   it("compares this week with the one before", () => {
     assert.equal(
       lib.weekOf([...Array(7).fill(1), ...Array(7).fill(1)]).change,
@@ -700,13 +561,6 @@ describe("inbox helpers", () => {
     assert.equal(
       lib.weekOf([...Array(7).fill(1), ...Array(7).fill(0)]).change,
       "7 fewer than last week",
-    );
-  });
-
-  it("says what a held item waits for", () => {
-    assert.equal(
-      lib.stateText({ state: "held", note: "this hour's suggestions are used up" }),
-      "Held: this hour's suggestions are used up",
     );
   });
 
