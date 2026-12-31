@@ -794,7 +794,9 @@ fn visit_proc_processes(
 #[cfg(target_os = "linux")]
 fn descendants() -> std::io::Result<Vec<Process>> {
     let mut all = Vec::new();
-    visit_proc_processes(std::path::Path::new("/proc"), None, |process| all.push(process))?;
+    let truncated =
+        visit_proc_processes(std::path::Path::new("/proc"), None, |process| all.push(process))?;
+    assert!(!truncated, "a proc scan without an entry limit must be complete");
     Ok(descendants_of(rustix::process::getpid().as_raw_nonzero().get(), all))
 }
 
@@ -1123,31 +1125,14 @@ mod tests {
         assert_eq!(found, [2, 3, 4, 5]);
     }
 
-    struct TempProcDir(std::path::PathBuf);
-
-    impl TempProcDir {
-        fn new(label: &str) -> std::io::Result<Self> {
-            let path =
-                std::env::temp_dir().join(format!("garimpo-proc-{label}-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&path)?;
-            Ok(Self(path))
-        }
-
-        fn path(&self) -> &std::path::Path {
-            &self.0
-        }
-
-        fn write_stat(&self, entry: &str, bytes: &[u8]) -> std::io::Result<()> {
-            let dir = self.0.join(entry);
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join("stat"), bytes)
-        }
-    }
-
-    impl Drop for TempProcDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn write_stat(
+        root: &crate::nix::TempDirGuard,
+        entry: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let dir = root.path().join(entry);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("stat"), bytes)
     }
 
     fn stat_bytes(pid: i32, parent: i32, group: i32, state: &str, start_time: u64) -> Vec<u8> {
@@ -1158,16 +1143,16 @@ mod tests {
 
     #[test]
     fn visits_numeric_proc_entries_and_skips_missing_or_empty_stat_files() {
-        let root = TempProcDir::new("filter").unwrap();
-        root.write_stat("self", b"malformed").unwrap();
+        let root = crate::nix::TempDirGuard::create("garimpo-proc-filter").unwrap();
+        write_stat(&root, "self", b"malformed").unwrap();
         std::fs::write(root.path().join("uptime"), b"123.45 67.89").unwrap();
         std::fs::create_dir_all(root.path().join("303")).unwrap();
-        root.write_stat("404", b"").unwrap();
-        root.write_stat("101", &stat_bytes(101, 1, 101, "S", 11)).unwrap();
+        write_stat(&root, "404", b"").unwrap();
+        write_stat(&root, "101", &stat_bytes(101, 1, 101, "S", 11)).unwrap();
         let mut non_utf8 =
             b"202 (bad\xffname) Z 1 202 202 0 -1 4 0 0 0 0 0 0 0 0 20 0 1 0 22 0 0".to_vec();
         non_utf8.push(b'\n');
-        root.write_stat("202", &non_utf8).unwrap();
+        write_stat(&root, "202", &non_utf8).unwrap();
 
         let mut visited = Vec::new();
         let truncated = crate::local_work::visit_proc_processes(root.path(), None, |proc_info| {
@@ -1199,8 +1184,8 @@ mod tests {
 
     #[test]
     fn returns_invalid_data_for_malformed_stat_file() {
-        let root = TempProcDir::new("malformed").unwrap();
-        root.write_stat("505", b"505 (broken").unwrap();
+        let root = crate::nix::TempDirGuard::create("garimpo-proc-malformed").unwrap();
+        write_stat(&root, "505", b"505 (broken").unwrap();
 
         let error = crate::local_work::visit_proc_processes(root.path(), None, |_| {}).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -1208,10 +1193,10 @@ mod tests {
 
     #[test]
     fn truncates_when_entries_exceed_limit_including_non_numeric_entries() {
-        let root = TempProcDir::new("limit").unwrap();
-        root.write_stat("101", &stat_bytes(101, 1, 101, "S", 11)).unwrap();
-        root.write_stat("202", &stat_bytes(202, 1, 202, "S", 22)).unwrap();
-        root.write_stat("303", &stat_bytes(303, 1, 303, "S", 33)).unwrap();
+        let root = crate::nix::TempDirGuard::create("garimpo-proc-limit").unwrap();
+        write_stat(&root, "101", &stat_bytes(101, 1, 101, "S", 11)).unwrap();
+        write_stat(&root, "202", &stat_bytes(202, 1, 202, "S", 22)).unwrap();
+        write_stat(&root, "303", &stat_bytes(303, 1, 303, "S", 33)).unwrap();
 
         let mut exact = Vec::new();
         let truncated_exact =
@@ -1232,7 +1217,8 @@ mod tests {
         assert!(truncated_bounded);
         assert_eq!(bounded.len(), 2);
 
-        let non_numeric = TempProcDir::new("limit-non-numeric").unwrap();
+        let non_numeric =
+            crate::nix::TempDirGuard::create("garimpo-proc-limit-non-numeric").unwrap();
         std::fs::create_dir_all(non_numeric.path().join("self")).unwrap();
         std::fs::write(non_numeric.path().join("cpuinfo"), b"processor : 0\n").unwrap();
 
