@@ -38,6 +38,9 @@ jobs:
       - name: Test link-preview checker
         run: python3 site/test-check-link-preview.py
 
+      - name: Test llms.txt renderer
+        run: python3 site/test-render-llms-txt.py
+
       - name: Check link-preview metadata
         run: python3 site/check-link-preview.py
 
@@ -56,6 +59,9 @@ jobs:
 
       - name: Validate Nginx configuration
         run: docker run --rm garimpo-site:validate nginx -t
+
+      - name: Validate site HTTP responses
+        run: python3 site/validate-image.py garimpo-site:validate
 
       - name: Verify linux/arm64 image build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
@@ -109,11 +115,13 @@ jobs:
                 head_site="$(git rev-parse HEAD:site)"
                 head_llms="$(git rev-parse HEAD:llms.txt)"
                 head_wf="$(git rev-parse HEAD:.github/workflows/site.yml)"
-                tip_site="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tip" \
-                  --jq '.tree[] | select(.path == "site") | .sha')"
-                tip_llms="$(gh api \
-                  "repos/$GITHUB_REPOSITORY/contents/llms.txt?ref=$tip" \
-                  --jq .sha)"
+                tip_tree="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tip")"
+                tip_site="$(jq -r \
+                  '.tree[] | select(.path == "site" and .type == "tree") | .sha' \
+                  <<<"$tip_tree")"
+                tip_llms="$(jq -r \
+                  '.tree[] | select(.path == "llms.txt" and .type == "blob") | .sha' \
+                  <<<"$tip_tree")"
                 tip_wf="$(gh api \
                   "repos/$GITHUB_REPOSITORY/contents/.github/workflows/site.yml?ref=$tip" \
                   --jq .sha)"
