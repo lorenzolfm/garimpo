@@ -193,5 +193,6 @@ in
     fi
     bash ${./deploy-check.sh} ${imageDeploy}
     PATH="${nix}/bin:$PATH" bash ${./evaluate-first-check.sh} ${../scripts/evaluate-first.sh}
+    bash ${./filters-check.sh} ${../scripts/filters.sh}
   '';
 }
