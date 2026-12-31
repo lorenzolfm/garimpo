@@ -441,8 +441,6 @@ impl SentinelHarness {
             repo_file_fetcher: None,
             issue_opener: None,
             data_source_connector: connector,
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,

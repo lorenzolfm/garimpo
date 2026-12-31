@@ -344,7 +344,7 @@ async fn the_tool_lists_the_rows_the_order_the_groups_and_the_counts_of_the_page
         filed["pull_request_url"], "https://github.com/lorenzolfm/elo/pull/8",
         "not the closed 9"
     );
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -352,7 +352,7 @@ async fn a_project_is_found_by_slug_or_id_and_a_wrong_filter_is_refused() {
     let bench = Box::pin(Bench::start()).await;
     fill(&bench).await;
     let reader = Reader::new(bench.pool(), None).await;
-    let id = bench.analyses.signals.elo.public_id.to_string();
+    let id = bench.elo.public_id.to_string();
     let by_slug = reader.list(serde_json::json!({ "project": "elo" })).await;
     assert_eq!(reader.list(serde_json::json!({ "project": id })).await, by_slug);
     assert_ne!(by_slug["rows"], serde_json::json!([]));
@@ -386,7 +386,7 @@ async fn a_project_is_found_by_slug_or_id_and_a_wrong_filter_is_refused() {
         let arguments = serde_json::json!({ "kind": kind, "id": id });
         assert_eq!(reader.error("get_inbox_item", arguments).await, message);
     }
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
@@ -411,41 +411,25 @@ async fn a_source_that_fails_is_named_in_the_tool_as_on_the_page() {
     let (_, _, bytes) = crate::serve::mcp_tests::post_mcp(&reader.router, bearer, &body).await;
     let answer = String::from_utf8(bytes).unwrap();
     assert!(!answer.contains("needs_you"), "nothing could be read: {answer}");
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
-async fn an_analyst_token_neither_sees_nor_calls_the_inbox_tools() {
+async fn both_scopes_list_the_inbox_tools() {
     let bench = Box::pin(Bench::start()).await;
-    fill(&bench).await;
-    let bearer =
-        crate::serve::signals_tests::mint_analyst(bench.pool(), "inbox-analyst", "elo").await;
-    let analyst = Reader { router: router(bench.pool(), None), bearer };
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
-    for (bearer, sees) in [
-        (analyst.bearer.clone(), false),
-        (Reader::new(bench.pool(), None).await.bearer, true),
-        (crate::serve::mcp_tests::mint_writer(bench.pool(), "writer").await, true),
+    let router = router(bench.pool(), None);
+    for bearer in [
+        Reader::new(bench.pool(), None).await.bearer,
+        crate::serve::mcp_tests::mint_writer(bench.pool(), "writer").await,
     ] {
-        let post = crate::serve::mcp_tests::post_mcp(&analyst.router, Some(&bearer), &body);
+        let post = crate::serve::mcp_tests::post_mcp(&router, Some(&bearer), &body);
         let listed = String::from_utf8(post.await.2).unwrap();
         for tool in ["\"list_inbox\"", "\"get_inbox_item\""] {
-            assert_eq!(listed.contains(tool), sees, "{tool}: {listed}");
+            assert!(listed.contains(tool), "{tool}: {listed}");
         }
     }
-    for (tool, arguments) in [
-        ("list_inbox", serde_json::json!({})),
-        ("list_inbox", serde_json::json!({ "project": "elo" })),
-        ("list_inbox", serde_json::json!({ "nonsense": 1 })),
-        ("get_inbox_item", serde_json::json!({ "kind": "finding", "id": DOWN })),
-    ] {
-        let answer = analyst.call(tool, arguments).await;
-        assert_eq!(answer["error"]["code"], serde_json::json!(-32_003), "{answer}");
-        let message = answer["error"]["message"].as_str().unwrap();
-        assert!(message.ends_with("an analyst token may not read the inbox"), "{message}");
-        assert!(answer.get("result").is_none(), "{answer}");
-    }
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 fn prompts_of_the_page(shown: &crate::proto::GetInboxItemResponse) -> Vec<(String, String)> {
@@ -653,5 +637,5 @@ async fn insights_open_with_their_own_solutions() {
     let shown = reader.item("insight", &insight).await;
     assert_eq!(shown["issue_url"], "https://github.com/lorenzolfm/elo/issues/7");
     assert_eq!(shown["pull_request_url"], "https://github.com/lorenzolfm/elo/pull/8");
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }

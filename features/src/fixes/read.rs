@@ -11,7 +11,6 @@ const NOTHING_ARRIVES: &str = "its data no longer arrives, so silence proves not
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Moment {
     Start(time::OffsetDateTime),
-    Waiting(time::OffsetDateTime),
     BeforeDeploy(time::OffsetDateTime),
     AfterDeploy { deployed_at: time::OffsetDateTime, now: time::OffsetDateTime },
 }
@@ -19,21 +18,7 @@ pub(crate) enum Moment {
 impl Moment {
     pub(crate) const fn at(self) -> time::OffsetDateTime {
         match self {
-            Self::Start(at)
-            | Self::Waiting(at)
-            | Self::BeforeDeploy(at)
-            | Self::AfterDeploy { now: at, .. } => at,
-        }
-    }
-
-    pub(crate) fn reads(self, check: &sentinel::check::Check) -> bool {
-        let database =
-            sentinel::check::Place::Project { source: sentinel::check::Source::Database };
-        let has_a_past = check.place != database;
-        match self {
-            Self::Start(_) | Self::AfterDeploy { .. } => true,
-            Self::Waiting(_) => !has_a_past,
-            Self::BeforeDeploy(_) => has_a_past,
+            Self::Start(at) | Self::BeforeDeploy(at) | Self::AfterDeploy { now: at, .. } => at,
         }
     }
 }
@@ -95,8 +80,7 @@ impl Reader<'_> {
         let seconds = minutes
             .saturating_mul(60)
             .clamp(crate::signals::WINDOW_SECONDS_MIN, crate::signals::WINDOW_SECONDS_MAX);
-        crate::signals::Window::ending(None, Some(seconds), self.moment.at())
-            .unwrap_or_else(|error| unreachable!("a check's window is valid: {error}"))
+        crate::signals::Window::ending(self.moment.at(), seconds)
     }
 
     async fn look(
@@ -211,7 +195,7 @@ impl Reader<'_> {
             return Ok(unreadable("garimpo has no project for this repository"));
         };
         if source == sentinel::check::Source::Database {
-            return self.database(project_id, check).await;
+            return Ok(unreadable("database checks are no longer supported"));
         }
         if !self.is_scope_unchanged().await? {
             return Ok(unreadable("the project's scope changed after the start"));
@@ -230,118 +214,6 @@ impl Reader<'_> {
         Ok(from_checked(check, read))
     }
 
-    async fn database(
-        &self,
-        project_id: database::types::ProjectId,
-        check: &sentinel::check::Check,
-    ) -> Result<sentinel::check::Reading, database::Error> {
-        let Some(integrations) = self.sources.integrations else {
-            return Ok(unreadable("garimpo has no integrations here"));
-        };
-        let asker = crate::integrations::Asker {
-            who: database::queries::integration_reads::Asker::FixWatch(self.watch.id),
-            project_id,
-        };
-        let is_name = check
-            .query
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-        let query = if is_name {
-            crate::integrations::CheckSql::Saved(&check.query)
-        } else {
-            crate::integrations::CheckSql::Written(&check.query)
-        };
-        let read = crate::integrations::check_database(integrations, asker, query).await?;
-        Ok(match read {
-            crate::integrations::Outcome::Read(value) => found(value),
-            crate::integrations::Outcome::Refused(refusal) => unreadable(refusal),
-        })
-    }
-
-    async fn cited(
-        &self,
-        cited: &sentinel::check::Cited,
-        check: &sentinel::check::Check,
-    ) -> Result<sentinel::check::Reading, database::Error> {
-        let Some((project_id, signals)) = self.project_id.zip(self.sources.signals) else {
-            return Ok(unreadable("garimpo has no Grafana here"));
-        };
-        if !self.is_scope_unchanged().await? {
-            return Ok(unreadable("the project's scope changed after the start"));
-        }
-        let labelled = |label: &str| {
-            database::types::observability::ProjectProbeKind::ALL
-                .iter()
-                .copied()
-                .find(|kind| kind.label() == label)
-        };
-        let measured = |label: &str| {
-            database::types::analyses::EvidenceMeasure::ALL
-                .iter()
-                .copied()
-                .find(|measure| measure.label() == label)
-        };
-        let feed = cited.feed_public_id.as_deref().and_then(|feed| feed.parse().ok());
-        let query = check.query.clone().try_into().ok();
-        let known = (feed, labelled(&cited.kind), measured(&cited.measure), query);
-        let (Some(feed), Some(kind), Some(measure), Some(query)) = known else {
-            return Ok(unreadable("garimpo no longer has the query that was cited"));
-        };
-        let window = self.window(check.window_minutes);
-        let step_seconds = cited
-            .step_seconds
-            .and_then(|step| i32::try_from(step).ok())
-            .and_then(|step| database::types::PositiveInteger::try_from(step).ok());
-        if kind == database::types::observability::ProjectProbeKind::Metrics
-            && step_seconds.is_none()
-        {
-            return Ok(unreadable("garimpo no longer has the query that was cited"));
-        }
-        let result = database::queries::signal_queries::Recorded {
-            public_id: feed,
-            feed,
-            kind,
-            query,
-            window_start: window.start(),
-            window_end: window.end(),
-            step_seconds,
-        };
-        let series = cited.series.as_deref().map_or_else(
-            || Ok(crate::signals::Labels::new()),
-            serde_json::from_str::<crate::signals::Labels>,
-        );
-        let Ok(series) = series else {
-            return Ok(unreadable("garimpo no longer has the series that was cited"));
-        };
-        let citation = crate::signals::Citation { result: &result, measure, series: &series };
-        let read = crate::signals::measure_again(signals, project_id, citation).await?;
-        let is_nothing = matches!(
-            &read,
-            crate::signals::Outcome::Read(crate::signals::Measurement { value: Some(value), .. })
-                if *value == 0.0
-        );
-        if is_nothing {
-            let kind = crate::signals::SignalKind::of(kind);
-            let measured =
-                crate::signals::is_zero_measured(signals, project_id, feed, kind, window);
-            match measured.await? {
-                crate::signals::Outcome::Read(true) => {},
-                crate::signals::Outcome::Read(false) => return Ok(unreadable(NOTHING_ARRIVES)),
-                crate::signals::Outcome::Refused(refusal) => return Ok(unreadable(refusal)),
-            }
-        }
-        Ok(match read {
-            crate::signals::Outcome::Read(crate::signals::Measurement {
-                value: Some(value),
-                ..
-            }) => found(value),
-            crate::signals::Outcome::Read(crate::signals::Measurement { value: None, .. }) => {
-                unreadable("the cited query found nothing")
-            },
-            crate::signals::Outcome::Refused(refusal) => unreadable(refusal),
-        })
-    }
-
     async fn ledger(
         &self,
         check: &sentinel::check::Check,
@@ -350,7 +222,7 @@ impl Reader<'_> {
             return Ok(unreadable("Sentinel doesn't watch this item"));
         };
         let deployed_at = match self.moment {
-            Moment::Start(_) | Moment::Waiting(_) => None,
+            Moment::Start(_) => None,
             Moment::BeforeDeploy(_) => {
                 return Ok(unreadable("Sentinel doesn't keep what it saw before"));
             },
@@ -396,7 +268,7 @@ impl Reader<'_> {
         };
         let until = self.moment.at();
         let since = match self.moment {
-            Moment::Start(_) | Moment::Waiting(_) | Moment::BeforeDeploy(_) => {
+            Moment::Start(_) | Moment::BeforeDeploy(_) => {
                 until - time::Duration::hours(i64::from(self.plan.watch_hours))
             },
             Moment::AfterDeploy { deployed_at, .. } => deployed_at,
@@ -420,7 +292,7 @@ impl Reader<'_> {
             return Ok(unreadable("this item has no insight"));
         };
         let before_deploy = match self.moment {
-            Moment::Start(_) | Moment::Waiting(_) => {
+            Moment::Start(_) => {
                 return Ok(check.before.map_or(sentinel::check::Reading::Quiet, found));
             },
             Moment::BeforeDeploy(at) => Some(at),
@@ -462,27 +334,23 @@ impl Reader<'_> {
                 self.connected(datasource_uid, *language, check).await
             },
             sentinel::check::Place::Project { source } => self.project(*source, check).await,
-            sentinel::check::Place::Cited(cited) => self.cited(cited, check).await,
+            sentinel::check::Place::Cited(_) => {
+                Ok(unreadable("the cited query is no longer available"))
+            },
             sentinel::check::Place::Ledger => self.ledger(check).await,
             sentinel::check::Place::Runs => self.runs().await,
             sentinel::check::Place::Insight => self.insight(check).await,
         }
     }
 
-    pub(crate) async fn read_each(
-        &self,
-    ) -> Result<Vec<Option<sentinel::check::Reading>>, database::Error> {
+    pub(crate) async fn read_each(&self) -> Result<Vec<sentinel::check::Reading>, database::Error> {
         let mut readings = Vec::with_capacity(self.plan.checks.len());
         for check in &self.plan.checks {
-            if !self.moment.reads(check) {
-                readings.push(None);
-                continue;
-            }
             let reading = self.read(check);
-            readings.push(Some(match tokio::time::timeout(CHECK_TIME_MAX, reading).await {
+            readings.push(match tokio::time::timeout(CHECK_TIME_MAX, reading).await {
                 Ok(reading) => reading?,
                 Err(_) => unreadable("its source took too long to answer"),
-            }));
+            });
         }
         Ok(readings)
     }

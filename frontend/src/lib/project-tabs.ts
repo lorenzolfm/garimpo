@@ -24,9 +24,6 @@ export function isProjectTabActive(tabId: ProjectTabId, routeId: string | null):
   if (routeId === "/projects/[slug]/crashes/[artifactId]") {
     return tabId === "fuzzing";
   }
-  if (routeId === "/projects/[slug]/observability/insights/[id]") {
-    return tabId === "observability";
-  }
   return routeId === projectTabPath("[slug]", tabId);
 }
 

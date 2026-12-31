@@ -13,7 +13,6 @@ pub(super) enum Service {
     Schedules,
     Observability,
     DataSources,
-    ProjectAnalysis,
     Inbox,
 }
 
@@ -23,7 +22,6 @@ impl Service {
             Self::Schedules => database::queries::admin_logs::SCHEDULES_SERVICE,
             Self::Observability => database::queries::admin_logs::OBSERVABILITY_SERVICE,
             Self::DataSources => database::queries::admin_logs::DATA_SOURCES_SERVICE,
-            Self::ProjectAnalysis => database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
             Self::Inbox => database::queries::admin_logs::INBOX_SERVICE,
         }
     }
@@ -51,12 +49,6 @@ macro_rules! method {
     (DataSources, $rpc_name:literal) => {
         $crate::grpc::audited::method!(
             @const $crate::grpc::audited::Service::DataSources,
-            $rpc_name
-        )
-    };
-    (ProjectAnalysis, $rpc_name:literal) => {
-        $crate::grpc::audited::method!(
-            @const $crate::grpc::audited::Service::ProjectAnalysis,
             $rpc_name
         )
     };
@@ -169,10 +161,6 @@ mod tests {
         assert_eq!(
             crate::grpc::audited::method!(DataSources, "Connect").to_string(),
             "/garimpo.v1.DataSourcesService/Connect"
-        );
-        assert_eq!(
-            crate::grpc::audited::method!(ProjectAnalysis, "RequestAnalysis").to_string(),
-            "/garimpo.v1.ProjectAnalysisService/RequestAnalysis"
         );
         assert_eq!(
             crate::grpc::audited::method!(Inbox, "SetInboxGrade").to_string(),

@@ -70,7 +70,6 @@ pub struct Sources<'a> {
     pub eyes: Option<&'a dyn Eyes>,
     pub github: Option<&'a dyn GitHub>,
     pub signals: Option<crate::signals::Garimpo<'a>>,
-    pub integrations: Option<crate::integrations::Integrations<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

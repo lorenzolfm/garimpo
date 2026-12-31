@@ -1545,11 +1545,6 @@ impl ConsoleUrl {
     }
 
     #[must_use]
-    pub fn insight(&self, project: impl std::fmt::Display, id: impl std::fmt::Display) -> String {
-        format!("{}/projects/{project}/observability/insights/{id}", self.0)
-    }
-
-    #[must_use]
     pub fn machines(&self) -> String {
         format!("{}/machines", self.0)
     }

@@ -352,7 +352,6 @@ pub(crate) const fn state_name(state: features::inbox::item::State) -> &'static 
 
 const fn origin_name(origin: features::inbox::detail::Origin) -> &'static str {
     match origin {
-        features::inbox::detail::Origin::Investigation => "investigation",
         features::inbox::detail::Origin::Model => "model",
         features::inbox::detail::Origin::Runbook => "runbook",
         features::inbox::detail::Origin::Rules => "rules",
@@ -988,8 +987,7 @@ pub(crate) fn map_detail(
                 evidence.map(|offer| map_prompt(offer.draft, "evidence_prompt", &mut cuts));
             (Vec::new(), prompt)
         },
-        features::inbox::detail::Origin::Investigation
-        | features::inbox::detail::Origin::Model
+        features::inbox::detail::Origin::Model
         | features::inbox::detail::Origin::Runbook
         | features::inbox::detail::Origin::Rules => {
             let solutions = offers.enumerate().map(|(index, offer)| {
@@ -1041,7 +1039,7 @@ pub(crate) async fn execute(
     state: &crate::mcp::McpState,
     tool: InboxTool,
     raw: serde_json::Value,
-) -> Result<crate::mcp::integrations::Output, crate::mcp::tools::ToolCallError> {
+) -> Result<String, crate::mcp::tools::ToolCallError> {
     let pool = &state.database;
     let around = state.inbox.around();
     match tool {
@@ -1054,7 +1052,7 @@ pub(crate) async fn execute(
             {
                 features::inbox::ListOutcome::Listed(inbox) => {
                     let listed = map_inbox(*inbox, tray, around.base_url);
-                    Ok(crate::mcp::integrations::Output::of(&listed))
+                    Ok(crate::mcp::inbox::encode(&listed))
                 },
                 features::inbox::ListOutcome::ProjectNotFound => {
                     let message = "project not found".to_owned();
@@ -1070,7 +1068,7 @@ pub(crate) async fn execute(
             {
                 features::inbox::detail::GetAloneOutcome::Found(detail) => {
                     let shown = map_detail(*detail, around.base_url);
-                    Ok(crate::mcp::integrations::Output::of(&shown))
+                    Ok(crate::mcp::inbox::encode(&shown))
                 },
                 features::inbox::detail::GetAloneOutcome::NotFound => {
                     let message = "inbox item not found".to_owned();
@@ -1083,3 +1081,8 @@ pub(crate) async fn execute(
 
 #[cfg(test)]
 mod tests;
+
+fn encode(output: &impl serde::Serialize) -> String {
+    serde_json::to_string(output)
+        .unwrap_or_else(|error| unreachable!("a tool output serializes: {error}"))
+}

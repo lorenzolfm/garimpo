@@ -42,7 +42,6 @@ pub use database::queries::mcp_read::PageLimit;
 pub use database::queries::mcp_read::WorkerVisibility;
 
 pub const JOB_LOG_BYTES_MAX: usize = 65_536;
-const JOB_LOG_MARGIN_BYTES: u64 = 8_192;
 pub const JOB_LOG_BYTES_DEFAULT: std::num::NonZeroUsize =
     match std::num::NonZeroUsize::new(JOB_LOG_BYTES_MAX) {
         Some(value) => value,
@@ -469,47 +468,12 @@ pub(crate) async fn resolve_project_filter(
     }
 }
 
-#[must_use]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WithinReachOutcome {
-    Within(Option<ProjectFilter>),
-    ProjectNotFound,
-}
-
-pub async fn within_reach(
-    pool: &database::Pool,
-    reach: database::types::mcp::McpTokenReach,
-    asked: Option<ProjectFilter>,
-) -> Result<WithinReachOutcome, database::Error> {
-    let own = match reach {
-        database::types::mcp::McpTokenReach::EveryProject => {
-            return Ok(WithinReachOutcome::Within(asked));
-        },
-        database::types::mcp::McpTokenReach::OneProject(own) => own,
-    };
-    let pinned = WithinReachOutcome::Within(Some(ProjectFilter::Id(own)));
-    let Some(asked) = asked else {
-        return Ok(pinned);
-    };
-    let found =
-        pool.read(async move |connection| resolve_project_filter(connection, &asked).await).await?;
-    Ok(if found.is_some_and(|found| found.id == own) {
-        pinned
-    } else {
-        WithinReachOutcome::ProjectNotFound
-    })
-}
-
 pub async fn list_projects(
     pool: &database::Pool,
-    reach: database::types::mcp::McpTokenReach,
     include_disabled: bool,
     after: Option<database::types::ProjectId>,
     limit: database::queries::mcp_read::PageLimit,
 ) -> Result<crate::projects::ListProjectsPage, database::Error> {
-    if let database::types::mcp::McpTokenReach::OneProject(own) = reach {
-        return crate::projects::only(pool, own, after).await;
-    }
     crate::projects::list(pool, include_disabled, after.map(|id| *id), limit.get()).await
 }
 
@@ -578,7 +542,6 @@ pub async fn list_runs(
 
 pub async fn get_run(
     pool: &database::Pool,
-    reach: database::types::mcp::McpTokenReach,
     lookup: RunLookup,
 ) -> Result<GetRunOutcome, database::Error> {
     pool.read(async move |connection| {
@@ -590,7 +553,7 @@ pub async fn get_run(
                 database::queries::mcp_read::get_run_by_id(connection, run_id).await?
             },
         };
-        let Some(run) = run.filter(|run| reach.holds(run.project_id)) else {
+        let Some(run) = run else {
             return Ok(GetRunOutcome::NotFound);
         };
         let project =
@@ -674,39 +637,8 @@ pub async fn get_run(
     .await
 }
 
-async fn log_around(
-    connection: &mut database::ReadConnection<'_>,
-    job_id: database::types::JobId,
-    total_bytes: u64,
-    window: JobLogWindow,
-    shown: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), database::Error> {
-    let shown_bytes =
-        u64::try_from(shown.len()).unwrap_or_else(|_| unreachable!("a page's length fits in u64"));
-    let shown_end = window.start_byte + shown_bytes;
-    let before = window.start_byte.saturating_sub(JOB_LOG_MARGIN_BYTES)..window.start_byte;
-    let after = shown_end..(shown_end + JOB_LOG_MARGIN_BYTES).min(total_bytes);
-    let mut around = [Vec::new(), Vec::new()];
-    for (margin, range) in around.iter_mut().zip([before, after]) {
-        if range.is_empty() {
-            continue;
-        }
-        let chunks = database::queries::mcp_read::read_job_log_chunks_for_range(
-            connection,
-            job_id,
-            range.start,
-            range.end,
-        )
-        .await?;
-        *margin = slice_log_chunks(&chunks, range.start, range.end);
-    }
-    let [before, after] = around;
-    Ok((before, after))
-}
-
 pub async fn job_log(
     pool: &database::Pool,
-    reach: database::types::mcp::McpTokenReach,
     lookup: JobLookup,
     request: JobLogRequest,
     timestamps: bool,
@@ -721,7 +653,7 @@ pub async fn job_log(
                 database::queries::mcp_read::get_job_identity_by_id(connection, job_id).await?
             },
         };
-        let Some(identity) = identity.filter(|identity| reach.holds(identity.project_id)) else {
+        let Some(identity) = identity else {
             return Ok(JobLogOutcome::NotFound);
         };
         let total_bytes =
@@ -755,15 +687,7 @@ pub async fn job_log(
         } else {
             Vec::new()
         };
-        let mut raw_slice = slice_log_chunks(&chunks, window.start_byte, window.end_byte);
-        match reach {
-            database::types::mcp::McpTokenReach::EveryProject => {},
-            database::types::mcp::McpTokenReach::OneProject(_) => {
-                let around = log_around(connection, identity.id, total_bytes, window, &raw_slice);
-                let (before, after) = around.await?;
-                raw_slice = sentinel::redact::mask_between(&before, &raw_slice, &after).bytes;
-            },
-        }
+        let raw_slice = slice_log_chunks(&chunks, window.start_byte, window.end_byte);
         let mut page = build_job_log_page(total_bytes, window, &raw_slice);
         if timestamps {
             for chunk in chunks {
@@ -782,49 +706,6 @@ pub async fn job_log(
         Ok(JobLogOutcome::Found { job_id: identity.id, job_public_id: identity.public_id, page })
     })
     .await
-}
-
-#[must_use]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogReadOutcome {
-    Allowed,
-    TooMany,
-}
-
-pub async fn record_job_log_read(
-    pool: &database::Pool,
-    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
-    job_id: database::types::JobId,
-    page: &JobLogPage,
-) -> Result<LogReadOutcome, database::Error> {
-    let may_write_insights = token.reach() != database::types::mcp::McpTokenReach::EveryProject;
-    if !may_write_insights || page.start_byte >= page.end_byte {
-        return Ok(LogReadOutcome::Allowed);
-    }
-    let bytes = |at: u64| {
-        i64::try_from(at)
-            .ok()
-            .and_then(|at| database::types::NonNegativeBigint::try_from(at).ok())
-            .unwrap_or_else(|| unreachable!("a job log is far smaller than 2^63 bytes"))
-    };
-    let read = database::queries::job_log_reads::JobLogRead {
-        job_id,
-        start_byte: bytes(page.start_byte),
-        end_byte: bytes(page.end_byte),
-    };
-    let token_id = token.id;
-    let recorded = pool
-        .write(async move |connection| {
-            database::queries::job_log_reads::record(connection, token_id, &read).await
-        })
-        .await?;
-    Ok(match recorded {
-        database::queries::job_log_reads::RecordOutcome::Recorded
-        | database::queries::job_log_reads::RecordOutcome::NotOfAnAnalysis => {
-            LogReadOutcome::Allowed
-        },
-        database::queries::job_log_reads::RecordOutcome::TooMany => LogReadOutcome::TooMany,
-    })
 }
 
 pub async fn list_workers(

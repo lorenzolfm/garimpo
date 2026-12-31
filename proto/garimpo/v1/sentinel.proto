@@ -113,27 +113,8 @@ message GetFindingResponse {
   repeated SentinelSighting sightings = 2;
   repeated SentinelAction actions = 3;
   optional SentinelSuggestion suggestion = 4;
-  optional SentinelInvestigation investigation = 5;
-}
-
-message SentinelCause {
-  string title = 1;
-  string summary = 2;
-  string action = 3;
-  repeated string evidence = 4;
-}
-
-message SentinelFix {
-  string title = 1;
-  string brief = 2;
-}
-
-message SentinelInvestigation {
-  string analysis_id = 1;
-  google.protobuf.Timestamp finished_at = 2;
-  string summary = 3;
-  repeated SentinelCause causes = 4;
-  optional SentinelFix fix = 5;
+  reserved 5;
+  reserved "investigation";
 }
 
 message SentinelSuggestion {
@@ -163,7 +144,8 @@ message GetFilingStatusResponse {
     google.protobuf.Empty failed = 5;
   }
   optional SentinelSuggestion suggestion = 6;
-  optional SentinelInvestigation investigation = 7;
+  reserved 7;
+  reserved "investigation";
 }
 
 message SweepNowRequest {}

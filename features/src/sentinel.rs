@@ -1,6 +1,5 @@
 pub mod filing;
 pub mod flaky;
-pub mod investigation;
 pub mod learning;
 pub mod observability;
 pub mod restarts;
@@ -139,7 +138,6 @@ pub struct ListedFindings {
 pub struct FindingDetail {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub suggestion: Option<suggestions::Suggestion>,
-    pub investigation: Option<investigation::Investigation>,
     pub sightings: Vec<database::queries::sentinel::SentinelSighting>,
     pub actions: Vec<database::queries::sentinel::SentinelAction>,
 }
@@ -738,11 +736,9 @@ pub async fn get_finding(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
-        let investigation = investigation::load(connection, &fingerprint).await?;
         Ok(GetFindingOutcome::Found(Box::new(FindingDetail {
             finding,
             suggestion,
-            investigation,
             sightings,
             actions,
         })))
@@ -761,7 +757,6 @@ pub struct FilingStatus {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub filing: Filing,
     pub suggestion: Option<suggestions::Suggestion>,
-    pub investigation: Option<investigation::Investigation>,
 }
 
 pub async fn filing_status(
@@ -806,8 +801,7 @@ pub async fn filing_status(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
-        let investigation = investigation::load(connection, &fingerprint).await?;
-        let status = FilingStatus { finding, filing, suggestion, investigation };
+        let status = FilingStatus { finding, filing, suggestion };
         Ok(GetFindingOutcome::Found(Box::new(status)))
     })
     .await
@@ -1071,7 +1065,6 @@ enum ActionSlot {
 
 struct PendingRefresh {
     id: database::types::SentinelActionId,
-    fingerprint: database::types::sentinel::SentinelFingerprint,
     write: suggestions::SentinelWrite,
     issue: Option<database::queries::sentinel::IssueRef>,
 }
@@ -1486,22 +1479,6 @@ pub async fn commit_plan(
         carry_out(&fp, step, &mut state, issue, now);
     }
 
-    let mut enrich_fingerprints = std::collections::BTreeSet::new();
-    for item in &state.pending_refreshes {
-        if investigation::needs_enrichment(&item.write) {
-            enrich_fingerprints.insert(item.fingerprint.clone());
-        }
-    }
-    for item in &state.pending_actions {
-        if let PendingAction::Suggested { fingerprint, write, .. } = item
-            && investigation::needs_enrichment(write)
-        {
-            enrich_fingerprints.insert(fingerprint.clone());
-        }
-    }
-    let enrich_fingerprints: Vec<_> = enrich_fingerprints.into_iter().collect();
-    let investigations = investigation::load_many(connection, &enrich_fingerprints).await?;
-
     if !state.pending_withdrawals.is_empty() {
         let reason = non_empty("Sentinel no longer suggests it")
             .unwrap_or_else(|| unreachable!("each caller gives a reason"));
@@ -1528,14 +1505,10 @@ pub async fn commit_plan(
         let updates: Vec<_> = state
             .pending_refreshes
             .into_iter()
-            .map(|item| {
-                let enriched =
-                    investigation::enrich_with(&item.write, investigations.get(&item.fingerprint));
-                database::queries::sentinel::RefreshSuggestion {
-                    id: item.id,
-                    payload_json: enriched.to_json(),
-                    issue: item.issue,
-                }
+            .map(|item| database::queries::sentinel::RefreshSuggestion {
+                id: item.id,
+                payload_json: item.write.to_json(),
+                issue: item.issue,
             })
             .collect();
         let refreshed =
@@ -1560,20 +1533,17 @@ pub async fn commit_plan(
                 explained,
                 created_at,
                 write,
-            } => {
-                let enriched = investigation::enrich_with(&write, investigations.get(&fingerprint));
-                database::queries::sentinel::NewSentinelAction {
-                    fingerprint,
-                    kind,
-                    status: database::types::sentinel::SentinelActionStatus::Suggested,
-                    reason: None,
-                    issue,
-                    payload_json: Some(enriched.to_json()),
-                    grade,
-                    explained,
-                    created_at,
-                    completed_at: None,
-                }
+            } => database::queries::sentinel::NewSentinelAction {
+                fingerprint,
+                kind,
+                status: database::types::sentinel::SentinelActionStatus::Suggested,
+                reason: None,
+                issue,
+                payload_json: Some(write.to_json()),
+                grade,
+                explained,
+                created_at,
+                completed_at: None,
             },
         })
         .collect();
@@ -1757,7 +1727,6 @@ fn carry_out(
                 state.action_slots.push(ActionSlot::PendingRefresh(waiting.id));
                 state.pending_refreshes.push(PendingRefresh {
                     id: waiting.id,
-                    fingerprint: waiting.fingerprint,
                     write: planned.write.clone(),
                     issue: planned.issue,
                 });

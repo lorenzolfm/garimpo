@@ -159,11 +159,6 @@ impl Watch {
     }
 
     #[must_use]
-    pub fn next_round(&self) -> crate::types::NonNegativeSmallint {
-        after(self.round)
-    }
-
-    #[must_use]
     pub const fn is_open(&self) -> bool {
         !matches!(self.phase, Phase::Judged { .. })
     }
@@ -342,7 +337,7 @@ pub async fn save_readings(
     round: crate::types::NonNegativeSmallint,
     stage: crate::types::fixes::FixStage,
     at: time::OffsetDateTime,
-    reads: &[Option<Read>],
+    reads: &[Read],
 ) -> Result<(), crate::Error> {
     assert!(reads.len() <= READINGS_PER_STAGE_MAX, "{} readings", reads.len());
     assert_eq!(stage == crate::types::fixes::FixStage::Before, *round == 0);
@@ -364,7 +359,6 @@ pub async fn save_readings(
     let rows: Vec<_> = reads
         .iter()
         .zip(0_i16..)
-        .filter_map(|(read, position)| Some((read.as_ref()?, position)))
         .map(|(read, position)| {
             let position = crate::types::NonNegativeSmallint::try_from(position)
                 .unwrap_or_else(|_| unreachable!("a position starts at zero"));
