@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -10,11 +10,7 @@ let runLog;
 let logPages;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   logPages = /** @type {typeof import("../src/lib/log-pages")} */ (
     await vite.ssrLoadModule("/src/lib/log-pages.ts")
   );

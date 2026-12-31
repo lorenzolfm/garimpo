@@ -3,13 +3,11 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const token = "test-admin-token";
-const password = "test-admin-password";
-const fingerprint = "1234567890abcdef";
-const path = `/inbox/finding/${fingerprint}`;
-const digest = "5e1ec7ed";
+const insightId = "13";
+const path = `/inbox/insight/${insightId}`;
 const at = { seconds: 1_790_000_000n, nanos: 0 };
 const rpc = new Server();
 
@@ -29,8 +27,6 @@ let calls;
 let item;
 /** @type {Record<string, { code: number; message: string }>} */
 let refusals;
-/** @type {"idle" | "failed"} */
-let filing;
 
 /**
  * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
@@ -80,37 +76,26 @@ before(async () => {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
-  const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
   proto = /** @type {typeof proto} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts")
   );
   lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/inbox-item.ts"));
   register(AdminService, (method, request) => {
-    if (method === "VerifyStepUp") {
-      calls.push({ method, request });
-      if (request.proof.by.password?.password !== password) {
-        throw Object.assign(new Error("Verify your credentials."), {
-          code: status.PERMISSION_DENIED,
-        });
-      }
-    }
     return method === "WhoAmI" ? { publicId: "admin", totpEnabled: true } : {};
   });
-  register(SentinelService, () => ({
-    finding: { fingerprint },
-    filing: { oneofKind: filing, [filing]: {} },
-  }));
   register(proto.LoopsService, (method, request) => {
     if (method === "CountActNow") return {};
     if (method === "GetInboxSummary") return { pendingByKind: {} };
     calls.push({ method, request });
     if (method === "StartInboxItem") {
-      return { outcome: { oneofKind: "queuedActionId", queuedActionId: 99n } };
+      return {
+        outcome: {
+          oneofKind: "filed",
+          filed: { number: 7, url: "https://github.com/acme/ops/issues/7" },
+        },
+      };
     }
     return method === "GetInboxItem" ? item : {};
   });
@@ -147,13 +132,11 @@ function solution(option) {
 beforeEach(() => {
   calls = [];
   refusals = {};
-  filing = "idle";
-  const kind = proto.InboxKind.FINDING;
+  const kind = proto.InboxKind.INSIGHT;
   item = proto.GetInboxItemResponse.create({
     member: {
-      item: { kind, id: fingerprint },
+      item: { kind, id: insightId },
       title: "Payments fail when the pool is empty",
-      subject: "payroll",
       state: proto.InboxState.SUGGESTED,
       grade: proto.InboxGrade.HIGH,
       ruledGrade: proto.InboxGrade.HIGH,
@@ -178,16 +161,13 @@ beforeEach(() => {
       { id: "e3", label: "Bad link", text: "x", url: "javascript:alert(1)", at },
     ],
     solutions: [solution(0)],
-    origin: proto.InboxOrigin.MODEL,
+    origin: proto.InboxOrigin.RULES,
     start: {
       oneofKind: "ready",
       ready: {
         verb: proto.InboxVerb.OPEN,
         repository: "acme/ops",
-        labels: ["sentinel"],
-        ending: "Filed by garimpo.",
-        digest,
-        warning: "",
+        labels: ["garimpo-insight"],
       },
     },
     chart: {
@@ -195,13 +175,13 @@ beforeEach(() => {
       points: [1, 2, 3].map((step) => ({ unixSeconds: BigInt(step * 600), value: step })),
       line: { label: "reported when > 2", value: 2 },
     },
-    activity: "Sentinel saw it in 3 sweeps.",
+    activity: "garimpo saw it in 3 sweeps.",
     events: [
-      { at, title: "Sentinel found it", text: "7 is above 2." },
-      { at, title: "A model explained it", points: ["Checked: max is 7"] },
+      { at, title: "garimpo found it", text: "7 is above 2." },
+      { at, title: "garimpo suggested a fix", points: ["Checked: max is 7"] },
       { at, title: "Snoozed", isByPerson: true, email: "ada@example.com" },
     ],
-    previous: { item: { kind, id: "a".repeat(16) }, title: "Before it" },
+    previous: { item: { kind, id: "11" }, title: "Before it" },
     next: { item: { kind: proto.InboxKind.INSIGHT, id: "12" }, title: "After it" },
   });
 });
@@ -245,18 +225,8 @@ describe("item page", () => {
     assert.match(body, /One payment in ten fails\.\s*<button[^>]*aria-label="Source: Metric"/);
     assert.equal(body.match(/aria-label="Source: /g)?.length, 3);
     assert.match(body, /aria-label="Breadcrumb"[^]*?href="\/inbox"[^]*?Reliability/);
-    assert.match(body, new RegExp(`href="/inbox/finding/a{16}"[^>]*aria-label="Previous item: `));
+    assert.match(body, new RegExp(`href="/inbox/insight/11"[^>]*aria-label="Previous item: `));
     assert.match(body, /href="\/inbox\/insight\/12"[^>]*aria-label="Next item: After it"/);
-  });
-
-  it("says when a finding stopped and how often it came back", async () => {
-    assert.doesNotMatch((await visit(path)).body, /came back|>stopped </);
-    assert.ok(item.member);
-    item.member.stoppedAt = at;
-    item.member.comebacks = 2;
-    const { body } = await visit(path);
-    assert.match(body, /stopped <time[^>]*>[^<]* ago</);
-    assert.match(body, /came back 2 times in the last 7 days/);
   });
 
   it("shows one, two or three solutions, and the first is the recommended one", async () => {
@@ -301,8 +271,6 @@ describe("item page", () => {
     const card = cardOf(body);
     assert.match(card, /<h4[^>]*>Problem<\/h4>\s*<p[^>]*>Way 0 &lt;b>here/);
     assert.match(card, /name="body"[^>]*value="## Problem\n\nWay 0 &lt;b>here&lt;\/b>"/);
-    assert.match(card, new RegExp(`name="digest"[^>]*value="${digest}"`));
-    assert.match(card, /Filed by garimpo\./);
     assert.match(body, /Start opens an issue in acme\/ops with the brief below\./);
     assert.match(body, /Nothing is sent before that\./);
     assert.equal(calls.length, 1);
@@ -372,92 +340,10 @@ describe("item page", () => {
     assert.match(card, /aria-label="Start solution A: Find the cause"/);
     assert.match(card, /border-border-subtle/);
     assert.doesNotMatch(card, /border-fg-primary/);
-    assert.match(body, /No model wrote this\. It is the evidence/);
+    assert.match(body, /The evidence shows what garimpo measured/);
   });
 
-  it("recommends the runbook of an alert, and shows its steps once, in the solution", async () => {
-    const text = "Restart the pool.\nkubectl -n shop rollout restart deploy/pool\n";
-    item.sources.push(proto.InboxSource.create({ id: "runbook", label: "Runbook", text }));
-    const summary = "Restart the pool. kubectl -n shop rollout …";
-    const unrated = { impact: undefined, scope: undefined, risk: undefined };
-    const first = { ...solution(0), ...unrated, title: "Follow the runbook", summary };
-    Object.assign(item, {
-      solutions: [{ ...first, isRunbook: true }, solution(1)],
-      origin: proto.InboxOrigin.RUNBOOK,
-    });
-    const { body } = await visit(path);
-    const header = body.slice(body.indexOf("<h1"), body.indexOf('role="tablist"'));
-    assert.match(header, /href="#solution-1"[^>]*>Follow the runbook</);
-    assert.match(header, /Step 1 of 2: Restart the pool\./);
-    assert.doesNotMatch(header, /rollout …/);
-    assert.match(body, /No model wrote this\. These are the steps of the runbook/);
-    const [card, other] = cardsOf(body);
-    assert.match(card, /Recommended solution[^]*From the runbook/);
-    assert.match(card, /id="source-runbook"[^]*Restart the pool\./);
-    assert.match(card, /Copy the command: kubectl -n shop rollout restart deploy\/pool"/);
-    assert.match(card, /aria-label="Start solution A: Follow the runbook"/);
-    assert.match(card, /aria-label="Edit the prompt of solution A"/);
-    assert.match(card, /aria-label="Copy the prompt of solution A"/);
-    assert.doesNotMatch(card, /not rated|rollout …/);
-    assert.doesNotMatch(other, /From the runbook/);
-    assert.equal(body.match(/id="source-runbook"/g)?.length, 1);
-  });
-
-  it("links a runbook that is only an address", async () => {
-    const text = "https://wiki.example/runbooks/pool";
-    item.sources.push(proto.InboxSource.create({ id: "runbook", label: "Runbook", text }));
-    const { body } = await visit(path);
-    assert.match(body, /href="https:\/\/wiki\.example\/runbooks\/pool" rel="noopener noreferrer"/);
-    for (const [step, link] of [
-      [" <https://wiki.example/a?b=c> ", "https://wiki.example/a?b=c"],
-      ["http://wiki.example", "http://wiki.example"],
-      ["See https://wiki.example/a", null],
-      ["javascript:alert(1)", null],
-      ["https://", null],
-    ]) {
-      assert.equal(lib.stepLink(/** @type {string} */ (step)), link);
-    }
-  });
-
-  it("opens the header of a runbook with its first step", () => {
-    const opening = (/** @type {string} */ text) =>
-      lib.runbookOpening(
-        /** @type {any} */ ({
-          sources: [
-            { id: "facts", text: "No." },
-            { id: "runbook", text },
-          ],
-        }),
-      );
-    assert.equal(opening("Free the disk."), "Free the disk.");
-    assert.equal(opening("Free the disk.\nRun it again."), "Step 1 of 2: Free the disk.");
-    assert.equal(opening("kubectl get pods\nRead it."), "Step 1 of 2: `kubectl get pods`");
-    assert.equal(opening("<https://wiki.example/a>"), "Open https://wiki.example/a");
-    assert.equal(opening(""), null);
-  });
-
-  it("shows the runbook as numbered steps with a copy button for each command", async () => {
-    item.sources.push(
-      proto.InboxSource.create({
-        id: "runbook",
-        label: "Runbook",
-        text:
-          "kubectl -n shop describe pod api-0   # Events: which <mount>?\n" +
-          "Check the workers (`garimpo admin worker list`) and\ntheir labels.",
-      }),
-    );
-    const { body } = await visit(path);
-    const [runbook = ""] = body.match(/<section[^>]*id="source-runbook"[^]*?<\/section>/) ?? [];
-    assert.equal(runbook.match(/<li/g)?.length, 2);
-    assert.match(runbook, /Events: which &lt;mount>\?/);
-    assert.deepEqual(
-      [...runbook.matchAll(/aria-label="Copy the command: ([^"]*)"/g)].map(([, it]) => it),
-      ["kubectl -n shop describe pod api-0", "garimpo admin worker list"],
-    );
-    assert.doesNotMatch(body.replace(/<script[^]*$/, "").replace(runbook, ""), /their labels/);
-  });
-
-  it("says who wrote it when no model did, and never shows an empty tab", async () => {
+  it("identifies the evidence, and never shows an empty tab", async () => {
     Object.assign(item, {
       origin: proto.InboxOrigin.EVIDENCE,
       claims: [],
@@ -466,10 +352,10 @@ describe("item page", () => {
       events: [],
     });
     const { body } = await visit(path);
-    assert.match(body, /No model wrote this/);
+    assert.match(body, /The evidence shows what garimpo measured/);
     assert.equal(cardsOf(body).length, 1);
     assert.match(body, /This item has no source that garimpo can show here/);
-    assert.match(body, /Sentinel saw it in 3 sweeps/);
+    assert.match(body, /garimpo saw it in 3 sweeps/);
   });
 
   it("says why it can't be started and offers no button for it", async () => {
@@ -481,18 +367,6 @@ describe("item page", () => {
     assert.match(body, /You can't start it: An open issue already tracks it\./);
     assert.doesNotMatch(body, /aria-label="Start solution/);
     assert.match(body, /aria-label="Copy the prompt of solution A"/);
-  });
-
-  it("shows a text that can't be edited as it is", async () => {
-    assert.ok(item.start.oneofKind === "ready");
-    item.start.ready.verb = proto.InboxVerb.NOTE_AND_CLOSE;
-    item.start.ready.issueNumber = 42n;
-    item.start.ready.fixedText = "It stopped.";
-    const { body } = await visit(path);
-    const card = cardOf(body);
-    assert.match(card, /<p[^>]*>It stopped\.<\/p>/);
-    assert.doesNotMatch(card, /Edit the prompt|name="body"/);
-    assert.match(body, /Start closes acme\/ops#42 with the brief below\./);
   });
 
   it("numbers the activity and names who acted", async () => {
@@ -556,7 +430,7 @@ describe("item page", () => {
   });
 
   it("refuses an address that is no item, and asks for a session", async () => {
-    for (const wrong of ["finding/xyz", "insight/0", "suggestion/12", "thing/1"]) {
+    for (const wrong of ["insight/xyz", "insight/0", "suggestion/12", "thing/1"]) {
       assert.equal((await visit(`/inbox/${wrong}`)).status, 404, wrong);
     }
     assert.equal(calls.length, 0);
@@ -580,6 +454,9 @@ describe("old addresses", () => {
   it("returns 404 for retired pages", async () => {
     const id = "01900000-0000-7000-8000-000000000003";
     for (const old of [
+      "/sentinel",
+      "/sentinel/1234567890abcdef",
+      "/inbox/finding/1234567890abcdef",
       "/projects/elo/loops",
       "/projects/elo/loops/1",
       `/suggestions/${id}`,
@@ -587,15 +464,6 @@ describe("old addresses", () => {
     ]) {
       assert.equal((await visit(old)).status, 404, old);
     }
-  });
-
-  it("lead to the item, and keep what they carried", async () => {
-    await leadTo([
-      [`/sentinel/${fingerprint}`, path],
-      [`/sentinel/${fingerprint}?action=99`, `${path}?action=99`],
-      ["/insights?focus=12", "/inbox/insight/12"],
-      ["/insights?project=elo&signal=metrics&focus=12", "/inbox/insight/12"],
-    ]);
   });
 
   it("of the insights lead to the inbox with the project and the stage", async () => {
@@ -621,43 +489,12 @@ describe("old addresses", () => {
     ]);
   });
 
-  it("of Sentinel lead to the inbox with the state", async () => {
-    const findings = "/inbox?kind=finding";
-    const flying = "/inbox?tray=in-flight&kind=finding&state=filed";
-    const done = "/inbox?tray=done&kind=finding";
-    await leadTo([
-      ["/sentinel", findings],
-      ["/sentinel?state=suggested", `${findings}&state=suggested`],
-      ["/sentinel?state=held&severity=warning", `${findings}&state=held`],
-      ["/sentinel?state=open&after=1700000000000000:1234567890abcdef", flying],
-      ["/sentinel?state=quiet", flying],
-      ["/sentinel?state=closedCompleted", `${done}&state=closed`],
-      ["/sentinel?state=closedNotPlanned", `${done}&state=closed`],
-      ["/sentinel?state=muted", `${done}&state=muted`],
-      ["/sentinel?state=__proto__", findings],
-      ["/sentinel/learning", "/inbox/checks#learning"],
-    ]);
-    assert.equal(calls.length, 0);
-  });
-
   it("keep every filter that the inbox reads", async () => {
     const { parseInboxQuery, inboxHref } = await vite.ssrLoadModule("/src/lib/inbox.ts");
-    const { insightsAddress, sentinelAddress } = await vite.ssrLoadModule(
-      "/src/lib/old-addresses.ts",
-    );
+    const { insightsAddress } = await vite.ssrLoadModule("/src/lib/old-addresses.ts");
     const stages = ["open", "issue_filed", "tracking", "improved", "no_change", "worse"];
-    const states = [
-      "suggested",
-      "held",
-      "open",
-      "quiet",
-      "closedCompleted",
-      "closedNotPlanned",
-      "muted",
-    ];
     for (const address of [
       ...stages.map((stage) => insightsAddress(new URLSearchParams({ stage }))),
-      ...states.map((state) => sentinelAddress(new URLSearchParams({ state }))),
     ]) {
       const query = parseInboxQuery(new URL(address, origin).searchParams);
       assert.ok(query.state, address);
@@ -666,74 +503,22 @@ describe("old addresses", () => {
   });
 });
 
-describe("one problem", () => {
-  it("leads from the copy that nobody started to the finding", async () => {
-    item.coveringFingerprint = fingerprint;
-    const { status: code, location } = await visit("/inbox/insight/12");
-    assert.deepEqual([code, location], [307, path]);
-  });
-
-  it("names the other item of the problem and says who started it", async () => {
-    item.start = { oneofKind: "blockedReason", blockedReason: "Someone already started it." };
-    item.sameProblem = [
-      {
-        item: { kind: proto.InboxKind.INSIGHT, id: "12" },
-        title: "Give the <pool> room",
-        isUnderWay: true,
-      },
-    ];
-    const { body } = await visit(path);
-    assert.match(body, /You can't start it: Someone already started it\./);
-    assert.match(body, /Same problem: <a[^>]*href="\/inbox\/insight\/12"[^>]*>Give the &lt;pool>/);
-    assert.match(body, /\(CI insight, already started\)/);
-    assert.doesNotMatch(body, /aria-label="Start solution/);
-  });
-});
-
 describe("item actions", () => {
   /** @type {[string, string][]} */
   const start = [
     ["option", "0"],
     ["solution", "Way 0"],
-    ["digest", digest],
     ["title", "My title"],
     ["body", "My <own> words\r\n\r\n- `x`  "],
   ];
-
-  it("files the edited prompt exactly, and only after a fresh proof", async () => {
-    const send = (/** @type {[string, string][]} */ ...more) =>
-      visit(`${path}?/start`, { fields: [...start, ...more] });
-    assert.equal((await send()).status, 400);
-    assert.equal((await send(["password", "wrong"])).status, 403);
-    assert.equal(requestOf("StartInboxItem"), undefined);
-    const started = await send(["password", password]);
-    assert.deepEqual([started.status, started.location], [303, `${path}?action=99`]);
-    const { item: filed, option, text, digest: sent, solutionTitle } = requestOf("StartInboxItem");
-    assert.deepEqual(filed.id, fingerprint);
-    assert.deepEqual([option, sent, solutionTitle], [0, digest, "Way 0"]);
-    assert.deepEqual([text.title, text.body], ["My title", "My <own> words\n\n- `x`  "]);
-    const anonymous = { fields: start, cookie: "" };
-    assert.match((await visit(`${path}?/start`, anonymous)).location ?? "", /^\/login/);
-  });
 
   it("refuses to start with nothing written", async () => {
     for (const empty of ["title", "body", "option"]) {
       /** @type {[string, string][]} */
       const fields = start.map(([name, value]) => [name, name === empty ? " " : value]);
-      fields.push(["password", password]);
       assert.equal((await visit(`${path}?/start`, { fields })).status, 400, empty);
     }
     assert.equal(calls.filter(({ method }) => method !== "GetInboxItem").length, 0);
-  });
-
-  it("says when it waits for GitHub and when GitHub refused", async () => {
-    const { start } = item;
-    item.start = { oneofKind: "queued", queued: {} };
-    assert.match((await visit(`${path}?action=99`)).body, /Started\. It waits for GitHub/);
-    item.start = start;
-    filing = "failed";
-    assert.match((await visit(`${path}?action=99`)).body, /GitHub didn't take it/);
-    assert.doesNotMatch((await visit(path)).body, /GitHub didn't take it/);
   });
 
   it("needs a reason to archive", async () => {
@@ -771,33 +556,12 @@ describe("item actions", () => {
     assert.equal(requestOf("SnoozeInboxItem").hours, 168);
   });
 
-  it("mutes and snoozes a finding in every state but muted, and unmutes that one", async () => {
-    const { InboxState: State } = proto;
-    assert.ok(item.member);
-    for (const state of [State.SUGGESTED, State.HELD, State.FILED, State.SNOOZED, State.CLOSED]) {
-      item.member.state = state;
-      const { body } = await visit(path);
-      assert.match(body, /<button[^>]*aria-expanded="false"[^>]*>\s*Archive/, State[state]);
-      assert.match(body, /action="\?\/snooze"/, State[state]);
-      assert.doesNotMatch(body, /action="\?\/unmute"/, State[state]);
-    }
-    item.member.state = State.MUTED;
-    item.canUnmute = true;
-    const { body } = await visit(path);
-    assert.doesNotMatch(body, /action="\?\/snooze"|>\s*Archive\s*</);
-    assert.match(body, /action="\?\/unmute"[^]*?<button[^>]*min-h-11[^>]*>\s*Unmute/);
-    const unmuted = await visit(`${path}?/unmute`, { fields: [] });
-    assert.equal(unmuted.status, 200);
-    assert.match(unmuted.body, /Unmuted\. It is held until the next sweep decides\./);
-    assert.equal(requestOf("UnmuteInboxItem").item.id, fingerprint);
-  });
-
   it("dismisses an insight and hands it off from its page", async () => {
     const insight = "/inbox/insight/12";
     assert.ok(item.member);
     item.member.item = { kind: proto.InboxKind.INSIGHT, id: "12" };
     const started = await visit(`${insight}?/start`, {
-      fields: start.filter(([name]) => name !== "digest"),
+      fields: start,
     });
     assert.equal(started.status, 200);
     assert.match(started.body, /Started\. The issue is filed\./);
@@ -806,12 +570,6 @@ describe("item actions", () => {
     assert.equal(dismissed.status, 200);
     const sent = requestOf("ArchiveInboxItem");
     assert.deepEqual([sent.item.kind, sent.item.id], [proto.InboxKind.INSIGHT, "12"]);
-  });
-
-  it("says why a finding couldn't be unmuted", async () => {
-    refusals.UnmuteInboxItem = { code: status.FAILED_PRECONDITION, message: "It isn't muted." };
-    const { body } = await visit(`${path}?/unmute`, { fields: [] });
-    assert.match(body, /It isn't muted\./);
   });
 });
 
@@ -828,7 +586,6 @@ describe("checking a fix", () => {
           title: "Errors",
           role: FixRole.PROBLEM,
           source: "Metrics",
-          query: 'rate(errors{app="<b>"}[10m])',
           comparison: FixComparison.ABOVE,
           threshold: 5,
           windowMinutes: 10,
@@ -836,9 +593,8 @@ describe("checking a fix", () => {
         },
         {
           title: "Restarts",
-          role: FixRole.GUARD,
+          role: FixRole.PROBLEM,
           source: "Metrics",
-          query: "restarts",
           comparison: FixComparison.ABOVE,
           threshold: 2,
           windowMinutes: 60,
@@ -847,23 +603,13 @@ describe("checking a fix", () => {
       watchHours: 24,
       watchHoursMin: 24,
       watchHoursMax: 720,
-      checksMax: 8,
       starts: "garimpo waits until the fix runs.",
-      notes: ["garimpo can't read a data source here."],
+      notes: ["The baseline may reflect the fix."],
     });
     edit = {
       digest: "0123456789abcdef",
       watchHours: 48,
       kept: [{ position: 0, comparison: "at-least", threshold: 2.5 }],
-      added: [
-        {
-          title: "Queue",
-          source: "metrics",
-          query: "shop_queue_length",
-          comparison: "above",
-          threshold: 10,
-        },
-      ],
     };
   });
 
@@ -911,14 +657,13 @@ describe("checking a fix", () => {
     });
   }
 
-  it("shows the plan before the start, with the query and the value before", async () => {
+  it("shows the plan before the start, with the baseline", async () => {
     const { body } = await visit(path);
     assert.match(body, /How garimpo checks the fix/);
     assert.match(body, /garimpo waits until the fix runs\./);
     assert.match(body, /Still a problem while the value is\s+> 5, over 10 minutes\. Before:\s+9\./);
-    assert.match(body, /Worse if the value is\s+> 2, over 1 hour\./);
-    assert.match(body, /rate\(errors\{app="&lt;b>"}\[10m]\)/);
-    assert.match(body, /garimpo can't read a data source here\./);
+    assert.match(body, /Still a problem while the value is\s+> 2, over 1 hour\./);
+    assert.match(body, /The baseline may reflect the fix\./);
     assert.doesNotMatch(body, /Did the fix work\?/);
   });
 
@@ -927,29 +672,24 @@ describe("checking a fix", () => {
       visit(`${path}?/start`, {
         fields: [
           ["option", "0"],
-          ["digest", digest],
           ["title", "Mine"],
           ["body", "Words"],
-          ["password", password],
           ["plan", plan],
         ],
       });
-    const [added] = edit.added;
     for (const wrong of [
       "{",
       "[]",
       JSON.stringify({ ...edit, watchHours: -1 }),
       JSON.stringify({ ...edit, kept: [{ ...edit.kept[0], comparison: "equals" }] }),
-      JSON.stringify({ ...edit, added: [{ ...added, threshold: "10" }] }),
-      JSON.stringify({ ...edit, added: [{ ...added, source: "shell" }] }),
       JSON.stringify({ ...edit, digest: "x".repeat(70_000) }),
     ]) {
       assert.equal((await start(wrong)).status, 400, wrong.slice(0, 80));
     }
     assert.equal(requestOf("StartInboxItem"), undefined);
-    assert.equal((await start(JSON.stringify(edit))).status, 303);
+    assert.equal((await start(JSON.stringify(edit))).status, 200);
     const { plan } = requestOf("StartInboxItem");
-    const { FixComparison, FixSource } = proto;
+    const { FixComparison } = proto;
     assert.deepEqual([plan.digest, plan.watchHours], [edit.digest, 48]);
     assert.deepEqual(
       plan.checks.map((/** @type {any} */ { check }) => check),
@@ -957,16 +697,6 @@ describe("checking a fix", () => {
         {
           oneofKind: "kept",
           kept: { position: 0, comparison: FixComparison.AT_LEAST, threshold: 2.5 },
-        },
-        {
-          oneofKind: "added",
-          added: {
-            title: "Queue",
-            source: FixSource.METRICS,
-            query: "shop_queue_length",
-            comparison: FixComparison.ABOVE,
-            threshold: 10,
-          },
         },
       ],
     );
@@ -997,7 +727,7 @@ describe("checking a fix", () => {
           .trim(),
       );
     assert.deepEqual(cells(first).slice(0, 2), [
-      "12 just before the deploy 9 at the start",
+      "12 just before the merge 9 at the start",
       "1.5 soon after Not read: &lt;i> at the end",
     ]);
     assert.match(cells(first)[2], /Can't tell/);
@@ -1022,7 +752,7 @@ describe("checking a fix", () => {
     assert.match(body, /can't tell which version runs/);
     assert.match(body, />\s*Check now\s*</);
     assert.equal((await visit(`${path}?/checkNow`, { fields: [] })).status, 200);
-    assert.equal(requestOf("CheckFixNow").item.id, fingerprint);
+    assert.equal(requestOf("CheckFixNow").item.id, insightId);
   });
 
   it("lets a person overrule each verdict", async () => {
@@ -1043,18 +773,16 @@ describe("checking a fix", () => {
     }
   });
 
-  it("answers on GitHub only on a click, with a fresh proof for a finding", async () => {
+  it("answers on GitHub only on a click", async () => {
     const answer = (
       /** @type {string} */ where,
       /** @type {string} */ what,
       /** @type {[string, string][]} */ ...more
     ) => visit(`${where}?/answerFix`, { fields: [["answer", what], ...more] });
-    assert.equal((await answer(path, "delete", ["password", password])).status, 400);
-    assert.equal((await answer(path, "comment")).status, 400);
-    assert.equal((await answer(path, "comment", ["password", "wrong"])).status, 403);
+    assert.equal((await answer(path, "delete")).status, 400);
     assert.equal(requestOf("AnswerFixIssue"), undefined);
     const { FixAnswer } = proto;
-    assert.equal((await answer(path, "comment", ["password", password])).status, 303);
+    assert.equal((await answer(path, "comment")).status, 200);
     assert.equal(requestOf("AnswerFixIssue").answer, FixAnswer.COMMENT);
     calls = [];
     assert.equal((await answer("/inbox/insight/12", "reopen")).status, 200);
@@ -1081,7 +809,7 @@ describe("checking a fix", () => {
 
 describe("item helpers", () => {
   it("moves with j and k and stops at the ends", () => {
-    const before = { kind: /** @type {const} */ ("finding"), id: "a", title: "Before" };
+    const before = { kind: /** @type {const} */ ("insight"), id: "a", title: "Before" };
     const next = { kind: /** @type {const} */ ("insight"), id: "1", title: "Next" };
     assert.equal(lib.neighbourOfKey("j", { previous: before, next }), next);
     assert.equal(lib.neighbourOfKey("k", { previous: before, next }), before);
@@ -1094,72 +822,6 @@ describe("item helpers", () => {
     assert.equal(lib.promptText("Title", "Body", false), "Body");
   });
 
-  it("splits a runbook into commands and steps", () => {
-    /** @type {[string, (string | [string, string | null])[]][]} */
-    const runbooks = [
-      [
-        "kubectl -n shop get pods -l app=api\nkubectl -n shop describe pod api-0   # quota?",
-        [
-          ["kubectl -n shop get pods -l app=api", null],
-          ["kubectl -n shop describe pod api-0", "quota?"],
-        ],
-      ],
-      [
-        "Raise the container's memory limit or find the leak:\ncompare its working set with it.",
-        ["Raise the container's memory limit or find the leak: compare its working set with it."],
-      ],
-      [
-        "Below 15% free on / the kubelet deletes images.\nFind what grew: `du -xhd1 /nix` on it.",
-        [
-          "Below 15% free on / the kubelet deletes images.",
-          "Find what grew: `du -xhd1 /nix` on it.",
-        ],
-      ],
-      [
-        "SELECT relname FROM pg_class\n  WHERE relkind = 'r' LIMIT 10;\nCheck the table that grew.",
-        [
-          ["SELECT relname FROM pg_class\n  WHERE relkind = 'r' LIMIT 10;", null],
-          "Check the table that grew.",
-        ],
-      ],
-      [
-        "argocd app diff shop; argocd app get shop   # which one differs\nA failed hook blocks it.",
-        [
-          ["argocd app diff shop; argocd app get shop", "which one differs"],
-          "A failed hook blocks it.",
-        ],
-      ],
-      [
-        "kubectl -n shop describe pod api-0, then the logs of its pods.",
-        [["kubectl -n shop describe pod api-0", "then the logs of its pods."]],
-      ],
-      [
-        "kubectl top pods -A --sort-by=memory | head\n/machines shows which workers are online.",
-        [
-          ["kubectl top pods -A --sort-by=memory | head", null],
-          "/machines shows which workers are online.",
-        ],
-      ],
-      [
-        "1. Open the run\n2. Read its log\n\n```sh\njournalctl -u api \\\n  --since today\n```",
-        ["Open the run", "Read its log", ["journalctl -u api \\\n  --since today", null]],
-      ],
-      ["- Save it\n\n```\n- name: api\n```", ["Save it", ["- name: api", null]]],
-      [
-        "SELECT the slow query first,\nthen read its plan",
-        [["SELECT the slow query first,", null], "then read its plan"],
-      ],
-      ["garimpo never retries it.", ["garimpo never retries it."]],
-      ["", []],
-    ];
-    for (const [text, expected] of runbooks) {
-      const steps = lib
-        .runbookSteps(text)
-        .map((step) => (step.kind === "text" ? step.text : [step.command, step.note]));
-      assert.deepEqual(steps, expected, text);
-    }
-  });
-
   it("splits code from text only where it is closed", () => {
     assert.deepEqual(lib.textParts("Run `df -h` now"), [
       { isCode: false, text: "Run " },
@@ -1167,29 +829,6 @@ describe("item helpers", () => {
       { isCode: false, text: " now" },
     ]);
     assert.deepEqual(lib.textParts("a ` b"), [{ isCode: false, text: "a ` b" }]);
-  });
-
-  it("reads every answer to a start as a redirect or a visible problem", async () => {
-    const { readFilingOutcome } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
-    const problem = "Verify your credentials.";
-    for (const result of [
-      { type: "failure", data: { problem } },
-      { type: "error", error: { message: problem } },
-      { message: problem },
-    ]) {
-      assert.deepEqual(readFilingOutcome(result), { kind: "failed", problem });
-    }
-    for (const result of [null, undefined, "", { type: "success" }, { type: "redirect" }]) {
-      assert.deepEqual(readFilingOutcome(result), {
-        kind: "failed",
-        problem: "Could not file GitHub issue.",
-      });
-    }
-    const location = `${path}?action=99`;
-    assert.deepEqual(readFilingOutcome({ type: "redirect", location }), {
-      kind: "redirect",
-      location,
-    });
   });
 
   it("keeps archive draft on failure/error and resets on success/redirect", () => {
@@ -1279,7 +918,6 @@ describe("item helpers", () => {
       "utf8",
     );
     assert.match(source, /action="\?\/heart"[^>]*use:enhance=\{submittingAction\}/);
-    assert.match(source, /action="\?\/unmute"[^>]*use:enhance=\{submittingAction\}/);
     assert.match(source, /action="\?\/snooze"[\s\S]*?use:enhance=\{submittingAction\}/);
     assert.match(
       source,

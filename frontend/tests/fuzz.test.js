@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const token = "test-admin-token";
 const slug = "fuzzdemo";
@@ -45,6 +45,7 @@ let mockConfigSyncErrorAt = undefined;
 /** @type {any[]} */
 let mockFuzzSchedules = [];
 let failListSchedules = false;
+let failGetProject = false;
 /** @type {{ artifactPublicId: string; acknowledgeMatchingSignature: boolean }[]} */
 let acknowledgeCalls = [];
 
@@ -148,15 +149,37 @@ before(async () => {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   fuzzLib = await vite.ssrLoadModule("/src/lib/fuzz.ts");
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
   const { RunsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
   const { SchedulesService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/schedules.ts");
+
+  const { ProjectsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/projects.ts");
+  register(ProjectsService, {
+    GetProject: () => {
+      if (failGetProject) {
+        throw Object.assign(new Error("project unavailable"), { code: status.UNAVAILABLE });
+      }
+      return {
+        project: sampleProject(),
+        targets: [
+          {
+            publicId: targetPublicId,
+            projectPublicId,
+            name: "elo-mutants",
+            kind: 5,
+            cpuMillicores: 8000,
+            memoryMib: 4096,
+            defaultDurationSeconds: 3600,
+            enabled: true,
+            admissibility: { status: 2, reason: "Mutation exceeds the 2000m CPU limit" },
+          },
+        ],
+      };
+    },
+  });
 
   register(AdminService, {
     WhoAmI: ({ metadata }) => {
@@ -474,6 +497,7 @@ before(async () => {
               cpuMillicores: 1500,
               memoryMib: 2048,
               defaultDurationSeconds: 1800,
+              admissibility: { status: 2, reason: "Fuzz exceeds the 1536 MiB limit" },
               enabled: true,
               createdAt: { seconds: 1_700_000_000n, nanos: 0 },
               updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
@@ -669,6 +693,7 @@ before(async () => {
 });
 
 beforeEach(() => {
+  failGetProject = false;
   mutationJobs = 1;
   reportRequests = [];
   acknowledged = false;
@@ -920,6 +945,15 @@ describe("fuzzing pure helpers", () => {
 });
 
 describe("mutation results UI", () => {
+  it("distinguishes unavailable targets from an empty project and keeps reports", async () => {
+    failGetProject = true;
+    const response = await visit(`/projects/${slug}/mutants`);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Could not load mutation targets/);
+    assert.match(html, /shard 3\/7/);
+  });
+
   it("bounds report downloads and follows links to later targets", async () => {
     mutationJobs = 5;
     const path = `/projects/${slug}/mutants`;
@@ -941,6 +975,8 @@ describe("mutation results UI", () => {
       assert.match(html, /shard 3\/7/);
       if (path.endsWith("/mutants")) {
         assert.match(html, /Mutation shard rotation/);
+        assert.match(html, /not admissible/);
+        assert.match(html, /Mutation exceeds the 2000m CPU limit/);
         assert.match(html, /5\/7 shards in last 5 slots/);
         assert.match(html, /next shard 4\/7/);
       }
@@ -1046,6 +1082,8 @@ describe("fuzzing results UI", () => {
     assert.match(initialHtml, /aria-label="Inspect and reproduce cbor_reader panic crash"/);
     assert.match(initialHtml, /aria-label="Acknowledge cbor_reader panic crash"/);
     assert.match(initialHtml, /cbor_reader/);
+    assert.match(initialHtml, /not admissible/);
+    assert.match(initialHtml, /Fuzz exceeds the 1536 MiB limit/);
     assert.match(initialHtml, /Run #42/);
     assert.match(initialHtml, /Seen 2×/);
     assert.match(initialHtml, new RegExp(crashSignature));

@@ -17,6 +17,10 @@ pub enum GetProjectOutcome {
     Found {
         project: Box<database::queries::projects::ProjectRow>,
         targets: Vec<database::queries::projects::TargetRow>,
+        admissibility: std::collections::BTreeMap<
+            database::types::TargetId,
+            crate::batch::BatchTargetAdmissibility,
+        >,
     },
     NotFound,
 }
@@ -396,6 +400,10 @@ async fn write_synced_config(
 pub struct ProjectWithTargets {
     pub project: database::queries::projects::ProjectRow,
     pub targets: Vec<database::queries::projects::TargetRow>,
+    pub admissibility: std::collections::BTreeMap<
+        database::types::TargetId,
+        crate::batch::BatchTargetAdmissibility,
+    >,
 }
 
 pub fn validate_config_toml(raw_toml: &str) -> Result<database::types::ConfigToml, String> {
@@ -562,7 +570,10 @@ pub async fn get_by_public_id(
         };
         let targets =
             database::queries::projects::list_targets_for_project(connection, project.id).await?;
-        Ok(GetProjectOutcome::Found { project: Box::new(project), targets })
+        let admissibility =
+            crate::batch::evaluate_targets_admissibility_for_projects(connection, targets.iter())
+                .await?;
+        Ok(GetProjectOutcome::Found { project: Box::new(project), targets, admissibility })
     })
     .await
 }
@@ -578,7 +589,10 @@ pub async fn get_by_slug(
         };
         let targets =
             database::queries::projects::list_targets_for_project(connection, project.id).await?;
-        Ok(GetProjectOutcome::Found { project: Box::new(project), targets })
+        let admissibility =
+            crate::batch::evaluate_targets_admissibility_for_projects(connection, targets.iter())
+                .await?;
+        Ok(GetProjectOutcome::Found { project: Box::new(project), targets, admissibility })
     })
     .await
 }
@@ -600,6 +614,11 @@ pub async fn list(
         let all_targets =
             database::queries::projects::list_targets_for_projects(connection, &project_ids)
                 .await?;
+        let mut admissibility_all = crate::batch::evaluate_targets_admissibility_for_projects(
+            connection,
+            all_targets.iter(),
+        )
+        .await?;
         let mut targets_by_project: std::collections::BTreeMap<
             database::types::ProjectId,
             Vec<database::queries::projects::TargetRow>,
@@ -611,7 +630,13 @@ pub async fn list(
             .into_iter()
             .map(|project| {
                 let targets = targets_by_project.remove(&project.id).unwrap_or_default();
-                ProjectWithTargets { project, targets }
+                let mut admissibility = std::collections::BTreeMap::new();
+                for target in &targets {
+                    if let Some(entry) = admissibility_all.remove(&target.id) {
+                        admissibility.insert(target.id, entry);
+                    }
+                }
+                ProjectWithTargets { project, targets, admissibility }
             })
             .collect();
         Ok(ListProjectsPage { projects: result, next_after })

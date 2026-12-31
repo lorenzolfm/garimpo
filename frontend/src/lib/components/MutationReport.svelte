@@ -341,6 +341,7 @@
     {/if}
   </header>
   {#if details && clustered && filtered}
+    {@const surviving = clustered.actionableCount + clustered.cosmeticCount}
     {@const tested = details.caught + details.missed + details.timeout + details.unviable}
     <p class="font-mono text-fg-primary">{tested} / {details.total ?? "?"} tested</p>
     <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -358,7 +359,7 @@
         <svelte:element this={headingLevels.clusters} class="font-semibold text-fg-primary">
           Surviving mutant clusters
         </svelte:element>
-        {#if details.missed > 0n}
+        {#if surviving > 0}
           <span class="font-mono text-xs text-fg-secondary">
             {clustered.actionableCount} actionable · {clustered.cosmeticCount} likely cosmetic
           </span>
@@ -375,7 +376,17 @@
         <span class="text-fg-secondary">No previous report</span>
       {/if}
     </div>
-    {#if details.missed === 0n}
+    {#if BigInt(surviving) > details.missed}
+      <p class="text-fg-secondary">
+        The counts above cover this job. The clusters also include survivors from earlier shards.
+      </p>
+    {/if}
+    {#if details.survivorsTruncated}
+      <p class="text-status-warning-text">
+        Some survivors from earlier shards are missing because the report reached its limit.
+      </p>
+    {/if}
+    {#if surviving === 0}
       <p class="text-fg-secondary">No survivors among the tested mutants.</p>
     {:else}
       {#if filtered.totalClusterCount > 0}

@@ -1011,8 +1011,7 @@ pub async fn complete_job_with_summary(
                     && job.lifecycle.state() == database::types::JobState::Succeeded
                     && run.trigger.event() != database::types::RunTriggerEvent::PullRequest
                 {
-                    crate::sentinel::signals::record_survivors(connection, run.project_id, job.id)
-                        .await?;
+                    crate::survivors::record_survivors(connection, run.project_id, job.id).await?;
                 }
                 let github_triggered = crate::github::is_github_triggered(run.trigger.event());
                 let mut reports = Vec::with_capacity(1 + cascaded.len());

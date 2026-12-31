@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -29,11 +29,7 @@ before(async () => {
   delete process.env.GARIMPO_RUN_ACTOR;
   process.env.GARIMPO_GITHUB_TOKEN = "test-token";
   process.env.GARIMPO_GRPC_URL = "127.0.0.1:50051";
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   grpc = /** @type {typeof grpc} */ (await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
   ci = /** @type {typeof ci} */ (await vite.ssrLoadModule("/src/lib/server/ci.ts"));

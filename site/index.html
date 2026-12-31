@@ -7,7 +7,7 @@
     <meta name="description" content="Garimpo tests pushes and pull requests on your own machines, then spends the night fuzzing and mutating your code. Bring a Nix flake or a list of commands." />
     <meta name="theme-color" content="#f7c93d" />
     <meta property="og:title" content="Garimpo, self-hosted CI that hunts bugs overnight" />
-    <meta property="og:description" content="Checks pull requests on your own machines, in any language. Fuzzes and mutates the code overnight and shows what to fix next." />
+    <meta property="og:description" content="Checks pull requests on your own machines, in any language. Fuzzes and mutates the code overnight." />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="garimpo" />
     <meta property="og:url" content="https://garimpo.lorenzo.sh/" />
@@ -17,7 +17,7 @@
     <meta property="og:image:alt" content="A woodcut prospector squats with a gold pan under a smiling sun, beside the words CI that pans your code for bugs" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Garimpo, self-hosted CI that hunts bugs overnight" />
-    <meta name="twitter:description" content="Checks pull requests on your own machines, in any language. Fuzzes and mutates the code overnight and shows what to fix next." />
+    <meta name="twitter:description" content="Checks pull requests on your own machines, in any language. Fuzzes and mutates the code overnight." />
     <meta name="twitter:image" content="https://garimpo.lorenzo.sh/share.jpg" />
     <meta name="twitter:image:alt" content="A woodcut prospector squats with a gold pan under a smiling sun, beside the words CI that pans your code for bugs" />
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
@@ -131,23 +131,24 @@
             <div class="finds">
               <div>
                 <img class="nugget" src="assets/nugget-a.svg" width="460" height="400" alt="" />
-                <h3>An input that crashes you</h3>
-                <p>Garimpo saves the input, so you can replay the crash.</p>
-                <pre><span>thread '&lt;unnamed&gt;' panicked at src/pgn.rs:88:13:</span>
-<span>attempt to subtract with overflow</span>
-<span>Test unit written to ./crash-da39a3ee5e6b4b0d3255bfef95601890afd80709</span></pre>
+                <h3>18 libFuzzer targets</h3>
+                <p>Garimpo fuzzes its own parsers and saves every crash input for replay.</p>
+                <pre><span># garimpo.toml</span>
+<span>targets      18 libFuzzer binaries</span>
+<span>examples     github_webhook, garimpo_toml, seal_open</span>
+<span>budget       1800s per run, stop_on_crash = true</span></pre>
               </div>
               <div>
                 <img class="nugget" src="assets/nugget-b.svg" width="460" height="400" alt="" />
-                <h3>A bug your tests let through</h3>
-                <p>This change broke the code and every test still passed.</p>
-                <pre><span>file         src/pgn.rs, line 41</span>
-<span>function     parse_move</span>
-<span>replacement  !=</span>
-<span>summary      MissedMutant</span></pre>
+                <h3>17 mutated crates</h3>
+                <p>Nightly <code>cargo_mutants</code> runs check whether the test suite catches real edits.</p>
+                <pre><span># garimpo.toml</span>
+<span>target       garimpo-mutants (cargo_mutants)</span>
+<span>crates       17 crates (scheduler, merge_queue, seal)</span>
+<span>budget       7200s per run, 4 parallel jobs</span></pre>
               </div>
             </div>
-            <p class="note">Both examples come from garimpo’s own test data.</p>
+            <p class="note">Public <code>garimpo</code> repository (<code>garimpo.toml</code> and live telemetry on 2026-12-30): 18 libFuzzer targets, 17 mutated crates, 74.2% Nix build cache hit rate (30-day window), and 0.70s median cached run (24-hour window).</p>
           </div>
         </div>
       </section>
@@ -181,7 +182,7 @@
             spare. The quick start takes you from nothing to a passing check on a pull request.</p>
           <p class="go">
             <a class="button" href="https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md"><span>Open the quick start</span></a>
-            <a href="https://github.com/lorenzolfm/garimpo/blob/main/llms.txt">llms.txt</a>
+            <a href="/llms.txt">llms.txt</a>
           </p>
           <h3>Or hand it to your AI agent</h3>
           <div class="prompt">
@@ -248,8 +249,7 @@
             </details>
           </div>
           <h3 id="insights">Know what to fix first</h3>
-          <p>Insights ranks what costs you the most time, opens a GitHub issue when you hand one off, and
-            checks later whether the fix worked.</p>
+          <p>Insights ranks what costs you the most time across your CI runs.</p>
           <h3>Let your agents look</h3>
           <p>Agents read runs, logs and crashes over MCP. With a write token they can also retry failed
             jobs.</p>
@@ -262,8 +262,6 @@
             come next:</p>
           <h3>More mutation testing tools</h3>
           <p>Beyond cargo-mutants and StrykerJS, more languages with the results in the same place.</p>
-          <h3>From a finding to a draft PR</h3>
-          <p>An agent looks through logs, metrics and traces, then proposes a patch for you to review.</p>
           <h3>Jobs in containers</h3>
           <p>Each job runs in a container with the tools your project needs.</p>
         </div>

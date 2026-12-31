@@ -155,14 +155,12 @@ describe("visual regression at 1280px and 1440px", () => {
 
     /** @param {Record<string, any>} overrides */
     const mkMember = (overrides) => ({
-      item: { kind: inboxProto.InboxKind.FINDING, id: "a".repeat(64) },
+      item: { kind: inboxProto.InboxKind.INSIGHT, id: "4" },
       title: "Disk usage at 94% on media",
       state: inboxProto.InboxState.SUGGESTED,
       grade: inboxProto.InboxGrade.HIGH,
       ruledGrade: inboxProto.InboxGrade.HIGH,
       reason: "Disk is almost full",
-      subject: "media",
-      comebacks: 0,
       changedAt: ts(18),
       recommendedFix: "Prune old container images",
       ...overrides,
@@ -180,23 +178,21 @@ describe("visual regression at 1280px and 1440px", () => {
     });
 
     const criticalMember = mkMember({
-      item: { kind: inboxProto.InboxKind.FINDING, id: "1".repeat(64) },
+      item: { kind: inboxProto.InboxKind.INSIGHT, id: "1" },
       title: "TLS certificate for homelab expires in 18 hours",
       grade: inboxProto.InboxGrade.CRITICAL,
       ruledGrade: inboxProto.InboxGrade.CRITICAL,
       reason: "Certificate expires soon",
-      subject: "caddy",
     });
 
     const reliabilityRows = [
       mkRow([
         mkMember({
-          item: { kind: inboxProto.InboxKind.FINDING, id: "2".repeat(64) },
+          item: { kind: inboxProto.InboxKind.INSIGHT, id: "2" },
           title: "Disk usage at 94% on media",
           state: inboxProto.InboxState.SUGGESTED,
           grade: inboxProto.InboxGrade.HIGH,
           ruledGrade: inboxProto.InboxGrade.HIGH,
-          subject: "media",
         }),
       ]),
       mkRow([
@@ -207,17 +203,15 @@ describe("visual regression at 1280px and 1440px", () => {
           grade: inboxProto.InboxGrade.MEDIUM,
           ruledGrade: inboxProto.InboxGrade.MEDIUM,
           projectSlug: "garimpo",
-          subject: "",
         }),
       ]),
       mkRow([
         mkMember({
-          item: { kind: inboxProto.InboxKind.FINDING, id: "3".repeat(64) },
+          item: { kind: inboxProto.InboxKind.INSIGHT, id: "3" },
           title: "Prometheus scrape latency above 2s on node-2",
           state: inboxProto.InboxState.FILED,
           grade: inboxProto.InboxGrade.MEDIUM,
           ruledGrade: inboxProto.InboxGrade.MEDIUM,
-          subject: "node-2",
         }),
       ]),
     ];
@@ -231,7 +225,6 @@ describe("visual regression at 1280px and 1440px", () => {
           grade: inboxProto.InboxGrade.LOW,
           ruledGrade: inboxProto.InboxGrade.LOW,
           projectSlug: "garimpo",
-          subject: "",
         }),
       ]),
     ];
@@ -244,7 +237,7 @@ describe("visual regression at 1280px and 1440px", () => {
         return {
           actNow: 1,
           needsYou: 5,
-          pendingByKind: { findings: 3, insights: 2 },
+          pendingByKind: { insights: 5 },
           inFlight: 2,
           snoozed: 1,
           done: 14,
@@ -254,16 +247,12 @@ describe("visual regression at 1280px and 1440px", () => {
         return {
           actNow: [mkRow([criticalMember], { startedAt: ts(240) })],
           actNowTotal: 1,
-          checks: [
-            { source: inboxProto.InboxCheckSource.SENTINEL, checkedAt: ts(12) },
-            { source: inboxProto.InboxCheckSource.INSIGHTS, checkedAt: ts(15) },
-          ],
+          checks: [{ source: inboxProto.InboxCheckSource.INSIGHTS, checkedAt: ts(15) }],
           groups: [
             {
               key: "reliability",
               name: "Reliability",
               suggested: 1,
-              held: 0,
               inProgress: 2,
               newByDay: [0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1],
               rowsTotal: 3,
@@ -273,7 +262,6 @@ describe("visual regression at 1280px and 1440px", () => {
               key: "performance",
               name: "Performance",
               suggested: 0,
-              held: 0,
               inProgress: 0,
               newByDay: [0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0],
               rowsTotal: 1,

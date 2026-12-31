@@ -133,7 +133,7 @@ existing images require no changes):
    name (when invoked as `cargo-mutants ...`), so any `-- <cargo-test-args>` remain intact.
    For sharded `cargo mutants` runs outside diff mode, the wrapper first lists the target
    without the shard filter and saves the file, function, span and replacement of each mutant
-   in `inventory.json`. The worker uploads this list alongside the report so Sentinel can tell
+   in `inventory.json`. The worker uploads this list alongside the report so garimpo can tell
    whether a survivor moved to another shard or disappeared. If listing fails or the compact
    inventory exceeds the 16 MiB artifact limit, the wrapper logs a warning and runs the shard
    without the inventory.

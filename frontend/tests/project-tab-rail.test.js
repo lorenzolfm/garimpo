@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -16,11 +16,7 @@ let projectLayout;
 let projectOverviewPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   projectTabs = /** @type {typeof projectTabs} */ (
@@ -63,7 +59,6 @@ describe("project tab rail helpers", () => {
       ["/projects/[slug]/fuzzing", "fuzzing"],
       ["/projects/[slug]/crashes/[artifactId]", "fuzzing"],
       ["/projects/[slug]/mutants", "mutants"],
-      ["/projects/[slug]/observability", "observability"],
       ["/projects/[slug]/notifications", "notifications"],
       ["/projects/[slug]/secrets", "secrets"],
       ["/projects/[slug]/webhooks", "webhooks"],
@@ -123,7 +118,6 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
       ["/projects/garimpo", "Overview"],
       ["/projects/garimpo/fuzzing", "Fuzzing"],
       ["/projects/garimpo/mutants", "Mutants"],
-      ["/projects/garimpo/observability", "Observability"],
       ["/projects/garimpo/notifications", "Notifications"],
       ["/projects/garimpo/secrets", "Secrets"],
       ["/projects/garimpo/webhooks", "Webhooks"],
