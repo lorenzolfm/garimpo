@@ -479,22 +479,13 @@ struct LogParserState {
     artifact_paths: Vec<String>,
     stack_frames: Vec<String>,
     in_rust_backtrace: bool,
-    scanned_lines: usize,
 }
 
 impl LogParserState {
-    fn scan_lines<'a, I>(&mut self, iter: I, line_budget: usize)
-    where
-        I: IntoIterator<Item = &'a str>,
-    {
-        let mut lines = iter.into_iter().peekable();
-        let mut window_scanned = 0_usize;
+    fn scan_lines<'a>(&mut self, lines: impl Iterator<Item = &'a str>) {
+        let mut lines = lines.take(LOG_LINES_MAX).peekable();
 
-        while window_scanned < line_budget
-            && let Some(raw_line) = lines.next()
-        {
-            window_scanned = window_scanned.saturating_add(1);
-            self.scanned_lines = self.scanned_lines.saturating_add(1);
+        while let Some(raw_line) = lines.next() {
             let trimmed = raw_line.trim();
             if let Some((parsed, is_done)) = parse_stat_line_with_event(trimmed) {
                 self.in_rust_backtrace = false;
@@ -527,15 +518,11 @@ impl LogParserState {
             if self.in_rust_backtrace {
                 if is_rust_backtrace_frame(trimmed) {
                     let mut frame = truncate_utf8(trimmed, STACK_FRAME_BYTES_MAX).to_owned();
-                    if window_scanned < line_budget
-                        && let Some(&next_line) = lines.peek()
-                    {
+                    if let Some(&next_line) = lines.peek() {
                         let next_trimmed = next_line.trim();
                         if next_trimmed.starts_with("at ") {
                             let consumed = lines.next();
                             assert!(consumed.is_some());
-                            window_scanned = window_scanned.saturating_add(1);
-                            self.scanned_lines = self.scanned_lines.saturating_add(1);
                             let suffix = format!(" ({next_trimmed})");
                             if frame.len() < STACK_FRAME_BYTES_MAX {
                                 let remaining = STACK_FRAME_BYTES_MAX.saturating_sub(frame.len());
@@ -563,15 +550,12 @@ impl LogParserState {
                     ErrorLineRole::Panic => {
                         let mut combined = bounded_line.to_owned();
                         if trimmed.ends_with(':')
-                            && window_scanned < line_budget
                             && let Some(&next_line) = lines.peek()
                         {
                             let next_trimmed = next_line.trim();
                             if is_panic_message_continuation(next_trimmed) {
                                 let consumed = lines.next();
                                 assert!(consumed.is_some());
-                                window_scanned = window_scanned.saturating_add(1);
-                                self.scanned_lines = self.scanned_lines.saturating_add(1);
                                 let bounded_next =
                                     truncate_utf8(next_trimmed, ERROR_LINE_BYTES_MAX);
                                 push_bounded(
@@ -607,19 +591,14 @@ impl LogParserState {
 #[must_use]
 pub fn parse_log(log: &str) -> LibFuzzerReport {
     let mut state = LogParserState::default();
-    let has_overflow = log.lines().nth(LOG_LINES_MAX).is_some();
-
-    if has_overflow {
-        state.scan_lines(log.lines().take(LOG_HEAD_LINES_MAX), LOG_HEAD_LINES_MAX);
+    let line_count = log.lines().count();
+    if line_count > LOG_LINES_MAX {
+        state.scan_lines(log.lines().take(LOG_HEAD_LINES_MAX));
         state.in_rust_backtrace = false;
-        let mut tail_lines: Vec<&str> = log.lines().rev().take(LOG_TAIL_LINES_MAX).collect();
-        tail_lines.reverse();
-        state.scan_lines(tail_lines, LOG_TAIL_LINES_MAX);
+        state.scan_lines(log.lines().skip(line_count - LOG_TAIL_LINES_MAX));
     } else {
-        state.scan_lines(log.lines(), LOG_LINES_MAX);
+        state.scan_lines(log.lines());
     }
-
-    assert!(state.scanned_lines <= LOG_LINES_MAX);
 
     let crash_kind = state.crash_kind.or(state.inferred_artifact_kind);
 

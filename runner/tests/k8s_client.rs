@@ -1736,7 +1736,9 @@ async fn k8s_client_submit_distinguishes_cluster_refusals_from_server_errors() {
 }
 
 #[tokio::test]
-async fn k8s_client_read_logs_streams_past_eight_mib_and_skips_oversized_cache() {
+async fn k8s_client_read_logs_past_eight_mib_downloads_the_log_once_per_window() {
+    const CHUNK_BYTES: usize = 65_536;
+
     let spec = sample_k8s_spec();
     let handle = runner::JobHandle::for_run(spec.run_id);
     let pod_name = format!("{}-large", handle.as_str());
@@ -1763,14 +1765,8 @@ async fn k8s_client_read_logs_streams_past_eight_mib_and_skips_oversized_cache()
     let large_log_reply =
         || MockReply { status: 200, content_type: "text/plain", body: oversized_body.clone() };
 
-    let replies = vec![
-        pod_succeeded_reply(),
-        large_log_reply(),
-        pod_succeeded_reply(),
-        large_log_reply(),
-        pod_succeeded_reply(),
-        large_log_reply(),
-    ];
+    let replies =
+        vec![pod_succeeded_reply(), large_log_reply(), pod_succeeded_reply(), large_log_reply()];
 
     let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
     let client = runner::K8sClient::new_http(
@@ -1783,22 +1779,74 @@ async fn k8s_client_read_logs_streams_past_eight_mib_and_skips_oversized_cache()
 
     let first = client.read_logs(&handle, 0, usize::MAX).await.unwrap();
     assert_eq!(first.bytes.len(), runner::spec::LOG_READ_MAX_BYTES);
-    assert!(first.bytes.starts_with(b"HEAD-MARKER-START\n"));
     assert_eq!(first.next_offset, u64::try_from(runner::spec::LOG_READ_MAX_BYTES).unwrap());
     assert!(!first.complete);
 
-    let tail_offset = u64::try_from(oversized_len - 1024).unwrap();
-    let tail = client.read_logs(&handle, tail_offset, 4096).await.unwrap();
-    assert_eq!(tail.bytes.len(), 1024);
-    assert!(tail.bytes.ends_with(tail_marker.as_bytes()));
-    assert_eq!(tail.next_offset, u64::try_from(oversized_len).unwrap());
-    assert!(tail.complete);
+    let mut collected = first.bytes;
+    let mut offset = first.next_offset;
+    for _ in 0..oversized_len.div_ceil(CHUNK_BYTES) {
+        let chunk = client.read_logs(&handle, offset, CHUNK_BYTES).await.unwrap();
+        assert_ne!(chunk.bytes, b"");
+        collected.extend_from_slice(&chunk.bytes);
+        offset = chunk.next_offset;
+        if chunk.complete {
+            break;
+        }
+    }
+    assert_eq!(offset, u64::try_from(oversized_len).unwrap());
+    assert!(collected == oversized_body.as_bytes(), "the chunks differ from the pod's log");
 
-    let past_eof =
-        client.read_logs(&handle, u64::try_from(oversized_len + 64).unwrap(), 4096).await.unwrap();
+    let past_eof_offset = u64::try_from(oversized_len + 64).unwrap();
+    let past_eof = client.read_logs(&handle, past_eof_offset, CHUNK_BYTES).await.unwrap();
     assert_eq!(past_eof.bytes, b"");
-    assert_eq!(past_eof.next_offset, u64::try_from(oversized_len + 64).unwrap());
+    assert_eq!(past_eof.next_offset, past_eof_offset);
     assert!(past_eof.complete);
+
+    let stats = server.await.unwrap().unwrap();
+    assert_eq!(stats.recorded.len(), 4);
+    assert_eq!(stats.accepted_connections, 1);
+}
+
+#[tokio::test]
+async fn k8s_client_read_logs_past_eight_mib_of_a_running_pod_never_completes() {
+    let handle = runner::JobHandle::for_run(sample_k8s_spec().run_id);
+    let body = "0123456789abcdef".repeat(9 * 1024 * 1024 / 16);
+    let body_len = u64::try_from(body.len()).unwrap();
+    let pod_running_reply = || MockReply {
+        status: 200,
+        content_type: "application/json",
+        body: serde_json::json!({
+            "items": [{ "metadata": { "name": "big" }, "status": { "phase": "Running" } }]
+        })
+        .to_string(),
+    };
+    let log_reply = || MockReply { status: 200, content_type: "text/plain", body: body.clone() };
+    let replies = vec![
+        pod_running_reply(),
+        log_reply(),
+        pod_running_reply(),
+        log_reply(),
+        pod_running_reply(),
+        log_reply(),
+    ];
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+
+    let empty = client.read_logs(&handle, 0, 0).await.unwrap();
+    assert_eq!((empty.bytes.len(), empty.next_offset, empty.complete), (0, 0, false));
+
+    let tail = client.read_logs(&handle, body_len - 16, 4096).await.unwrap();
+    assert_eq!(tail.bytes, b"0123456789abcdef");
+    assert_eq!((tail.next_offset, tail.complete), (body_len, false));
+
+    let at_end = client.read_logs(&handle, body_len, 4096).await.unwrap();
+    assert_eq!((at_end.bytes.len(), at_end.next_offset, at_end.complete), (0, body_len, false));
 
     let stats = server.await.unwrap().unwrap();
     assert_eq!(stats.recorded.len(), 6);

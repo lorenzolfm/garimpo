@@ -390,8 +390,8 @@ pub async fn execute_batch_job_with_schedule<R: runner::Runner>(
 struct BoundedLogBuffer {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
-    max_bytes: usize,
-    head_max_bytes: usize,
+    head_bytes_max: usize,
+    tail_bytes_max: usize,
     truncated: bool,
 }
 
@@ -400,102 +400,58 @@ impl BoundedLogBuffer {
         Self::with_limits(PARSED_LOG_BYTES_MAX, PARSED_LOG_HEAD_BYTES_MAX)
     }
 
-    fn with_limits(max_bytes: usize, head_max_bytes: usize) -> Self {
-        assert!(head_max_bytes.saturating_add(PARSED_LOG_TRUNCATION_MARKER.len()) < max_bytes);
+    fn with_limits(bytes_max: usize, head_bytes_max: usize) -> Self {
+        assert!(head_bytes_max + PARSED_LOG_TRUNCATION_MARKER.len() < bytes_max);
         Self {
             head: Vec::new(),
             tail: std::collections::VecDeque::new(),
-            max_bytes,
-            head_max_bytes,
+            head_bytes_max,
+            tail_bytes_max: bytes_max - head_bytes_max,
             truncated: false,
         }
     }
 
-    const fn tail_max_bytes(&self) -> usize {
-        self.max_bytes - self.head_max_bytes - PARSED_LOG_TRUNCATION_MARKER.len()
-    }
-
-    fn push_tail_bytes(tail: &mut std::collections::VecDeque<u8>, bytes: &[u8], tail_max: usize) {
-        if bytes.is_empty() || tail_max == 0 {
-            return;
-        }
-        if bytes.len() >= tail_max {
-            tail.clear();
-            tail.extend(&bytes[bytes.len() - tail_max..]);
-            assert_eq!(tail.len(), tail_max);
-            return;
-        }
-        let excess = tail.len().saturating_add(bytes.len()).saturating_sub(tail_max);
-        if excess > 0 {
-            tail.drain(..excess);
-        }
-        tail.extend(bytes);
-        assert!(tail.len() <= tail_max);
-    }
-
     fn push(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        if !self.truncated {
-            if self.head.len().saturating_add(bytes.len()) <= self.max_bytes {
-                self.head.extend_from_slice(bytes);
-                return;
-            }
+        let head_room = self.head_bytes_max - self.head.len();
+        let (to_head, to_tail) = bytes.split_at(head_room.min(bytes.len()));
+        self.head.extend_from_slice(to_head);
+
+        let kept = &to_tail[to_tail.len().saturating_sub(self.tail_bytes_max)..];
+        let evicted = (self.tail.len() + kept.len()).saturating_sub(self.tail_bytes_max);
+        self.tail.drain(..evicted);
+        self.tail.extend(kept);
+        if evicted > 0 || kept.len() < to_tail.len() {
             self.truncated = true;
-            let tail_max = self.tail_max_bytes();
-            if self.head.len() >= self.head_max_bytes {
-                Self::push_tail_bytes(&mut self.tail, &self.head[self.head_max_bytes..], tail_max);
-                Self::push_tail_bytes(&mut self.tail, bytes, tail_max);
-                self.head.truncate(self.head_max_bytes);
-            } else {
-                let head_need = self.head_max_bytes - self.head.len();
-                assert!(bytes.len() > head_need);
-                self.head.extend_from_slice(&bytes[..head_need]);
-                Self::push_tail_bytes(&mut self.tail, &bytes[head_need..], tail_max);
-            }
-            assert_eq!(self.head.len(), self.head_max_bytes);
-            assert!(self.tail.len() <= tail_max);
-            return;
         }
 
-        let tail_max = self.tail_max_bytes();
-        Self::push_tail_bytes(&mut self.tail, bytes, tail_max);
+        assert!(self.head.len() <= self.head_bytes_max);
+        assert!(self.tail.len() <= self.tail_bytes_max);
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
-        if !self.truncated {
-            assert!(self.head.len() <= self.max_bytes);
-            return self.head.clone();
+    fn into_bytes(mut self) -> Vec<u8> {
+        let mut out = self.head;
+        let mut tail: &[u8] = self.tail.make_contiguous();
+        if self.truncated {
+            assert_eq!(out.len(), self.head_bytes_max);
+            assert_eq!(tail.len(), self.tail_bytes_max);
+            if let Err(error) = std::str::from_utf8(&out)
+                && error.error_len().is_none()
+            {
+                out.truncate(error.valid_up_to());
+            }
+            out.extend_from_slice(PARSED_LOG_TRUNCATION_MARKER);
+            tail = &tail[PARSED_LOG_TRUNCATION_MARKER.len()..];
+            let split_char_bytes =
+                tail.iter().take(3).take_while(|&&byte| byte & 0b1100_0000 == 0b1000_0000).count();
+            tail = &tail[split_char_bytes..];
         }
-        let head_slice = match std::str::from_utf8(&self.head) {
-            Err(error) if error.error_len().is_none() => &self.head[..error.valid_up_to()],
-            Ok(_) | Err(_) => self.head.as_slice(),
-        };
-        let mut tail_skip = 0_usize;
-        while tail_skip < 3
-            && let Some(&byte) = self.tail.get(tail_skip)
-            && (byte & 0b1100_0000) == 0b1000_0000
-        {
-            tail_skip += 1;
-        }
-        let tail_len = self.tail.len().saturating_sub(tail_skip);
-        let mut out = Vec::with_capacity(
-            head_slice
-                .len()
-                .saturating_add(PARSED_LOG_TRUNCATION_MARKER.len())
-                .saturating_add(tail_len),
-        );
-        out.extend_from_slice(head_slice);
-        out.extend_from_slice(PARSED_LOG_TRUNCATION_MARKER);
-        out.extend(self.tail.iter().skip(tail_skip).copied());
-        assert!(out.len() <= self.max_bytes);
+        out.extend_from_slice(tail);
+        assert!(out.len() <= self.head_bytes_max + self.tail_bytes_max);
         out
     }
 
     fn into_lossy_string(self) -> String {
-        let bytes = self.to_bytes();
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8_lossy(&self.into_bytes()).into_owned()
     }
 }
 
@@ -2251,7 +2207,7 @@ mod tests {
         drop(tx);
         let received = drain_rx.await.unwrap();
         assert_eq!(received, big_log);
-        let captured_bytes = captured.to_bytes();
+        let captured_bytes = captured.into_bytes();
         assert_eq!(captured_bytes, big_log);
         assert_eq!(offset, u64::try_from(big_log.len()).unwrap());
         let parsed = artifacts::libfuzzer::parse_log(&String::from_utf8_lossy(&captured_bytes));
@@ -3316,12 +3272,10 @@ mod tests {
         let streamed_total = drain_rx.await.unwrap();
         assert_eq!(streamed_total, big_log.len());
 
-        let bounded_bytes = captured.to_bytes();
-        assert!(bounded_bytes.len() <= crate::batch::PARSED_LOG_BYTES_MAX);
-        assert!(bounded_bytes.starts_with(head_banner));
-        assert!(bounded_bytes.ends_with(tail_summary));
-
         let logs_text = captured.into_lossy_string();
+        assert_eq!(logs_text.len(), crate::batch::PARSED_LOG_BYTES_MAX);
+        assert!(logs_text.as_bytes().starts_with(head_banner));
+        assert!(logs_text.as_bytes().ends_with(tail_summary));
         assert!(logs_text.contains("... [truncated] ..."));
         let parsed = artifacts::libfuzzer::parse_log(&logs_text);
         assert!(parsed.completed);
@@ -3334,6 +3288,27 @@ mod tests {
     }
 
     #[test]
+    fn bounded_log_buffer_keeps_the_same_bytes_for_any_chunk_size() {
+        let marker = crate::batch::PARSED_LOG_TRUNCATION_MARKER;
+        let log: Vec<u8> = (b'!'..=b'~').cycle().take(200).collect();
+        for log_len in [0, 1, 9, 10, 11, 63, 64, 65, 66, 128, 200] {
+            let log = &log[..log_len];
+            let expected = if log_len <= 64 {
+                log.to_vec()
+            } else {
+                [&log[..10], marker, &log[log_len - (54 - marker.len())..]].concat()
+            };
+            for chunk_len in [1, 7, 10, 53, 54, 55, 64, 200] {
+                let mut buffer = crate::batch::BoundedLogBuffer::with_limits(64, 10);
+                for chunk in log.chunks(chunk_len) {
+                    buffer.push(chunk);
+                }
+                assert_eq!(buffer.into_bytes(), expected, "log {log_len}, chunks {chunk_len}");
+            }
+        }
+    }
+
+    #[test]
     fn bounded_log_buffer_handles_split_utf8_across_head_and_tail_boundaries() {
         let mut buffer = crate::batch::BoundedLogBuffer::with_limits(64, 10);
         let head = "a".repeat(9) + "é";
@@ -3343,9 +3318,8 @@ mod tests {
         buffer.push(middle.as_bytes());
         buffer.push(tail.as_bytes());
 
-        let bytes = buffer.to_bytes();
-        assert!(bytes.len() <= 64);
         let text = buffer.into_lossy_string();
+        assert!(text.len() <= 64);
         assert!(!text.contains('\u{FFFD}'), "{text:?}");
         assert!(text.starts_with(&"a".repeat(9)));
         assert!(text.contains("... [truncated] ..."));
