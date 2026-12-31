@@ -1,51 +1,78 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
-compute_max_jobs() {
-  local min_jobs=2 max_jobs=8 kib_per_job=$((8 * 1024 * 1024))
-  if [[ -v GARIMPO_FILTERS_MAX_JOBS ]]; then
-    if [[ ! "$GARIMPO_FILTERS_MAX_JOBS" =~ ^[1-9][0-9]*$ ]]; then
-      echo "filters.sh: GARIMPO_FILTERS_MAX_JOBS must be a positive integer, got:" \
-        "'$GARIMPO_FILTERS_MAX_JOBS'" >&2
-      return 1
-    fi
-    echo "$GARIMPO_FILTERS_MAX_JOBS"
+root="${GARIMPO_FILTERS_ROOT:-}"
+
+number_in() {
+  local file="$1" wanted="${2:-}" key value
+  if [ ! -r "$file" ]; then
     return 0
   fi
-
-  local cpus meminfo_path="${GARIMPO_FILTERS_MEMINFO:-/proc/meminfo}"
-  local key value available_kib=0 total_kib=0 mem_jobs jobs
-  cpus="$(nproc 2>/dev/null || true)"
-  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
-    cpus="$min_jobs"
-  fi
-
-  if [ -r "$meminfo_path" ]; then
-    while read -r key value _; do
-      case "$key" in
-        MemAvailable:) [[ "$value" =~ ^[0-9]+$ ]] && available_kib="$((10#$value))" ;;
-        MemTotal:) [[ "$value" =~ ^[0-9]+$ ]] && total_kib="$((10#$value))" ;;
-      esac
-    done <"$meminfo_path"
-  fi
-  if ((available_kib <= 0)); then
-    available_kib="$total_kib"
-  fi
-
-  mem_jobs="$((available_kib / kib_per_job))"
-  jobs="$cpus"
-  if ((mem_jobs < jobs)); then
-    jobs="$mem_jobs"
-  fi
-  if ((jobs < min_jobs)); then
-    jobs="$min_jobs"
-  elif ((jobs > max_jobs)); then
-    jobs="$max_jobs"
-  fi
-  echo "$jobs"
+  while read -r key value _; do
+    if [ -z "$wanted" ]; then
+      value="$key"
+    elif [ "$key" != "$wanted" ]; then
+      continue
+    fi
+    if [[ "$value" =~ ^[0-9]+$ ]]; then
+      echo "$value"
+    fi
+    return 0
+  done <"$file"
 }
 
-max_jobs="$(compute_max_jobs)"
+available_kib() {
+  local depth_max=32 available group="" line depth directory used cached limit file free
+  available="$(number_in "$root/proc/meminfo" MemAvailable:)"
+  available="${available:-0}"
+
+  if [ -r "$root/proc/self/cgroup" ]; then
+    while read -r line; do
+      if [[ "$line" == 0::/* ]]; then
+        group="${line#0::}"
+      fi
+    done <"$root/proc/self/cgroup"
+  fi
+  group="${group%/}"
+
+  for ((depth = 0; depth < depth_max; depth++)); do
+    directory="$root/sys/fs/cgroup$group"
+    used="$(number_in "$directory/memory.current")"
+    cached="$(number_in "$directory/memory.stat" inactive_file)"
+    for file in memory.high memory.max; do
+      limit="$(number_in "$directory/$file")"
+      if [ -n "$limit" ] && [ -n "$used" ]; then
+        free="$(((limit - used + ${cached:-0}) / 1024))"
+        available="$((free < available ? free : available))"
+      fi
+    done
+    if [ -z "$group" ]; then
+      break
+    fi
+    group="${group%/*}"
+  done
+  echo "$available"
+}
+
+jobs_that_fit() {
+  local jobs_min=2 jobs_max=8 kib_per_job=$((8 * 1024 * 1024)) cpus available jobs
+  cpus="$(nproc 2>/dev/null || true)"
+  if [[ ! "$cpus" =~ ^[1-9][0-9]*$ ]]; then
+    cpus="$jobs_min"
+  fi
+  available="$(available_kib)"
+  jobs="$((available / kib_per_job))"
+  jobs="$((cpus < jobs ? cpus : jobs))"
+  jobs="$((jobs < jobs_max ? jobs : jobs_max))"
+  echo "$((jobs > jobs_min ? jobs : jobs_min))"
+}
+
+if [[ -v GARIMPO_FILTERS_MAX_JOBS && ! "$GARIMPO_FILTERS_MAX_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "filters.sh: GARIMPO_FILTERS_MAX_JOBS must be a positive integer, got:" \
+    "'$GARIMPO_FILTERS_MAX_JOBS'" >&2
+  exit 1
+fi
 
 targets=(
   .#lib.jobsIgnoreCommit.x86_64-linux.vmTests.quickstart
@@ -54,22 +81,12 @@ targets=(
   .#lib.filters.x86_64-linux
 )
 
-derivations_output="$(nix path-info --no-update-lock-file --derivation "${targets[@]}")"
-if [ -z "$derivations_output" ]; then
-  echo "filters.sh: nix path-info returned no derivations" >&2
+output="$(nix path-info --no-update-lock-file --derivation "${targets[@]}")"
+mapfile -t derivations <<<"$output"
+if [ "${#derivations[@]}" -ne "${#targets[@]}" ]; then
+  echo "filters.sh: ${#targets[@]} targets, but nix path-info returned: '$output'" >&2
   exit 1
 fi
 
-mapfile -t derivations <<<"$derivations_output"
-build_targets=()
-for drv in "${derivations[@]}"; do
-  if [ -n "$drv" ]; then
-    build_targets+=("${drv}^out")
-  fi
-done
-if [ "${#build_targets[@]}" -eq 0 ]; then
-  echo "filters.sh: nix path-info returned no derivation paths" >&2
-  exit 1
-fi
-
-nix build --no-link --print-build-logs --max-jobs "$max_jobs" "${build_targets[@]}"
+max_jobs="${GARIMPO_FILTERS_MAX_JOBS:-$(jobs_that_fit)}"
+nix build --no-link --print-build-logs --max-jobs "$max_jobs" "${derivations[@]/%/^out}"

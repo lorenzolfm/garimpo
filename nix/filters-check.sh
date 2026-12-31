@@ -7,10 +7,14 @@ trap 'rm -rf -- "$work"' EXIT
 bin="$work/bin"
 mkdir --parents "$bin"
 calls="$work/calls"
-meminfo="$work/meminfo"
+root="$work/root"
+slice=/garimpo.slice/garimpo-worker.slice
+mkdir --parents "$root/proc/self"
+gib=$((1024 * 1024 * 1024))
 
-cat >"$bin/nix" <<'FAKE_NIX'
-#!/usr/bin/env bash
+printf '#!%s\n' "$BASH" | tee "$bin/nix" >"$bin/nproc"
+
+cat >>"$bin/nix" <<'FAKE_NIX'
 set -euo pipefail
 printf '%s\n' "$*" >>"$CALLS"
 if [ "$1" = "${FAIL:-}" ]; then
@@ -26,8 +30,14 @@ case "$1" in
 /nix/store/aaa-quickstart-vm-tests-ignore-commit.drv
 /nix/store/bbb-worker-vm-tests-ignore-commit.drv
 /nix/store/ccc-one-job-per-build.drv
-/nix/store/ddd-garimpo-checks-without-a-part.drv
 DRVS
+    if [ -z "${MISSING_DERIVATION:-}" ]; then
+      echo /nix/store/ddd-garimpo-checks-without-a-part.drv
+    fi
+    if [ -n "${GIB_AFTER_EVALUATION:-}" ]; then
+      echo "MemAvailable: $((GIB_AFTER_EVALUATION * 1024 * 1024)) kB" \
+        >"$GARIMPO_FILTERS_ROOT/proc/meminfo"
+    fi
     ;;
   build) ;;
   *)
@@ -37,8 +47,7 @@ DRVS
 esac
 FAKE_NIX
 
-cat >"$bin/nproc" <<'FAKE_NPROC'
-#!/usr/bin/env bash
+cat >>"$bin/nproc" <<'FAKE_NPROC'
 set -euo pipefail
 if [ -n "${FAIL_NPROC:-}" ]; then
   exit 1
@@ -64,26 +73,31 @@ build_call() {
   printf '%s' "$line"
 }
 
-write_meminfo() {
-  local available_gib="$1" total_gib="${2:-$1}"
-  : >"$meminfo"
-  if [ "$total_gib" != none ]; then
-    printf 'MemTotal:       %d kB\n' "$((total_gib * 1024 * 1024))" >>"$meminfo"
-  fi
-  if [ "$available_gib" != none ]; then
-    printf 'MemAvailable:   %d kB\n' "$((available_gib * 1024 * 1024))" >>"$meminfo"
-  fi
+host() {
+  local available_gib="$1"
+  rm -rf -- "$root/sys"
+  echo "0::$slice/garimpo-worker.service" >"$root/proc/self/cgroup"
+  printf 'MemTotal: %d kB\nMemAvailable: %d kB\n' \
+    "$((128 * 1024 * 1024))" "$((available_gib * 1024 * 1024))" >"$root/proc/meminfo"
+}
+
+cgroup() {
+  local directory="$root/sys/fs/cgroup$1" high="$2" max="$3" used_gib="$4" cached_gib="$5"
+  mkdir --parents "$directory"
+  echo "$high" >"$directory/memory.high"
+  echo "$max" >"$directory/memory.max"
+  echo "$((used_gib * gib))" >"$directory/memory.current"
+  printf 'anon 1\ninactive_file %d\n' "$((cached_gib * gib))" >"$directory/memory.stat"
 }
 
 expect_ok() {
-  local name="$1" want_jobs="$2" cpus="$3" avail_gib="$4" total_gib="$5"
-  shift 5
-  write_meminfo "$avail_gib" "$total_gib"
+  local name="$1" want_jobs="$2" cpus="$3"
+  shift 3
   : >"$calls"
   local status=0 want_calls
   want_calls="$eval_call"$'\n'"$(build_call "$want_jobs")"
   env -u GARIMPO_FILTERS_MAX_JOBS PATH="$bin:$PATH" CALLS="$calls" \
-    FAKE_CPUS="$cpus" GARIMPO_FILTERS_MEMINFO="$meminfo" "$@" \
+    FAKE_CPUS="$cpus" GARIMPO_FILTERS_ROOT="$root" "$@" \
     bash "$script" >"$work/out" 2>"$work/err" || status=$?
   if [ "$status" -ne 0 ] || [ "$(<"$calls")" != "$want_calls" ]; then
     echo "filters.sh, $name: status $status, calls:" >&2
@@ -93,20 +107,16 @@ expect_ok() {
     cat "$work/out" "$work/err" >&2
     exit 1
   fi
-  if grep --quiet -- '--cores' "$calls"; then
-    echo "filters.sh, $name: unexpectedly passed --cores" >&2
-    exit 1
-  fi
 }
 
 expect_fail() {
   local name="$1" want_calls="$2"
   shift 2
-  write_meminfo 32 32
+  host 32
   : >"$calls"
   local status=0
   env -u GARIMPO_FILTERS_MAX_JOBS PATH="$bin:$PATH" CALLS="$calls" \
-    FAKE_CPUS=16 GARIMPO_FILTERS_MEMINFO="$meminfo" "$@" \
+    FAKE_CPUS=16 GARIMPO_FILTERS_ROOT="$root" "$@" \
     bash "$script" >"$work/out" 2>"$work/err" || status=$?
   if [ "$status" -eq 0 ] || [ "$(<"$calls")" != "$want_calls" ] || [ ! -s "$work/err" ]; then
     echo "filters.sh, $name: status $status, calls:" >&2
@@ -117,20 +127,39 @@ expect_fail() {
   fi
 }
 
-expect_ok "small host clamps to 2" 2 1 4 4
-expect_ok "4 cpus 8 GiB clamps to 2" 2 4 8 8
-expect_ok "8 cpus 24 GiB picks 3" 3 8 24 32
-expect_ok "16 cpus 32 GiB picks 4" 4 16 32 64
-expect_ok "4 cpus 64 GiB capped by cpus at 4" 4 4 64 64
-expect_ok "16 cpus 64 GiB picks 8" 8 16 64 64
-expect_ok "32 cpus 128 GiB clamps to 8" 8 32 128 128
-expect_ok "falls back to MemTotal when MemAvailable absent" 4 16 none 32
-expect_ok "missing meminfo falls back to 2" 2 16 64 64 GARIMPO_FILTERS_MEMINFO="$work/no-such-file"
-expect_ok "failed nproc falls back to 2" 2 16 64 64 FAIL_NPROC=1
+host 4
+expect_ok "a small host gets the minimum" 2 1
+host 24
+expect_ok "memory limits the jobs" 3 8
+host 64
+expect_ok "CPUs limit the jobs" 4 4
+expect_ok "as many jobs as fit" 8 16
+expect_ok "a failed nproc gets the minimum" 2 16 FAIL_NPROC=1
+expect_ok "memory is measured after the evaluation" 3 16 GIB_AFTER_EVALUATION=24
+host 128
+expect_ok "a large host gets the maximum" 8 32
+host 0
+expect_ok "no available memory gets the minimum" 2 16
+rm "$root/proc/meminfo"
+expect_ok "no meminfo gets the minimum" 2 16
 
-expect_ok "override below min" 1 16 64 64 GARIMPO_FILTERS_MAX_JOBS=1
-expect_ok "override mid range" 6 4 8 8 GARIMPO_FILTERS_MAX_JOBS=6
-expect_ok "override above max" 12 4 8 8 GARIMPO_FILTERS_MAX_JOBS=12
+host 64
+cgroup "$slice/garimpo-worker.service" max max 1 0
+expect_ok "a cgroup without a limit" 8 16
+cgroup "$slice" "$((40 * gib))" "$((50 * gib))" 8 0
+expect_ok "memory.high of a parent" 4 16
+cgroup "$slice" max "$((50 * gib))" 10 0
+expect_ok "memory.max of a parent" 5 16
+cgroup "$slice" "$((40 * gib))" "$((50 * gib))" 40 32
+expect_ok "a cgroup's page cache is available" 4 16
+cgroup "$slice" "$((40 * gib))" "$((50 * gib))" 45 0
+expect_ok "a cgroup over its limit gets the minimum" 2 16
+rm "$root/proc/self/cgroup"
+expect_ok "no cgroup" 8 16
+
+host 8
+expect_ok "an override below the minimum" 1 4 GARIMPO_FILTERS_MAX_JOBS=1
+expect_ok "an override above the maximum" 12 4 GARIMPO_FILTERS_MAX_JOBS=12
 
 for bad in "" 0 02 -1 1.5 abc "2;true" " 4"; do
   expect_fail "invalid override '$bad'" "" GARIMPO_FILTERS_MAX_JOBS="$bad"
@@ -138,4 +167,5 @@ done
 
 expect_fail "failed path-info stops before build" "$eval_call" FAIL=path-info
 expect_fail "empty path-info stops before build" "$eval_call" EMPTY_PATH_INFO=1
+expect_fail "a missing derivation stops before build" "$eval_call" MISSING_DERIVATION=1
 expect_fail "failed build propagates error" "$eval_call"$'\n'"$(build_call 4)" FAIL=build
