@@ -761,8 +761,26 @@ pub(crate) fn record_terminal_events(events: &[TerminalJobEvent]) {
 
 fn collect_worker_ids(
     items: impl Iterator<Item = Option<database::types::WorkerId>>,
-) -> Vec<database::types::WorkerId> {
-    items.flatten().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+) -> std::collections::BTreeSet<database::types::WorkerId> {
+    items.flatten().collect()
+}
+
+async fn resolve_worker_names(
+    connection: &mut database::ReadConnection<'_>,
+    worker_ids: &std::collections::BTreeSet<database::types::WorkerId>,
+) -> Result<database::queries::metrics::WorkerNameById, database::Error> {
+    if worker_ids.is_empty() {
+        return Ok(database::queries::metrics::WorkerNameById::new());
+    }
+    let ids: Vec<database::types::WorkerId> = worker_ids.iter().copied().collect();
+    let worker_names =
+        database::queries::metrics::get_worker_names_by_ids(connection, &ids).await?;
+    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    assert!(
+        worker_ids.iter().all(|id| worker_names.contains_key(id)),
+        "resolved worker_names must contain every requested worker_id",
+    );
+    Ok(worker_names)
 }
 
 fn resolve_execution(
@@ -777,6 +795,26 @@ fn resolve_execution(
     })
 }
 
+fn build_terminal_events<'a>(
+    items: impl ExactSizeIterator<Item = (&'a database::types::ProjectSlug, &'a TerminalJobLookup)>,
+    worker_names: &database::queries::metrics::WorkerNameById,
+) -> Vec<TerminalJobEvent> {
+    let expected_count = items.len();
+    let events: Vec<TerminalJobEvent> = items
+        .map(|(project_slug, job)| TerminalJobEvent {
+            project_slug: project_slug.clone(),
+            check_name: job.check_name.clone(),
+            state: job.state,
+            failure_cause: job.failure_cause,
+            retried: job.retried,
+            execution: resolve_execution(job.worker, worker_names),
+            finished_at: job.finished_at,
+        })
+        .collect();
+    assert_eq!(events.len(), expected_count);
+    events
+}
+
 pub(crate) async fn resolve_project_terminal_events(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
@@ -787,23 +825,8 @@ pub(crate) async fn resolve_project_terminal_events(
     }
     let project_slug = database::queries::metrics::get_project_slug(connection, project_id).await?;
     let worker_ids = collect_worker_ids(jobs.iter().map(|job| job.worker.map(|w| w.worker_id)));
-    let worker_names =
-        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
-    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
-    let mut events = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        events.push(TerminalJobEvent {
-            project_slug: project_slug.clone(),
-            check_name: job.check_name.clone(),
-            state: job.state,
-            failure_cause: job.failure_cause,
-            retried: job.retried,
-            execution: resolve_execution(job.worker, &worker_names),
-            finished_at: job.finished_at,
-        });
-    }
-    assert_eq!(events.len(), jobs.len());
-    Ok(events)
+    let worker_names = resolve_worker_names(connection, &worker_ids).await?;
+    Ok(build_terminal_events(jobs.iter().map(|job| (&project_slug, job)), &worker_names))
 }
 
 pub(crate) async fn resolve_completed_job_metrics(
@@ -818,25 +841,11 @@ pub(crate) async fn resolve_completed_job_metrics(
         std::iter::once(Some(worker_id))
             .chain(jobs.iter().map(|job| job.worker.map(|w| w.worker_id))),
     );
-    let worker_names =
-        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
-    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    let worker_names = resolve_worker_names(connection, &worker_ids).await?;
     let Some(worker_name) = worker_names.get(&worker_id).cloned() else {
         unreachable!("worker_id {} was included in worker_ids query", *worker_id);
     };
-    let mut events = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        events.push(TerminalJobEvent {
-            project_slug: project_slug.clone(),
-            check_name: job.check_name.clone(),
-            state: job.state,
-            failure_cause: job.failure_cause,
-            retried: job.retried,
-            execution: resolve_execution(job.worker, &worker_names),
-            finished_at: job.finished_at,
-        });
-    }
-    assert_eq!(events.len(), jobs.len());
+    let events = build_terminal_events(jobs.iter().map(|job| (&project_slug, job)), &worker_names);
     let worker_target = OwnedWorkerStatsTarget { worker_name, project_slug };
     Ok((events, worker_target))
 }
@@ -854,34 +863,24 @@ pub(crate) async fn resolve_run_terminal_events(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let worker_ids =
-        collect_worker_ids(jobs.iter().map(|(_, job)| job.worker.map(|w| w.worker_id)));
     let project_slugs: database::queries::metrics::ProjectSlugByRun =
         database::queries::metrics::get_project_slugs_by_run_ids(connection, &run_ids).await?;
     assert_eq!(project_slugs.len(), run_ids.len(), "every job run_id must resolve to a project");
-    let worker_names =
-        database::queries::metrics::get_worker_names_by_ids(connection, &worker_ids).await?;
-    assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
-    let mut events = Vec::with_capacity(jobs.len());
-    for (run_id, job) in jobs {
-        let Some(project_slug) = project_slugs.get(run_id) else {
-            unreachable!(
-                "terminated job run_id {} references an existing run and project",
-                **run_id
-            );
-        };
-        events.push(TerminalJobEvent {
-            project_slug: project_slug.clone(),
-            check_name: job.check_name.clone(),
-            state: job.state,
-            failure_cause: job.failure_cause,
-            retried: job.retried,
-            execution: resolve_execution(job.worker, &worker_names),
-            finished_at: job.finished_at,
-        });
-    }
-    assert_eq!(events.len(), jobs.len());
-    Ok(events)
+    let worker_ids =
+        collect_worker_ids(jobs.iter().map(|(_, job)| job.worker.map(|w| w.worker_id)));
+    let worker_names = resolve_worker_names(connection, &worker_ids).await?;
+    Ok(build_terminal_events(
+        jobs.iter().map(|(run_id, job)| {
+            let Some(project_slug) = project_slugs.get(run_id) else {
+                unreachable!(
+                    "terminated job run_id {} references an existing run and project",
+                    **run_id
+                );
+            };
+            (project_slug, job)
+        }),
+        &worker_names,
+    ))
 }
 
 pub(crate) async fn resolve_terminated_events(
@@ -2076,6 +2075,142 @@ mod tests {
         assert!(
             crate::metrics::LogBytesLost::try_new(crate::metrics::WORKER_LOG_BYTES_LOST_MAX + 1)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn build_terminal_events_returns_empty_for_empty_input() {
+        let worker_names = database::queries::metrics::WorkerNameById::new();
+        let events = crate::metrics::build_terminal_events(std::iter::empty(), &worker_names);
+        assert_eq!(events, Vec::new());
+    }
+
+    #[test]
+    fn build_terminal_events_maps_workers_projects_and_fields() {
+        let worker_a = database::types::WorkerId::try_from(1).unwrap();
+        let worker_b = database::types::WorkerId::try_from(2).unwrap();
+        let name_a: database::types::WorkerName = "homelab-1".parse().unwrap();
+        let name_b: database::types::WorkerName = "desktop".parse().unwrap();
+        let worker_names = database::queries::metrics::WorkerNameById::from([
+            (worker_a, name_a.clone()),
+            (worker_b, name_b.clone()),
+        ]);
+
+        let t0 = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000);
+        let t1 = t0 + time::Duration::seconds(15);
+        let t2 = t0 + time::Duration::seconds(42);
+        let t3 = t0 + time::Duration::seconds(90);
+
+        let project_alpha = slug("alpha");
+        let project_beta = slug("beta");
+
+        let lookups = [
+            (
+                &project_alpha,
+                crate::metrics::TerminalJobLookup {
+                    check_name: job_name("clippy"),
+                    state: database::types::TerminalJobState::Succeeded,
+                    failure_cause: None,
+                    retried: None,
+                    worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                        worker_id: worker_a,
+                        started_at: Some(t0),
+                    }),
+                    finished_at: t1,
+                },
+            ),
+            (
+                &project_beta,
+                crate::metrics::TerminalJobLookup {
+                    check_name: job_name("test"),
+                    state: database::types::TerminalJobState::Failed,
+                    failure_cause: Some(database::types::FailureCause::Network),
+                    retried: Some(database::types::RetryKind::Automatic),
+                    worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                        worker_id: worker_b,
+                        started_at: None,
+                    }),
+                    finished_at: t2,
+                },
+            ),
+            (
+                &project_alpha,
+                crate::metrics::TerminalJobLookup {
+                    check_name: job_name("fmt"),
+                    state: database::types::TerminalJobState::Cancelled,
+                    failure_cause: Some(database::types::FailureCause::Dependency),
+                    retried: None,
+                    worker: None,
+                    finished_at: t3,
+                },
+            ),
+        ];
+
+        let events = crate::metrics::build_terminal_events(
+            lookups.iter().map(|(project_slug, job)| (*project_slug, job)),
+            &worker_names,
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                crate::metrics::TerminalJobEvent {
+                    project_slug: project_alpha.clone(),
+                    check_name: job_name("clippy"),
+                    state: database::types::TerminalJobState::Succeeded,
+                    failure_cause: None,
+                    retried: None,
+                    execution: Some(crate::metrics::OwnedWorkerExecution {
+                        worker_name: name_a,
+                        started_at: Some(t0),
+                    }),
+                    finished_at: t1,
+                },
+                crate::metrics::TerminalJobEvent {
+                    project_slug: project_beta,
+                    check_name: job_name("test"),
+                    state: database::types::TerminalJobState::Failed,
+                    failure_cause: Some(database::types::FailureCause::Network),
+                    retried: Some(database::types::RetryKind::Automatic),
+                    execution: Some(crate::metrics::OwnedWorkerExecution {
+                        worker_name: name_b,
+                        started_at: None,
+                    }),
+                    finished_at: t2,
+                },
+                crate::metrics::TerminalJobEvent {
+                    project_slug: project_alpha,
+                    check_name: job_name("fmt"),
+                    state: database::types::TerminalJobState::Cancelled,
+                    failure_cause: Some(database::types::FailureCause::Dependency),
+                    retried: None,
+                    execution: None,
+                    finished_at: t3,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic = "references an existing worker row"]
+    fn build_terminal_events_panics_when_worker_name_is_missing() {
+        let missing_worker = database::types::WorkerId::try_from(99).unwrap();
+        let worker_names = database::queries::metrics::WorkerNameById::new();
+        let project = slug("alpha");
+        let lookup = crate::metrics::TerminalJobLookup {
+            check_name: job_name("clippy"),
+            state: database::types::TerminalJobState::Failed,
+            failure_cause: Some(database::types::FailureCause::Code),
+            retried: None,
+            worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                worker_id: missing_worker,
+                started_at: None,
+            }),
+            finished_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000),
+        };
+        let _ = crate::metrics::build_terminal_events(
+            std::iter::once((&project, &lookup)),
+            &worker_names,
         );
     }
 }

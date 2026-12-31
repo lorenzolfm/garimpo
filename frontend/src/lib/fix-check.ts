@@ -1,6 +1,6 @@
 import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { assertInvariant } from "$lib/invariant";
-import { formatPoint } from "$lib/loops";
+import { formatPoint } from "$lib/solutions";
 
 export const VERDICTS = [
   { id: "fixed", label: "Fixed", tone: "ok", meaning: "The problem is gone." },
@@ -26,7 +26,6 @@ export type ComparisonName = (typeof COMPARISONS)[number]["id"];
 export const CHECK_SOURCES = [
   { id: "metrics", label: "Metrics (PromQL)" },
   { id: "logs", label: "Logs (LogQL)" },
-  { id: "database", label: "Database (SQL)" },
 ] as const;
 export type CheckSourceName = (typeof CHECK_SOURCES)[number]["id"];
 

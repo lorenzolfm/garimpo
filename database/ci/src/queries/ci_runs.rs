@@ -5040,9 +5040,12 @@ async fn find_eligible_jobs(
                 .filter(crate::schema::slots::ends_at.lt(min_slot_end));
             let slot_worker =
                 database_schema::sql_functions::slot_worker_name(crate::schema::jobs::run_id);
+            let idle_worker = crate::schema::jobs::spec_json
+                .retrieve_as_text(crate::queries::schedules::IDLE_SPEC_CAPACITY_UNIT_KEY);
             let batch = eligible()
                 .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
                 .filter(slot_worker.is_null().or(slot_worker.eq(worker.name.as_str())))
+                .filter(idle_worker.is_null().or(idle_worker.eq(worker.name.as_str())))
                 .filter(diesel::dsl::not(diesel::dsl::exists(expired_fuzz_slot)));
             assert_eq!(lock, CandidateLock::Unlocked);
             if yield_to_ready_ci {
@@ -6175,6 +6178,8 @@ async fn lease_job_inner(
                         }
                         let why = if candidate.placement.slot_worker.is_some() {
                             "its slot names this worker"
+                        } else if candidate.placement.idle_worker.is_some() {
+                            "its idle window names this worker"
                         } else {
                             "first able batch worker"
                         };

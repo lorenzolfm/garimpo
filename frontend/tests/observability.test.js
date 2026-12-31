@@ -166,8 +166,6 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     dataSources: 1,
     feeds: [feed("prometheus"), feed("loki"), feed("tempo")],
     feedsProblem: null,
-    analysis: null,
-    analysisProblem: null,
     pageTitle: "garimpo · Observability",
     canManage: true,
     project: {
@@ -321,71 +319,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
 
   it("wires CheckboxInput enabled checkboxes, delete trigger IDs, and the insight banner", () => {
     const body = page(
-      {
-        analysis: {
-          enabled: true,
-          budgets: {
-            usedToday: 5,
-            perDayMax: 20,
-            usedTodayByProject: 2,
-            perProjectPerDayMax: 4,
-            resetsAt: "2026-12-20T00:00:00.000Z",
-            spent: null,
-          },
-          analyses: [
-            {
-              publicId: "01900000-0000-7000-8000-0000000000b1",
-              kind: "observe",
-              trigger: "manual",
-              state: "completed",
-              findingFingerprint: null,
-              attempts: 1,
-              attemptsMax: 3,
-              harness: "claude",
-              model: "sonnet",
-              inputTokens: 1000,
-              outputTokens: 200,
-              lastFailure: null,
-              summary: "Proposed one probe.",
-              requestedAt: "2026-12-19T10:00:00.000Z",
-              finishedAt: "2026-12-19T10:00:18.000Z",
-              proposedProbes: [
-                {
-                  publicId: "01900000-0000-7000-8000-0000000000d1",
-                  name: "http-5xx-rate",
-                  kind: "metrics",
-                  query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
-                  threshold: { comparator: "gt", value: 0.05 },
-                  windowSeconds: 300,
-                  severity: "warning",
-                  rationale: "Watches sustained 5xx errors.",
-                  pointsEvaluated: 168,
-                  pointsFired: 3,
-                  points: [],
-                  state: "open",
-                },
-              ],
-              insights: [
-                {
-                  publicId: "01900000-0000-7000-8000-0000000000c1",
-                  severity: "high",
-                  title: "Elevated 5xx responses",
-                  summary: "Three 5m windows exceeded 6%.",
-                  action: "Increase DB_POOL_MAX_CONNS to 32.",
-                  evidence: [],
-                  databaseEvidence: [],
-                  state: "open",
-                },
-              ],
-              rejections: [],
-            },
-          ],
-          openProbes: [],
-          insights: [],
-          runnerLastSeenAt: null,
-          runnerOnline: true,
-        },
-      },
+      {},
       {
         action: "createInsight",
         created: {
@@ -401,7 +335,5 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     assert.match(body, /Insight added/);
     assert.match(body, /Open the insight →/);
     assert.match(body, /href="\/inbox\/insight\/77"/);
-    assert.match(body, /http-5xx-rate<\/span>:\s+waits for you/);
-    assert.match(body, /href="\/projects\/garimpo\/observability\/insights\/[^"]*"/);
   });
 });

@@ -12,7 +12,7 @@ pub(in crate::grpc) fn parse_verdict(
 ) -> Result<sentinel::check::Verdict, tonic::Status> {
     match raw {
         crate::proto::FixVerdict::Unspecified => {
-            Err(crate::grpc::analyses::invalid("verdict", "must be given"))
+            Err(crate::grpc::inbox::invalid("verdict", "must be given"))
         },
         crate::proto::FixVerdict::Fixed => Ok(sentinel::check::Verdict::Fixed),
         crate::proto::FixVerdict::NotFixed => Ok(sentinel::check::Verdict::NotFixed),
@@ -26,7 +26,7 @@ pub(in crate::grpc) fn parse_answer(
 ) -> Result<features::fixes::acts::Answer, tonic::Status> {
     match raw {
         crate::proto::FixAnswer::Unspecified => {
-            Err(crate::grpc::analyses::invalid("answer", "must be given"))
+            Err(crate::grpc::inbox::invalid("answer", "must be given"))
         },
         crate::proto::FixAnswer::Comment => Ok(features::fixes::acts::Answer::Comment),
         crate::proto::FixAnswer::Reopen => Ok(features::fixes::acts::Answer::Reopen),
@@ -47,7 +47,7 @@ fn parse_comparison(
 ) -> Result<sentinel::config::Comparison, tonic::Status> {
     match raw {
         crate::proto::FixComparison::Unspecified => {
-            Err(crate::grpc::analyses::invalid("comparison", "must be given"))
+            Err(crate::grpc::inbox::invalid("comparison", "must be given"))
         },
         crate::proto::FixComparison::Above => Ok(sentinel::config::Comparison::Above),
         crate::proto::FixComparison::AtLeast => Ok(sentinel::config::Comparison::AtLeast),
@@ -192,7 +192,7 @@ fn parse_proposal(
 ) -> Result<sentinel::check::Proposal, tonic::Status> {
     let source = match raw.source {
         crate::proto::FixSource::Unspecified => {
-            return Err(crate::grpc::analyses::invalid("source", "must be given"));
+            return Err(crate::grpc::inbox::invalid("source", "must be given"));
         },
         crate::proto::FixSource::Metrics => sentinel::check::Source::Metrics,
         crate::proto::FixSource::Logs => sentinel::check::Source::Logs,
@@ -212,14 +212,14 @@ pub(in crate::grpc) fn parse_edit(
 ) -> Result<features::fixes::plan::Edited, tonic::Status> {
     if raw.checks.len() > sentinel::check::CHECKS_MAX {
         let many = features::fixes::plan::BadPlan::TooManyChecks;
-        return Err(crate::grpc::analyses::invalid("plan", many));
+        return Err(crate::grpc::inbox::invalid("plan", many));
     }
     let mut checks = Vec::with_capacity(raw.checks.len());
     for edit in raw.checks {
         checks.push(match edit.check {
             crate::grpc::whole::public::fix_check_edit::Check::Kept(kept) => {
                 let position = usize::try_from(kept.position)
-                    .map_err(|error| crate::grpc::analyses::invalid("position", error))?;
+                    .map_err(|error| crate::grpc::inbox::invalid("position", error))?;
                 features::fixes::plan::KeptOrNew::Kept {
                     position,
                     comparison: parse_comparison(kept.comparison)?,

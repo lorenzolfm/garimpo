@@ -266,7 +266,7 @@ fn offers(
     let cited: Vec<_> = sources.iter().collect();
     let draft = |chosen: Option<&database::types::insights::InsightOption>| {
         let plan = plan(insight, chosen);
-        crate::loops::brief::Draft {
+        crate::brief::Draft {
             title: audience.clean(&crate::insights::wording::title(project, insight)),
             body: sentinel::solution::prompt(audience, &claims, &cited, &plan),
         }

@@ -65,7 +65,7 @@ much it helps, scope is how much changes, and risk is how likely it breaks somet
 - \"evidence\": the ids of the evidence that the solution rests on.
 - \"checks\": at most three extra measurements that show after the deploy if it worked, or an \
 empty list. garimpo measures the finding itself again anyway. Each has \"title\", \"source\" \
-(\"metrics\", \"logs\" or \"database\"), \"query\" (one read-only PromQL, LogQL or SQL query \
+(\"metrics\" or \"logs\"), \"query\" (one read-only PromQL or LogQL query \
 that gives one number), \"comparison\" (\">\", \">=\", \"<\" or \"<=\") and \
 \"threshold\": it is still a problem while the value compares so with the threshold.
 

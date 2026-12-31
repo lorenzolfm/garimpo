@@ -2,7 +2,7 @@ import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import type { FixView, PlanView, ProposalView } from "$lib/fix-check";
 import type { InboxKindName, InboxMemberView, InboxStateName } from "$lib/inbox";
 import { assertInvariant, assertNever } from "$lib/invariant";
-import type { ChartPointView } from "$lib/loops";
+import type { ChartPointView } from "$lib/solutions";
 
 export const ARCHIVE_REASONS = [
   {
@@ -27,7 +27,7 @@ export const ITEM_TABS = [
 export type ItemTabName = (typeof ITEM_TABS)[number]["id"];
 
 export type LevelName = "low" | "medium" | "high";
-export type OriginName = "investigation" | "model" | "runbook" | "rules" | "loop" | "evidence";
+export type OriginName = "model" | "runbook" | "rules" | "evidence";
 export type VerbName = "open" | "comment" | "reopen" | "note" | "note-and-close";
 
 export interface ClaimView {
@@ -163,12 +163,9 @@ export function solutionLetter(index: number): string {
 }
 
 const ORIGINS: Record<OriginName, string> = {
-  investigation:
-    "The analyst wrote this after it looked into the finding. garimpo measured the evidence again.",
   model: "A model wrote this from the evidence that garimpo gave it. Read it before you start it.",
   runbook: "No model wrote this. These are the steps of the runbook that belongs to it.",
   rules: "garimpo's rules wrote this from what they measured.",
-  loop: "An agent wrote this from data that others can influence, so read it before you start it.",
   evidence: "No model wrote this. It is the evidence, for you or an agent to work from.",
 };
 
@@ -215,8 +212,6 @@ export function canArchive({ kind, state }: Pick<InboxMemberView, "kind" | "stat
       return state !== "muted";
     case "insight":
       return state === "suggested" || state === "filed";
-    case "suggestion":
-      return state === "suggested";
   }
 }
 

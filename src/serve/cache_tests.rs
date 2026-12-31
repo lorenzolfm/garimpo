@@ -526,15 +526,12 @@ impl CacheGrpcHarness {
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,
-            context_file_reader: None,
             issue_opener: None,
             data_source_connector: std::sync::Arc::new(
                 garimpo::data_sources::GrafanaConnector::new(
                     garimpo::github::client::SharedTls::default(),
                 ),
             ),
-            signal_reader: None,
-            integrations: None,
             cache_url: enable_store.then(|| "http://cache.test".to_owned()),
             nar_writer,
             nar_reader,

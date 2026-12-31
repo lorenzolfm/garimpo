@@ -64,13 +64,6 @@ describe("visual-system constants", () => {
     assert.equal(visualSystem.isLifecycleState("in-progress"), true);
     assert.equal(visualSystem.isLifecycleState("running"), true);
     assert.equal(visualSystem.isLifecycleState("expand"), false);
-    assert.equal(visualSystem.runLifecycleState("succeeded"), "succeeded");
-    assert.equal(visualSystem.runLifecycleState("failed"), "failed");
-    assert.equal(visualSystem.runLifecycleState("running"), "running");
-    assert.equal(visualSystem.runLifecycleState("queued"), "queued");
-    assert.equal(visualSystem.runLifecycleState("stopping"), "stopping");
-    assert.equal(visualSystem.runLifecycleState("incomplete"), "incomplete");
-    assert.equal(visualSystem.runLifecycleState("unknown_state"), null);
     assert.throws(
       () => visualSystem.lifecycleVisual(/** @type {any} */ ("unknown_state")),
       /unknown LifecycleState/,
@@ -79,10 +72,10 @@ describe("visual-system constants", () => {
 });
 
 describe("StateIcon and InboxIcon delegation", () => {
-  const familyStates = ["suggested", "in-progress", "ready-for-review", "done", "failed"];
+  const familyStates = ["suggested", "in-progress", "fixed", "done", "failed"];
   const inboxStates = [
     "suggested",
-    "in-progress",
+    "measuring",
     "filed",
     "snoozed",
     "muted",
@@ -289,7 +282,6 @@ describe("InboxRow compact layout and expandable details", () => {
         reason: "Disk is almost full",
         subject: "media",
         projectSlug: null,
-        loopName: null,
         comebacks: 0,
         changedAt: "2023-11-14T21:00:00.000Z",
         stoppedAt: null,

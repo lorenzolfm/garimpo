@@ -1,6 +1,8 @@
 set -eu
 
 mkdir -p src/lib/proto
+rm -f src/lib/proto/garimpo/v1/loops.ts src/lib/proto/garimpo/v1/loops.grpc-client.ts
+rm -f src/lib/proto/garimpo/v1/analyses.ts src/lib/proto/garimpo/v1/analyses.grpc-client.ts
 exec protoc \
   --plugin=protoc-gen-ts=./node_modules/.bin/protoc-gen-ts \
   --ts_out src/lib/proto \
@@ -16,6 +18,5 @@ exec protoc \
   ../proto/garimpo/v1/sentinel.proto \
   ../proto/garimpo/v1/data_sources.proto \
   ../proto/garimpo/v1/observability.proto \
-  ../proto/garimpo/v1/analyses.proto \
-  ../proto/garimpo/v1/loops.proto \
+  ../proto/garimpo/v1/inbox.proto \
   ../proto/garimpo/admin/v1/admin.proto

@@ -535,17 +535,17 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "batch-scheduler-tick",
         "check-fixes",
         "ci-schedule-tick",
-        "enqueue-analyses",
         "expire-passkey-challenges",
         "expire-totp-enrolments",
+        "follow-issues",
         "prune-cron-runs",
         "prune-job-log-chunks",
         "prune-webhook-payloads",
         "reflect-insights",
         "sentinel-sweep",
-        "track-suggestions",
     ];
     switcher.on(&keys).await.unwrap();
+    switcher.switch("track-suggestions", true).await.unwrap();
     let booted =
         crate::booted::Booted::start("an_idle_server", test_database.url(), &environment).await;
     let all_keys = std::collections::BTreeSet::from(keys.map(str::to_owned));

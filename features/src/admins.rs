@@ -4540,7 +4540,7 @@ mod lifecycle {
             ..proptest::test_runner::Config::default()
         };
         let mut runner = proptest::test_runner::TestRunner::new(config);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let harness = runtime.block_on(Harness::new());
         let seen = Kinds::default();
         let result = runner

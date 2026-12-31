@@ -332,7 +332,7 @@ pub(super) struct SentinelHarness {
     data_sources_client: crate::proto::data_sources_service_client::DataSourcesServiceClient<
         tonic::transport::Channel,
     >,
-    pub(super) loops_client:
+    pub(super) inbox_client:
         crate::proto::loops_service_client::LoopsServiceClient<tonic::transport::Channel>,
     pub(super) mocks: MockServers,
     runtime: std::sync::Arc<garimpo::sentinel::service::SentinelRuntime>,
@@ -439,11 +439,8 @@ impl SentinelHarness {
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,
-            context_file_reader: None,
             issue_opener: None,
             data_source_connector: connector,
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
@@ -494,7 +491,7 @@ impl SentinelHarness {
             crate::proto::data_sources_service_client::DataSourcesServiceClient::new(
                 channel.clone(),
             );
-        let loops_client = crate::proto::loops_service_client::LoopsServiceClient::new(channel);
+        let inbox_client = crate::proto::loops_service_client::LoopsServiceClient::new(channel);
         let pool = public_db.pool();
 
         Self {
@@ -502,7 +499,7 @@ impl SentinelHarness {
             client,
             observability_client,
             data_sources_client,
-            loops_client,
+            inbox_client,
             mocks,
             runtime,
             test_db,

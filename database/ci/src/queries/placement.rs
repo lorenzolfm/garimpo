@@ -3,6 +3,7 @@ use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
+use diesel::expression_methods::PgAnyJsonExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
@@ -19,6 +20,9 @@ const _: () = assert!(!OFFER_MAX.is_zero());
 const _: () = assert!(OFFER_MAX.as_secs() < crate::queries::ci_runs::LEASE_AGING_AFTER_SECONDS);
 
 type ProjectJobKey = (crate::types::ProjectId, crate::types::JobName, crate::types::WorkerArch);
+type SpecText = diesel::dsl::Nullable<
+    diesel::dsl::RetrieveAsText<crate::schema::jobs::spec_json, &'static str>,
+>;
 
 #[derive(Debug, Clone, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs)]
@@ -60,6 +64,13 @@ pub(super) struct PlacementJob {
         )
     )]
     has_daemon_kill: bool,
+    #[diesel(
+        select_expression = crate::schema::jobs::spec_json
+            .retrieve_as_text(crate::queries::schedules::IDLE_SPEC_CAPACITY_UNIT_KEY)
+            .nullable(),
+        select_expression_type = SpecText,
+    )]
+    pub(super) idle_worker: Option<String>,
     pub(super) reuse_key: Option<crate::types::Sha256Digest>,
 }
 
@@ -74,7 +85,8 @@ impl PlacementJob {
 
     fn is_booked_elsewhere(&self, worker: &crate::queries::ci_workers::Worker) -> bool {
         self.kind.is_batch()
-            && self.slot_worker.as_deref().is_some_and(|booked| booked != worker.name.as_str())
+            && (self.slot_worker.as_deref().is_some_and(|booked| booked != worker.name.as_str())
+                || self.idle_worker.as_deref().is_some_and(|pinned| pinned != worker.name.as_str()))
     }
 
     fn matches(&self, worker: &crate::queries::ci_workers::Worker) -> bool {
@@ -1790,6 +1802,7 @@ mod tests {
             offered_to_worker_id: None,
             slot_worker: None,
             has_daemon_kill: false,
+            idle_worker: None,
             reuse_key: None,
         }
     }

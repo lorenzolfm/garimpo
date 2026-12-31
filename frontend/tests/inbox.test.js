@@ -7,7 +7,6 @@ import { createServer } from "vite";
 
 const token = "test-admin-token";
 const fingerprint = "a".repeat(64);
-const suggestionId = "01900000-0000-7000-8000-000000000003";
 const rpc = new Server();
 
 /** @type {import("vite").ViteDevServer} */
@@ -18,11 +17,11 @@ let http;
 let origin;
 /** @type {typeof import("../src/lib/inbox")} */
 let lib;
-/** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
+/** @type {typeof import("../src/lib/proto/garimpo/v1/inbox")} */
 let proto;
 /** @type {{ method: string; request: any }[]} */
 let calls;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").ListInboxResponse} */
+/** @type {import("../src/lib/proto/garimpo/v1/inbox").ListInboxResponse} */
 let inbox;
 /** @type {{ problems: number; isPartial: boolean }} */
 let actNow;
@@ -94,7 +93,7 @@ before(async () => {
   });
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   proto = /** @type {typeof proto} */ (
-    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts")
   );
   lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/inbox.ts"));
   register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
@@ -107,7 +106,7 @@ before(async () => {
         inFlight: inbox.inFlight,
         snoozed: inbox.snoozed,
         done: inbox.done,
-        pendingByKind: { findings: 1, insights: 1, suggestions: 0 },
+        pendingByKind: { findings: 1, insights: 1 },
         isPartial: actNow.isPartial,
         missing: inbox.missing,
         isCut: inbox.isCut,
@@ -141,7 +140,7 @@ after(async () => {
 });
 
 /**
- * @param {Partial<import("../src/lib/proto/garimpo/v1/loops").InboxMember>} member
+ * @param {Partial<import("../src/lib/proto/garimpo/v1/inbox").InboxMember>} member
  */
 function member(member) {
   return proto.InboxMember.create({
@@ -159,8 +158,8 @@ function member(member) {
 }
 
 /**
- * @param {import("../src/lib/proto/garimpo/v1/loops").InboxMember[]} members
- * @param {Partial<import("../src/lib/proto/garimpo/v1/loops").InboxRow>} [over]
+ * @param {import("../src/lib/proto/garimpo/v1/inbox").InboxMember[]} members
+ * @param {Partial<import("../src/lib/proto/garimpo/v1/inbox").InboxRow>} [over]
  */
 function row(members, over = {}) {
   const [{ title, grade, reason, startedAt }] = members;
@@ -171,7 +170,7 @@ function row(members, over = {}) {
 /**
  * @param {string} key
  * @param {string} name
- * @param {import("../src/lib/proto/garimpo/v1/loops").InboxRow[]} rows
+ * @param {import("../src/lib/proto/garimpo/v1/inbox").InboxRow[]} rows
  */
 function group(key, name, rows, rowsTotal = rows.length) {
   return proto.InboxGroup.create({
@@ -179,7 +178,6 @@ function group(key, name, rows, rowsTotal = rows.length) {
     name,
     suggested: 4,
     inProgress: 5,
-    readyForReview: 6,
     newByDay: [0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 2, 2],
     rowsTotal,
     rows,
@@ -197,19 +195,6 @@ function insight() {
   });
 }
 
-function suggestion() {
-  return member({
-    item: { kind: proto.InboxKind.SUGGESTION, id: suggestionId },
-    title: "Fake the <b>clock</b>",
-    subject: "",
-    projectSlug: "elo",
-    loopName: "Trustworthy tests",
-    state: proto.InboxState.READY_FOR_REVIEW,
-    grade: proto.InboxGrade.MEDIUM,
-    ruledGrade: proto.InboxGrade.MEDIUM,
-  });
-}
-
 beforeEach(() => {
   calls = [];
   refusals = {};
@@ -223,7 +208,6 @@ beforeEach(() => {
     groups: [
       group("reliability", "Reliability", [row([member({})])], 12),
       group("tests", "Tests", [row([insight()])]),
-      group("loop:1", "Trustworthy tests", [row([suggestion()])]),
     ],
   });
 });
@@ -247,22 +231,23 @@ async function visit(path, { cookie = "", fields } = {}) {
 const requestOf = (method) => calls.find((call) => call.method === method)?.request;
 
 describe("inbox page", () => {
-  it("lists the three kinds together, each with its kind, grade and own page", async () => {
+  it("lists findings and insights together, each with its kind, grade and own page", async () => {
     const { status: code, body } = await visit("/inbox");
     assert.equal(code, 200);
     assert.equal(calls.length, 1);
     assert.equal(requestOf("ListInbox").tray, proto.InboxTray.NEEDS_YOU);
     assert.equal(requestOf("ListInbox").grouping, proto.InboxGrouping.GOAL);
-    for (const page of [`finding/${fingerprint}`, "insight/12", `suggestion/${suggestionId}`]) {
+    for (const page of [`finding/${fingerprint}`, "insight/12"]) {
       assert.match(body, new RegExp(`<a[^>]*href="/inbox/${page}"`));
     }
-    for (const kind of ["Finding", "CI insight", "Suggestion"]) {
+    for (const kind of ["Finding", "CI insight"]) {
       assert.match(body, new RegExp(`>\\s*${kind}\\s*<`));
     }
-    for (const grade of ["High", "Medium", "Low"]) {
+    for (const grade of ["High", "Low"]) {
       assert.match(body, new RegExp(`</svg>\\s*${grade}\\s*<`));
     }
-    assert.match(body, /Fake the &lt;b>clock/);
+    inbox.groups[1].rows[0].title = "Fake the <b>clock</b>";
+    assert.match((await visit("/inbox")).body, /Fake the &lt;b>clock/);
     assert.match(body, /aria-current="page"[^>]*>\s*Needs you/);
   });
 
@@ -278,9 +263,8 @@ describe("inbox page", () => {
     assert.doesNotMatch(body, /<summary[^>]*>[\s\S]*?<h2/);
     assert.match(body, /5 new this week/);
     assert.match(body, /3 more than last week/);
-    assert.match(body, /Suggestions <b[^>]*>4</);
+    assert.match(body, /Suggested <b[^>]*>4</);
     assert.match(body, /In progress <b[^>]*>5</);
-    assert.match(body, /Ready for review <b[^>]*>6</);
     assert.match(body, /href="\/inbox\?group=reliability"[^>]*>\s*Show all 12/);
     assert.doesNotMatch(body, /Show all 1\b/);
   });
@@ -289,7 +273,6 @@ describe("inbox page", () => {
     const { body } = await visit("/inbox");
     assert.match(body, new RegExp(`href="/inbox/finding/${fingerprint}#solutions"[^>]*>\\s*Start`));
     assert.match(body, /aria-label="Start: The lint check is slow"/);
-    assert.doesNotMatch(body, /aria-label="Start: Fake the/);
   });
 
   it("pins what is critical above everything and says how long it is open", async () => {
@@ -546,9 +529,9 @@ describe("inbox page", () => {
 
   it("doesn't call the inbox empty while a source is missing", async () => {
     inbox.groups = [];
-    inbox.missing = [proto.InboxKind.INSIGHT, proto.InboxKind.SUGGESTION];
+    inbox.missing = [proto.InboxKind.INSIGHT];
     const { body } = await visit("/inbox");
-    assert.match(body, /CI insights and Loop suggestions may have more/);
+    assert.match(body, /CI insights may have more/);
     assert.doesNotMatch(body, /Nothing needs you/);
   });
 

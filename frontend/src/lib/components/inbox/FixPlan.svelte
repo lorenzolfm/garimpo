@@ -24,7 +24,7 @@
     type ProposalView,
   } from "$lib/fix-check";
   import { assertNever } from "$lib/invariant";
-  import { formatPoint } from "$lib/loops";
+  import { formatPoint } from "$lib/solutions";
   import NumberField from "./NumberField.svelte";
 
   interface Props {

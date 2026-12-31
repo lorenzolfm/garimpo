@@ -2589,7 +2589,8 @@ async fn mutation_allow_overrun_outlasts_window_and_force_kill_preserves_partial
     let (project, _) = setup_fuzz_project(&mut projects).await;
     let config = include_str!("../../garimpo.toml")
         .replace("slug = \"garimpo\"", "slug = \"fuzzdemo\"")
-        .replace("github.com/lorenzolfm/garimpo", "github.com/lorenzolfm/fuzzdemo");
+        .replace("github.com/lorenzolfm/garimpo", "github.com/lorenzolfm/fuzzdemo")
+        .replace("idle_eligible = true", "idle_eligible = false");
     projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: project.slug.clone(),
@@ -2692,6 +2693,24 @@ esac
         std::time::Duration::from_secs(3),
     )
     .await;
+    let pair_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        assert!(!worker_task.is_finished(), "mut-overrun-worker exited before pairing");
+        let workers = control
+            .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        if workers.iter().any(|worker| worker.name == "mut-overrun-worker") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < pair_deadline,
+            "mut-overrun-worker did not pair in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let (db, _close) = database_runtime::Database::build_with_budgeting(
         served.test_database.database_url(),
         crate::databases::COMMAND,
@@ -2713,7 +2732,7 @@ esac
                 kind: Some(crate::proto::BatchKindChoice {
                     kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
                 }),
-                capacity_unit: "overrun-unit-a".to_owned(),
+                capacity_unit: "mut-overrun-worker".to_owned(),
                 starts_at: Some(prost_types::Timestamp { seconds: now + 3600, nanos: 0 }),
                 ends_at: Some(prost_types::Timestamp { seconds: now + 3602, nanos: 0 }),
             },
@@ -2771,6 +2790,7 @@ esac
 
     let tick_done = features::batch::tick_batch_scheduler(&db.pool()).await.unwrap();
     assert_eq!(tick_done.slots_completed, 1);
+    assert_eq!(tick_done.idle_started, 0);
 
     let partial_results = serde_json::json!({
         "outcomes": [
@@ -2834,7 +2854,7 @@ esac
                 kind: Some(crate::proto::BatchKindChoice {
                     kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
                 }),
-                capacity_unit: "overrun-unit-b".to_owned(),
+                capacity_unit: "mut-overrun-worker".to_owned(),
                 starts_at: Some(prost_types::Timestamp { seconds: now + 7200, nanos: 0 }),
                 ends_at: Some(prost_types::Timestamp { seconds: now + 10800, nanos: 0 }),
             },

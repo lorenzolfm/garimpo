@@ -939,7 +939,7 @@ async fn commit_plan_bounds_sql_statements_for_ledger_active_and_quiet_fixture()
 }
 
 #[tokio::test]
-async fn commit_plan_enriches_new_and_refreshed_suggestions_in_batch() {
+async fn commit_plan_preserves_new_and_refreshed_suggestions_in_batch() {
     fn make_fingerprint(index: u32) -> sentinel::fingerprint::Fingerprint {
         sentinel::fingerprint::Fingerprint::parse(&format!("b0000000{index:08x}")).unwrap()
     }
@@ -1037,10 +1037,6 @@ async fn commit_plan_enriches_new_and_refreshed_suggestions_in_batch() {
         database::testing::pool_with_clock(test_database.url(), connections, wait, clock.clone())
             .unwrap();
 
-    let fp_refresh = db_fingerprint(make_fingerprint(0));
-    let fp_new_open = db_fingerprint(make_fingerprint(1));
-    let fp_comment = db_fingerprint(make_fingerprint(2));
-
     Box::pin(database::within(
         database::Budget::of(1),
         setup_pool.write(async move |connection| {
@@ -1118,61 +1114,6 @@ async fn commit_plan_enriches_new_and_refreshed_suggestions_in_batch() {
     ))
     .await
     .unwrap();
-
-    let (client, connection) =
-        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    client
-        .batch_execute(
-            "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
-                 installation_id, default_branch, visibility, trusted_authors_only,
-                 trusted_authors, allow_forks, default_labels, enabled, created_at, updated_at)
-             VALUES (uuidv7(), 'ops', 'acme', 'ops', 1, 1, 'main', 'private', false, '{}', false,
-                 '{}', true, now(), now());
-             INSERT INTO analysts (name, token_sha256, pairing_expires_at, created_at, paired_at,
-                 last_seen_at)
-             VALUES ('desk', decode(repeat('ab', 32), 'hex'), now() + INTERVAL '15 minutes',
-                 now(), now(), now());",
-        )
-        .await
-        .unwrap();
-    for (fp, summary, title) in [
-        (fp_refresh.as_str(), "Refresh investigation summary.", "Refresh cause"),
-        (fp_new_open.as_str(), "New open investigation summary.", "New open cause"),
-        (fp_comment.as_str(), "Comment investigation should stay omitted.", "Comment cause"),
-    ] {
-        client
-            .batch_execute(&format!(
-                "INSERT INTO analyses (
-                     public_id, project_id, kind, trigger, finding_fingerprint, state, attempts,
-                     analyst_id, harness, input_tokens, output_tokens, summary,
-                     requested_at, finished_at, tour_json
-                 )
-                 SELECT uuidv7(), p.id, 'investigate', 'finding', '{fp}', 'completed', 1, a.id,
-                     'claude', 1, 1, '{summary}',
-                     TIMESTAMPTZ '2026-12-28 00:00:00+00',
-                     TIMESTAMPTZ '2026-12-28 01:00:00+00', '[]'
-                   FROM projects p, analysts a WHERE p.slug = 'ops';
-                 INSERT INTO analyst_insights (
-                     public_id, analysis_id, project_id, severity, title, summary, action,
-                     fingerprint_sha256, created_at
-                 )
-                 SELECT uuidv7(), an.id, an.project_id, 'warning', '{title}',
-                     'Measured spike in errors.', 'Inspect handler.',
-                     decode(md5('{title}') || md5('{fp}'), 'hex'), now()
-                   FROM analyses an WHERE an.finding_fingerprint = '{fp}';
-                 INSERT INTO analyst_insight_database_evidence (
-                     insight_id, position, result_id, query, asked_at, cited_value, observed_value
-                 )
-                 SELECT i.id, 0, uuidv7(), 'SELECT 42 AS errors',
-                     TIMESTAMPTZ '2026-12-28 00:30:00+00', 42, 42
-                   FROM analyst_insights i
-                   JOIN analyses an ON an.id = i.analysis_id
-                  WHERE an.finding_fingerprint = '{fp}';",
-            ))
-            .await
-            .unwrap();
-    }
 
     let observed_pool =
         database::testing::pool_with_clock(test_database.url(), connections, wait, clock).unwrap();
@@ -1256,24 +1197,19 @@ async fn commit_plan_enriches_new_and_refreshed_suggestions_in_batch() {
     else {
         panic!("expected open write");
     };
-    assert!(refreshed_body.contains("Refresh investigation summary."), "{refreshed_body}");
-    assert!(refreshed_body.contains("Refresh cause"), "{refreshed_body}");
+    assert!(refreshed_body.contains("Body for finding 0"), "{refreshed_body}");
 
     let features::sentinel::SentinelWritePayload::Open { body: new_open_body, .. } = new_open.write
     else {
         panic!("expected open write");
     };
-    assert!(new_open_body.contains("New open investigation summary."), "{new_open_body}");
-    assert!(new_open_body.contains("New open cause"), "{new_open_body}");
+    assert!(new_open_body.contains("Body for finding 1"), "{new_open_body}");
 
     let features::sentinel::SentinelWritePayload::Comment { body: comment_body, .. } =
         comment.write
     else {
         panic!("expected comment write");
     };
-    assert!(!comment_body.contains("Comment investigation should stay omitted."), "{comment_body}");
-    assert!(
-        statement_count <= 30,
-        "commit_plan with investigations ran {statement_count} SQL statements"
-    );
+    assert!(comment_body.contains("Comment body"), "{comment_body}");
+    assert!(statement_count <= 30, "commit_plan ran {statement_count} SQL statements");
 }

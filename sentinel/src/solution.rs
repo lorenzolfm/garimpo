@@ -631,9 +631,7 @@ pub struct Plain {
 pub struct Investigated<'a> {
     pub claims: &'a [Claim],
     pub sources: &'a [Source],
-    pub hidden: &'a [String],
     pub solutions: &'a [Solution],
-    pub idea: Option<&'a str>,
 }
 
 const UNKNOWN_TITLE: &str = "Find the cause first";
@@ -736,13 +734,10 @@ pub fn plain(
     let mut told = prose(&claims);
     let wrong = escaped(&problem.wrong);
     told[0].text = format!("{wrong} Last seen at {}.", crate::render::when(context.now));
-    found
-        .extend(investigated.idea.map(|idea| Claim { text: idea.to_owned(), sources: Vec::new() }));
     claims.extend(found.iter().cloned());
     told.append(&mut found);
 
-    let is_shown = |source: &&Source| !investigated.hidden.contains(&source.id);
-    let shown: Vec<&Source> = joined.sources.iter().filter(is_shown).collect();
+    let shown: Vec<&Source> = joined.sources.iter().collect();
     let runbook = crate::problem::runbook(finding);
     let work = |plan: &Plan, evidence: &[&Source], are_the_change: bool| {
         if let crate::finding::Evidence::Digest(digest) = &finding.evidence {

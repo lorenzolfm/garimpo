@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::PgArrayExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const PAIRING_TOKEN_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1891,6 +1892,88 @@ pub async fn list_active_batch_fleet(
         }
     }
     Ok(ActiveBatchFleet { lane_workers, has_unreported_worker })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleBatchWorker {
+    pub id: crate::types::WorkerId,
+    pub name: crate::types::WorkerName,
+    pub arch: crate::types::WorkerArch,
+    pub labels: crate::types::ci::Labels,
+    pub cap_nix: bool,
+    pub cap_nix_eval_jobs: bool,
+    pub code_rule: crate::types::ci::CodeRule,
+    pub lane: Option<crate::types::ci::BatchLaneCapacity>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers)]
+struct IdleBatchWorkerRow {
+    id: crate::types::WorkerId,
+    name: crate::types::WorkerName,
+    arch: crate::types::WorkerArch,
+    labels: crate::types::ci::Labels,
+    cap_nix: bool,
+    cap_nix_eval_jobs: bool,
+    code_rule: crate::types::WorkerCodeRule,
+    code_projects: Option<crate::types::ci::CodeProjects>,
+    batch_max_cpu_millicores: Option<crate::types::PositiveInteger>,
+    batch_max_memory_mib: Option<crate::types::PositiveInteger>,
+}
+
+pub async fn list_idle_batch_workers(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<IdleBatchWorker>, crate::Error> {
+    let rows: Vec<IdleBatchWorkerRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
+        .filter(crate::schema::workers::paused.eq(false))
+        .filter(crate::schema::workers::accepting_work.eq(true))
+        .filter(crate::schema::workers::cap_fuzz.eq(Some(true)))
+        .filter(diesel::dsl::not(
+            crate::schema::workers::labels.contains(vec![Some(crate::types::ci::DEPLOY_LABEL)]),
+        ))
+        .order(crate::schema::workers::name.asc())
+        .select(IdleBatchWorkerRow::as_select())
+        .load_up_to(connection, ACTIVE_BATCH_WORKERS_MAX_NZ)
+        .await?;
+    assert!(rows.len() <= usize::from(ACTIVE_BATCH_WORKERS_MAX));
+    let mut workers = Vec::with_capacity(rows.len());
+    for row in rows {
+        assert!(!row.labels.reserve_for_deploys());
+        let code_rule = crate::types::ci::CodeRule::from_columns(row.code_rule, row.code_projects)
+            .map_err(|error| {
+                crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!("worker {}: {error}", row.name.as_str()).into(),
+                ))
+            })?;
+        let lane = match (row.batch_max_cpu_millicores, row.batch_max_memory_mib) {
+            (Some(max_cpu_millicores), Some(max_memory_mib)) => {
+                Some(crate::types::ci::BatchLaneCapacity { max_cpu_millicores, max_memory_mib })
+            },
+            (None, None) => None,
+            (cpu, mem) => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!(
+                        "worker {} has unpaired batch_lane cpu={cpu:?} memory={mem:?}",
+                        row.name.as_str(),
+                    )
+                    .into(),
+                )));
+            },
+        };
+        workers.push(IdleBatchWorker {
+            id: row.id,
+            name: row.name,
+            arch: row.arch,
+            labels: row.labels,
+            cap_nix: row.cap_nix,
+            cap_nix_eval_jobs: row.cap_nix_eval_jobs,
+            code_rule,
+            lane,
+        });
+    }
+    assert!(workers.len() <= usize::from(ACTIVE_BATCH_WORKERS_MAX));
+    Ok(workers)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

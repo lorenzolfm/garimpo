@@ -14,6 +14,8 @@ let ciServer;
 /** @type {import("svelte").Component<any>} */
 let performancePage;
 /** @type {import("svelte").Component<any>} */
+let performanceDashboardHost;
+/** @type {import("svelte").Component<any>} */
 let observabilityPage;
 /** @type {import("svelte").Component<any>} */
 let projectLayout;
@@ -39,6 +41,9 @@ before(async () => {
   trendChart = (await vite.ssrLoadModule("/src/lib/components/performance/TrendChart.svelte"))
     .default;
   performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
+  performanceDashboardHost = (
+    await vite.ssrLoadModule("/src/lib/components/performance/PerformanceDashboardHost.svelte")
+  ).default;
   observabilityPage = (
     await vite.ssrLoadModule("/src/routes/projects/[slug]/observability/+page.svelte")
   ).default;
@@ -333,7 +338,6 @@ describe("performance helpers", () => {
     assert.equal(dashPatterns.size, states.length);
     assert.equal(prefixes.size, states.length);
     for (let i = 0; i < states.length; i += 1) {
-      assert.equal(perfLib.annotationStroke(states[i]), encodings[i].stroke);
       assert.equal(encodings[i].label, perfLib.insightStateLabel(states[i]));
       assert.ok(Object.isFrozen(encodings[i]));
     }
@@ -1748,5 +1752,172 @@ describe("project observability route and layout", () => {
     assert.match(chartHtml, /grid-cols-1 gap-y-1[^>]*data-annotation-rail/);
     assert.match(chartHtml, /grid-row:\s*1[^>]*>\s*<button[^>]*data-annotation="1"/);
     assert.match(chartHtml, /grid-row:\s*2[^>]*>\s*<button[^>]*data-annotation="2"/);
+  });
+
+  it("shares PerformanceDashboardHost and AlertBanner error markup across both routes", () => {
+    const stripComments = (/** @type {string} */ html) => html.replace(/<!--[\s\S]*?-->/g, "");
+    const perfSource = readFileSync(
+      new URL("../src/routes/performance/+page.svelte", import.meta.url),
+      "utf8",
+    );
+    const obsSource = readFileSync(
+      new URL("../src/routes/projects/[slug]/observability/+page.svelte", import.meta.url),
+      "utf8",
+    );
+
+    for (const source of [perfSource, obsSource]) {
+      assert.match(source, /PerformanceDashboardHost\.svelte/);
+      assert.doesNotMatch(source, /\blocalCheckSelection\b/);
+      assert.doesNotMatch(source, /\bretryFailure\b/);
+      assert.doesNotMatch(source, /\bretrying\b/);
+      assert.doesNotMatch(source, /\bfunction selectCheck\b/);
+      assert.doesNotMatch(source, /\bfunction retry\b/);
+    }
+
+    const { body: perfErrBody } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 14,
+          state: {
+            kind: "performance_error",
+            selectedSlug: "garimpo",
+            selectedCheck: "clippy",
+            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            problem: "timeout",
+          },
+        },
+      },
+    });
+    const { body: obsErrBody } = render(observabilityPage, {
+      props: {
+        data: {
+          pageTitle: "garimpo · Observability",
+          project: {
+            publicId: "01900000-0000-7000-8000-000000000001",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "public",
+            enabled: true,
+            mode: "gate",
+          },
+          canManage: false,
+          dataSources: null,
+          feeds: [],
+          feedsProblem: null,
+          observability: null,
+          probes: [],
+          windowDays: 14,
+          state: {
+            kind: "performance_error",
+            selectedCheck: null,
+            problem: "timeout",
+          },
+        },
+      },
+    });
+
+    const alertPattern = new RegExp(
+      '<div role="alert" class="rounded-control border px-4 py-3 text-sm ' +
+        "border-status-error-border bg-status-error-bg text-status-error-text " +
+        'flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">' +
+        "[\\s\\S]*?Could not load performance data: timeout[\\s\\S]*?" +
+        'aria-disabled="false"[^>]*>\\s*Retry\\s*</button>',
+    );
+
+    for (const raw of [perfErrBody, obsErrBody]) {
+      const html = stripComments(raw);
+      assert.match(html, /<section class="space-y-8" aria-busy="false">/);
+      assert.match(html, /role="status" aria-live="polite"/);
+      assert.match(html, /role="group" aria-label="Time window"/);
+      assert.match(html, alertPattern);
+    }
+  });
+
+  it("enforces PerformanceDashboardHost state and boundary invariants", () => {
+    const header = createRawSnippet(() => ({
+      render: () => "<header>Performance</header>",
+    }));
+    const emptyContent = createRawSnippet(() => ({
+      render: () => "<p>No projects yet</p>",
+    }));
+    const baseProps = {
+      dependency: perfLib.PERFORMANCE_DEPENDENCY,
+      dataToken: {},
+      windowDays: 30,
+      onSelectWindow: () => {},
+      header,
+    };
+
+    const { body: emptyBody } = render(performanceDashboardHost, {
+      props: {
+        ...baseProps,
+        state: { kind: "empty", content: emptyContent },
+      },
+    });
+    assert.match(emptyBody, /No projects yet/);
+
+    const { body: errorBody } = render(performanceDashboardHost, {
+      props: {
+        ...baseProps,
+        dependency: perfLib.PROJECT_OBSERVABILITY_DEPENDENCY,
+        state: { kind: "error", problem: "upstream error", selectedCheck: "clippy" },
+      },
+    });
+    assert.match(errorBody, /Could not load performance data: upstream error/);
+
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            dependency: "garimpo:unknown",
+            state: { kind: "empty", content: emptyContent },
+          },
+        }).body,
+      /Invariant violation: unknown performance dependency/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            windowDays: 45,
+            state: { kind: "empty", content: emptyContent },
+          },
+        }).body,
+      /Invariant violation: invalid windowDays/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            state: { kind: "error", problem: "   ", selectedCheck: null },
+          },
+        }).body,
+      /Invariant violation: error host state requires a non-empty problem message/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            state: { kind: "error", problem: "timeout", selectedCheck: "   " },
+          },
+        }).body,
+      /Invariant violation: selectedCheck must be null or a non-empty string/,
+    );
+    assert.throws(
+      () =>
+        render(performanceDashboardHost, {
+          props: {
+            ...baseProps,
+            state: { kind: "bogus" },
+          },
+        }).body,
+      /Invariant violation: unexpected PerformanceDashboardHostState/,
+    );
   });
 });

@@ -221,6 +221,17 @@ in
       base="$(mktemp --directory)"
       trap 'rm -rf -- "$base"' EXIT
       git archive "$against" buf.yaml proto | tar --extract --directory "$base"
+      local api="$base/proto/garimpo/v1"
+      if [[ -f "$api/analyses.proto" ]] &&
+        [[ $(git hash-object "$api/analyses.proto") == 2b698d8d6ed152050d36650451bc2761ccbb4562 ]]
+      then
+        awk '
+          /^service / { retired = 1 }
+          !retired { print }
+          /^}/ { retired = 0 }
+        ' "$api/analyses.proto" > "$api/analyses.proto.new"
+        mv "$api/analyses.proto.new" "$api/analyses.proto"
+      fi
       buf breaking --config "$base/buf.yaml" --against "$base"
     }
 

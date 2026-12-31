@@ -9,7 +9,6 @@ export type InboxTrayName = (typeof INBOX_TRAYS)[number]["id"];
 export const INBOX_KINDS = [
   { id: "finding", label: "Finding", plural: "Sentinel findings" },
   { id: "insight", label: "CI insight", plural: "CI insights" },
-  { id: "suggestion", label: "Suggestion", plural: "Loop suggestions" },
 ] as const;
 export type InboxKindName = (typeof INBOX_KINDS)[number]["id"];
 
@@ -47,13 +46,10 @@ export const INBOX_STATES = [
   { id: "not-fixed", label: "Not fixed", tray: "needs-you" },
   { id: "check-now", label: "Check now", tray: "needs-you" },
   { id: "cant-tell", label: "Can't tell if it's fixed", tray: "needs-you" },
-  { id: "ready-for-review", label: "Ready for review", tray: "needs-you" },
   { id: "suggested", label: "Suggested", tray: "needs-you" },
   { id: "held", label: "Held", tray: "needs-you" },
-  { id: "reflect", label: "Did it work?", tray: "needs-you" },
   { id: "filing", label: "Being filed", tray: "in-flight" },
   { id: "filed", label: "Issue open", tray: "in-flight" },
-  { id: "in-progress", label: "In progress", tray: "in-flight" },
   { id: "measuring", label: "Measuring the fix", tray: "in-flight" },
   { id: "verifying", label: "Verifying", tray: "in-flight" },
   { id: "snoozed", label: "Snoozed", tray: "snoozed" },
@@ -94,7 +90,6 @@ export interface InboxMemberView {
   subject: string | null;
   probe: string | null;
   projectSlug: string | null;
-  loopName: string | null;
   state: InboxStateName;
   note: string | null;
   grade: InboxGradeName;
@@ -128,7 +123,6 @@ export interface InboxGroupView {
   suggested: number;
   held: number;
   inProgress: number;
-  readyForReview: number;
   newByDay: number[];
   rowsTotal: number;
   rows: InboxRowView[];
@@ -137,7 +131,6 @@ export interface InboxGroupView {
 export interface InboxKindCountsView {
   findings: number;
   insights: number;
-  suggestions: number;
 }
 
 export interface InboxSummaryView {

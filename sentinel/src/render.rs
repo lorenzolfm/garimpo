@@ -311,85 +311,7 @@ pub fn explore_links(
     links
 }
 
-const INVESTIGATION: &str = "\n#### Investigation\n\nAn agent with read-only tools looked into \
-                             this. garimpo measured each piece of evidence again. The conclusions \
-                             are the agent's.\n\n";
 const FOOTER: &str = "\n<sub>Filed by garimpo sentinel.";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cause {
-    pub title: String,
-    pub summary: String,
-    pub action: String,
-    pub evidence: Vec<String>,
-    pub database_evidence: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fix {
-    pub title: String,
-    pub brief: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Investigation {
-    pub summary: String,
-    pub causes: Vec<Cause>,
-    pub fix: Option<Fix>,
-}
-
-fn investigation_section(investigation: &Investigation, audience: Audience) -> String {
-    let quoted = |text: &str| fenced(&audience.clean(text), "text");
-    let mut section = format!("{INVESTIGATION}{}", quoted(&investigation.summary));
-    for cause in &investigation.causes {
-        section.push_str("\n**Possible cause**\n\n");
-        section.push_str(&quoted(&format!(
-            "{}\n\n{}\n\nWhat to do: {}",
-            cause.title, cause.summary, cause.action
-        )));
-        let from_database = match audience {
-            Audience::Private => &cause.database_evidence[..],
-            Audience::Public | Audience::PublicUnclaimed => &[],
-        };
-        if !cause.evidence.is_empty() || !from_database.is_empty() {
-            section.push_str("\nEvidence:\n\n");
-        }
-        for evidence in cause.evidence.iter().chain(from_database) {
-            section.push_str("- ");
-            section.push_str(&code(&audience.clean(evidence)));
-            section.push('\n');
-        }
-        if from_database.len() < cause.database_evidence.len() {
-            section.push_str(
-                "\nThis repository is public, so the numbers from the project's database stay in \
-                 garimpo.\n",
-            );
-        }
-    }
-    if let Some(fix) = &investigation.fix {
-        section.push_str("\n**Small fix, ready for an agent to build**\n\n");
-        section.push_str(&quoted(&format!("{}\n\n{}", fix.title, fix.brief)));
-    }
-    section
-}
-
-#[must_use]
-pub fn with_investigation(body: &str, investigation: &Investigation, audience: Audience) -> String {
-    if !audience.explained() {
-        return body.to_owned();
-    }
-    let Some(end) = body.rfind(FOOTER) else {
-        return body.to_owned();
-    };
-    let (before, footer) = body.split_at(end);
-    let before = before.find(INVESTIGATION).map_or(before, |start| &before[..start]);
-    let section = investigation_section(investigation, audience);
-    let full = format!("{before}{section}{footer}");
-    if full.chars().count() > BODY_MAX_CHARS {
-        return body.to_owned();
-    }
-    full
-}
 
 fn triage_section(
     finding: &crate::finding::Finding,
@@ -723,23 +645,6 @@ pub fn explore_url(
         "refId": "A",
         "expr": expr,
         "datasource": { "uid": datasource_uid },
-    });
-    explore(grafana, datasource_uid, &query, from, to)
-}
-
-#[must_use]
-pub fn explore_traces_url(
-    grafana: &crate::config::GrafanaUrl,
-    datasource_uid: &str,
-    traceql: &str,
-    from: time::OffsetDateTime,
-    to: time::OffsetDateTime,
-) -> String {
-    let query = serde_json::json!({
-        "refId": "A",
-        "queryType": "traceql",
-        "query": traceql,
-        "datasource": { "type": "tempo", "uid": datasource_uid },
     });
     explore(grafana, datasource_uid, &query, from, to)
 }

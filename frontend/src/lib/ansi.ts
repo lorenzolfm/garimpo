@@ -492,8 +492,3 @@ export class AnsiStreamParser {
     return runs;
   }
 }
-
-export function parseAnsi(text: string): StyledRun[] {
-  const parser = new AnsiStreamParser();
-  return parser.feed(text);
-}

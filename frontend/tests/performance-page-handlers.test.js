@@ -369,3 +369,25 @@ describe("runRetryInvalidation", () => {
     assert.equal(retryingCalls, 0);
   });
 });
+
+describe("performanceRouteId", () => {
+  it("maps each known performance dependency to its SvelteKit route id", () => {
+    assert.equal(perfLib.performanceRouteId(perfLib.PERFORMANCE_DEPENDENCY), "/performance");
+    assert.equal(
+      perfLib.performanceRouteId(perfLib.PROJECT_OBSERVABILITY_DEPENDENCY),
+      "/projects/[slug]/observability",
+    );
+  });
+
+  it("rejects unknown performance dependencies", () => {
+    assert.throws(
+      () =>
+        perfLib.performanceRouteId(
+          /** @type {import("../src/lib/performance").PerformanceDependency} */ (
+            /** @type {unknown} */ ("garimpo:unknown")
+          ),
+        ),
+      /Invariant violation: unknown performance dependency/,
+    );
+  });
+});

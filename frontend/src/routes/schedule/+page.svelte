@@ -23,13 +23,14 @@
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
-  import { runStateLabel } from "$lib/labels";
+  import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { createLivePoll } from "$lib/live-poll.svelte";
   import { stateTone } from "$lib/runs";
   import {
@@ -43,6 +44,7 @@
     ciScheduleReadinessLabel,
     ciScheduleReadinessTone,
     filterCiSchedulesByProject,
+    filterIdleRuns,
     filterScheduleItems,
     filtersForBooking,
     findWorkerByName,
@@ -58,6 +60,7 @@
     formatWorkerOptionLabel,
     hasActiveScheduleFilters,
     hasCiScheduleRunsInWeek,
+    isActiveIdleRun,
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
@@ -100,6 +103,14 @@
     { label: "Runs", align: "right" },
   ];
 
+  const idleRunColumns: DataTableColumns = [
+    { label: "Run" },
+    { label: "Project" },
+    { label: "Status" },
+    { label: "Started" },
+    { label: "Finished", align: "right" },
+  ];
+
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
 
   let browserTimeZone = $state("UTC");
@@ -123,16 +134,10 @@
     | { kind: "edit-schedule"; schedule: ScheduleView; resetId: number }
     | { kind: "edit-slot"; slot: SlotView; resetId: number };
 
-  type SlotDetailPanelHandle = ReturnType<SlotDetailPanelComponent>;
-
   let newSlotButton = $state<HTMLButtonElement | undefined>(undefined);
-  let bookingDialog = $state<HTMLDialogElement | undefined>(undefined);
-  let detailDialog = $state<HTMLDialogElement | undefined>(undefined);
-  let detailPanel = $state<SlotDetailPanelHandle | undefined>(undefined);
-  let detailConfirmingCancel = $state(false);
+  let bookingDialog = $state<HTMLElement | null>(null);
+  let detailDialog = $state<HTMLElement | null>(null);
   let lastTriggerElement: HTMLElement | null = null;
-  let bookingBackdropDown = false;
-  let detailBackdropDown = false;
   let nextBookingResetId = 0;
 
   function allocateBookingResetId(): number {
@@ -217,7 +222,6 @@
     if (key !== null && data.queryPrefill.openBooking) {
       dismissedFeedback = true;
       bookingNotice = null;
-      detailConfirmingCancel = false;
       bookingDrawer = {
         kind: "new",
         prefill: {
@@ -419,28 +423,13 @@
   $effect(() => {
     if (!showBookingDrawer && !showDetailDrawer) {
       lastTriggerElement = null;
-      detailConfirmingCancel = false;
-      bookingBackdropDown = false;
-      detailBackdropDown = false;
     }
   });
 
   $effect(() => {
-    const dialog = bookingDialog;
-    if (!dialog) {
-      return;
+    if ((showBookingDrawer || showDetailDrawer) && lastTriggerElement === null) {
+      captureTrigger();
     }
-    if (!dialog.open && typeof dialog.showModal === "function") {
-      if (lastTriggerElement === null) {
-        captureTrigger();
-      }
-      dialog.showModal();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
   });
 
   $effect(() => {
@@ -457,24 +446,6 @@
 
   $effect(() => {
     const dialog = detailDialog;
-    if (!dialog) {
-      return;
-    }
-    if (!dialog.open && typeof dialog.showModal === "function") {
-      if (lastTriggerElement === null) {
-        captureTrigger();
-      }
-      dialog.showModal();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
-  });
-
-  $effect(() => {
-    const dialog = detailDialog;
     const currentSlotId = selectedSlotDetail?.slot.publicId ?? null;
     const loaderKind = detailPanelLoader.state.kind;
     if (!dialog || currentSlotId === null) {
@@ -487,7 +458,8 @@
 
   const hasActiveSlot = $derived(
     selectedSlotDetail?.slot.status === "active" ||
-      data.slots.some((slot) => slot.status === "active"),
+      data.slots.some((slot) => slot.status === "active") ||
+      (data.idleRuns ?? []).some((run) => isActiveIdleRun(run)),
   );
 
   $effect(() => {
@@ -533,6 +505,20 @@
 
   const ciSchedules = $derived(data.ciSchedules);
   const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
+  const idleRuns = $derived(data.idleRuns ?? []);
+  const idleRunsProblem = $derived(data.idleRunsProblem ?? null);
+
+  const activeIdleFilterSummary = $derived.by(() => {
+    const parts: string[] = [];
+    if (activeFilters.project) {
+      parts.push(activeFilters.project);
+    }
+    if (activeFilters.kind) {
+      parts.push(batchKindLabel(activeFilters.kind));
+    }
+    return parts.join(" · ");
+  });
+  const hasActiveIdleFilters = $derived(activeIdleFilterSummary.length > 0);
 
   const projectChoices = $derived.by(() =>
     buildProjectChoices(data.projects, [
@@ -540,6 +526,7 @@
       ...data.schedules.map((schedule) => schedule.projectSlug),
       ...ciSchedules.map((schedule) => schedule.projectSlug),
       ...data.ciScheduleRuns.map((schedule) => schedule.projectSlug),
+      ...idleRuns.flatMap((run) => (run.projectSlug === null ? [] : [run.projectSlug])),
       ...(activeFilters.project ? [activeFilters.project] : []),
     ]),
   );
@@ -558,6 +545,8 @@
   const filteredCiScheduleRuns = $derived(
     filterCiSchedulesByProject(data.ciScheduleRuns, activeFilters.project),
   );
+  const filteredIdleRuns = $derived(filterIdleRuns(idleRuns, activeFilters));
+  const activeIdleRuns = $derived(filteredIdleRuns.filter((run) => isActiveIdleRun(run)));
   const hasVisibleCiScheduleRuns = $derived(
     hasCiScheduleRunsInWeek(filteredCiScheduleRuns, data.weekStart, browserTimeZone),
   );
@@ -720,7 +709,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "new",
       prefill: { kind: "none" },
@@ -733,7 +721,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "new",
       prefill: {
@@ -749,7 +736,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "edit-schedule",
       schedule,
@@ -762,7 +748,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "edit-slot",
       slot,
@@ -787,20 +772,10 @@
 
   async function closeDetailDrawer() {
     const target = takeLastTrigger();
-    detailConfirmingCancel = false;
     await goto(buildScheduleUrl({ slot: null }), {
       reset: false,
     });
     await restoreTriggerFocus(target);
-  }
-
-  function handleDetailDialogCancel(event: Event) {
-    event.preventDefault();
-    if (detailConfirmingCancel && detailPanel !== undefined) {
-      void detailPanel.dismissCancelConfirmation();
-      return;
-    }
-    void closeDetailDrawer();
   }
 
   async function handleBookingSuccess(info: BookingSuccessInfo) {
@@ -894,7 +869,7 @@
       <span class="font-mono text-xs text-fg-muted">Times shown in {browserTimeZone}</span>
     </div>
 
-    {#if nextUp.running.length === 0 && nextUp.next === null}
+    {#if nextUp.running.length === 0 && nextUp.next === null && activeIdleRuns.length === 0}
       {#if hasActiveFilters}
         <div class="flex flex-wrap items-center justify-between gap-3">
           <p class="text-sm text-fg-secondary">
@@ -1035,150 +1010,180 @@
             {/if}
           </a>
         {/if}
+
+        {#each activeIdleRuns as idleRun (idleRun.id)}
+          <a
+            href={`/runs/${idleRun.id}`}
+            class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border border-dashed
+                   border-border-control bg-surface-subtle p-3.5 transition-colors
+                   hover:border-fg-secondary"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <StatusBadge
+                  tone="neutral"
+                  label={runTriggerLabel(idleRun.trigger)}
+                  size="sm"
+                  live={false}
+                />
+                <StatusBadge
+                  tone={stateTone(idleRun.state)}
+                  label={runStateLabel(idleRun.state)}
+                  size="sm"
+                  live={idleRun.state === "running"}
+                />
+              </div>
+              <span class="font-mono text-xs text-fg-secondary">#{idleRun.id}</span>
+            </div>
+            <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
+              <span>{idleRun.projectSlug ?? `#${idleRun.projectId}`} · Fuzzing</span>
+            </p>
+            <p class="font-mono text-xs text-fg-secondary">
+              Started <Timestamp iso={idleRun.startedAt ?? idleRun.createdAt} /> · preemptible
+            </p>
+          </a>
+        {/each}
       </div>
     {/if}
   </SurfaceCard>
 
-  {#snippet lazyDrawerFallback(options: {
-    headingId: string;
-    label: string;
-    status: "loading" | "failed";
-    onRetry: () => void;
-    onClose: () => void;
-  })}
-    <SurfaceCard as="section" ariaLabelledby={options.headingId} class="space-y-4">
-      <div class="flex items-start justify-between gap-3">
-        <h2 id={options.headingId} tabindex="-1" class="text-base font-semibold text-fg-primary">
-          {options.status === "failed"
-            ? `Could not load ${options.label}`
-            : `Loading ${options.label}…`}
-        </h2>
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          aria-label={`Close ${options.label}`}
-          onclick={options.onClose}
-        >
-          <span aria-hidden="true" class="text-base leading-none">×</span>
-        </Button>
-      </div>
-      {#if options.status === "failed"}
-        <AlertBanner tone="error">
-          <p>The {options.label} failed to load. Check your connection and try again.</p>
-        </AlertBanner>
-        <div class="flex items-center justify-end gap-2">
-          <Button type="button" size="sm" variant="secondary" onclick={options.onClose}>
-            Close
-          </Button>
-          <Button type="button" size="sm" variant="primary" onclick={options.onRetry}>Retry</Button>
-        </div>
-      {:else}
-        <p role="status" class="text-sm text-fg-secondary">
-          Loading {options.label}…
-        </p>
-      {/if}
-    </SurfaceCard>
+  {#snippet lazyDrawerBody(options: { label: string; status: "loading" | "failed" })}
+    {#if options.status === "failed"}
+      <AlertBanner tone="error">
+        <p>The {options.label} failed to load. Check your connection and try again.</p>
+      </AlertBanner>
+    {:else}
+      <p role="status" class="text-sm text-fg-secondary">
+        Loading {options.label}…
+      </p>
+    {/if}
   {/snippet}
 
   {#if showBookingDrawer && bookingDrawer !== null && bookingFormMode !== null}
-    <dialog
-      bind:this={bookingDialog}
-      aria-labelledby="booking-form-heading"
-      oncancel={(event) => {
-        event.preventDefault();
-        void closeBookingDrawer();
-      }}
-      onpointerdown={(event) => {
-        bookingBackdropDown = event.target === event.currentTarget;
-      }}
-      onclick={(event) => {
-        const shouldClose = bookingBackdropDown && event.target === event.currentTarget;
-        bookingBackdropDown = false;
-        if (shouldClose) {
-          void closeBookingDrawer();
-        }
-      }}
-      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
-             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
-             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
-    >
-      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        {#if bookingFormLoader.state.kind === "loaded"}
-          {@const SlotBookingFormView = bookingFormLoader.state.component}
-          <SlotBookingFormView
-            mode={bookingFormMode}
-            projects={data.projects}
-            workers={data.workers}
-            existingSlots={data.slots}
-            {browserTimeZone}
-            {now}
-            serverProblem={formProblem}
-            initialValues={formInitialValues}
-            resetKey={String(bookingDrawer.resetId)}
-            onClose={() => void closeBookingDrawer()}
-            onSuccess={(info) => void handleBookingSuccess(info)}
-          />
-        {:else}
-          {@render lazyDrawerFallback({
-            headingId: "booking-form-heading",
-            label: "booking form",
-            status: bookingFormLoader.state.kind === "failed" ? "failed" : "loading",
-            onRetry: bookingFormLoader.retry,
-            onClose: () => void closeBookingDrawer(),
-          })}
-        {/if}
-      </div>
-    </dialog>
+    {#if bookingFormLoader.state.kind === "loaded"}
+      {@const SlotBookingFormView = bookingFormLoader.state.component}
+      <SlotBookingFormView
+        mode={bookingFormMode}
+        projects={data.projects}
+        workers={data.workers}
+        existingSlots={data.slots}
+        {browserTimeZone}
+        {now}
+        serverProblem={formProblem}
+        initialValues={formInitialValues}
+        resetKey={String(bookingDrawer.resetId)}
+        surface="drawer"
+        bind:panelElement={bookingDialog}
+        onClose={() => void closeBookingDrawer()}
+        onSuccess={(info) => void handleBookingSuccess(info)}
+      />
+    {:else}
+      <OverlaySurface
+        open={true}
+        variant="drawer"
+        size="wide"
+        title={bookingFormLoader.state.kind === "failed"
+          ? "Could not load booking form"
+          : "Loading booking form…"}
+        titleId="booking-form-heading"
+        closeLabel="Close booking drawer"
+        restoreFocus={false}
+        bodyClass="overflow-y-auto p-5 sm:p-6"
+        bind:panelElement={bookingDialog}
+        onClose={() => void closeBookingDrawer()}
+      >
+        {@render lazyDrawerBody({
+          label: "booking form",
+          status: bookingFormLoader.state.kind === "failed" ? "failed" : "loading",
+        })}
+
+        {#snippet footer()}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => void closeBookingDrawer()}
+          >
+            {bookingFormLoader.state.kind === "failed" ? "Close" : "Cancel"}
+          </Button>
+          {#if bookingFormLoader.state.kind === "failed"}
+            <Button
+              type="button"
+              variant="primary"
+              size="md"
+              class="min-h-11"
+              onclick={bookingFormLoader.retry}
+            >
+              Retry
+            </Button>
+          {/if}
+        {/snippet}
+      </OverlaySurface>
+    {/if}
   {/if}
 
   {#if showDetailDrawer && selectedSlotDetail}
-    <dialog
-      bind:this={detailDialog}
-      aria-labelledby="slot-detail-heading"
-      oncancel={handleDetailDialogCancel}
-      onpointerdown={(event) => {
-        detailBackdropDown = event.target === event.currentTarget;
-      }}
-      onclick={(event) => {
-        const shouldClose = detailBackdropDown && event.target === event.currentTarget;
-        detailBackdropDown = false;
-        if (shouldClose) {
-          void closeDetailDrawer();
-        }
-      }}
-      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
-             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
-             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
-    >
-      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        {#if detailPanelLoader.state.kind === "loaded"}
-          {@const SlotDetailPanelView = detailPanelLoader.state.component}
-          <SlotDetailPanelView
-            bind:this={detailPanel}
-            bind:confirmingCancel={detailConfirmingCancel}
-            detail={selectedSlotDetail}
-            projects={data.projects}
-            workers={data.workers}
-            {browserTimeZone}
-            {now}
-            closeHref={buildScheduleUrl({ slot: null })}
-            onClose={() => void closeDetailDrawer()}
-            onEditSchedule={(schedule) => openEditSchedule(schedule)}
-            onEditSlot={(slot) => openEditSlot(slot)}
-            onActionCompleted={() => void invalidate("app:schedule")}
-          />
-        {:else}
-          {@render lazyDrawerFallback({
-            headingId: "slot-detail-heading",
-            label: "slot detail panel",
-            status: detailPanelLoader.state.kind === "failed" ? "failed" : "loading",
-            onRetry: detailPanelLoader.retry,
-            onClose: () => void closeDetailDrawer(),
-          })}
-        {/if}
-      </div>
-    </dialog>
+    {#if detailPanelLoader.state.kind === "loaded"}
+      {@const SlotDetailPanelView = detailPanelLoader.state.component}
+      <SlotDetailPanelView
+        detail={selectedSlotDetail}
+        projects={data.projects}
+        workers={data.workers}
+        {browserTimeZone}
+        {now}
+        closeHref={buildScheduleUrl({ slot: null })}
+        surface="drawer"
+        bind:panelElement={detailDialog}
+        onClose={() => void closeDetailDrawer()}
+        onEditSchedule={(schedule) => openEditSchedule(schedule)}
+        onEditSlot={(slot) => openEditSlot(slot)}
+        onActionCompleted={() => void invalidate("app:schedule")}
+      />
+    {:else}
+      <OverlaySurface
+        open={true}
+        variant="drawer"
+        size="wide"
+        title={detailPanelLoader.state.kind === "failed"
+          ? "Could not load slot detail panel"
+          : "Loading slot detail panel…"}
+        titleId="slot-detail-heading"
+        closeLabel="Close slot details"
+        restoreFocus={false}
+        bodyClass="overflow-y-auto p-5 sm:p-6"
+        bind:panelElement={detailDialog}
+        onClose={() => void closeDetailDrawer()}
+      >
+        {@render lazyDrawerBody({
+          label: "slot detail panel",
+          status: detailPanelLoader.state.kind === "failed" ? "failed" : "loading",
+        })}
+
+        {#snippet footer()}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => void closeDetailDrawer()}
+          >
+            Close
+          </Button>
+          {#if detailPanelLoader.state.kind === "failed"}
+            <Button
+              type="button"
+              variant="primary"
+              size="md"
+              class="min-h-11"
+              onclick={detailPanelLoader.retry}
+            >
+              Retry
+            </Button>
+          {/if}
+        {/snippet}
+      </OverlaySurface>
+    {/if}
   {/if}
 
   <section aria-labelledby="week-view-heading" class="space-y-4">
@@ -1564,6 +1569,117 @@
                   </Button>
                 </form>
               </div>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {/if}
+  </section>
+
+  <section aria-labelledby="idle-runs-heading" class="space-y-3">
+    <div class="flex flex-wrap items-end justify-between gap-2">
+      <div class="space-y-1">
+        <div class="flex flex-wrap items-baseline gap-3">
+          <SectionHeading id="idle-runs-heading" title="Idle fuzzing runs" />
+          {#if hasActiveIdleFilters}
+            <span class="font-mono text-xs text-fg-secondary">
+              Filtered: {activeIdleFilterSummary}
+            </span>
+          {/if}
+        </div>
+        <p class="text-xs text-fg-secondary">
+          Opportunistic fuzzing on free batch capacity, distinct from booked slots
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        {#if idleRuns.length > 0}
+          <span class="font-mono text-xs tabular-nums text-fg-muted">
+            {filteredIdleRuns.length} of {idleRuns.length}
+          </span>
+        {/if}
+        <a
+          href="/runs?trigger=idle"
+          class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
+                 hover:decoration-2"
+        >
+          View all idle runs
+        </a>
+      </div>
+    </div>
+
+    {#if idleRunsProblem}
+      <AlertBanner tone="error">
+        Could not load idle fuzzing runs: {idleRunsProblem}
+      </AlertBanner>
+    {:else if idleRuns.length === 0}
+      <SurfaceCard as="div">
+        <p class="text-sm text-fg-secondary">
+          No idle fuzzing runs recorded yet. Eligible fuzz targets start automatically when batch
+          workers have free capacity between booked slots.
+        </p>
+      </SurfaceCard>
+    {:else if filteredIdleRuns.length === 0}
+      <SurfaceCard as="div" class="flex flex-wrap items-center justify-between gap-3">
+        <p class="text-sm text-fg-secondary">
+          No idle fuzzing runs match the current filters ({activeIdleFilterSummary}).
+        </p>
+        <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
+      </SurfaceCard>
+    {:else}
+      <DataTable caption="Recent idle fuzzing runs" columns={idleRunColumns}>
+        {#each filteredIdleRuns as run (run.id)}
+          <tr class="hover:bg-surface-subtle">
+            <td class="whitespace-nowrap px-4 py-3 font-mono text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <a
+                  href={`/runs/${run.id}`}
+                  class="font-medium text-fg-primary underline underline-offset-4
+                         hover:decoration-2"
+                >
+                  #{run.id}
+                </a>
+                <StatusBadge
+                  tone="neutral"
+                  label={runTriggerLabel(run.trigger)}
+                  live={false}
+                  size="sm"
+                />
+              </div>
+            </td>
+            <td class="whitespace-nowrap px-4 py-3 font-medium text-fg-primary">
+              {#if run.projectSlug !== null}
+                <a
+                  href={`/projects/${encodeURIComponent(run.projectSlug)}`}
+                  class="font-mono text-fg-primary underline underline-offset-4 hover:decoration-2"
+                >
+                  {run.projectSlug}
+                </a>
+              {:else}
+                <span class="font-mono text-fg-secondary">#{run.projectId}</span>
+              {/if}
+            </td>
+            <td class="whitespace-nowrap px-4 py-3">
+              <StatusBadge
+                tone={stateTone(run.state)}
+                label={runStateLabel(run.state)}
+                live={run.state === "running"}
+                size="sm"
+              />
+            </td>
+            <td
+              class="whitespace-nowrap px-4 py-3 font-mono text-xs tabular-nums text-fg-secondary"
+            >
+              <Timestamp iso={run.startedAt ?? run.createdAt} />
+            </td>
+            <td
+              class="whitespace-nowrap px-4 py-3 text-right font-mono text-xs tabular-nums
+                     text-fg-secondary"
+            >
+              {#if run.finishedAt}
+                <Timestamp iso={run.finishedAt} />
+              {:else}
+                <span class="text-fg-muted">—</span>
+              {/if}
             </td>
           </tr>
         {/each}
