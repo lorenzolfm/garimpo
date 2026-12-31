@@ -216,6 +216,11 @@ impl LocalWork {
         self.contained
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_exclusive(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.lock.try_write().ok()
+    }
+
     pub async fn share(&self) -> Turn {
         let guard = std::sync::Arc::clone(&self.lock).read_owned().await;
         Turn {

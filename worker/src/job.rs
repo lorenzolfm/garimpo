@@ -15504,6 +15504,7 @@ image = "alpine:3.21"
         let tick = std::time::Duration::from_millis(1);
         tokio::time::sleep(interval.checked_sub(tick).unwrap()).await;
         assert_eq!(harness.state.lease_count(), 2);
+        assert!(context.local_work.try_exclusive().is_some());
         tokio::time::sleep(tick * 2).await;
         assert_eq!(harness.state.lease_count(), 4);
 
@@ -15530,6 +15531,30 @@ image = "alpine:3.21"
     #[tokio::test(start_paused = true)]
     async fn failing_slots_poll_once_per_permit() {
         check_slot_polling(true, crate::agent::RETRY_AFTER).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draining_after_acquisition_releases_the_turn_but_keeps_the_permit() {
+        let harness = spawn_mock_artifact_server().await;
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-drain-poll").unwrap();
+        let context = polling_context(scratch.path(), &harness, false);
+        assert_eq!(context.slots.set_ci_concurrency_limit(1), Some(1));
+
+        let maintenance = context.local_work.try_exclusive().unwrap();
+        let task = tokio::spawn(crate::agent::slot(std::sync::Arc::clone(&context), 0));
+        tokio::time::sleep(context.poll_every / 2).await;
+        assert!(context.slots.try_acquire_lease_permit().is_none());
+        context.draining.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(maintenance);
+
+        tokio::time::sleep(context.poll_every / 2).await;
+        assert_eq!(harness.state.lease_count(), 0);
+        assert!(context.local_work.try_exclusive().is_some());
+        assert!(context.slots.try_acquire_lease_permit().is_none());
+
+        context.shutdown.cancel();
+        task.await.unwrap().unwrap();
+        assert!(context.slots.try_acquire_lease_permit().is_some());
     }
 
     #[tokio::test(start_paused = true)]
