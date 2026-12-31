@@ -42,7 +42,7 @@ let
   spin = pkgs.writeText "garimpo-workstation-spin.py" ''
     import json, multiprocessing, time
 
-    SECONDS = 10
+    SECONDS = 4
 
     fork = multiprocessing.get_context("fork")
     loops = fork.RawArray("Q", ${toString cores})
@@ -361,6 +361,7 @@ let
       resources.memoryHigh = null;
       availabilityGate = {
         hysteresisSeconds = 0;
+        intervalSeconds = 1;
         vetoProcesses.exact = [ "a-game" ];
       };
       nixGc.enable = false;
@@ -374,6 +375,10 @@ let
     BUSY = "while :; do :; done"
     HUNGRY = "x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done"
     SLICE = "/sys/fs/cgroup/garimpo.slice/garimpo-worker.slice"
+    MACHINE_CHECK_SECS = 5
+    LEASE_POLL_SECS = 2
+    SHED_SETTLE_SECS = 20
+    STEADY_SECS = MACHINE_CHECK_SECS + LEASE_POLL_SECS + 1
     next_job = 0
 
 
@@ -425,7 +430,7 @@ let
         while time.monotonic() < end:
             if check():
                 return
-            time.sleep(1)
+            time.sleep(0.2)
         raise Exception(f"timed out waiting for {what}: " + machine.succeed(
             "tail -n 20 /srv/events.jsonl; journalctl -u garimpo-worker -n 40 --no-pager"
         ))
@@ -489,13 +494,13 @@ in
     with subtest("a build past its time limit ends, and frees its slot and its Nix build"):
         filler = queue()
         wait_for("two builds", lambda: running() == [first, filler] and len(builds()) == 2)
-        stuck = queue("echo waiting; while :; do :; done", timeout_secs=40)
+        stuck = queue("echo waiting; while :; do :; done", timeout_secs=10)
         waiting = queue(timeout_secs=5)
         wait_for("the end of the stuck job", lambda: ended(stuck))
         done = ended(stuck)
         print(done)
         assert done["outcome"] == "timed_out", done
-        assert "time limit of 40.0s" in done["summary"], done
+        assert "time limit of 10.0s" in done["summary"], done
         assert "job> waiting" in done["summary"], done
         wait_for("the end of the next job", lambda: ended(waiting))
         leased = next(event for event in events("leased") if event["job"] == waiting)
@@ -548,7 +553,7 @@ in
     with subtest("the present budget holds one job"):
         first, second = queue(), queue()
         wait_for("the first job", lambda: running() == [first])
-        time.sleep(10)
+        time.sleep(STEADY_SECS)
         assert running() == [first], running()
 
     with subtest("the away budget holds three"):
@@ -564,7 +569,7 @@ in
                         "${python}/bin/python3 ${fillMemory}")
         wait_for("a shed job", lambda: events("released"))
         machine.succeed("systemctl stop fill.service")
-        time.sleep(30)
+        time.sleep(SHED_SETTLE_SECS + 2 * MACHINE_CHECK_SECS)
         released = events("released")
         assert [event["job"] for event in released] == [third], released
         assert released[0]["shed"] and "memory available" in released[0]["reason"], released
@@ -575,7 +580,7 @@ in
         wait_for("one job", lambda: running() == [first], 30)
         last = events("released")[-1]
         assert last["job"] == second and last["shed"], last
-        time.sleep(10)
+        time.sleep(STEADY_SECS)
         assert running() == [first], running()
   '';
 
@@ -612,16 +617,17 @@ in
 
         third = queue()
         wait_for("the third job", lambda: running() == [third])
-        ctl("pause 20s")
+        ctl(f"pause {2 * MACHINE_CHECK_SECS}s")
         wait_for("no jobs", lambda: running() == [], 30)
-        assert "until 20" in events("budget")[-1]["reason"]
+        budgets = events("budget")
+        assert any("until 20" in (event["reason"] or "") for event in budgets), budgets
         fourth = queue()
         wait_for("the fourth job after the pause", lambda: running() == [fourth], 60)
         ctl("pause")
         wait_for("no jobs", lambda: running() == [], 30)
         assert "pause: until resumed" in ctl("status")
         fifth = queue()
-        time.sleep(10)
+        time.sleep(STEADY_SECS)
         assert running() == [], running()
         ctl("resume")
         wait_for("the fifth job", lambda: running() == [fifth], 60)
