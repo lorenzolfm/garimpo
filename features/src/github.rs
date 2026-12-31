@@ -1,6 +1,7 @@
 pub const CHECK_RUN_OUTPUT_BYTES_MAX: usize = 65_535;
 pub const CHECK_RUN_LOG_TAIL_READ_BYTES: usize = 131_072;
 const AGGREGATE_CELL_SUMMARY_BYTES_MAX: usize = 256;
+const EARLIER_ATTEMPTS_SUMMARY_BYTES_MIN: usize = CHECK_RUN_OUTPUT_BYTES_MAX / 2;
 const AGGREGATE_TABLE_TRUNCATION_NOTE: &str = "\n… (table truncated)\n";
 
 const _: () = assert!(AGGREGATE_CELL_SUMMARY_BYTES_MAX > 0);
@@ -1273,9 +1274,18 @@ pub fn run_check_run_output(
                 } => ("preempted", summary_markdown.as_ref().map_or("", |text| text.as_str())),
             };
             let kind_label = job.kind.as_str();
-            let attempt = attempt_label(job);
+            let earlier = context.earlier_attempts.get(&job.id).map_or(&[][..], Vec::as_slice);
+            let attempt = attempt_label(job, earlier);
             let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
-            let clean_cell = truncate_prefix_utf8(&stripped, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
+            let cell_with_retry = match earlier.last() {
+                Some(latest) => {
+                    let note = format!("Earlier attempt: {}", retry_note(latest));
+                    if stripped.is_empty() { note } else { format!("{note}. {stripped}") }
+                },
+                None => stripped,
+            };
+            let clean_cell =
+                truncate_prefix_utf8(&cell_with_retry, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
             let line = format!(
                 "| `{}` | `{kind_label}` | `{state_label}`{attempt} | {clean_cell} |\n",
                 job.name.as_str(),
@@ -1325,14 +1335,54 @@ fn format_terminal_summary(
     }
 }
 
-fn attempt_label(job: &database::queries::ci_runs::JobRecord) -> String {
-    let may_retry =
-        job.automatic_retries.is_some() || job.spec_json.as_value().get("retries").is_some();
+fn attempt_label(
+    job: &database::queries::ci_runs::JobRecord,
+    earlier_attempts: &[database::queries::retries::EarlierAttempt],
+) -> String {
+    let may_retry = job.automatic_retries.is_some()
+        || job.spec_json.as_value().get("retries").is_some()
+        || *job.attempt > 1
+        || !earlier_attempts.is_empty();
     if *job.attempt > 0 && may_retry {
         format!(" (attempt {}/{})", *job.attempt, job.max_attempts.get())
     } else {
         String::new()
     }
+}
+
+fn retry_note(earlier: &database::queries::retries::EarlierAttempt) -> String {
+    let how = match earlier.kind {
+        database::types::RetryKind::Automatic => "automatic retry",
+        database::types::RetryKind::Setting => "setting retry",
+        database::types::RetryKind::Manual => "manual retry",
+        database::types::RetryKind::GivenBack => "given back by the worker",
+    };
+    format!("{}, {how}", earlier.cause.as_str())
+}
+
+fn earlier_attempt_entry(earlier: &database::queries::retries::EarlierAttempt) -> String {
+    let worker = crate::text::code(earlier.worker_name.as_str());
+    let entry = format!("- Attempt {} on {worker} ({})", *earlier.attempt, retry_note(earlier));
+    let line = earlier.line.as_deref().map_or_default(strip_ansi);
+    if line.trim().is_empty() {
+        return entry;
+    }
+    format!("{entry}: {}", crate::text::code(&line))
+}
+
+fn append_earlier_attempts_summary(
+    summary: String,
+    earlier_attempts: &[database::queries::retries::EarlierAttempt],
+) -> String {
+    if earlier_attempts.is_empty() {
+        return summary;
+    }
+    let entries: Vec<String> = earlier_attempts.iter().map(earlier_attempt_entry).collect();
+    let list = format!("\n\nEarlier attempts:\n{}", entries.join("\n"));
+    let room = CHECK_RUN_OUTPUT_BYTES_MAX
+        .saturating_sub(list.len())
+        .max(EARLIER_ATTEMPTS_SUMMARY_BYTES_MIN);
+    format!("{}{list}", truncate_prefix_utf8(&summary, room))
 }
 
 fn sanitize_check_run_summary(raw: &str) -> String {
@@ -1401,31 +1451,29 @@ pub fn queued_job_check_run_output_header(
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
     let mode = context.project.mode;
-    let (title, summary) = queued_check_run_output_header(mode, &context.job.name, &context.run);
+    let (mut title, mut summary) =
+        queued_check_run_output_header(mode, &context.job.name, &context.run);
     if context.run.lifecycle == database::queries::ci_runs::RunLifecycle::Held {
         return (title, summary);
     }
     if context.waits_for_deploy_worker {
         let name = check_run_name(&context.job.name);
-        let deploy_title = match mode {
+        title = match mode {
             database::types::ProjectMode::Gate => format!("{name}: waiting for a deploy worker"),
             database::types::ProjectMode::Shadow => {
                 format!("{name}: shadow (waiting for a deploy worker)")
             },
         };
-        let mut raw_summary = format!(
+        summary = format!(
             "{summary} This step declares secrets, so only a worker with the `{}` label runs it.",
             database::types::ci::DEPLOY_LABEL,
         );
-        if let Some(note) = context.wait_reason.as_deref().and_then(format_wait_reason_sentence) {
-            raw_summary.push_str(&note);
-        }
-        return (deploy_title, sanitize_check_run_summary(&raw_summary));
     }
-    let Some(note) = context.wait_reason.as_deref().and_then(format_wait_reason_sentence) else {
-        return (title, summary);
-    };
-    (title, sanitize_check_run_summary(&format!("{summary}{note}")))
+    if let Some(note) = context.wait_reason.as_deref().and_then(format_wait_reason_sentence) {
+        summary.push_str(&note);
+    }
+    let summary = append_earlier_attempts_summary(summary, &context.earlier_attempts);
+    (title, sanitize_check_run_summary(&summary))
 }
 
 #[must_use]
@@ -1709,8 +1757,9 @@ pub fn check_run_output_header(
         },
     };
     let title = if context.job.is_allowed_failure() { format!("{title} (allowed)") } else { title };
-    let title = format!("{title}{}", attempt_label(&context.job));
-    let bounded_summary = sanitize_check_run_summary(&fallback_summary);
+    let title = format!("{title}{}", attempt_label(&context.job, &context.earlier_attempts));
+    let raw_summary = append_earlier_attempts_summary(fallback_summary, &context.earlier_attempts);
+    let bounded_summary = sanitize_check_run_summary(&raw_summary);
     assert_ne!(title, "");
     assert_ne!(bounded_summary, "");
     (title, bounded_summary)
@@ -4409,6 +4458,7 @@ mod tests {
                     test_report_json: None,
                     waits_for_deploy_worker: false,
                     wait_reason: None,
+                    earlier_attempts: Vec::new(),
                 }
             };
 
@@ -4690,7 +4740,11 @@ mod tests {
             database::types::ci::JobSpecJson::parse_str(r#"{"ci_toml_step":"flake-check"}"#)
                 .unwrap();
         let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
+        assert!(title.ends_with("(attempt 2/3)"), "title: {title}");
+        retried.job.attempt = database::types::NonNegativeSmallint::try_from(1).unwrap();
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
         assert!(!title.contains("attempt"), "title: {title}");
+        retried.job.attempt = database::types::NonNegativeSmallint::try_from(2).unwrap();
         retried.job.automatic_retries = Some(1.try_into().unwrap());
         let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
         assert!(title.ends_with("(attempt 2/3)"), "title: {title}");
@@ -4884,6 +4938,7 @@ mod tests {
             ],
             deploy_waits: std::collections::BTreeSet::new(),
             wait_reasons: std::collections::BTreeMap::new(),
+            earlier_attempts: database::queries::retries::EarlierAttempts::new(),
         };
         let (title, summary, text) =
             crate::github::run_check_run_output("https://ci.example", &context);
@@ -5025,6 +5080,294 @@ mod tests {
             crate::github::run_check_run_output("https://ci.example", &context);
         assert_eq!(held_title, "garimpo / all: held, waits for a person");
         assert!(!held_summary.contains("Waiting: `publish`"), "{held_summary}");
+    }
+
+    #[test]
+    fn check_run_outputs_render_retry_reasons_and_respect_byte_limits() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let project = database::queries::ci_projects::Project {
+            cache_name: None,
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
+            visibility: database::types::ProjectVisibility::Private,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            enabled: true,
+            managed_in_git: false,
+            hold_bot_pull_requests: false,
+            before_merge_check: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let run = database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(42).unwrap(),
+            public_id: "01950000-0000-7000-8000-000000000042".parse().unwrap(),
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+            priority: database::types::ci::RunPriority::High,
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            lifecycle: database::queries::ci_runs::RunLifecycle::Succeeded {
+                started_at: now,
+                finished_at: now,
+            },
+            activity: database::queries::ci_runs::RunActivity::starting_at(now),
+            version: database::types::PositiveBigint::try_from(2).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
+            root_flake_has_x86_64_linux_checks: None,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let make_job =
+            |id: i64,
+             name: &str,
+             attempt: i16,
+             max_attempts: i16,
+             lifecycle: database::queries::ci_runs::JobLifecycle| {
+                let job_name = database::types::JobName::try_from(name).unwrap();
+                database::queries::ci_runs::JobRecord {
+                    failure_cause: None,
+                    failure_line: None,
+                    id: database::types::JobId::try_from(id).unwrap(),
+                    public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
+                    run_id: run.id,
+                    depends_on: database::types::ci::JobDependencies::parse(Vec::new(), &job_name)
+                        .unwrap(),
+                    name: job_name,
+                    kind: database::types::JobKind::Step,
+                    required_arch: database::types::WorkerArch::X86_64,
+                    required_labels: database::types::ci::Labels::empty(),
+                    spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+                    attempt: database::types::NonNegativeSmallint::try_from(attempt).unwrap(),
+                    max_attempts: database::types::ci::MaxAttempts::try_new(max_attempts).unwrap(),
+                    automatic_retries: None,
+                    lost_on_workers: None,
+                    placement: None,
+                    github_check_run_id: None,
+                    lifecycle,
+                    created_at: now,
+                    updated_at: now,
+                }
+            };
+        let make_earlier = |job_id: database::types::JobId,
+                            attempt: i16,
+                            kind: database::types::RetryKind,
+                            cause: database::types::FailureCause,
+                            worker_name: &str,
+                            line: Option<&str>| {
+            database::queries::retries::EarlierAttempt {
+                job_id,
+                attempt: database::types::NonNegativeSmallint::try_from(attempt).unwrap(),
+                kind,
+                cause,
+                line: line
+                    .map(|text| database::types::NonEmptyText::try_from(text.to_owned()).unwrap()),
+                worker_name: database::types::WorkerName::try_from(worker_name.to_owned()).unwrap(),
+                retried_at: now,
+            }
+        };
+
+        let auto_job = make_job(
+            10,
+            "build-step",
+            2,
+            2,
+            database::queries::ci_runs::JobLifecycle::Succeeded {
+                worker_id,
+                lease_id,
+                started_at: now,
+                finished_at: now,
+                summary_markdown: Some(
+                    database::types::SummaryMarkdown::try_from("all green".to_owned()).unwrap(),
+                ),
+            },
+        );
+        let auto_earlier = vec![make_earlier(
+            auto_job.id,
+            1,
+            database::types::RetryKind::GivenBack,
+            database::types::FailureCause::Infrastructure,
+            "worker-a",
+            Some("\x1b[31mThe worker stopped this step before it ended.\x1b[0m"),
+        )];
+        let auto_ctx = database::queries::ci_runs::JobCheckContext {
+            project: project.clone(),
+            run: run.clone(),
+            job: auto_job.clone(),
+            summary_json: serde_json::json!({}),
+            test_report_json: None,
+            waits_for_deploy_worker: false,
+            wait_reason: None,
+            earlier_attempts: auto_earlier.clone(),
+        };
+        let (title, summary) =
+            crate::github::check_run_output_header("https://ci.example", &auto_ctx);
+        assert_eq!(title, "garimpo / build-step: passed (attempt 2/2)");
+        assert!(summary.contains("all green"), "{summary}");
+        assert!(summary.contains("Earlier attempts:"), "{summary}");
+        assert!(
+            summary.contains(
+                "- Attempt 1 on `worker-a` (infrastructure, given back by the worker): `The worker \
+                 stopped this step before it ended.`"
+            ),
+            "{summary}",
+        );
+        assert!(!summary.contains('\x1b'), "{summary}");
+
+        let manual_job = make_job(
+            11,
+            "lint-step",
+            2,
+            2,
+            database::queries::ci_runs::JobLifecycle::Running {
+                worker_id,
+                lease_id,
+                lease_expires_at: now + time::Duration::seconds(60),
+                started_at: now,
+            },
+        );
+        let manual_earlier = vec![make_earlier(
+            manual_job.id,
+            1,
+            database::types::RetryKind::Manual,
+            database::types::FailureCause::Code,
+            "worker-b",
+            None,
+        )];
+        let manual_ctx = database::queries::ci_runs::JobCheckContext {
+            project: project.clone(),
+            run: run.clone(),
+            job: manual_job.clone(),
+            summary_json: serde_json::json!({}),
+            test_report_json: None,
+            waits_for_deploy_worker: false,
+            wait_reason: None,
+            earlier_attempts: manual_earlier.clone(),
+        };
+        let (manual_title, manual_summary) =
+            crate::github::check_run_output_header("https://ci.example", &manual_ctx);
+        assert_eq!(manual_title, "garimpo / lint-step: in progress (attempt 2/2)");
+        assert!(
+            manual_summary.contains("- Attempt 1 on `worker-b` (code, manual retry)"),
+            "{manual_summary}",
+        );
+
+        let queued_job = make_job(
+            12,
+            "requeued-step",
+            1,
+            2,
+            database::queries::ci_runs::JobLifecycle::Queued {
+                last_lease_id: Some(lease_id),
+                retry_at: None,
+            },
+        );
+        let queued_ctx = database::queries::ci_runs::JobCheckContext {
+            project: project.clone(),
+            run: run.clone(),
+            job: queued_job,
+            summary_json: serde_json::json!({}),
+            test_report_json: None,
+            waits_for_deploy_worker: false,
+            wait_reason: Some("worker-c is draining".to_owned()),
+            earlier_attempts: vec![make_earlier(
+                database::types::JobId::try_from(12).unwrap(),
+                1,
+                database::types::RetryKind::Setting,
+                database::types::FailureCause::Network,
+                "worker-c",
+                Some("connection reset"),
+            )],
+        };
+        let (queued_title, queued_summary) =
+            crate::github::queued_job_check_run_output_header(&queued_ctx);
+        assert_eq!(queued_title, "garimpo / requeued-step: queued");
+        assert!(queued_summary.contains("Waiting: worker-c is draining."), "{queued_summary}");
+        assert!(
+            queued_summary
+                .contains("- Attempt 1 on `worker-c` (network, setting retry): `connection reset`"),
+            "{queued_summary}",
+        );
+
+        let mut huge_ctx = auto_ctx;
+        let long_line = "e".repeat(400);
+        huge_ctx.earlier_attempts = (1_i16..=database::types::ci::JOB_MAX_ATTEMPTS_MAX)
+            .map(|attempt| {
+                make_earlier(
+                    huge_ctx.job.id,
+                    attempt,
+                    database::types::RetryKind::Automatic,
+                    database::types::FailureCause::Infrastructure,
+                    "worker-a",
+                    Some(&long_line),
+                )
+            })
+            .collect();
+        let (_, bounded_summary) =
+            crate::github::check_run_output_header("https://ci.example", &huge_ctx);
+        assert!(bounded_summary.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(bounded_summary.contains("all green"));
+        assert!(bounded_summary.contains("- Attempt 100 on"));
+
+        huge_ctx.earlier_attempts = auto_earlier.clone();
+        huge_ctx.job.lifecycle = database::queries::ci_runs::JobLifecycle::Succeeded {
+            worker_id,
+            lease_id,
+            started_at: now,
+            finished_at: now,
+            summary_markdown: Some(
+                database::types::SummaryMarkdown::try_from(
+                    "é".repeat(database::types::SUMMARY_MARKDOWN_BYTES_MAX / 2),
+                )
+                .unwrap(),
+            ),
+        };
+        let (_, long_summary) =
+            crate::github::check_run_output_header("https://ci.example", &huge_ctx);
+        assert!(long_summary.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(long_summary.starts_with("éé"));
+        assert!(long_summary.ends_with("`The worker stopped this step before it ended.`"));
+
+        let mut earlier_map = database::queries::retries::EarlierAttempts::new();
+        earlier_map.insert(auto_job.id, auto_earlier);
+        earlier_map.insert(manual_job.id, manual_earlier);
+        let run_ctx = database::queries::ci_runs::RunCheckContext {
+            project,
+            run,
+            jobs: vec![auto_job, manual_job],
+            deploy_waits: std::collections::BTreeSet::new(),
+            wait_reasons: std::collections::BTreeMap::new(),
+            earlier_attempts: earlier_map,
+        };
+        let (_, _, table) = crate::github::run_check_run_output("https://ci.example", &run_ctx);
+        let table = table.expect("terminal run includes table");
+        assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
+        assert!(
+            table.contains(
+                "| `build-step` | `step` | `succeeded` (attempt 2/2) | Earlier attempt: \
+                 infrastructure, given back by the worker. all green |"
+            ),
+            "{table}",
+        );
+        assert!(
+            table.contains(
+                "| `lint-step` | `step` | `running` (attempt 2/2) | Earlier attempt: code, manual \
+                 retry |"
+            ),
+            "{table}",
+        );
     }
 
     #[test]
