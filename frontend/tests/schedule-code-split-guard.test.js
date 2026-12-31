@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
 const SCHEDULE_PAGE = path.join(SRC_DIR, "routes", "schedule", "+page.svelte");
@@ -143,11 +143,7 @@ describe("schedule code-splitting, preloading, and lazy drawer guards", () => {
   let schedulePage;
 
   before(async () => {
-    vite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    vite = await createTestViteServer({ appType: "custom" });
     scheduleLoadModule = /** @type {typeof scheduleLoadModule} */ (
       await vite.ssrLoadModule("/src/routes/schedule/+page.ts")
     );

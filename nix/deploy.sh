@@ -11,7 +11,6 @@ declare -A manifests=(
   [garimpo]=apps/garimpo/app.yaml
   [garimpo-web]=apps/garimpo/app.yaml
   [garimpo-worker]=apps/garimpo/worker.yaml
-  [garimpo-analyst]=apps/garimpo/analyst.yaml
 )
 observer_manifest=apps/garimpo/nix-daemon.yaml
 declare -A pinned=()
@@ -35,7 +34,7 @@ read_pins() {
   lines="$(
     cd "$homelab"
     grep --recursive --extended-regexp --include='*.yaml' --include='*.yml' \
-      "^[^#]*${registry//./\\.}/garimpo(-web|-worker|-analyst)?([^a-z0-9._-]|\$)" apps
+      "^[^#]*${registry//./\\.}/garimpo(-web|-worker)?([^a-z0-9._-]|\$)" apps
   )" || status=$?
   if [ "$status" -ne 0 ]; then
     stop "homelab pins no garimpo image"
@@ -58,11 +57,7 @@ read_pins() {
   done <<<"$lines"
 
   for name in "${!manifests[@]}"; do
-    if [ -n "${pinned[$name]:-}" ]; then
-      continue
-    elif [ "$name" = garimpo-analyst ] && [ ! -e "$homelab/${manifests[$name]}" ]; then
-      echo "homelab has no ${manifests[$name]}: leaving out the analyst"
-    else
+    if [ -z "${pinned[$name]:-}" ]; then
       stop "${manifests[$name]} in homelab does not pin $name"
     fi
   done
@@ -80,13 +75,6 @@ changed_since() {
     1) return 0 ;;
     *) stop "can't compare $name with $commit" ;;
   esac
-}
-
-move_if_changed() {
-  local name="$1" inputs="$2"
-  if [ -n "${pinned[$name]:-}" ] && changed_since "$name" "${pinned[$name]}" "$inputs"; then
-    moves+=("$name")
-  fi
 }
 
 check_homelab() {
@@ -116,8 +104,9 @@ check_homelab() {
   if [ "$deployed" != "$sha" ]; then
     moves+=(garimpo garimpo-web)
   fi
-  move_if_changed garimpo-worker "$WORKER_INPUTS"
-  move_if_changed garimpo-analyst "$ANALYST_INPUTS"
+  if changed_since garimpo-worker "${pinned[garimpo-worker]}" "$WORKER_INPUTS"; then
+    moves+=(garimpo-worker)
+  fi
   if [ "${#moves[@]}" -eq 0 ]; then
     echo "homelab pins $sha: it is deployed"
     exit 0

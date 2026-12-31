@@ -10,7 +10,6 @@ import {
   type ProjectProbeKindName,
   type ProjectProbeSeverityName,
 } from "$lib/observability";
-import type { EditedProbe } from "$lib/server/analyses";
 import { readFormString } from "$lib/server/auth";
 
 export function parseProbeKind(raw: string): ProjectProbeKindName | null {
@@ -42,6 +41,12 @@ function readThreshold(
     return "Threshold must have a valid comparator and finite number.";
   }
   return { comparator, value };
+}
+
+interface EditedProbe {
+  query: string;
+  threshold: ProbeThresholdView | null;
+  windowSeconds: number;
 }
 
 export function readEditedProbe(form: FormData, kind: ProjectProbeKindName): EditedProbe | string {

@@ -5,8 +5,6 @@ const PROPOSAL_WINDOW_MINUTES: u32 = 60;
 const ERROR_LINES_MAX: f64 = 20.0;
 const RESTARTS_MAX: f64 = 2.0;
 const LOG_LINES_LEFT_SHARE: f64 = 0.1;
-const CITED_BETTER_SHARE: f64 = 0.2;
-const CITED_CHECKS_MAX: usize = 5;
 
 const ERROR_LINES: &str = r#"|~ "(?i)\\b(error|fatal|panic|panicked|exception)\\b""#;
 const NORMAL_LINES: &str = r#"!~ "(?i)\\b(error|warn|warning|fatal|panic|panicked|exception)\\b""#;
@@ -27,8 +25,6 @@ const EPHEMERAL_LABELS: [&str; 11] = [
 
 const AFTER_THE_FACT: &str = "The plan was made after the fix, so the values before it for \
      traffic, errors and restarts are missing or too late.";
-const LOWER_IS_BETTER: &str = "garimpo took a lower value as better for each cited signal. \
-     Change the limit if that is wrong.";
 const NO_CLUSTER: &str = "garimpo has no metrics source for the cluster, so it can't see the \
      deploy. Press Check now once the fix runs.";
 const NO_MAPPING: &str = "The project has no observability mapping, so its logs are not checked.";
@@ -366,68 +362,6 @@ fn of_insight(
     plan
 }
 
-fn cited_check(
-    signal: &database::queries::suggestions::SignalEvidence,
-    recorded: Option<&database::queries::signal_queries::Recorded>,
-) -> sentinel::check::Check {
-    let goal = signal.goal.unwrap_or(database::types::fixes::MetricGoal::Lower);
-    let observed = signal.observed_value;
-    let step = observed.abs() * CITED_BETTER_SHARE;
-    let (comparison, threshold) = match goal {
-        database::types::fixes::MetricGoal::Lower => {
-            (sentinel::config::Comparison::Above, observed - step)
-        },
-        database::types::fixes::MetricGoal::Higher => {
-            (sentinel::config::Comparison::Below, observed + step)
-        },
-    };
-    let window = signal.window_end - signal.window_start;
-    let window = std::time::Duration::from_secs(window.whole_seconds().unsigned_abs());
-    sentinel::check::Check {
-        title: sentinel::finding::one_line(signal.note.as_str(), sentinel::check::TITLE_MAX_CHARS),
-        role: sentinel::check::Role::Problem,
-        place: sentinel::check::Place::Cited(sentinel::check::Cited {
-            feed_public_id: recorded.map(|recorded| recorded.feed.to_string()),
-            kind: signal.kind.label().to_owned(),
-            measure: signal.measure.label().to_owned(),
-            series: signal.series.as_ref().map(|series| series.as_str().to_owned()),
-            step_seconds: recorded
-                .and_then(|recorded| recorded.step_seconds)
-                .and_then(|step| u32::try_from(*step).ok()),
-        }),
-        query: signal.query.as_str().to_owned(),
-        labels: Vec::new(),
-        window_minutes: minutes(window, 1..=sentinel::check::WINDOW_MINUTES_MAX),
-        comparison,
-        threshold,
-        before: Some(observed),
-    }
-}
-
-fn of_suggestion(
-    detail: &database::queries::suggestions::Detail,
-    recorded: &[database::queries::signal_queries::Recorded],
-    ground: &Ground,
-) -> Option<sentinel::check::Plan> {
-    if detail.signals.is_empty() {
-        return None;
-    }
-    let checks = detail
-        .signals
-        .iter()
-        .take(CITED_CHECKS_MAX)
-        .map(|signal| {
-            let found = recorded.iter().find(|found| found.public_id == signal.result_id);
-            cited_check(signal, found)
-        })
-        .collect();
-    let mut plan = ground.plan(checks, sentinel::check::Deploy::Cluster { service: None });
-    if detail.signals.iter().any(|signal| signal.goal.is_none()) {
-        plan.notes.push(LOWER_IS_BETTER.to_owned());
-    }
-    Some(plan)
-}
-
 pub(crate) async fn ground_of_finding(
     connection: &mut database::ReadConnection<'_>,
     config: Option<&sentinel::config::Config>,
@@ -472,28 +406,6 @@ pub(crate) async fn default_plan(
             let project_id = Some(found.insight.project_id);
             let ground = Ground::load(connection, config, project_id, Some(repository)).await?;
             Ok(Some(of_insight(&found.insight, &ground)))
-        },
-        database::queries::inbox::Item::Suggestion(id) => {
-            let Some(listed) =
-                database::queries::suggestions::listed_by_id(connection, *id).await?
-            else {
-                return Ok(None);
-            };
-            let public_id = listed.suggestion.public_id;
-            let Some(detail) = database::queries::suggestions::get(connection, public_id).await?
-            else {
-                return Ok(None);
-            };
-            let project_id = listed.suggestion.project_id;
-            let cited: Vec<_> = detail.signals.iter().map(|signal| signal.result_id).collect();
-            let recorded =
-                database::queries::signal_queries::by_public_ids(connection, project_id, &cited)
-                    .await?;
-            let repository =
-                format!("{}/{}", listed.github_owner.as_str(), listed.github_repo.as_str());
-            let ground =
-                Ground::load(connection, config, Some(project_id), Some(repository)).await?;
-            Ok(of_suggestion(&detail, &recorded, &ground))
         },
     }
 }
@@ -591,7 +503,9 @@ fn accepted(proposal: &sentinel::check::Proposal) -> Result<sentinel::check::Che
         sentinel::check::Source::Logs => sentinel::scope::LogScope::new("any", &["any"])
             .and_then(|scope| scope.scope(&proposal.query))
             .map(drop),
-        sentinel::check::Source::Database => Ok(()),
+        sentinel::check::Source::Database => {
+            return Err("database checks are no longer supported".to_owned());
+        },
     };
     scoped.map_err(|refused| format!("{}: {refused}", proposal.title))?;
     let window = window_of(&proposal);

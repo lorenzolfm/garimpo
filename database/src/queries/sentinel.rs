@@ -900,25 +900,6 @@ pub async fn refresh_suggestions(
     Ok(refreshed)
 }
 
-pub async fn refresh_suggestion(
-    connection: &mut crate::WriteConnection<'_>,
-    id: crate::types::SentinelActionId,
-    payload: &serde_json::Value,
-    issue: Option<&IssueRef>,
-) -> Result<Option<SentinelAction>, crate::Error> {
-    update_action_in_status!(
-        connection,
-        id,
-        crate::types::sentinel::SentinelActionStatus::Suggested,
-        (
-            crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
-            crate::schema::sentinel_actions::issue_repo.eq(issue.map(|issue| &issue.repo)),
-            crate::schema::sentinel_actions::issue_number.eq(issue.map(|issue| issue.number)),
-            crate::schema::sentinel_actions::issue_url.eq(issue.map(|issue| &issue.url)),
-        ),
-    )
-}
-
 pub async fn withdraw_suggestion(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::SentinelActionId,
@@ -3150,14 +3131,18 @@ mod tests {
         crate::within(
             crate::Budget::of(1),
             pool.write(async |connection| {
-                let refreshed = crate::queries::sentinel::refresh_suggestion(
+                let [refreshed]: [_; 1] = crate::queries::sentinel::refresh_suggestions(
                     connection,
-                    open_suggestion_id,
-                    &serde_json::json!({ "v": 2 }),
-                    Some(&issue_ref(5)),
+                    &[crate::queries::sentinel::RefreshSuggestion {
+                        id: open_suggestion_id,
+                        payload_json: serde_json::json!({ "v": 2 }),
+                        issue: Some(issue_ref(5)),
+                    }],
                 )
                 .await?
+                .try_into()
                 .unwrap();
+                assert_eq!(refreshed.id, open_suggestion_id);
                 assert_eq!(
                     refreshed.status,
                     crate::types::sentinel::SentinelActionStatus::Suggested

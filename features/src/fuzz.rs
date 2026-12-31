@@ -83,6 +83,7 @@ pub struct TargetLastRun {
 pub struct FuzzTargetSummary {
     pub target: database::queries::projects::TargetRow,
     pub last_run: Option<TargetLastRun>,
+    pub admissibility: crate::batch::BatchTargetAdmissibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -556,6 +557,13 @@ pub async fn get_project_fuzzing(
             .filter(|target| target.kind == database::types::JobKind::Fuzz)
             .collect();
 
+        let mut admissibility_by_target =
+            crate::batch::evaluate_targets_admissibility_for_projects(
+                connection,
+                fuzz_targets.iter(),
+            )
+            .await?;
+
         let fuzz_jobs =
             database::queries::fuzz::list_fuzz_jobs_for_project(connection, project.id).await?;
         let crash_artifacts =
@@ -668,7 +676,10 @@ pub async fn get_project_fuzzing(
                     previous,
                 })
             });
-            target_summaries.push(FuzzTargetSummary { target, last_run });
+            let admissibility = admissibility_by_target
+                .remove(&target.id)
+                .unwrap_or_else(|| unreachable!("every fuzz target was evaluated"));
+            target_summaries.push(FuzzTargetSummary { target, last_run, admissibility });
         }
 
         let mut groups: std::collections::BTreeMap<String, GroupAccumulator> =

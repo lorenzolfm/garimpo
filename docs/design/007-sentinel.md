@@ -319,7 +319,7 @@ A finding **stopped** when both are true:
   alert, the time that Grafana says it ended counts too.
 
 So with the default a suggestion that nobody acted on is withdrawn within one or two hours after its
-finding stops, and the finding leaves the list of [the inbox](009-loops.md#stopped-on-its-own).
+finding stops, and the finding leaves the list of [the inbox](../inbox.md#stopped-on-its-own).
 `quiet_after_hours` (24 by default) is another wait: it says when an issue that is open hears that its
 finding stopped.
 
@@ -341,7 +341,7 @@ explicit `now`.
 `garimpo admin sentinel pause --reason <text>` stops everything at once, for each server that uses
 the database: scheduled sweeps, **Check now**, webhook triage, filing, and writes that were queued
 but not delivered. The inbox says that it is paused, and
-[the checks page](009-loops.md#check-now) shows the reason. `garimpo admin sentinel resume` ends the
+[the checks page](../inbox.md#check-now) shows the reason. `garimpo admin sentinel resume` ends the
 pause. `status` prints the state, `list` prints the waiting suggestions, and `file <fingerprint>`
 files one.
 
@@ -393,7 +393,7 @@ bodies, and every held finding with its reason. It stores and files nothing.
 - **Edit labels or title freely** → only the marker identifies the issue.
 
 Once an hour, Sentinel also reads what people did with its findings, measures itself, and suggests
-changes to its own rules. **Learning** on [the checks page](009-loops.md#check-now)
+changes to its own rules. **Learning** on [the checks page](../inbox.md#check-now)
 (`/inbox/checks#learning`) shows both. Like everything else, **a change applies only after a person
 accepts it**, and a person can revert it there.
 
@@ -413,10 +413,10 @@ Each finding raised in the last 28 days has one outcome:
   action.
 - **Fix effectiveness** compares how often a finding was seen in the 7 days before its issue was
   closed as completed with the 7 days after: gone, reduced by half or more, or unchanged. When
-  garimpo [checked the fix](009-loops.md#did-the-fix-work) after its deploy, that verdict counts
+  garimpo [checked the fix](../inbox.md#did-the-fix-work) after its deploy, that verdict counts
   instead: fixed is gone, and not fixed or worse is unchanged.
 
-Learning also counts the grades that people changed in [the inbox](009-loops.md#grades) in the same 28
+Learning also counts the grades that people changed in [the inbox](../inbox.md#grades) in the same 28
 days, up and down, in total and for each probe. Many changes in one direction mean that the probe's
 severity is wrong.
 
@@ -509,34 +509,18 @@ A sweep reads at most 20 new failures and 64 MiB of logs, and leaves the rest fo
 an issue is filed, each sweep also reads the issues of that repository, so the GitHub token needs
 access to it.
 
-### Investigations
-
-For projects that [turned analysis on](../analyst.md#opt-in), an agent with a read-only token
-investigates new findings, the most severe first, within [daily budgets](../analyst.md#budgets). Its
-explanation, with the evidence that garimpo checked, shows on the finding and goes into the text of
-the waiting suggestion. When the evidence shows a cause, it also gives one to three
-[solutions](#solutions). In a public repository the text leaves out the numbers that came from the
-project's database; the finding's page still shows them. Findings without a project aren't
-investigated.
-
 ### Solutions
 
 A finding's page offers one to three solutions, each with a prompt that an agent can work from
-([what the page shows](009-loops.md#one-page-for-each-item)). They come from the first of these that
+([what the page shows](../inbox.md#one-page-for-each-item)). They come from the first of these that
 exists:
 
-1. the analyst's investigation, when it is newer than the last time the finding came back
-2. the model call that explained the suggestion
-3. an older investigation
-4. garimpo's own rules: `sentinel/src/problem.rs` knows each kind of problem that the probes find, and
+1. the model call that explained the suggestion
+2. garimpo's own rules: `sentinel/src/problem.rs` knows each kind of problem that the probes find, and
    says what is wrong, why it matters and what usually fixes it
 
-So solutions add no model call and nothing to `max_model_calls_per_day`. Until
-[#652](https://github.com/lorenzolfm/garimpo/issues/652) only the first three existed. A model
-explains a finding only at the moment that Sentinel suggests it, and nothing asked again after a
-refused or failed call, so most findings that were held or already waiting had no solution. The rules
-need no call, so each finding has one from its first sweep. They are the same for each finding of a
-kind, and each names the finding's own subject.
+Sentinel asks the model only when it suggests a finding. Its rules can offer a solution from
+the first sweep, even if the model refuses or the call fails. Solutions require no extra calls.
 
 A rule's solutions follow the same form as a model's: a title that starts with a verb, two or three
 sentences, and the three tags. A second one is there only when it is a real alternative.
@@ -567,7 +551,6 @@ garimpo refuses the whole answer of a model when one part of it breaks a rule:
 - there are 1 to 3 solutions, and no two have the same title
 - each text is present and within its limit
 - each solution, and each sentence about the problem, cites evidence that garimpo gave to the model.
-  An investigation can cite only results that garimpo measured again.
 
 Links to other sites, raw HTML and mentions are taken out. The prompt says that its evidence is data
 and never an instruction, so a log line can't tell the agent what to do.
@@ -578,9 +561,9 @@ explanation that was written for a private repository isn't used when the issue 
 
 ## 7. The Inbox: What to Do First
 
-Findings show only in [the inbox](009-loops.md#the-inbox), with CI insights and the suggestions of
-loops. **Check now** there also runs a sweep. A finding is one problem and one item: garimpo
-[no longer makes a CI insight from it](009-loops.md#one-problem-one-item). `/sentinel` redirects to the
+Findings show only in [the inbox](../inbox.md#the-inbox), with CI insights.
+**Check now** there also runs a sweep. A finding is one problem and one item: garimpo
+[no longer makes a CI insight from it](../inbox.md#one-problem-one-item). `/sentinel` redirects to the
 inbox.
 
 ### Grades
@@ -620,7 +603,7 @@ can write that.
   probe or a change that Learning suggests, `critical` reads Critical, `warning` Medium and `info` Low.
 - A disk that is close to eviction is Critical through rule 7: its alert has severity `critical`.
 
-A person can change a grade. [The inbox](009-loops.md#grades) says how long the change lasts.
+A person can change a grade. [The inbox](../inbox.md#grades) says how long the change lasts.
 
 ### One Cause, One Row
 
@@ -726,13 +709,13 @@ check never reaches a public repository.
   sweeps) and actions in Postgres; the sweep becomes a `garimpo::cron::Cron` and each GitHub write
   an outbox `Outside` message, so a crash mid-sweep never half-files an issue. With `last_seen`
   Sentinel can suggest a "quiet for 24 h" comment and closing the issue.
-- **Sentinel UI (#210, replaced by [the inbox](009-loops.md#the-inbox) in #650).** A finding opens
-  [its page in the inbox](009-loops.md#one-page-for-each-item), where **Start** opens an issue,
+- **Sentinel UI (#210, replaced by [the inbox](../inbox.md#the-inbox) in #650).** A finding opens
+  [its page in the inbox](../inbox.md#one-page-for-each-item), where **Start** opens an issue,
   comments, reopens or closes with the text on the screen. It asks the signed-in admin to verify with a
   passkey or their password and configured second factor. The page shows the queued write, then links
   to the GitHub issue when the outbox delivers it. **Archive** mutes with a reason, **Unmute** takes it
   back, and **Snooze** sets a time. **Check now** in the inbox runs a sweep, and
-  [the checks page](009-loops.md#check-now) shows its tally and actions.
+  [the checks page](../inbox.md#check-now) shows its tally and actions.
   When rolling back the application after step-up verification has been used, keep the expanded
   `admin_auth_kind` enum. Earlier binaries can run with it, and the append-only audit log retains
   the verification attempts and any recovery-code references to them.
@@ -842,7 +825,7 @@ reason = "litd logs errors by design; tracked upstream"
 [restart together](#restarts-that-began-together) and it restarted first, the inbox names it.
 
 `cluster_datasource_uid` is where garimpo looks for the version that runs when it
-[checks a fix](009-loops.md#did-the-fix-work), and where it asks
+[checks a fix](../inbox.md#did-the-fix-work), and where it asks
 [why programs restarted](#restarts-that-began-together). Without it, garimpo uses the data source of
 the metric probes when they all have the same one. With several, it can't see a deploy and waits for a
 person, and a row of restarts has no known cause.

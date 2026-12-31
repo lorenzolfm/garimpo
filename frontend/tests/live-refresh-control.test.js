@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const NO_PUBLISHERS = {
   kind: /** @type {const} */ ("loaded"),
@@ -25,11 +25,7 @@ let runsPage;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   liveRefresh = /** @type {typeof import("../src/lib/live-refresh")} */ (
     await vite.ssrLoadModule("/src/lib/live-refresh.ts")

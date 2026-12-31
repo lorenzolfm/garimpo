@@ -1207,13 +1207,28 @@ memory_mib = 1536
 
     let legacy_token = pair_batch_worker(&served.grpc_url, "homelab-legacy", None).await;
     assert_ne!(legacy_token, "");
-    projects
+    let mixed_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: "elo".to_owned(),
             config_toml: oversized_toml.to_owned(),
         })
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(mixed_err.code(), tonic::Code::InvalidArgument);
+    assert!(mixed_err.message().contains("homelab-2"), "{}", mixed_err.message());
+
+    let current = projects
+        .get_project(crate::proto::GetProjectRequest {
+            lookup: Some(crate::proto::get_project_request::Lookup::Slug("elo".to_owned())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.targets.len(), 1);
+    assert_eq!(current.targets[0].name, "garimpo-mutants");
+    let decision = current.targets[0].admissibility.as_ref().unwrap();
+    assert_eq!(decision.status(), crate::proto::TargetAdmissibilityStatus::Inadmissible);
+    assert!(decision.reason.as_deref().unwrap().contains("1024 MiB"));
 
     let tiny_toml = r#"
 [project]
@@ -1254,6 +1269,7 @@ memory_mib = 512
         ))
         .await
         .unwrap();
+    pair_batch_worker(&served.grpc_url, "large-worker", Some((4_000, 4_096))).await;
     let pinned_sync_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: "elo".to_owned(),

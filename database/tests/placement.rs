@@ -759,6 +759,28 @@ impl Fleet {
         worker: database::types::WorkerId,
         leased: &database::queries::ci_runs::LeasedJob,
     ) -> TestResult {
+        let outcome = self
+            .complete(
+                worker,
+                leased,
+                database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await?;
+        assert!(matches!(
+            outcome,
+            database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+        ));
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        worker: database::types::WorkerId,
+        leased: &database::queries::ci_runs::LeasedJob,
+        completion: database::queries::ci_runs::JobCompletion,
+        resources: Option<database::queries::ci_runs::JobAttemptResourceReport>,
+    ) -> Result<database::queries::ci_runs::CompleteJobOutcome, Box<dyn std::error::Error>> {
         let ttl =
             database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
         let outcome = self
@@ -777,24 +799,21 @@ impl Fleet {
                     started,
                     database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
                 ));
-                database::queries::ci_runs::complete_job(
+                database::queries::ci_runs::complete_job_with_summary(
                     connection,
                     worker,
                     leased.job.id,
                     leased.lease_id,
-                    &database::queries::ci_runs::JobCompletion::Succeeded {
-                        summary_markdown: None,
-                    },
+                    &completion,
                     None,
+                    None,
+                    None,
+                    resources.as_ref(),
                 )
                 .await
             })
             .await?;
-        assert!(matches!(
-            outcome,
-            database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
-        ));
-        Ok(())
+        Ok(outcome)
     }
 
     async fn lose_leases(&self) -> TestResult {
@@ -2315,6 +2334,169 @@ async fn a_lost_job_does_not_wait_for_a_fallback_that_cannot_hold_it() -> TestRe
     lose_on_desktop(2, "clippy").await?;
     assert_eq!(fleet.ask(desktop).await?, None, "homelab-2 can hold it, so it retries there");
     assert_eq!(fleet.ask(homelab).await?.map(|(name, _)| name).as_deref(), Some("clippy"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_solo_daemon_kill_follows_the_step_across_retries_and_branches_for_thirty_days()
+-> TestResult {
+    let fleet = Fleet::new().await?;
+    let home = fleet.homelab_2(NIX_DAEMON_LIMIT_MIB).await?;
+    let step = || job("filters", database::types::JobKind::Step, vec![]);
+    let run = fleet.run(1, vec![step()?]).await?;
+    let lane = database::queries::ci_runs::LeaseRequestLane::Build;
+    let first = fleet.ask_lane(home, lane).await?.ok_or("first build")?;
+    assert_eq!(fleet.leased_mib(home).await?, 2 * GIB);
+    let killed = database::queries::ci_runs::JobCompletion::OutOfMemory { summary_markdown: None };
+    let outcome = fleet.complete(home, &first, killed, None).await?;
+    let database::queries::ci_runs::CompleteJobOutcome::Requeued { retried, .. } = outcome else {
+        return Err("expected automatic retry".into());
+    };
+    assert_eq!(retried.kind, database::types::RetryKind::Automatic);
+    fleet.advance(8 * 60);
+    fleet.heartbeat_beside_daemon(home, free(10, 8), limited(NIX_DAEMON_LIMIT_MIB)?).await?;
+    assert_eq!(fleet.ask(home).await?, None);
+    let waits = fleet.waits(run).await?;
+    let reason = waits[0].as_deref().ok_or("waiting for a larger worker")?;
+    assert!(reason.contains("killed for memory on homelab-2"), "{reason}");
+    let other = fleet.pair_any("other").await?;
+    for limit in [NIX_DAEMON_LIMIT_MIB, 8 * GIB] {
+        fleet.heartbeat_beside_daemon(other, free(10, 8), limited(limit)?).await?;
+        assert_eq!(fleet.ask(other).await?, None);
+    }
+    let desktop = fleet.pair_any("desktop").await?;
+    fleet.heartbeat(desktop, Some(free(16, 12))).await?;
+    let retry = fleet.ask_lane(desktop, lane).await?.ok_or("retry on desktop")?;
+    let note = retry.job.placement.as_deref().ok_or("retry placement")?;
+    assert!(note.contains("killed for memory on homelab-2"), "{note}");
+    assert!(note.contains("only able worker"), "{note}");
+    let resources = database::queries::ci_runs::JobAttemptResourceReport {
+        usage: database::queries::job_resources::JobResourceUsage::try_from_raw(
+            Some(608),
+            Some(60_000),
+            None,
+            None,
+        )?,
+        from_cache: false,
+    };
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let outcome = fleet.complete(desktop, &retry, success, Some(resources)).await?;
+    assert!(matches!(outcome, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+    assert_eq!(fleet.expected_size("filters").await?.0, NIX_DAEMON_LIMIT_MIB);
+    fleet.rerun(run).await?;
+    assert_eq!(fleet.ask(home).await?, None);
+    let manual = fleet.ask_lane(desktop, lane).await?.ok_or("manual rerun")?;
+    fleet.finish(desktop, &manual).await?;
+    fleet.run(2, vec![step()?]).await?;
+    assert_eq!(fleet.ask(home).await?, None);
+    fleet.advance(29 * 86_400);
+    fleet.heartbeat_beside_daemon(home, free(10, 8), limited(NIX_DAEMON_LIMIT_MIB)?).await?;
+    assert_eq!(fleet.ask(home).await?, None);
+    fleet.advance(86_400);
+    fleet.heartbeat_beside_daemon(home, free(10, 8), limited(NIX_DAEMON_LIMIT_MIB)?).await?;
+    assert!(fleet.ask(home).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_overlapping_lease_is_shared_even_if_the_limit_changes() -> TestResult {
+    for remove_limit in [false, true] {
+        let fleet = Fleet::new().await?;
+        let home = fleet.homelab_2(NIX_DAEMON_LIMIT_MIB).await?;
+        let lane = database::queries::ci_runs::LeaseRequestLane::Build;
+        let run = fleet.run(1, vec![build("small")?]).await?;
+        let first = fleet.ask_lane(home, lane).await?.ok_or("solo build")?;
+        fleet.finish(home, &first).await?;
+        fleet.rerun(run).await?;
+        let retry = fleet.ask_lane(home, lane).await?.ok_or("rerun")?;
+        assert_eq!(first.job.id, retry.job.id);
+        assert_ne!(first.lease_id, retry.lease_id);
+        if remove_limit {
+            fleet.heartbeat(home, Some(free(10, 8))).await?;
+        }
+        fleet.run(2, vec![build("neighbour")?]).await?;
+        let neighbour = fleet.ask_lane(home, lane).await?.ok_or("neighbour")?;
+        fleet.finish(home, &neighbour).await?;
+        let (client, connection) =
+            tokio_postgres::connect(fleet.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let leases = client
+            .query(
+                "SELECT shared FROM job_daemon_leases WHERE job_id = $1 ORDER BY lease_id",
+                &[&*first.job.id],
+            )
+            .await?;
+        assert_eq!(leases.len(), 2);
+        assert!(!leases[0].get::<_, bool>(0));
+        assert!(leases[1].get::<_, bool>(0));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_daemon_kill_only_redirects_the_same_job() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let home = fleet.homelab_2(NIX_DAEMON_LIMIT_MIB).await?;
+    let lane = database::queries::ci_runs::LeaseRequestLane::Build;
+    fleet.measured(home, 100, "large", on_main(7 * GIB, 60)).await?;
+    fleet.run(1, vec![build("small")?]).await?;
+    let small = fleet.ask_lane(home, lane).await?.ok_or("small")?;
+    fleet.run(2, vec![build("large")?]).await?;
+    let large = fleet.ask_lane(home, lane).await?.ok_or("large")?;
+    fleet.finish(home, &large).await?;
+    let killed = database::queries::ci_runs::JobCompletion::OutOfMemory { summary_markdown: None };
+    let outcome = fleet.complete(home, &small, killed, None).await?;
+    assert!(matches!(outcome, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
+    fleet.advance(8 * 60);
+    assert_eq!(fleet.ask(home).await?, None);
+    assert_eq!(fleet.expected_size("small").await?.0, 2 * GIB);
+    let next = fleet.run(3, vec![build("small")?]).await?;
+    let leased = fleet.ask_lane(home, lane).await?.ok_or("a different run can use homelab")?;
+    assert_eq!(leased.job.run_id, next);
+    let desktop = fleet.pair_any("desktop").await?;
+    fleet.heartbeat(desktop, Some(free(16, 12))).await?;
+    let retry = fleet.ask_lane(desktop, lane).await?.ok_or("retry")?;
+    assert_eq!(retry.job.id, small.job.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_memory_failure_redirects_a_retry_by_setting() -> TestResult {
+    for oom in [false, true] {
+        let fleet = Fleet::new().await?;
+        let home = fleet.homelab_2(NIX_DAEMON_LIMIT_MIB).await?;
+        let mut step = job("filters", database::types::JobKind::Step, vec![])?;
+        step.max_attempts = database::types::ci::MaxAttempts::try_new(4)?;
+        step.spec_json = database::types::ci::JobSpecJson::try_new(
+            serde_json::json!({"ci_toml_step": "filters", "retries": 3}),
+        )?;
+        fleet.run(1, vec![step]).await?;
+        let lane = database::queries::ci_runs::LeaseRequestLane::Build;
+        for _ in 0..2 {
+            let leased = fleet.ask_lane(home, lane).await?.ok_or("automatic attempt")?;
+            let failure =
+                database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None };
+            let outcome = fleet.complete(home, &leased, failure, None).await?;
+            let database::queries::ci_runs::CompleteJobOutcome::Requeued { retried, .. } = outcome
+            else {
+                return Err("expected automatic retry".into());
+            };
+            assert_eq!(retried.kind, database::types::RetryKind::Automatic);
+        }
+        let third = fleet.ask_lane(home, lane).await?.ok_or("third build")?;
+        let failure = if oom {
+            database::queries::ci_runs::JobCompletion::OutOfMemory { summary_markdown: None }
+        } else {
+            database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None }
+        };
+        let outcome = fleet.complete(home, &third, failure, None).await?;
+        let database::queries::ci_runs::CompleteJobOutcome::Requeued { retried, .. } = outcome
+        else {
+            return Err("expected retry by setting".into());
+        };
+        assert_eq!(retried.kind, database::types::RetryKind::Setting);
+        assert_eq!(fleet.ask(home).await?.is_none(), oom);
+    }
     Ok(())
 }
 

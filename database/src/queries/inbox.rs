@@ -3,7 +3,6 @@ use diesel::expression::IntoSql as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
-use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const ACTIVE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(2_000).unwrap();
@@ -202,18 +201,6 @@ pub const FIXES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwra
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyses)]
-pub struct Solved {
-    #[diesel(select_expression = crate::schema::analyses::finding_fingerprint.assume_not_null())]
-    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
-    pub solutions_json: Option<serde_json::Value>,
-    #[diesel(select_expression = crate::schema::analyses::finished_at.assume_not_null())]
-    pub finished_at: time::OffsetDateTime,
-}
-
-#[derive(
-    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
-)]
 #[diesel(table_name = crate::schema::sentinel_explanations)]
 pub struct Explained {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
@@ -230,48 +217,6 @@ pub async fn last_explanations(
         .select(Explained::as_select())
         .load_up_to(connection, FIXES_MAX)
         .await
-}
-
-pub async fn last_investigations(
-    connection: &mut crate::ReadConnection<'_>,
-    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
-) -> Result<Vec<Solved>, crate::Error> {
-    assert!(fingerprints.len() <= usize::from(FIXES_MAX.get()));
-    crate::schema::analyses::table
-        .filter(crate::schema::analyses::finding_fingerprint.eq_any(fingerprints))
-        .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Completed))
-        .distinct_on(crate::schema::analyses::finding_fingerprint)
-        .order((
-            crate::schema::analyses::finding_fingerprint.asc(),
-            crate::schema::analyses::finished_at.desc(),
-            crate::schema::analyses::id.desc(),
-        ))
-        .select(Solved::as_select())
-        .load_up_to(connection, FIXES_MAX)
-        .await
-}
-
-pub async fn measured_suggestions(
-    connection: &mut crate::ReadConnection<'_>,
-    ids: &[crate::types::SuggestionId],
-) -> Result<Vec<crate::types::SuggestionId>, crate::Error> {
-    assert!(ids.len() <= usize::from(ITEMS_MAX.get()));
-    let mut measured = crate::schema::suggestion_signals::table
-        .filter(crate::schema::suggestion_signals::suggestion_id.eq_any(ids))
-        .select(crate::schema::suggestion_signals::suggestion_id)
-        .distinct()
-        .order(crate::schema::suggestion_signals::suggestion_id.asc())
-        .load_up_to(connection, ITEMS_MAX)
-        .await?;
-    let with_runs: Vec<crate::types::SuggestionId> = crate::schema::suggestion_runs::table
-        .filter(crate::schema::suggestion_runs::suggestion_id.eq_any(ids))
-        .select(crate::schema::suggestion_runs::suggestion_id)
-        .distinct()
-        .order(crate::schema::suggestion_runs::suggestion_id.asc())
-        .load_up_to(connection, ITEMS_MAX)
-        .await?;
-    measured.extend(with_runs);
-    Ok(measured)
 }
 
 pub async fn improved_insights(
@@ -347,7 +292,6 @@ pub async fn last_pull_requests(
 pub enum Item {
     Finding(crate::types::sentinel::SentinelFingerprint),
     Insight(crate::types::InsightId),
-    Suggestion(crate::types::SuggestionId),
 }
 
 impl Item {
@@ -356,34 +300,27 @@ impl Item {
         match self {
             Self::Finding(_) => Kind::Finding,
             Self::Insight(_) => Kind::Insight,
-            Self::Suggestion(_) => Kind::Suggestion,
         }
     }
 
     pub(crate) fn from_columns(
         fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
         insight: Option<crate::types::InsightId>,
-        suggestion: Option<crate::types::SuggestionId>,
     ) -> Self {
-        match (fingerprint, insight, suggestion) {
-            (Some(fingerprint), None, None) => Self::Finding(fingerprint),
-            (None, Some(id), None) => Self::Insight(id),
-            (None, None, Some(id)) => Self::Suggestion(id),
+        match (fingerprint, insight) {
+            (Some(fingerprint), None) => Self::Finding(fingerprint),
+            (None, Some(id)) => Self::Insight(id),
             _ => unreachable!("a CHECK keeps exactly one item in each row"),
         }
     }
 
     pub(crate) const fn columns(
         &self,
-    ) -> (
-        Option<&crate::types::sentinel::SentinelFingerprint>,
-        Option<crate::types::InsightId>,
-        Option<crate::types::SuggestionId>,
-    ) {
+    ) -> (Option<&crate::types::sentinel::SentinelFingerprint>, Option<crate::types::InsightId>)
+    {
         match self {
-            Self::Finding(fingerprint) => (Some(fingerprint), None, None),
-            Self::Insight(id) => (None, Some(*id), None),
-            Self::Suggestion(id) => (None, None, Some(*id)),
+            Self::Finding(fingerprint) => (Some(fingerprint), None),
+            Self::Insight(id) => (None, Some(*id)),
         }
     }
 }
@@ -392,7 +329,6 @@ impl Item {
 pub enum Kind {
     Finding,
     Insight,
-    Suggestion,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -400,7 +336,6 @@ pub enum Kind {
 struct RegradeRow {
     finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
     insight_id: Option<crate::types::InsightId>,
-    suggestion_id: Option<crate::types::SuggestionId>,
     ruled: crate::types::inbox::InboxGrade,
     chosen: Option<crate::types::inbox::InboxGrade>,
     chosen_at: time::OffsetDateTime,
@@ -418,7 +353,7 @@ pub struct Regrade {
 
 impl Regrade {
     fn from_row(row: RegradeRow) -> Self {
-        let item = Item::from_columns(row.finding_fingerprint, row.insight_id, row.suggestion_id);
+        let item = Item::from_columns(row.finding_fingerprint, row.insight_id);
         Self {
             item,
             ruled: row.ruled,
@@ -452,14 +387,6 @@ pub async fn last_regrades(
                 .load_up_to(connection, REGRADES_MAX)
                 .await?
         },
-        Kind::Suggestion => {
-            regrades
-                .filter(crate::schema::inbox_regrades::suggestion_id.is_not_null())
-                .distinct_on(crate::schema::inbox_regrades::suggestion_id)
-                .order((crate::schema::inbox_regrades::suggestion_id.asc(), newest))
-                .load_up_to(connection, REGRADES_MAX)
-                .await?
-        },
     };
     let regrades: Vec<Regrade> = rows.into_iter().map(Regrade::from_row).collect();
     assert!(regrades.iter().all(|regrade| regrade.item.kind() == kind));
@@ -473,13 +400,12 @@ pub async fn insert_regrade(
     chosen: Option<crate::types::inbox::InboxGrade>,
     admin: Option<crate::types::AdminUserId>,
 ) -> Result<(), crate::Error> {
-    let (fingerprint, insight, suggestion) = item.columns();
+    let (fingerprint, insight) = item.columns();
     let chosen_at = connection.now().get();
     diesel::insert_into(crate::schema::inbox_regrades::table)
         .values((
             crate::schema::inbox_regrades::finding_fingerprint.eq(fingerprint),
             crate::schema::inbox_regrades::insight_id.eq(insight),
-            crate::schema::inbox_regrades::suggestion_id.eq(suggestion),
             crate::schema::inbox_regrades::ruled.eq(ruled),
             crate::schema::inbox_regrades::chosen.eq(chosen),
             crate::schema::inbox_regrades::chosen_at.eq(chosen_at),
@@ -507,12 +433,6 @@ pub async fn regrades_of(
         Item::Insight(id) => {
             regrades
                 .filter(crate::schema::inbox_regrades::insight_id.eq(id))
-                .load_up_to(connection, HISTORY_MAX)
-                .await?
-        },
-        Item::Suggestion(id) => {
-            regrades
-                .filter(crate::schema::inbox_regrades::suggestion_id.eq(id))
                 .load_up_to(connection, HISTORY_MAX)
                 .await?
         },
@@ -550,7 +470,6 @@ impl Deed {
 struct DeedRow {
     finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
     insight_id: Option<crate::types::InsightId>,
-    suggestion_id: Option<crate::types::SuggestionId>,
     deed: crate::types::inbox::InboxDeed,
     archive_reason: Option<crate::types::inbox::ArchiveReason>,
     note: Option<crate::types::NonEmptyText>,
@@ -579,7 +498,7 @@ impl Done {
             _ => unreachable!("inbox_deeds_reason_of_archive"),
         };
         Self {
-            item: Item::from_columns(row.finding_fingerprint, row.insight_id, row.suggestion_id),
+            item: Item::from_columns(row.finding_fingerprint, row.insight_id),
             deed,
             note: row.note,
             admin: row.admin_user_id,
@@ -595,14 +514,13 @@ pub async fn insert_deed(
     note: Option<&crate::types::NonEmptyText>,
     admin: Option<crate::types::AdminUserId>,
 ) -> Result<(), crate::Error> {
-    let (fingerprint, insight, suggestion) = item.columns();
+    let (fingerprint, insight) = item.columns();
     let (deed, reason) = deed.columns();
     let at = connection.now().get();
     diesel::insert_into(crate::schema::inbox_deeds::table)
         .values((
             crate::schema::inbox_deeds::finding_fingerprint.eq(fingerprint),
             crate::schema::inbox_deeds::insight_id.eq(insight),
-            crate::schema::inbox_deeds::suggestion_id.eq(suggestion),
             crate::schema::inbox_deeds::deed.eq(deed),
             crate::schema::inbox_deeds::archive_reason.eq(reason),
             crate::schema::inbox_deeds::note.eq(note),
@@ -633,12 +551,6 @@ pub async fn deeds_of(
                 .load_up_to(connection, HISTORY_MAX)
                 .await?
         },
-        Item::Suggestion(id) => {
-            deeds
-                .filter(crate::schema::inbox_deeds::suggestion_id.eq(id))
-                .load_up_to(connection, HISTORY_MAX)
-                .await?
-        },
     };
     Ok(rows.into_iter().map(Done::from_row).collect())
 }
@@ -661,12 +573,6 @@ pub async fn archives(
         Kind::Insight => {
             deeds
                 .filter(crate::schema::inbox_deeds::insight_id.is_not_null())
-                .load_up_to(connection, REGRADES_MAX)
-                .await?
-        },
-        Kind::Suggestion => {
-            deeds
-                .filter(crate::schema::inbox_deeds::suggestion_id.is_not_null())
                 .load_up_to(connection, REGRADES_MAX)
                 .await?
         },

@@ -88,8 +88,8 @@ def main():
     problems = []
 
     calls = sorted({tuple(call) for call in documented_calls(guide)})
-    with tempfile.TemporaryDirectory() as empty:
-        for name, *arguments in calls:
+    for name, *arguments in calls:
+        with tempfile.TemporaryDirectory() as empty:
             done = subprocess.run(
                 [programs[name], *arguments],
                 cwd=empty,
@@ -102,7 +102,8 @@ def main():
             )
             print(f"exit {done.returncode}: {shlex.join([name, *arguments])}")
             if done.returncode == USAGE_ERROR:
-                problems.append(f"{shlex.join([name, *arguments])}: {done.stderr.splitlines()[0]}")
+                first = done.stderr.splitlines()[0]
+                problems.append(f"{shlex.join([name, *arguments])}: {first}")
 
     files = {title: (language, text) for language, title, text in blocks(guide) if title}
     server = options.garimpo.read_bytes()

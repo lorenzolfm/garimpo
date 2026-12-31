@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -22,11 +22,7 @@ let projectMutantsPage;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   mutantsLib = /** @type {typeof mutantsLib} */ (await vite.ssrLoadModule("/src/lib/mutants.ts"));
   runsProto = /** @type {typeof runsProto} */ (
@@ -553,6 +549,7 @@ describe("MutationReport and project mutants page SSR", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [report],
           schedules: [],
         },
@@ -658,6 +655,7 @@ describe("MutationReport and project mutants page SSR", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [],
           schedules: [
             {
@@ -968,6 +966,7 @@ describe("MutationReport and project mutants page SSR", () => {
           },
           fuzzing: { unacknowledgedCrashes: [] },
           pageTitle: "garimpo · Mutants",
+          targets: [],
           reports: [report],
           schedules: [
             {

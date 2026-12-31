@@ -41,7 +41,6 @@ let
 
   embeddedBy = {
     ".".settings = at ".env";
-    analyst.browserScripts = at "analyst/src/browser";
     database_runtime.migrations = at "migrations";
   };
   cratesWithTheirFiles =
@@ -69,7 +68,6 @@ let
     lineWidth.files = fileset.difference root (present [
       "README.md"
       "docs"
-      "examples/loops/recordings"
       "fuzz/corpus"
       "frontend/package-lock.json"
       "prototypes"
@@ -119,13 +117,13 @@ let
   };
 
   programs = {
-    analyst = package "garimpo-analyst";
     server = package "garimpo";
     web = {
       inherit proto;
       frontend = fileset.difference frontend (present [
         "frontend/.prettierignore"
         "frontend/.prettierrc"
+        "frontend/scripts/run-tests.js"
         "frontend/tests"
       ]);
     };

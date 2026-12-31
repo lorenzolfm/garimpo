@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
 const ITEM_DETAIL = path.join(SRC_DIR, "lib", "components", "inbox", "ItemDetail.svelte");
@@ -18,9 +18,6 @@ const MATCHES_PER_FILE_MAX = 64;
 
 const INBOX_SPLIT_SPECIFIERS = [
   "$lib/components/StepUpModal.svelte",
-  "$lib/components/loops/DesignCanvas.svelte",
-  "$lib/components/loops/DesignSystem.svelte",
-  "$lib/components/loops/SuggestionEvidence.svelte",
   "$lib/components/inbox/FixPlan.svelte",
   "$lib/components/inbox/FixResult.svelte",
   "$lib/components/inbox/ItemActivity.svelte",
@@ -35,9 +32,6 @@ const INBOX_SPLIT_SPECIFIERS = [
 
 const ITEM_DETAIL_DYNAMIC_IMPORTS = [
   "$lib/components/StepUpModal.svelte",
-  "$lib/components/loops/DesignCanvas.svelte",
-  "$lib/components/loops/DesignSystem.svelte",
-  "$lib/components/loops/SuggestionEvidence.svelte",
   "./FixPlan.svelte",
   "./FixResult.svelte",
   "./ItemActivity.svelte",
@@ -110,7 +104,6 @@ function makeBaseItem(overrides = {}) {
       subject: "payroll",
       probe: "db-pool",
       projectSlug: null,
-      loopName: null,
       state: "suggested",
       note: null,
       grade: "high",
@@ -196,11 +189,7 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
   let AdminPermissionsPage;
 
   before(async () => {
-    vite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    vite = await createTestViteServer({ appType: "custom" });
     ({ render } = await vite.ssrLoadModule("svelte/server"));
     stepUpLib = /** @type {typeof stepUpLib} */ (await vite.ssrLoadModule("/src/lib/step-up.ts"));
     stepUpModalMod = /** @type {typeof stepUpModalMod} */ (
@@ -350,60 +339,15 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
             fix: null,
             sources: [],
           },
-          suggestion: null,
         },
       }),
     );
     assert.ok(plainResult && "preloadedPanels" in plainResult);
     assert.deepEqual(plainResult.preloadedPanels, {
-      designCanvas: null,
-      designSystem: null,
       fixPlan: null,
       fixResult: null,
       runbook: null,
     });
-
-    const suggestionWithoutDesign = await inboxDetailLoadModule.load(
-      /** @type {any} */ ({
-        data: {
-          item: {
-            member: { kind: "suggestion", id: "01900000-0000-7000-8000-000000000003" },
-            plan: null,
-            fix: null,
-            sources: [],
-          },
-          suggestion: { design: null },
-        },
-      }),
-    );
-    assert.ok(suggestionWithoutDesign && "preloadedPanels" in suggestionWithoutDesign);
-    assert.deepEqual(suggestionWithoutDesign.preloadedPanels, {
-      designCanvas: null,
-      designSystem: null,
-      fixPlan: null,
-      fixResult: null,
-      runbook: null,
-    });
-
-    const designResult = await inboxDetailLoadModule.load(
-      /** @type {any} */ ({
-        data: {
-          item: {
-            member: { kind: "suggestion", id: "01900000-0000-7000-8000-000000000003" },
-            plan: null,
-            fix: null,
-            sources: [],
-          },
-          suggestion: { design: { system: {}, versions: [] } },
-        },
-      }),
-    );
-    assert.ok(designResult && "preloadedPanels" in designResult);
-    assert.equal(typeof designResult.preloadedPanels.designCanvas, "function");
-    assert.equal(typeof designResult.preloadedPanels.designSystem, "function");
-    assert.equal(designResult.preloadedPanels.fixPlan, null);
-    assert.equal(designResult.preloadedPanels.fixResult, null);
-    assert.equal(designResult.preloadedPanels.runbook, null);
 
     const findingWithPanels = await inboxDetailLoadModule.load(
       /** @type {any} */ ({
@@ -414,13 +358,10 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
             fix: { stage: "watching", rows: [], tried: [] },
             sources: [{ id: "runbook", label: "Runbook", text: "1. Check logs." }],
           },
-          suggestion: null,
         },
       }),
     );
     assert.ok(findingWithPanels && "preloadedPanels" in findingWithPanels);
-    assert.equal(findingWithPanels.preloadedPanels.designCanvas, null);
-    assert.equal(findingWithPanels.preloadedPanels.designSystem, null);
     assert.equal(typeof findingWithPanels.preloadedPanels.fixPlan, "function");
     assert.equal(typeof findingWithPanels.preloadedPanels.fixResult, "function");
     assert.equal(typeof findingWithPanels.preloadedPanels.runbook, "function");
@@ -428,8 +369,6 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
 
   it("renders initial SSR without StepUpModal and preloads visible panels", async () => {
     const emptyPanels = {
-      designCanvas: null,
-      designSystem: null,
       fixPlan: null,
       fixResult: null,
       runbook: null,
@@ -438,7 +377,6 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
     const { body: inboxBody } = render(ItemDetail, {
       props: {
         item: makeBaseItem(),
-        suggestion: null,
         hasFailed: false,
         now: Date.parse("2026-12-28T01:00:00.000Z"),
         passkeyEnrollment: "registered",
@@ -486,14 +424,13 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
     });
     const preloaded = await inboxDetailLoadModule.load(
       /** @type {any} */ ({
-        data: { item: itemWithRunbookAndPlan, suggestion: null },
+        data: { item: itemWithRunbookAndPlan },
       }),
     );
     assert.ok(preloaded && "preloadedPanels" in preloaded);
     const { body: preloadedBody } = render(ItemDetail, {
       props: {
         item: itemWithRunbookAndPlan,
-        suggestion: null,
         hasFailed: false,
         now: Date.parse("2026-12-28T01:00:00.000Z"),
         passkeyEnrollment: "registered",

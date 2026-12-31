@@ -8,11 +8,14 @@ pub const GITHUB_RAW_ACCEPT: &str = "application/vnd.github.raw+json";
 pub const CHECK_RUN_ANNOTATIONS_PER_REQUEST_MAX: usize = 50;
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8_000);
 const TOKEN_CACHE_TTL: std::time::Duration = std::time::Duration::from_mins(50);
 const JWT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(480);
 const IDLE_CONNECTIONS_MAX: usize = 8;
-const IDLE_CONNECTION_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const IDLE_CONNECTION_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const CONNECT_ADDRESSES_MAX: usize = 16;
+const COMMIT_CHECK_RUNS_PER_PAGE: usize = 100;
 const JOB_LOCKS_PRUNE_THRESHOLD: usize = 256;
 const TOKEN_CACHE_ENTRIES_MAX: usize = 64;
 const INSTALLATION_CACHE_ENTRIES_MAX: usize = 512;
@@ -41,6 +44,13 @@ const PULL_REQUESTS_PAGE_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const PULL_REQUESTS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const PULL_REQUESTS_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+const _: () = assert!(!CONNECT_TIMEOUT.is_zero());
+const _: () = assert!(CONNECT_TIMEOUT.as_millis() <= REQUEST_TIMEOUT.as_millis());
+const _: () = assert!(IDLE_CONNECTION_TTL.as_secs() > 0);
+const _: () = assert!(IDLE_CONNECTION_TTL.as_secs() < 60);
+const _: () = assert!(CONNECT_ADDRESSES_MAX > 0);
+const _: () = assert!(COMMIT_CHECK_RUNS_PER_PAGE > 0);
+const _: () = assert!(COMMIT_CHECK_RUNS_PER_PAGE <= 100);
 const _: () = assert!(OPERATION_TIMEOUT.as_millis() >= REQUEST_TIMEOUT.as_millis() * 3);
 const _: () =
     assert!(OPERATION_TIMEOUT.as_millis() < database::queries::outbox::HANDLING_MAX.as_millis());
@@ -314,11 +324,29 @@ struct PooledConnection {
 pub struct HttpTransport {
     base_url: ApiBaseUrl,
     tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+    connect_timeout: std::time::Duration,
     request_timeout: std::time::Duration,
     response_body_max_bytes: usize,
     response_frames_max: usize,
     private_hosts_only: bool,
     pool: std::sync::Arc<std::sync::Mutex<Vec<PooledConnection>>>,
+}
+
+const fn min_duration(
+    left: std::time::Duration,
+    right: std::time::Duration,
+) -> std::time::Duration {
+    if left.as_nanos() <= right.as_nanos() { left } else { right }
+}
+
+enum FirstAttemptError {
+    StaleSocket,
+    Transport(TransportError),
+}
+
+enum AcquiredConnection {
+    Pooled(PooledConnection),
+    Fresh(PooledConnection),
 }
 
 impl std::fmt::Debug for HttpTransport {
@@ -422,6 +450,7 @@ impl HttpTransport {
         Ok(Self {
             base_url,
             tls: tls_config,
+            connect_timeout: min_duration(CONNECT_TIMEOUT, request_timeout),
             request_timeout,
             response_body_max_bytes,
             response_frames_max,
@@ -436,10 +465,20 @@ impl HttpTransport {
         self.tls.as_ref()
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_connect_timeout(mut self, timeout: std::time::Duration) -> Self {
+        assert!(!timeout.is_zero());
+        assert!(timeout.as_nanos() <= self.request_timeout.as_nanos());
+        self.connect_timeout = timeout;
+        self
+    }
+
     #[must_use]
     pub const fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
         assert!(!timeout.is_zero());
         self.request_timeout = timeout;
+        self.connect_timeout = min_duration(CONNECT_TIMEOUT, timeout);
         self
     }
 
@@ -476,9 +515,22 @@ impl HttpTransport {
     ) -> Result<TransportResponse, TransportError> {
         assert!(request.path_and_query.starts_with('/'));
         let uri_path = self.base_url.full_path(request.path_and_query);
-        tokio::time::timeout(self.request_timeout, self.execute(&uri_path, &request))
+        let first = tokio::time::timeout(
+            self.request_timeout,
+            self.execute_first_attempt(&uri_path, &request),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout { after: self.request_timeout })?;
+        match first {
+            Ok(response) => Ok(response),
+            Err(FirstAttemptError::StaleSocket) => tokio::time::timeout(
+                self.request_timeout,
+                self.execute_fresh_attempt(&uri_path, &request),
+            )
             .await
-            .map_err(|_| TransportError::Timeout { after: self.request_timeout })?
+            .map_err(|_| TransportError::Timeout { after: self.request_timeout })?,
+            Err(FirstAttemptError::Transport(error)) => Err(error),
+        }
     }
 
     fn build_http_request(
@@ -533,6 +585,12 @@ impl HttpTransport {
     }
 
     async fn connect(&self) -> Result<PooledConnection, TransportError> {
+        tokio::time::timeout(self.connect_timeout, self.connect_inner())
+            .await
+            .map_err(|_| TransportError::Timeout { after: self.connect_timeout })?
+    }
+
+    async fn connect_inner(&self) -> Result<PooledConnection, TransportError> {
         let connect_host =
             self.base_url.host.trim_start_matches('[').trim_end_matches(']').to_owned();
         let addresses: Vec<std::net::SocketAddr> =
@@ -540,13 +598,16 @@ impl HttpTransport {
                 .await
                 .map_err(|error| TransportError::Transport(format!("connect failed: {error}")))?
                 .collect();
+        if addresses.is_empty() {
+            return Err(TransportError::Transport(
+                "connect failed: no resolved addresses".to_owned(),
+            ));
+        }
         if self.private_hosts_only && !addresses.iter().all(|found| is_private(found.ip())) {
             return Err(TransportError::NotPrivate);
         }
-        let tcp = tokio::net::TcpStream::connect(addresses.as_slice())
-            .await
-            .map_err(|error| TransportError::Transport(format!("connect failed: {error}")))?;
-        drop(tcp.set_nodelay(true));
+        let bounded = &addresses[..addresses.len().min(CONNECT_ADDRESSES_MAX)];
+        let tcp = connect_tcp(bounded).await?;
 
         let (sender, driver) = if let Some(tls_config) = self.tls.as_ref() {
             let server_name = rustls_pki_types::ServerName::try_from(connect_host)
@@ -577,39 +638,64 @@ impl HttpTransport {
         Ok(PooledConnection { sender, _driver: driver, idle_since: tokio::time::Instant::now() })
     }
 
-    async fn acquire_connection(&self) -> Result<(PooledConnection, bool), TransportError> {
+    async fn acquire_connection(&self) -> Result<AcquiredConnection, TransportError> {
         while let Some(mut pooled) = self.pop_pooled() {
             if pooled.sender.ready().await.is_ok() {
-                return Ok((pooled, true));
+                return Ok(AcquiredConnection::Pooled(pooled));
             }
             drop(pooled);
         }
         let fresh = self.connect().await?;
-        Ok((fresh, false))
+        Ok(AcquiredConnection::Fresh(fresh))
     }
 
-    async fn execute(
+    async fn execute_first_attempt(
         &self,
         uri_path: &str,
         request: &TransportRequest<'_>,
-    ) -> Result<TransportResponse, TransportError> {
-        let (mut conn, reused) = self.acquire_connection().await?;
-        let http_request = self.build_http_request(uri_path, request)?;
+    ) -> Result<TransportResponse, FirstAttemptError> {
+        let acquired = self.acquire_connection().await.map_err(FirstAttemptError::Transport)?;
+        let (mut conn, reused) = match acquired {
+            AcquiredConnection::Pooled(conn) => (conn, true),
+            AcquiredConnection::Fresh(conn) => (conn, false),
+        };
+        let http_request =
+            self.build_http_request(uri_path, request).map_err(FirstAttemptError::Transport)?;
         let response = match conn.sender.send_request(http_request).await {
             Ok(response) => response,
             Err(error) if reused && (error.is_closed() || error.is_incomplete_message()) => {
                 drop(conn);
-                conn = self.connect().await?;
-                let retry_request = self.build_http_request(uri_path, request)?;
-                conn.sender.send_request(retry_request).await.map_err(|retry_error| {
-                    TransportError::Transport(format!("HTTP send: {retry_error}"))
-                })?
+                return Err(FirstAttemptError::StaleSocket);
             },
             Err(error) => {
-                return Err(TransportError::Transport(format!("HTTP send: {error}")));
+                return Err(FirstAttemptError::Transport(TransportError::Transport(format!(
+                    "HTTP send: {error}"
+                ))));
             },
         };
+        self.read_response(conn, response).await.map_err(FirstAttemptError::Transport)
+    }
 
+    async fn execute_fresh_attempt(
+        &self,
+        uri_path: &str,
+        request: &TransportRequest<'_>,
+    ) -> Result<TransportResponse, TransportError> {
+        let mut conn = self.connect().await?;
+        let http_request = self.build_http_request(uri_path, request)?;
+        let response = conn
+            .sender
+            .send_request(http_request)
+            .await
+            .map_err(|error| TransportError::Transport(format!("HTTP send: {error}")))?;
+        self.read_response(conn, response).await
+    }
+
+    async fn read_response(
+        &self,
+        conn: PooledConnection,
+        response: http::Response<hyper::body::Incoming>,
+    ) -> Result<TransportResponse, TransportError> {
         let close_after = response_closes_connection(&response);
         let status = response.status();
         let (parts, mut incoming) = response.into_parts();
@@ -644,6 +730,40 @@ impl HttpTransport {
         }
         Ok(TransportResponse { status, headers: parts.headers, body: bytes::Bytes::from(body) })
     }
+}
+
+async fn connect_tcp(
+    addresses: &[std::net::SocketAddr],
+) -> Result<tokio::net::TcpStream, TransportError> {
+    assert_ne!(addresses, []);
+    assert!(addresses.len() <= CONNECT_ADDRESSES_MAX);
+    let mut last_error = None;
+    for &address in addresses {
+        let socket = match address {
+            std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
+            std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
+        };
+        let socket = match socket {
+            Ok(socket) => socket,
+            Err(error) => {
+                last_error = Some(error);
+                continue;
+            },
+        };
+        if let Err(error) = socket.set_keepalive(true) {
+            tracing::debug!(%address, %error, "failed to enable TCP keepalive on outbound socket");
+        }
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::debug!(%address, %error, "failed to enable TCP nodelay on outbound socket");
+        }
+        match socket.connect(address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let error =
+        last_error.unwrap_or_else(|| unreachable!("non-empty resolved addresses always attempt"));
+    Err(TransportError::Transport(format!("connect failed: {error}")))
 }
 
 fn response_closes_connection(response: &http::Response<hyper::body::Incoming>) -> bool {
@@ -832,6 +952,25 @@ struct CheckRunResponse {
 }
 
 #[derive(serde::Deserialize)]
+struct CommitCheckRunsResponse {
+    check_runs: Vec<ListedCheckRunResponse>,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedCheckRunApp {
+    id: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedCheckRunResponse {
+    id: i64,
+    #[serde(default)]
+    external_id: Option<String>,
+    #[serde(default)]
+    app: Option<ListedCheckRunApp>,
+}
+
+#[derive(serde::Deserialize)]
 struct RepoInstallationResponse {
     id: i64,
 }
@@ -881,8 +1020,6 @@ struct ClosingPullRequests {
 struct ClosingPullRequestNode {
     number: i32,
     state: String,
-    is_draft: bool,
-    #[serde(default)]
     merged_at: Option<String>,
     #[serde(default)]
     merge_commit: Option<MergeCommit>,
@@ -903,7 +1040,7 @@ struct RepositoryName {
 const TRACKED_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { \
      repository(owner: $owner, name: $repo) { issue(number: $number) { state \
      closedByPullRequestsReferences(first: 50, includeClosedPrs: true) { \
-     nodes { number state isDraft mergedAt mergeCommit { oid } \
+     nodes { number state mergedAt mergeCommit { oid } \
      repository { nameWithOwner } } } } } }";
 
 #[derive(serde::Deserialize)]
@@ -1023,6 +1160,18 @@ pub enum RepoIdLookup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatedCheckRun {
     pub check_run_id: database::types::PositiveBigint,
+    pub refreshed_installation_id: Option<database::types::PositiveBigint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedCheckRun {
+    pub id: database::types::PositiveBigint,
+    pub external_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitCheckRuns {
+    pub check_runs: Vec<ListedCheckRun>,
     pub refreshed_installation_id: Option<database::types::PositiveBigint>,
 }
 
@@ -1286,6 +1435,7 @@ pub struct Client {
     issue_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     issue_write_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     contents_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
+    clone_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     discussion_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     pull_request_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     tracking_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
@@ -1335,6 +1485,7 @@ impl Client {
             issue_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             issue_write_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             contents_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
+            clone_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             discussion_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             pull_request_tokens: std::sync::Arc::new(
                 tokio::sync::Mutex::new(RepoTokenCache::new()),
@@ -1733,7 +1884,23 @@ impl Client {
         installation_id: database::types::PositiveBigint,
         repository: &database::types::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
-        self.mint_repo_scoped_token(installation_id, repository, RepoTokenScope::ContentsRead).await
+        let minted = self
+            .get_or_mint_in_cache(
+                &self.clone_tokens,
+                installation_id,
+                repository,
+                RepoTokenScope::ContentsRead,
+            )
+            .await;
+        match minted {
+            Ok((token, _)) => Ok((*token.bearer).clone()),
+            Err(error @ GithubError::HttpStatus { status: 401 | 404, .. }) => {
+                let key = RepoTokenKey::new(installation_id, repository);
+                drop(self.clone_tokens.lock().await.remove(&key));
+                Err(error)
+            },
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn mint_clone_token_for_repo(
@@ -1809,7 +1976,7 @@ impl Client {
         repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
-    ) -> Result<features::loops::TrackedIssue, GithubError> {
+    ) -> Result<features::fixes::tracking::TrackedIssue, GithubError> {
         let payload = serde_json::json!({
             "query": TRACKED_ISSUE_QUERY,
             "variables": {
@@ -2076,12 +2243,19 @@ impl Client {
         repository: &database::types::GithubRepoName,
         scope: RepoTokenScope,
     ) -> Result<(RepoToken, TokenOrigin), GithubError> {
-        let key = RepoTokenKey::new(installation_id, repository);
-        let slot = self
-            .repo_token_cache(scope)
-            .lock()
+        self.get_or_mint_in_cache(self.repo_token_cache(scope), installation_id, repository, scope)
             .await
-            .slot(key.clone(), tokio::time::Instant::now());
+    }
+
+    async fn get_or_mint_in_cache(
+        &self,
+        cache: &tokio::sync::Mutex<RepoTokenCache>,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::GithubRepoName,
+        scope: RepoTokenScope,
+    ) -> Result<(RepoToken, TokenOrigin), GithubError> {
+        let key = RepoTokenKey::new(installation_id, repository);
+        let slot = cache.lock().await.slot(key.clone(), tokio::time::Instant::now());
         let mut origin = TokenOrigin::Cached;
         let token = slot
             .get_or_try_init(|| async {
@@ -2222,6 +2396,53 @@ impl Client {
         }
     }
 
+    pub async fn list_commit_check_runs(
+        &self,
+        installation_id: Option<database::types::PositiveBigint>,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        head_sha: &database::types::Commit,
+        check_name: &str,
+    ) -> Result<CommitCheckRuns, GithubError> {
+        assert_ne!(check_name, "");
+        let encoded_name = encode_uri_component(check_name);
+        let path = format!(
+            "/repos/{}/{}/commits/{}/check-runs?\
+             check_name={encoded_name}&app_id={}&filter=all&per_page={COMMIT_CHECK_RUNS_PER_PAGE}",
+            owner.as_str(),
+            repo.as_str(),
+            head_sha.as_str(),
+            *self.app_id,
+        );
+        if path.len() > URL_MAX_LEN {
+            return Err(GithubError::InvalidResponse(format!(
+                "commit check runs path exceeded {URL_MAX_LEN} bytes"
+            )));
+        }
+        let (response, refreshed_installation_id): (
+            CommitCheckRunsResponse,
+            Option<database::types::PositiveBigint>,
+        ) = self.send_get_with_installation_token(owner, repo, installation_id, &path).await?;
+        if response.check_runs.len() > COMMIT_CHECK_RUNS_PER_PAGE {
+            return Err(GithubError::InvalidResponse(format!(
+                "{} commit check runs exceeded page size {COMMIT_CHECK_RUNS_PER_PAGE}",
+                response.check_runs.len()
+            )));
+        }
+        let mut check_runs = Vec::with_capacity(response.check_runs.len());
+        for item in response.check_runs {
+            if item.app.is_some_and(|app| app.id != *self.app_id) {
+                continue;
+            }
+            let id = database::types::PositiveBigint::try_from(item.id).map_err(|_| {
+                GithubError::InvalidResponse(format!("check run id {} is not positive", item.id))
+            })?;
+            check_runs.push(ListedCheckRun { id, external_id: item.external_id });
+        }
+        assert!(check_runs.len() <= COMMIT_CHECK_RUNS_PER_PAGE);
+        Ok(CommitCheckRuns { check_runs, refreshed_installation_id })
+    }
+
     pub async fn create_check_run(
         &self,
         installation_id: Option<database::types::PositiveBigint>,
@@ -2283,6 +2504,40 @@ impl Client {
             )));
         }
         Ok(refreshed_installation_id)
+    }
+
+    async fn send_get_with_installation_token<Resp>(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        path: &str,
+    ) -> Result<(Resp, Option<database::types::PositiveBigint>), GithubError>
+    where
+        Resp: serde::de::DeserializeOwned,
+    {
+        assert!(path.starts_with('/'));
+        assert!(path.len() <= URL_MAX_LEN);
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.with_installation_refresh(
+                owner,
+                repo,
+                hint_installation_id,
+                TokenInvalidation::BeforeInstallationLookup,
+                |installation_id| {
+                    self.send_with_scoped_token(
+                        installation_id,
+                        InstallationTokenScope::ChecksWrite,
+                        http::Method::GET,
+                        path,
+                        None,
+                    )
+                },
+            ),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
     }
 
     async fn send_with_installation_token<Req, Resp>(
@@ -2380,6 +2635,11 @@ impl Client {
             .entries
             .retain(|key, _| key.installation_id != installation_id);
         self.contents_tokens
+            .lock()
+            .await
+            .entries
+            .retain(|key, _| key.installation_id != installation_id);
+        self.clone_tokens
             .lock()
             .await
             .entries
@@ -3154,14 +3414,14 @@ impl features::insights::IssueStatusFetcher for Client {
     }
 }
 
-impl features::loops::IssueTracker for Client {
+impl features::fixes::tracking::IssueTracker for Client {
     fn track_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,
         repo: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
-    ) -> features::loops::Tracking<'a> {
+    ) -> features::fixes::tracking::Tracking<'a> {
         Box::pin(async move {
             self.track_issue(owner, repo, installation_id, issue_number)
                 .await
@@ -3382,168 +3642,32 @@ impl features::github::RepoFileFetcher for Client {
     }
 }
 
-fn build_branch_ref_path(
-    owner: &database::types::GithubLogin,
-    repo: &database::types::GithubRepoName,
-    default_branch: &str,
-) -> Result<String, GithubError> {
-    if default_branch.is_empty()
-        || default_branch.len() > REPO_FILE_REF_MAX_LEN
-        || default_branch.starts_with('/')
-        || default_branch.ends_with('/')
-        || default_branch.chars().any(char::is_control)
-    {
-        return Err(GithubError::InvalidResponse(format!(
-            "invalid default branch '{default_branch}'"
-        )));
-    }
-    let mut encoded_segments = Vec::new();
-    for segment in default_branch.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(GithubError::InvalidResponse(format!(
-                "invalid default branch '{default_branch}'"
-            )));
-        }
-        encoded_segments.push(encode_uri_component(segment));
-    }
-    let encoded_branch = encoded_segments.join("/");
-    let full =
-        format!("/repos/{}/{}/git/ref/heads/{encoded_branch}", owner.as_str(), repo.as_str());
-    assert!(full.starts_with('/'));
-    assert!(full.len() <= URL_MAX_LEN);
-    Ok(full)
-}
-
-impl Client {
-    async fn resolve_branch_head_inner(
-        &self,
-        owner: &database::types::GithubLogin,
-        repo: &database::types::GithubRepoName,
-        hint_installation_id: Option<database::types::PositiveBigint>,
-        default_branch: &str,
-    ) -> Result<Option<database::types::Commit>, GithubError> {
-        let path = build_branch_ref_path(owner, repo, default_branch)?;
-        let path_ref = path.as_str();
-        let expected_ref = format!("refs/heads/{default_branch}");
-        let (reference, _) = self
-            .with_installation_refresh(
-                owner,
-                repo,
-                hint_installation_id,
-                TokenInvalidation::OnInstallationChange,
-                |installation_id| async move {
-                    let (mut token, origin) = self
-                        .get_or_mint_repo_scoped_token(
-                            installation_id,
-                            repo,
-                            RepoTokenScope::ContentsRead,
-                        )
-                        .await?;
-                    let mut response: Result<GitReference, GithubError> =
-                        self.send_get(path_ref, token.bearer.as_str()).await;
-                    if origin == TokenOrigin::Cached
-                        && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
-                    {
-                        self.contents_tokens.lock().await.remove_rejected(&token);
-                        (token, _) = self
-                            .get_or_mint_repo_scoped_token(
-                                installation_id,
-                                repo,
-                                RepoTokenScope::ContentsRead,
-                            )
-                            .await?;
-                        response = self.send_get(path_ref, token.bearer.as_str()).await;
-                    }
-                    if matches!(response, Err(GithubError::HttpStatus { status: 401, .. })) {
-                        self.contents_tokens.lock().await.remove_rejected(&token);
-                    }
-                    response
-                },
-            )
-            .await?;
-        if reference.name != expected_ref {
-            return Ok(None);
-        }
-        Ok(reference.object.sha.parse().ok())
-    }
-}
-
-impl features::analyses::context_files::ContextFileReader for Client {
-    fn resolve_default_branch_head<'a>(
-        &'a self,
-        owner: &'a database::types::GithubLogin,
-        repository: &'a database::types::GithubRepoName,
-        installation_id: Option<database::types::PositiveBigint>,
-        default_branch: &'a str,
-    ) -> features::analyses::context_files::BranchHeadFuture<'a> {
-        Box::pin(async move {
-            match tokio::time::timeout(
-                OPERATION_TIMEOUT,
-                self.resolve_branch_head_inner(owner, repository, installation_id, default_branch),
-            )
-            .await
-            {
-                Ok(Ok(sha)) => sha,
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        %error,
-                        default_branch,
-                        "failed to resolve default branch head commit for loop context"
-                    );
-                    None
-                },
-                Err(_) => {
-                    tracing::warn!(
-                        default_branch,
-                        "timed out resolving default branch head commit for loop context"
-                    );
-                    None
-                },
-            }
-        })
-    }
-
-    fn fetch_context_file<'a>(
-        &'a self,
-        owner: &'a database::types::GithubLogin,
-        repository: &'a database::types::GithubRepoName,
-        installation_id: Option<database::types::PositiveBigint>,
-        file_path: &'a str,
-        commit_sha: database::types::Commit,
-        max_bytes: usize,
-    ) -> features::analyses::context_files::ContextFileFuture<'a> {
-        Box::pin(async move {
-            match self
-                .fetch_repo_file(
-                    owner,
-                    repository,
-                    installation_id,
-                    file_path,
-                    commit_sha.as_str(),
-                    max_bytes,
-                )
-                .await
-            {
-                Ok(RepoFileFetch { file: RepoFileLookup::Found(content), .. }) => {
-                    features::analyses::context_files::ContextFileFetch::Loaded(content)
-                },
-                Ok(RepoFileFetch { file: RepoFileLookup::NotFound, .. }) => {
-                    features::analyses::context_files::ContextFileFetch::Missing
-                },
-                Err(GithubError::ResponseTooLarge { bytes, .. }) => {
-                    features::analyses::context_files::ContextFileFetch::Oversized { bytes }
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        file_path,
-                        commit = commit_sha.as_str(),
-                        "failed to fetch loop context file"
-                    );
-                    features::analyses::context_files::ContextFileFetch::Unreadable
-                },
-            }
-        })
+fn parse_closing_pull_request(
+    pull: ClosingPullRequestNode,
+) -> Result<features::fixes::tracking::ClosingPullRequest, GithubError> {
+    let number = pull.number.try_into().map_err(|_| {
+        GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
+    })?;
+    match (pull.state.as_str(), pull.merged_at) {
+        ("OPEN", None) => Ok(features::fixes::tracking::ClosingPullRequest::Open(number)),
+        ("CLOSED", None) => Ok(features::fixes::tracking::ClosingPullRequest::Closed(number)),
+        ("MERGED", Some(at)) => {
+            let at =
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .map_err(|error| {
+                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
+                    })?;
+            let commit = pull.merge_commit.map(|merged| merged.oid.parse()).transpose().map_err(
+                |error| GithubError::InvalidResponse(format!("invalid pull mergeCommit: {error}")),
+            )?;
+            Ok(features::fixes::tracking::ClosingPullRequest::Merged(
+                database::queries::fixes::Merge { pull_request: number, at, commit },
+            ))
+        },
+        (state, _) => Err(GithubError::InvalidResponse(format!(
+            "pull request #{} has invalid state {state:?} or inconsistent mergedAt",
+            *number
+        ))),
     }
 }
 
@@ -3551,7 +3675,7 @@ fn parse_tracked_issue(
     response: TrackedIssueResponse,
     owner: &database::types::GithubLogin,
     repo: &database::types::GithubRepoName,
-) -> Result<features::loops::TrackedIssue, GithubError> {
+) -> Result<features::fixes::tracking::TrackedIssue, GithubError> {
     if let Some(error) = response.errors.first() {
         let mut message = error.message.clone();
         message.truncate(message.floor_char_boundary(ERROR_BODY_SNIPPET_MAX_BYTES));
@@ -3576,36 +3700,9 @@ fn parse_tracked_issue(
         if !pull.repository.name_with_owner.eq_ignore_ascii_case(&own) {
             continue;
         }
-        let state = match (pull.state.as_str(), pull.is_draft) {
-            ("OPEN", true) => features::loops::PullRequestState::Draft,
-            ("OPEN", false) => features::loops::PullRequestState::Open,
-            ("MERGED", _) => features::loops::PullRequestState::Merged,
-            ("CLOSED", _) => features::loops::PullRequestState::Closed,
-            (other, _) => {
-                return Err(GithubError::InvalidResponse(format!(
-                    "unexpected GitHub pull request state {other:?}"
-                )));
-            },
-        };
-        let number = pull.number.try_into().map_err(|_| {
-            GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
-        })?;
-        let merge = pull
-            .merged_at
-            .map(|at| {
-                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
-                    .map(|at| features::loops::Merge {
-                        at,
-                        commit: pull.merge_commit.and_then(|merged| merged.oid.parse().ok()),
-                    })
-                    .map_err(|error| {
-                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
-                    })
-            })
-            .transpose()?;
-        closed_by.push(features::loops::ClosingPullRequest { number, state, merge });
+        closed_by.push(parse_closing_pull_request(pull)?);
     }
-    Ok(features::loops::TrackedIssue { is_open, closed_by })
+    Ok(features::fixes::tracking::TrackedIssue { is_open, closed_by })
 }
 
 fn parse_issue_status_response(
@@ -3796,6 +3893,20 @@ impl features::mcp::RefResolver for Client {
 
 #[cfg(test)]
 mod tests {
+    const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBiTCCAS6gAwIBAgITZQQ10SPj41DQzv+LgUPHyoIXTzAKBggqhkjOPQQDAjAa
+MRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwHhcNMjYxMjE1MDAzNDM5WhcNMzYx
+MjEyMDAzNDM5WjAaMRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwWTATBgcqhkjO
+PQIBBggqhkjOPQMBBwNCAARt+6tW7KhiQc1ntNT1igaYrp3YW7ZMNjreg+TQBjOq
+Ufs6oABKc2uZU8CV6KdFmPgbnAvMlwFo/HeZLvt678Xuo1MwUTAdBgNVHQ4EFgQU
+dC4w9MOOb7ZoFfnVCZb1DTUPZAYwHwYDVR0jBBgwFoAUdC4w9MOOb7ZoFfnVCZb1
+DTUPZAYwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA3MLq7BJs
+69KwCZ1g+GBf8AdD7WP8RmdtGLP28gHnbfsCIQCZdodrhMue2b9hfKlR6LZEGgCk
+fkNCo6xzgu++DC8bJw==
+-----END CERTIFICATE-----
+";
+
     #[test]
     fn api_base_url_rejects_whitespace_control_and_invalid_tls_host() {
         assert!("https://api.github.com".parse::<crate::github::client::ApiBaseUrl>().is_ok());
@@ -4033,9 +4144,9 @@ mod tests {
                         )
                     }
                 } else if method == http::Method::POST && path == "/graphql" {
-                    let pull = |number: i32, state: &str, draft: bool, repo: &str| {
+                    let pull = |number: i32, state: &str, repo: &str| {
                         serde_json::json!({
-                            "number": number, "state": state, "isDraft": draft,
+                            "number": number, "state": state,
                             "repository": { "nameWithOwner": repo }
                         })
                     };
@@ -4049,8 +4160,8 @@ mod tests {
                         serde_json::json!({ "data": { "repository": { "issue": {
                             "state": "OPEN",
                             "closedByPullRequestsReferences": { "nodes": [
-                                pull(7, "OPEN", true, "lorenzolfm/garimpo"),
-                                pull(8, "OPEN", false, "someone/fork"),
+                                pull(7, "OPEN", "lorenzolfm/garimpo"),
+                                pull(8, "OPEN", "someone/fork"),
                                 null
                             ] }
                         } } } })
@@ -4159,6 +4270,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_closing_pull_request_has_a_merge_time_exactly_when_merged() {
+        let parse = |state: &str, at: Option<&str>, oid: Option<&str>| {
+            let pull = serde_json::json!({
+                "number": 8, "state": state, "mergedAt": at,
+                "mergeCommit": oid.map(|oid| serde_json::json!({ "oid": oid })),
+                "repository": { "nameWithOwner": "acme/shop" }
+            });
+            super::parse_closing_pull_request(serde_json::from_value(pull).unwrap())
+        };
+        let at = Some("1970-01-01T00:00:00Z");
+        let sha = "a".repeat(40);
+        let number = 8.try_into().unwrap();
+        for state in ["OPEN", "CLOSED"] {
+            assert!(parse(state, at, None).is_err());
+        }
+        assert!(parse("MERGED", None, Some(&sha)).is_err());
+        assert!(parse("MERGED", Some("invalid"), None).is_err());
+        assert!(parse("MERGED", at, Some("invalid")).is_err());
+        assert!(parse("UNKNOWN", None, None).is_err());
+        assert_eq!(
+            parse("CLOSED", None, None).unwrap(),
+            features::fixes::tracking::ClosingPullRequest::Closed(number)
+        );
+        for oid in [None, Some(sha.as_str())] {
+            let merge = database::queries::fixes::Merge {
+                pull_request: number,
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                commit: oid.map(|raw| raw.parse().unwrap()),
+            };
+            assert_eq!(
+                parse("MERGED", at, oid).unwrap(),
+                features::fixes::tracking::ClosingPullRequest::Merged(merge)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_tracked_issue_names_the_pull_requests_of_its_repository_that_close_it() {
         let state = MockIssueGithubState::new();
@@ -4171,12 +4319,11 @@ mod tests {
         };
 
         let issue = track(3).await.unwrap();
-        let draft = features::loops::ClosingPullRequest {
-            merge: None,
-            number: 7.try_into().unwrap(),
-            state: features::loops::PullRequestState::Draft,
-        };
-        assert_eq!(issue, features::loops::TrackedIssue { is_open: true, closed_by: vec![draft] });
+        let open = features::fixes::tracking::ClosingPullRequest::Open(7.try_into().unwrap());
+        assert_eq!(
+            issue,
+            features::fixes::tracking::TrackedIssue { is_open: true, closed_by: vec![open] }
+        );
         let error = track(404).await.unwrap_err();
         assert!(error.to_string().contains("Could not resolve"), "{error}");
 
@@ -4597,19 +4744,6 @@ mod tests {
 
     #[test]
     fn shared_tls_loads_ca_bundle_once_and_reuses_arc_across_https_transports() {
-        const TEST_CA_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBiTCCAS6gAwIBAgITZQQ10SPj41DQzv+LgUPHyoIXTzAKBggqhkjOPQQDAjAa
-MRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwHhcNMjYxMjE1MDAzNDM5WhcNMzYx
-MjEyMDAzNDM5WjAaMRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwWTATBgcqhkjO
-PQIBBggqhkjOPQMBBwNCAARt+6tW7KhiQc1ntNT1igaYrp3YW7ZMNjreg+TQBjOq
-Ufs6oABKc2uZU8CV6KdFmPgbnAvMlwFo/HeZLvt678Xuo1MwUTAdBgNVHQ4EFgQU
-dC4w9MOOb7ZoFfnVCZb1DTUPZAYwHwYDVR0jBBgwFoAUdC4w9MOOb7ZoFfnVCZb1
-DTUPZAYwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA3MLq7BJs
-69KwCZ1g+GBf8AdD7WP8RmdtGLP28gHnbfsCIQCZdodrhMue2b9hfKlR6LZEGgCk
-fkNCo6xzgu++DC8bJw==
------END CERTIFICATE-----
-";
         let path = std::env::temp_dir()
             .join(format!("garimpo-shared-tls-test-{}.pem", std::process::id()));
         std::fs::write(&path, TEST_CA_PEM).unwrap();
@@ -4805,152 +4939,6 @@ fkNCo6xzgu++DC8bJw==
             crate::github::client::RepoFileLookup::Found("slug = \"elo\"\n".to_owned())
         );
         assert_eq!(token_mints.load(std::sync::atomic::Ordering::SeqCst), 2);
-        server.abort();
-    }
-
-    #[test]
-    fn build_branch_ref_path_encodes_segments_and_rejects_traversal() {
-        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
-        let repo = database::types::GithubRepoName::try_from("elo").unwrap();
-        assert_eq!(
-            super::build_branch_ref_path(&owner, &repo, "main").unwrap(),
-            "/repos/lorenzolfm/elo/git/ref/heads/main"
-        );
-        assert_eq!(
-            super::build_branch_ref_path(&owner, &repo, "release/v1#2?x=1").unwrap(),
-            "/repos/lorenzolfm/elo/git/ref/heads/release/v1%232%3Fx%3D1"
-        );
-        for bad in ["", "/main", "main/", "a//b", ".", "..", "a/../b", "main\n"] {
-            assert!(super::build_branch_ref_path(&owner, &repo, bad).is_err(), "{bad}");
-        }
-    }
-
-    #[tokio::test]
-    async fn context_file_reader_classifies_loaded_missing_oversized_and_unreadable() {
-        use features::analyses::context_files::ContextFileReader as _;
-
-        const TEST_PKCS1_BODY: &str = concat!(
-            "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
-            "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
-            "kIox2uPp3Zji9WnfuZ6Qr7zsCEKAEvLOE2KMcvp+865SCk/UBC1KjFbgnRDOM5yF",
-            "DAFIIh3Qlg3MwajY5iq+VDFHblDcZXCocbmQFk1Q138tpPYYDN5srXYpzBp+r4TH",
-            "qDyL9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3",
-            "fXUip0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQABAoIBABf0x7niVyqn/spT",
-            "q3XbuUZJtL72bOCUaYKXHXVAHsHtXzzUBhrlmxANvOC7DZwcQM4sRhCM4nxBqLDo",
-            "00BDZ9GukyHaKsaPY4VitccIZn25TKdKtFBHq4J0qtszQnDqLT3IVOy9u3FTMnFf",
-            "ILhX/5oGgvcdhlmHgMIgMZ7cmA4yYwz7oa0ogXjtbFYp/edh5kEqcai7pNt8h/M4",
-            "ZmOu0bnwf5ucHxtK5WvkywZzh63bru3M0+XNuJ2tkLb96zvTkqcAqylX3cQu6g3O",
-            "ztClFMcZJoxOD5S4qIpzJ72P4ahwMklS3xKnUQngC2LQksP/ubznaEI+dYTBlyLh",
-            "2sQ7KsECgYEA6wz35Qo9S4nbezstJT+GR7MVWRccF4MPPQElwbSAnP/dJnx7XuCX",
-            "gQ+62ark0ZPnFINkc9MtXxZD1xO+BgFbZBHnFhCPQFPVioAhWOqp64OA/H3ZRsOn",
-            "7yIgPLqzUq2bzvarq9ygtQc4LbDxUcajtzbv3BaqAtIpeRY22YLc7w8CgYEAwHmO",
-            "L/K37Gqlie1Pa6WkTn0thPWyedPu4TbeZF+1gjkRfVeQlM50eCITH2wwzska9Mqe",
-            "1ncSrcGhwN5VGNX5Nve2jLBFRDl0CjdpUl+3V6RzViReJd9RPdiU+IOghyQGXnAr",
-            "sERR1/qfPbIXqqLc0v6Z4EEYvbbBKOGS8dEkAokCgYAh7qRWz0yb/BHQT3Gr/+it",
-            "rx+01c47YrMvdlvyA9HRWGqfpLbWsouMmS27QJ151+UzI+i7g8/3+yneAb6b9VQx",
-            "NRhsKgXUHoYkUWz+/hl7o2dai/xy58n1jrKisb0zgVaN4TRVQit9Fsa4aePcj1WR",
-            "HIAyAJ+Yeqh8D4XpjqfAZwKBgQCR55NxpXznKrDyLYLXB2nWVe37rITu9UlQUFel",
-            "nyfo33nymj5vj1Ga/7mfSFR3bNuSVUazLPBr5yzHF8NKYGna0U0AuV7IqQTd+cNN",
-            "PmGtfmwwEMGN1Aux5kyHVsCJsTViwYVcyW2BW+r6ydZG886R446iALbQmYkzhEvw",
-            "I6o4gQKBgH6mGwLYH0ri8WNrOwlGp1yZKR1Yh49nDcWbgB3vWeqHgpnqm0d2Tme9",
-            "gHMD4cnG+pdSSXpZHVLyuy2tIzPbtzotLfnB739WS+IH/kJvw/3sMSYtsA40q05t",
-            "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
-        );
-
-        let sha_hex = "8eb6fc8c243a142cb9cff81b559ad4b6ab2140a5";
-        let app =
-            axum::Router::new().fallback(move |method: http::Method, uri: http::Uri| async move {
-                use axum::response::IntoResponse as _;
-
-                if method == http::Method::POST
-                    && uri.path() == "/app/installations/777/access_tokens"
-                {
-                    return (
-                        http::StatusCode::CREATED,
-                        axum::Json(serde_json::json!({ "token": "ghs_contents_0" })),
-                    )
-                        .into_response();
-                }
-                if method == http::Method::GET
-                    && uri.path() == "/repos/lorenzolfm/elo/git/ref/heads/main"
-                {
-                    return (
-                        http::StatusCode::OK,
-                        axum::Json(serde_json::json!({
-                            "ref": "refs/heads/main",
-                            "object": { "sha": sha_hex }
-                        })),
-                    )
-                        .into_response();
-                }
-                if method == http::Method::GET {
-                    match uri.path() {
-                        "/repos/lorenzolfm/elo/contents/ok.md" => {
-                            return (http::StatusCode::OK, "hello\n").into_response();
-                        },
-                        "/repos/lorenzolfm/elo/contents/big.md" => {
-                            return (http::StatusCode::OK, "x".repeat(64)).into_response();
-                        },
-                        "/repos/lorenzolfm/elo/contents/huge.md" => {
-                            return (
-                                http::StatusCode::OK,
-                                "x".repeat(super::RESPONSE_BODY_MAX_BYTES + 1),
-                            )
-                                .into_response();
-                        },
-                        "/repos/lorenzolfm/elo/contents/bin.dat" => {
-                            return (http::StatusCode::OK, vec![0xff_u8, 0xfe_u8]).into_response();
-                        },
-                        _ => {},
-                    }
-                }
-                (http::StatusCode::NOT_FOUND, "not found").into_response()
-            });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            drop(axum::serve(listener, app).await);
-        });
-
-        let pem = format!(
-            "-----BEGIN RSA PRIVATE KEY-----\n{TEST_PKCS1_BODY}\n-----END RSA PRIVATE KEY-----\n"
-        );
-        let client = crate::github::client::Client::new(
-            database::types::PositiveBigint::try_from(123_456).unwrap(),
-            crate::github::jwt::AppPrivateKey::from_pem(&pem).unwrap(),
-            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap(),
-            "https://garimpo.example.test".parse().unwrap(),
-            None,
-        )
-        .unwrap();
-        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
-        let repo = database::types::GithubRepoName::try_from("elo").unwrap();
-        let inst = Some(database::types::PositiveBigint::try_from(777).unwrap());
-        let expected_sha: database::types::Commit = sha_hex.parse().unwrap();
-
-        let head = client.resolve_default_branch_head(&owner, &repo, inst, "main").await;
-        assert_eq!(head, Some(expected_sha));
-
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "ok.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Loaded("hello\n".to_owned())
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "missing.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Missing
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "big.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Oversized { bytes: Some(64) }
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "huge.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Oversized { bytes: None }
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "bin.dat", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Unreadable
-        );
         server.abort();
     }
 
@@ -5231,5 +5219,344 @@ fkNCo6xzgu++DC8bJw==
             .unwrap();
         let error = crate::github::client::parse_pull_request_summary(&bad_merged_at).unwrap_err();
         assert!(error.to_string().contains("invalid merged_at"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn mint_clone_token_caches_repo_token_and_invalidates_on_auth_failure() {
+        let token_bodies =
+            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let fail_status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let app = axum::Router::new().route(
+            "/app/installations/{id}/access_tokens",
+            axum::routing::post({
+                let token_bodies = std::sync::Arc::clone(&token_bodies);
+                let fail_status = std::sync::Arc::clone(&fail_status);
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let token_bodies = std::sync::Arc::clone(&token_bodies);
+                    let fail_status = std::sync::Arc::clone(&fail_status);
+                    async move {
+                        let status_code = fail_status.swap(0, std::sync::atomic::Ordering::SeqCst);
+                        if status_code != 0 {
+                            let status = http::StatusCode::from_u16(status_code).unwrap();
+                            return (
+                                status,
+                                axum::Json(serde_json::json!({ "message": "rejected" })),
+                            );
+                        }
+                        let mut guard = token_bodies.lock().await;
+                        guard.push(body);
+                        let idx = guard.len();
+                        (
+                            http::StatusCode::CREATED,
+                            axum::Json(serde_json::json!({
+                                "token": format!("ghs_clone_token_{idx}")
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let key = crate::github::jwt::tests::test_private_key();
+        let api_base: crate::github::client::ApiBaseUrl =
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+        let details_base: crate::github::client::DetailsBaseUrl =
+            "https://garimpo.example.test".parse().unwrap();
+        let client = crate::github::client::Client::new(
+            database::types::PositiveBigint::try_from(123_456).unwrap(),
+            key,
+            api_base,
+            details_base,
+            None,
+        )
+        .unwrap();
+        let installation_id = database::types::PositiveBigint::try_from(777).unwrap();
+        let repo = database::types::GithubRepoName::try_from("garimpo").unwrap();
+
+        let first = client.mint_clone_token(installation_id, &repo).await.unwrap();
+        let second = client.mint_clone_token(installation_id, &repo).await.unwrap();
+        assert_eq!(first.as_str(), "ghs_clone_token_1");
+        assert_eq!(second.as_str(), "ghs_clone_token_1");
+        assert_eq!(token_bodies.lock().await.len(), 1);
+        assert_eq!(
+            token_bodies.lock().await[0],
+            serde_json::json!({
+                "repositories": ["garimpo"],
+                "permissions": { "contents": "read" }
+            })
+        );
+
+        client.evict_all_cached_tokens(installation_id).await;
+        fail_status.store(404, std::sync::atomic::Ordering::SeqCst);
+        let err = client.mint_clone_token(installation_id, &repo).await.unwrap_err();
+        assert!(matches!(err, crate::github::client::GithubError::HttpStatus { status: 404, .. }));
+
+        let third = client.mint_clone_token(installation_id, &repo).await.unwrap();
+        assert_eq!(third.as_str(), "ghs_clone_token_2");
+        assert_eq!(token_bodies.lock().await.len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_transport_enforces_connect_timeout_and_gives_stale_retries_fresh_budget() {
+        use tokio::io::AsyncReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        assert!(
+            crate::github::client::IDLE_CONNECTION_TTL < std::time::Duration::from_secs(60),
+            "idle connection TTL should be shorter than 60s"
+        );
+        assert!(
+            crate::github::client::CONNECT_TIMEOUT < crate::github::client::REQUEST_TIMEOUT,
+            "connect timeout should be shorter than request timeout"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_server = std::sync::Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let count = accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    if count == 1 {
+                        let Ok(read) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        let reply = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\
+                                     connection: keep-alive\r\n\r\nok";
+                        if stream.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if stream.read(&mut buf).await.unwrap_or(0) > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                        }
+                        return;
+                    }
+                    if stream.read(&mut buf).await.unwrap_or(0) > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                        let reply = "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\
+                                     connection: close\r\n\r\nretried";
+                        drop(stream.write_all(reply.as_bytes()).await);
+                    }
+                });
+            }
+        });
+
+        let base_url: crate::github::client::ApiBaseUrl =
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+        let transport = crate::github::client::HttpTransport::new(
+            base_url,
+            None,
+            std::time::Duration::from_millis(1300),
+            4096,
+        )
+        .unwrap();
+
+        let make_request = || crate::github::client::TransportRequest {
+            method: http::Method::GET,
+            path_and_query: "/ping",
+            auth_header: None,
+            accept: "application/json",
+            user_agent: "garimpo-test",
+            extra_headers: &[],
+            json_body: None,
+        };
+        let (status1, body1) = transport.send(make_request()).await.unwrap();
+        assert_eq!(status1, http::StatusCode::OK);
+        assert_eq!(body1.as_ref(), b"ok");
+
+        let (status2, body2) = transport.send(make_request()).await.unwrap();
+        assert_eq!(status2, http::StatusCode::OK);
+        assert_eq!(body2.as_ref(), b"retried");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
+
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let stall_server = tokio::spawn(async move {
+            let Ok((_stream, _)) = stall_listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let ca_path = std::env::temp_dir()
+            .join(format!("garimpo-connect-timeout-test-{}.pem", std::process::id()));
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
+        let tls_base: crate::github::client::ApiBaseUrl =
+            format!("https://127.0.0.1:{}", stall_addr.port()).parse().unwrap();
+        let connect_timeout = std::time::Duration::from_millis(100);
+        let tls_transport = crate::github::client::HttpTransport::new(
+            tls_base,
+            Some(&ca_path),
+            std::time::Duration::from_secs(3),
+            4096,
+        )
+        .unwrap()
+        .with_connect_timeout(connect_timeout);
+        std::fs::remove_file(&ca_path).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let err = tls_transport.send(make_request()).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                err,
+                crate::github::client::TransportError::Timeout { after }
+                    if after == connect_timeout
+            ),
+            "{err:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "connect timeout took too long: {elapsed:?}"
+        );
+        stall_server.abort();
+    }
+
+    #[tokio::test]
+    async fn list_commit_check_runs_encodes_check_name_and_parses_external_ids() {
+        let seen_paths = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let app = axum::Router::new()
+            .route(
+                "/app/installations/{id}/access_tokens",
+                axum::routing::post(|| async {
+                    (
+                        http::StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "token": "ghs_checks_token" })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/lorenzolfm/garimpo/commits/{sha}/check-runs",
+                axum::routing::get({
+                    let seen_paths = std::sync::Arc::clone(&seen_paths);
+                    move |uri: http::Uri, headers: http::HeaderMap| {
+                        let seen_paths = std::sync::Arc::clone(&seen_paths);
+                        async move {
+                            assert_eq!(
+                                headers
+                                    .get(http::header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok()),
+                                Some("Bearer ghs_checks_token")
+                            );
+                            seen_paths.lock().await.push(
+                                uri.path_and_query().map_or_else(String::new, ToString::to_string),
+                            );
+                            (
+                                http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "total_count": 3,
+                                    "check_runs": [
+                                        {
+                                            "id": 9001,
+                                            "external_id": "ci-job:10",
+                                            "app": { "id": 123_456 }
+                                        },
+                                        {
+                                            "id": 9002,
+                                            "external_id": null
+                                        },
+                                        {
+                                            "id": 9003,
+                                            "external_id": "ci-job:10",
+                                            "app": { "id": 999_999 }
+                                        }
+                                    ]
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let key = crate::github::jwt::tests::test_private_key();
+        let api_base: crate::github::client::ApiBaseUrl =
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+        let details_base: crate::github::client::DetailsBaseUrl =
+            "https://garimpo.example.test".parse().unwrap();
+        let client = crate::github::client::Client::new(
+            database::types::PositiveBigint::try_from(123_456).unwrap(),
+            key,
+            api_base,
+            details_base,
+            None,
+        )
+        .unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo = database::types::GithubRepoName::try_from("garimpo").unwrap();
+        let head_sha = database::types::Commit::try_from("a".repeat(40)).unwrap();
+        let installation_id = Some(database::types::PositiveBigint::try_from(777).unwrap());
+
+        let listed = client
+            .list_commit_check_runs(installation_id, &owner, &repo, &head_sha, "garimpo / nix-eval")
+            .await
+            .unwrap();
+        assert_eq!(listed.refreshed_installation_id, None);
+        assert_eq!(listed.check_runs.len(), 2);
+        assert_eq!(*listed.check_runs[0].id, 9001);
+        assert_eq!(listed.check_runs[0].external_id.as_deref(), Some("ci-job:10"));
+        assert_eq!(*listed.check_runs[1].id, 9002);
+        assert_eq!(listed.check_runs[1].external_id, None);
+
+        let paths = seen_paths.lock().await;
+        assert_eq!(
+            paths.as_slice(),
+            &[format!(
+                "/repos/lorenzolfm/garimpo/commits/{}/check-runs?\
+                 check_name=garimpo%20%2F%20nix-eval&app_id=123456&filter=all&per_page=100",
+                "a".repeat(40)
+            )]
+        );
+        drop(paths);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_tcp_falls_through_after_failing_address_and_with_timeout_scales_connect() {
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_addr = open_listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { open_listener.accept().await });
+
+        let stream = crate::github::client::connect_tcp(&[closed_addr, open_addr]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), open_addr);
+        drop(stream);
+        accept.await.unwrap().unwrap();
+
+        let base_url: crate::github::client::ApiBaseUrl =
+            format!("http://127.0.0.1:{}", open_addr.port()).parse().unwrap();
+        let short = crate::github::client::HttpTransport::new(
+            base_url,
+            None,
+            std::time::Duration::from_millis(200),
+            4096,
+        )
+        .unwrap();
+        assert_eq!(short.connect_timeout, std::time::Duration::from_millis(200));
+        let extended = short.with_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(extended.connect_timeout, crate::github::client::CONNECT_TIMEOUT);
+        assert_eq!(extended.request_timeout, std::time::Duration::from_secs(10));
     }
 }

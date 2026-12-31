@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const NOW_ISO = "2026-12-17T08:00:00.000Z";
 const VALID_FINGERPRINT_A = "aaaa1111bbbb2222";
@@ -23,11 +23,7 @@ let render;
 let cardsComponent;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   briefing = /** @type {typeof briefing} */ (
     await vite.ssrLoadModule("/src/lib/morning-briefing.ts")

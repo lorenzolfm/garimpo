@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const token = "test-admin-token";
 const password = "test-admin-password";
@@ -21,13 +21,11 @@ let http;
 let origin;
 /** @type {typeof import("../src/lib/inbox-item")} */
 let lib;
-/** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
+/** @type {typeof import("../src/lib/proto/garimpo/v1/inbox")} */
 let proto;
-/** @type {typeof import("../src/lib/proto/garimpo/v1/analyses")} */
-let analyses;
 /** @type {{ method: string; request: any }[]} */
 let calls;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").GetInboxItemResponse} */
+/** @type {import("../src/lib/proto/garimpo/v1/inbox").GetInboxItemResponse} */
 let item;
 /** @type {Record<string, { code: number; message: string }>} */
 let refusals;
@@ -82,17 +80,11 @@ before(async () => {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
   proto = /** @type {typeof proto} */ (
-    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
-  );
-  analyses = /** @type {typeof analyses} */ (
-    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts")
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts")
   );
   lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/inbox-item.ts"));
   register(AdminService, (method, request) => {
@@ -137,7 +129,7 @@ after(async () => {
 
 /** @param {number} option */
 function solution(option) {
-  const { SuggestionLevel: Level } = analyses;
+  const { SolutionLevel: Level } = proto;
   return proto.InboxSolution.create({
     option,
     title: `Way ${option}`,
@@ -203,7 +195,7 @@ beforeEach(() => {
     activity: "Sentinel saw it in 3 sweeps.",
     events: [
       { at, title: "Sentinel found it", text: "7 is above 2." },
-      { at, title: "The analyst looked into it", points: ["Checked: max is 7"] },
+      { at, title: "A model explained it", points: ["Checked: max is 7"] },
       { at, title: "Snoozed", isByPerson: true, email: "ada@example.com" },
     ],
     previous: { item: { kind, id: "a".repeat(16) }, title: "Before it" },
@@ -582,12 +574,22 @@ describe("old addresses", () => {
     }
   }
 
+  it("returns 404 for retired pages", async () => {
+    const id = "01900000-0000-7000-8000-000000000003";
+    for (const old of [
+      "/projects/elo/loops",
+      "/projects/elo/loops/1",
+      `/suggestions/${id}`,
+      `/inbox/suggestion/${id}`,
+    ]) {
+      assert.equal((await visit(old)).status, 404, old);
+    }
+  });
+
   it("lead to the item, and keep what they carried", async () => {
-    const suggestion = "01900000-0000-7000-8000-000000000003";
     await leadTo([
       [`/sentinel/${fingerprint}`, path],
       [`/sentinel/${fingerprint}?action=99`, `${path}?action=99`],
-      [`/suggestions/${suggestion}`, `/inbox/suggestion/${suggestion}`],
       ["/insights?focus=12", "/inbox/insight/12"],
       ["/insights?project=elo&signal=metrics&focus=12", "/inbox/insight/12"],
     ]);
@@ -844,7 +846,7 @@ describe("checking a fix", () => {
       watchHoursMax: 720,
       checksMax: 8,
       starts: "garimpo waits until the fix runs.",
-      notes: ["garimpo can't read a database here."],
+      notes: ["garimpo can't read a data source here."],
     });
     edit = {
       digest: "0123456789abcdef",
@@ -853,8 +855,8 @@ describe("checking a fix", () => {
       added: [
         {
           title: "Queue",
-          source: "database",
-          query: "SELECT count(*) FROM queue",
+          source: "metrics",
+          query: "shop_queue_length",
           comparison: "above",
           threshold: 10,
         },
@@ -913,7 +915,7 @@ describe("checking a fix", () => {
     assert.match(body, /Still a problem while the value is\s+> 5, over 10 minutes\. Before:\s+9\./);
     assert.match(body, /Worse if the value is\s+> 2, over 1 hour\./);
     assert.match(body, /rate\(errors\{app="&lt;b>"}\[10m]\)/);
-    assert.match(body, /garimpo can't read a database here\./);
+    assert.match(body, /garimpo can't read a data source here\./);
     assert.doesNotMatch(body, /Did the fix work\?/);
   });
 
@@ -957,8 +959,8 @@ describe("checking a fix", () => {
           oneofKind: "added",
           added: {
             title: "Queue",
-            source: FixSource.DATABASE,
-            query: "SELECT count(*) FROM queue",
+            source: FixSource.METRICS,
+            query: "shop_queue_length",
             comparison: FixComparison.ABOVE,
             threshold: 10,
           },

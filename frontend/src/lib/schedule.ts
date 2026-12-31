@@ -249,6 +249,41 @@ export function filterCiSchedulesByProject<T extends { projectSlug: string }>(
   return schedules.filter((schedule) => schedule.projectSlug === projectSlug);
 }
 
+export interface IdleRunView {
+  id: string;
+  publicId: string | null;
+  projectId: string;
+  projectSlug: string | null;
+  trigger: "idle";
+  state: RunStateName;
+  createdAt: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export function isActiveIdleRun(run: Pick<IdleRunView, "state">): boolean {
+  return (
+    run.state === "held" ||
+    run.state === "pending" ||
+    run.state === "waiting" ||
+    run.state === "running"
+  );
+}
+
+export function filterIdleRuns(
+  runs: readonly IdleRunView[],
+  filters: Pick<ScheduleFilters, "project" | "kind">,
+): IdleRunView[] {
+  if (filters.kind === "mutation") {
+    return [];
+  }
+  const project = filters.project?.toLowerCase();
+  if (!project) {
+    return [...runs];
+  }
+  return runs.filter((run) => run.projectSlug?.toLowerCase() === project);
+}
+
 export type CiScheduleSkipReason = Exclude<CiScheduleReadiness, "ready">;
 
 export type CiScheduleOutcomeView =

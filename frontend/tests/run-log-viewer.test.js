@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 import { CargoLog } from "../src/lib/cargo-log.ts";
 import { resolveHorizontalLogNav, resolveRovingNavKey } from "../src/lib/log-keyboard-nav.ts";
 
@@ -16,11 +16,7 @@ let runLog;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   runs = /** @type {typeof import("../src/lib/runs")} */ (
     await vite.ssrLoadModule("/src/lib/runs.ts")
@@ -160,8 +156,8 @@ garimpo-clippy>     Finished \`release\` profile [optimized] target(s) in 63s
     });
     const normal = render(component, { props: { timings } }).body;
     assert.doesNotMatch(normal, /cache miss/);
-    assert.match(normal, /120s/);
-    assert.match(normal, /63s/);
+    assert.match(normal, /2m 0\.0s/);
+    assert.match(normal, /1m 3\.0s/);
 
     const external = "garimpo-clippy>     Checking zeroize v1.9.1\n";
     const finished = "garimpo-clippy>     Finished `release` profile [optimized] target(s) in ";
@@ -179,12 +175,12 @@ ${external.repeat(200)}${finished}3m 04.5s
     const body = render(component, { props: { timings } }).body.replace(/\s+/g, " ");
     assert.match(body, /cache miss/);
     assert.match(body, /365 external crate builds or checks/);
-    assert.match(body, /256s in total/);
+    assert.match(body, /4m 16\.0s in total/);
     assert.match(body, /295 external crate builds or checks/);
-    assert.match(body, /206s across all 3 per-crate commands/);
+    assert.match(body, /3m 26\.0s across all 3 per-crate commands/);
     assert.match(body, /cargo clippy -p database --lib/);
-    assert.match(body, /20\.5s/);
-    assert.match(body, /184\.5s/);
+    assert.match(body, /20\.50s/);
+    assert.match(body, /3m 4\.5s/);
   });
 
   it("includes multi-package checks in the warning without a per-crate subtotal", async () => {
@@ -203,7 +199,7 @@ cargo check -p worker -pshared
     });
     const body = render(component, { props: { timings } }).body.replace(/\s+/g, " ");
     assert.match(body, /2 external crate builds or checks/);
-    assert.match(body, /5s in total/);
+    assert.match(body, /5\.00s in total/);
     assert.doesNotMatch(body, /per-crate commands/);
     assert.match(body, /cargo check -p api -pshared/);
     assert.match(body, /cargo check -p worker -pshared/);
@@ -227,10 +223,10 @@ cargo check -p worker -pshared
         ],
       },
     });
-    assert.match(body, /12\.1s/);
+    assert.match(body, /12\.10s/);
     assert.match(body, /ran alone for about/);
-    assert.match(body, /0\.4s/);
-    assert.match(body, /\+3\.7s/);
+    assert.match(body, /400ms/);
+    assert.match(body, /\+3\.70s/);
     assert.match(body, /suite &lt;slow/);
     assert.doesNotMatch(body, /<slow>/);
     assert.match(body, /No main baseline/);

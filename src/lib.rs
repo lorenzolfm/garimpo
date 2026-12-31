@@ -5,7 +5,6 @@ pub mod crons;
 pub mod data_sources;
 pub mod files;
 pub mod github;
-pub mod integrations;
 pub mod messages;
 pub mod metrics;
 pub mod notifications;

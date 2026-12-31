@@ -8,7 +8,6 @@
 {#key `${data.item.member.kind}:${data.item.member.id}`}
   <ItemDetail
     item={data.item}
-    suggestion={data.suggestion}
     hasFailed={data.hasFailed}
     now={data.now}
     passkeyEnrollment={data.passkeyEnrollment}

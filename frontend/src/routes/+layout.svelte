@@ -23,7 +23,7 @@
     type NavSectionHref,
     type NavSectionIcon,
   } from "$lib/keyboard-shortcuts";
-  import { INBOX_SHORTCUTS } from "$lib/loops";
+  import { INBOX_SHORTCUTS } from "$lib/solutions";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
   import { RUN_DETAIL_SHORTCUTS } from "$lib/run-detail-controls";
   import { onDestroy, tick } from "svelte";
@@ -1220,7 +1220,7 @@
 
           <div class="space-y-2 border-t border-border-subtle pt-4">
             <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
-              Inbox and suggestions
+              Inbox
             </h3>
             <dl class="space-y-1.5 text-sm">
               {#each INBOX_SHORTCUTS as shortcut (shortcut.keys)}

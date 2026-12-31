@@ -181,7 +181,7 @@
           name="q"
           size="sm"
           aria-label="Search the inbox"
-          placeholder="Search titles, projects, loops…"
+          placeholder="Search titles and projects…"
           maxlength={SEARCH_MAX_LENGTH}
           value={query.search}
           wrapperClass="min-w-[12rem] flex-1 sm:max-w-[16rem]"
@@ -419,8 +419,7 @@
             {:else if missing.length > 0}
               {missing.join(" and ")} may have more. Reload the page to try again.
             {:else if query.tray === "needs-you"}
-              Sentinel, CI insights and loops put what they find here. Open a
-              <a class={link} href="/projects">project</a> and its Loops tab to add a loop.
+              Sentinel findings and CI insights appear here.
             {:else if query.tray === "in-flight"}
               An item comes here when its issue is filed, and leaves when its pull request is ready.
             {:else if query.tray === "snoozed"}
