@@ -1366,33 +1366,34 @@ fn format_wait_reason_sentence(raw: &str) -> Option<String> {
 }
 
 fn queued_wait_note(context: &database::queries::ci_runs::RunCheckContext) -> Option<String> {
-    let waiting: Vec<(&str, &str)> = context
-        .jobs
-        .iter()
-        .filter(|job| {
-            matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Queued { .. })
-        })
-        .filter(|job| !context.deploy_waits.contains(&job.id))
-        .filter_map(|job| {
-            let reason = context.wait_reasons.get(&job.id)?.trim();
-            (!reason.is_empty()).then_some((job.name.as_str(), reason))
-        })
-        .collect();
-    match waiting.as_slice() {
-        [] => None,
-        [(name, reason)] => {
-            let suffix = if reason.ends_with('.') { "" } else { "." };
-            Some(format!(" Step `{name}` waits: {reason}{suffix}"))
-        },
-        [(_, first), rest @ ..] if rest.iter().all(|(_, reason)| reason == first) => {
-            format_wait_reason_sentence(first)
-        },
-        steps => {
-            let details: Vec<String> =
-                steps.iter().map(|(name, reason)| format!("`{name}`: {reason}")).collect();
-            Some(format!(" Waiting: {}.", details.join("; ")))
-        },
+    let mut waits: Vec<(&str, Vec<String>)> = Vec::new();
+    for job in &context.jobs {
+        let is_queued =
+            matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Queued { .. });
+        if !is_queued || context.deploy_waits.contains(&job.id) {
+            continue;
+        }
+        let Some(reason) = context.wait_reasons.get(&job.id) else {
+            continue;
+        };
+        let reason = reason.trim().trim_end_matches('.');
+        let step = format!("`{}`", job.name.as_str());
+        match waits.iter_mut().find(|(known, _)| *known == reason) {
+            Some((_, steps)) => steps.push(step),
+            None => waits.push((reason, vec![step])),
+        }
     }
+    if waits.is_empty() {
+        return None;
+    }
+    if let [(reason, steps)] = waits.as_slice()
+        && let [step] = steps.as_slice()
+    {
+        return Some(format!(" Step {step} waits: {reason}."));
+    }
+    let details: Vec<String> =
+        waits.iter().map(|(reason, steps)| format!("{}: {reason}", steps.join(", "))).collect();
+    Some(format!(" Waiting: {}.", details.join("; ")))
 }
 
 #[must_use]
@@ -4650,18 +4651,22 @@ mod tests {
                 retry_at: None,
             },
         );
-        queued_with_reason.wait_reason = Some("\x1b[31mwaiting for build, lint\x1b[0m".to_owned());
+        queued_with_reason.wait_reason =
+            Some("\x1b[31mwaiting for jobs build, lint\x1b[0m".to_owned());
         let (queued_title, queued_summary) =
             crate::github::check_run_output_header("https://ci.example", &queued_with_reason);
         assert!(queued_title.ends_with(": queued"), "{queued_title}");
-        assert!(queued_summary.contains("Waiting: waiting for build, lint."), "{queued_summary}");
+        assert!(
+            queued_summary.contains("Waiting: waiting for jobs build, lint."),
+            "{queued_summary}"
+        );
         assert!(!queued_summary.contains('\x1b'), "{queued_summary}");
 
         queued_with_reason.run.lifecycle = database::queries::ci_runs::RunLifecycle::Held;
         let (held_title, held_summary) =
             crate::github::check_run_output_header("https://ci.example", &queued_with_reason);
         assert!(held_title.ends_with(": held, waits for a person"), "{held_title}");
-        assert!(!held_summary.contains("Waiting: waiting for build, lint"), "{held_summary}");
+        assert!(!held_summary.contains("Waiting:"), "{held_summary}");
 
         let mut retried = make_context(
             database::types::ProjectMode::Gate,
@@ -4989,11 +4994,11 @@ mod tests {
 
         context.deploy_waits.clear();
         context.run.lifecycle = database::queries::ci_runs::RunLifecycle::Pending;
-        context.wait_reasons.insert(context.jobs[3].id, "waiting for build".to_owned());
+        context.wait_reasons.insert(context.jobs[3].id, "waiting for job build".to_owned());
         let (_, single_wait_summary, _) =
             crate::github::run_check_run_output("https://ci.example", &context);
         assert!(
-            single_wait_summary.contains("Step `publish` waits: waiting for build."),
+            single_wait_summary.contains("Step `publish` waits: waiting for job build."),
             "{single_wait_summary}",
         );
 
@@ -5002,9 +5007,17 @@ mod tests {
             crate::github::run_check_run_output("https://ci.example", &context);
         assert!(
             multi_wait_summary.contains(
-                "Waiting: `publish`: waiting for build; `deploy`: nix-builder-01 is draining."
+                "Waiting: `publish`: waiting for job build; `deploy`: nix-builder-01 is draining."
             ),
             "{multi_wait_summary}",
+        );
+
+        context.wait_reasons.insert(context.jobs[4].id, "waiting for job build".to_owned());
+        let (_, shared_wait_summary, _) =
+            crate::github::run_check_run_output("https://ci.example", &context);
+        assert!(
+            shared_wait_summary.contains("Waiting: `publish`, `deploy`: waiting for job build."),
+            "{shared_wait_summary}",
         );
 
         context.run.lifecycle = database::queries::ci_runs::RunLifecycle::Held;

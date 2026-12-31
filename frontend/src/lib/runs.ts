@@ -527,6 +527,17 @@ export type JobWait =
   | { readonly kind: "lost_lease" };
 
 const RECOVERY_REASON_PREFIXES = ["retry backoff", "lost lease on "];
+const ROUTINE_REASON_PREFIXES = [
+  "run is held",
+  "waiting behind ",
+  "waiting for job ",
+  "waiting for jobs ",
+  "waiting for next worker poll",
+  "waiting for upstream dependencies",
+  "waiting with ",
+];
+const NO_WORKER_WAIT_PREFIXES = [...RECOVERY_REASON_PREFIXES, ...ROUTINE_REASON_PREFIXES];
+const GATED_REASON = /^waiting for \S+: /;
 
 export function jobWait(job: JobView, now: Date = new Date()): JobWait | null {
   if (job.state !== "queued") {
@@ -537,7 +548,7 @@ export function jobWait(job: JobView, now: Date = new Date()): JobWait | null {
     return { kind: "backoff", countdown };
   }
   const reason = (job.waitReason ?? "").trim();
-  if (reason.length > 0 && !RECOVERY_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix))) {
+  if (reason.length > 0 && !NO_WORKER_WAIT_PREFIXES.some((prefix) => reason.startsWith(prefix))) {
     return { kind: "worker", reason };
   }
   if (jobLostWorkers(job).length > 0 && job.waitsForDeployWorker !== true) {
@@ -620,7 +631,7 @@ export function classifyWaitReason(reason: string | null | undefined): WaitReaso
   if (normalized.startsWith("released by ")) {
     return "released";
   }
-  if (normalized.startsWith("waiting for ")) {
+  if (GATED_REASON.test(normalized)) {
     return "gated";
   }
   return "waiting";

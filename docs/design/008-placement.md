@@ -613,11 +613,26 @@ lease order, aging, and budget reservations.
   job slots`, `already built it, with 3.0 job slots; next is homelab-2 with 7.0 job slots`, `tie
   with desktop at 7.0 job slots, kept by the fallback worker`, or `offered to desktop, which did not
   take it within 15 s`.
-- Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
-  `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
-  `no able worker has 6.0 cores that no other job has reserved`,
-  `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or
-  `offered to desktop for up to 15 s`.
+- Each queued job says what it waits for, as `wait_reason` in MCP `get_run` and in the summary of
+  its GitHub check at the time garimpo publishes it. The run page shows the first two kinds:
+  - No worker has room: `no able worker has 6.0 GiB and 2.0 cores free`,
+    `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
+    `no able worker has 6.0 cores that no other job has reserved`, or
+    `no free batch slot on homelab-2`.
+  - No worker takes it: `desktop does not accept this commit: a bot pushed it`,
+    `homelab-2 is paused by an operator`, `no x86_64 deploy worker is configured`, or
+    `secrets are not allowed for this run`. A worker that accepts only named projects says
+    `it accepts only other projects`, without their names, because the summary of a public
+    repository's check is public.
+  - It isn't ready: `waiting for jobs build, lint` or
+    `run is held — waiting for a person to release it`.
+  - It waits for its turn: `offered to desktop for up to 15 s`,
+    `waiting behind 2 ready CI jobs for homelab-2` (a batch job goes after CI),
+    `waiting for next worker poll on homelab-2`, or `waiting with 3 other ready jobs of the same or
+    higher priority for homelab-2`. The count has the jobs that these workers could run in the same
+    queue. It isn't a position, because the
+    [lease order](002-slots-and-runs.md#lease-order) also looks at the work that is left and at
+    aging.
 - Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as
   `code_rule` and `code_projects` in MCP `list_workers`.
 

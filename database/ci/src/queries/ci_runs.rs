@@ -1787,144 +1787,66 @@ pub fn compute_job_wait_reasons(
     result
 }
 
-fn explain_lost_leases(reasons: &mut JobWaitReasons, jobs: &[JobWaitTarget]) {
-    for job in jobs {
-        if job.state != crate::types::JobState::Queued {
-            continue;
-        }
-        if let Some(lost) = job.lost_on_workers.as_ref() {
-            reasons.entry(job.id).or_insert_with(|| describe_lost_lease_wait(lost));
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SecretEligibility {
-    None,
-    Allowed,
-    Refused,
-}
+const DEPENDENCY_NAMES_SHOWN_MAX: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum QueuedJobWaitContext {
-    Held,
-    BlockedOnDependencies(Vec<crate::types::JobName>),
-    Ready { secrets: SecretEligibility },
+enum UnreadyReason {
+    RunHeld,
+    DependenciesUnfinished(Vec<crate::types::JobName>),
+    SecretsRefused,
 }
 
-fn describe_held_run_wait() -> String {
-    "run is held — waiting for a person to release it".to_owned()
+impl UnreadyReason {
+    fn describe(&self) -> String {
+        match self {
+            Self::RunHeld => "run is held — waiting for a person to release it".to_owned(),
+            Self::DependenciesUnfinished(unfinished) => describe_dependency_wait(unfinished),
+            Self::SecretsRefused => "secrets are not allowed for this run".to_owned(),
+        }
+    }
 }
 
 fn describe_dependency_wait(unfinished: &[crate::types::JobName]) -> String {
     if unfinished.is_empty() {
         return "waiting for upstream dependencies".to_owned();
     }
-    let names: Vec<&str> = unfinished.iter().map(crate::types::JobName::as_str).collect();
-    format!("waiting for {}", names.join(", "))
-}
-
-fn describe_secret_policy_refusal() -> String {
-    "secrets are not allowed for this run".to_owned()
-}
-
-fn describe_deploy_worker_wait(
-    job: &JobWaitTarget,
-    workers: &[crate::queries::ci_workers::Worker],
-    refusals: &std::collections::BTreeSet<(crate::types::JobId, crate::types::WorkerId)>,
-    busy_workers: &std::collections::BTreeSet<crate::types::WorkerId>,
-) -> String {
-    let matching: Vec<&crate::queries::ci_workers::Worker> = workers
+    let shown: Vec<&str> = unfinished
         .iter()
-        .filter(|worker| worker_matches_job_target(worker, job))
-        .filter(|worker| !refusals.contains(&(job.id, worker.id)))
+        .take(DEPENDENCY_NAMES_SHOWN_MAX)
+        .map(crate::types::JobName::as_str)
         .collect();
-    if matching.is_empty() {
-        let labels = job.required_labels.to_strings();
-        let labels = if labels.is_empty() {
-            String::new()
-        } else {
-            format!(" with labels {}", labels.join(", "))
-        };
-        return format!("no {} deploy worker{labels} is configured", job.required_arch.as_str());
-    }
-    let schedulable: Vec<&crate::queries::ci_workers::Worker> =
-        matching.iter().copied().filter(|worker| worker.lifecycle.is_schedulable()).collect();
-    if schedulable.is_empty() {
-        let why: Vec<String> =
-            matching.iter().map(|worker| crate::queries::placement::unavailable(worker)).collect();
-        return why.join("; ");
-    }
-    let names: Vec<&str> = schedulable.iter().map(|worker| worker.name.as_str()).collect();
-    if schedulable.iter().all(|worker| busy_workers.contains(&worker.id)) {
-        return format!("no free deploy slot on {}", names.join(", "));
-    }
-    format!("waiting for deploy worker {}", names.join(", "))
+    let noun = if unfinished.len() == 1 { "job" } else { "jobs" };
+    let hidden = unfinished.len() - shown.len();
+    let more = if hidden > 0 { format!(" and {hidden} more") } else { String::new() };
+    format!("waiting for {noun} {}{more}", shown.join(", "))
 }
 
 fn resolve_job_wait_reasons(
     targets: &[JobWaitTarget],
-    contexts: &std::collections::BTreeMap<crate::types::JobId, QueuedJobWaitContext>,
+    unready: &std::collections::BTreeMap<crate::types::JobId, UnreadyReason>,
     releases: &[JobWorkerGateRelease],
     workers: &[crate::queries::ci_workers::Worker],
-    refusals: &std::collections::BTreeSet<(crate::types::JobId, crate::types::WorkerId)>,
-    busy_deploy_workers: &std::collections::BTreeSet<crate::types::WorkerId>,
-    placement_reasons: JobWaitReasons,
+    placement: crate::queries::placement::PlacementWaits,
     now: time::OffsetDateTime,
 ) -> JobWaitReasons {
     let mut reasons = JobWaitReasons::new();
-    let mut worker_targets: Vec<JobWaitTarget> = Vec::with_capacity(targets.len());
+    let mut ready: Vec<JobWaitTarget> = Vec::with_capacity(targets.len());
     for job in targets {
         if job.state != crate::types::JobState::Queued {
             continue;
         }
-        if let Some(context) = contexts.get(&job.id) {
-            match context {
-                QueuedJobWaitContext::Held => {
-                    reasons.insert(job.id, describe_held_run_wait());
-                    continue;
-                },
-                QueuedJobWaitContext::BlockedOnDependencies(unfinished) => {
-                    reasons.insert(job.id, describe_dependency_wait(unfinished));
-                    continue;
-                },
-                QueuedJobWaitContext::Ready { secrets: SecretEligibility::Refused }
-                    if job.retry_at.is_none_or(|deadline| deadline <= now) =>
-                {
-                    reasons.insert(job.id, describe_secret_policy_refusal());
-                    continue;
-                },
-                QueuedJobWaitContext::Ready { .. } => {},
-            }
+        match unready.get(&job.id) {
+            Some(reason) => {
+                reasons.insert(job.id, reason.describe());
+            },
+            None => ready.push(job.clone()),
         }
-        worker_targets.push(job.clone());
     }
-    for (job_id, reason) in
-        compute_job_wait_reasons(&worker_targets, releases, workers, refusals, now)
-    {
+    let gates = compute_job_wait_reasons(&ready, releases, workers, &placement.refusals, now);
+    for (job_id, reason) in gates.into_iter().chain(placement.reasons) {
         reasons.entry(job_id).or_insert(reason);
     }
-    for (job_id, reason) in placement_reasons {
-        reasons.entry(job_id).or_insert(reason);
-    }
-    for job in &worker_targets {
-        if reasons.contains_key(&job.id) {
-            continue;
-        }
-        let is_secret_job = job.is_deploy
-            || matches!(
-                contexts.get(&job.id),
-                Some(QueuedJobWaitContext::Ready { secrets: SecretEligibility::Allowed })
-            );
-        if is_secret_job {
-            reasons.insert(
-                job.id,
-                describe_deploy_worker_wait(job, workers, refusals, busy_deploy_workers),
-            );
-        }
-    }
-    explain_lost_leases(&mut reasons, &worker_targets);
-    for job in &worker_targets {
+    for job in &ready {
         reasons.entry(job.id).or_insert_with(|| "waiting for next worker poll".to_owned());
     }
     reasons
@@ -1962,10 +1884,10 @@ struct UnfinishedDependencyRow {
     name: crate::types::JobName,
 }
 
-async fn load_queued_job_wait_contexts(
+async fn load_unready_reasons(
     connection: &mut crate::ReadConnection<'_>,
     queued_ids: &[crate::types::JobId],
-) -> Result<std::collections::BTreeMap<crate::types::JobId, QueuedJobWaitContext>, crate::Error> {
+) -> Result<std::collections::BTreeMap<crate::types::JobId, UnreadyReason>, crate::Error> {
     let mut rows = Vec::new();
     for chunk in queued_ids.chunks(usize::from(RUN_JOBS_MAX)) {
         let batch: Vec<QueuedJobWaitMetaRow> = crate::schema::runs::table
@@ -2011,64 +1933,25 @@ async fn load_queued_job_wait_contexts(
             unfinished_by_run.entry(dep.run_id).or_default().insert(dep.name);
         }
     }
-    let mut contexts = std::collections::BTreeMap::new();
+    let mut reasons = std::collections::BTreeMap::new();
     for row in rows {
-        let context = if row.run_state == crate::types::RunState::Held {
-            QueuedJobWaitContext::Held
+        if row.run_state == crate::types::RunState::Held {
+            reasons.insert(row.id, UnreadyReason::RunHeld);
         } else if !row.dependencies_ready {
             let unfinished = unfinished_by_run.get(&row.run_id);
-            let deps = row
+            let dependencies = row
                 .depends_on
                 .as_slice()
                 .iter()
                 .filter(|name| unfinished.is_some_and(|names| names.contains(*name)))
                 .cloned()
                 .collect();
-            QueuedJobWaitContext::BlockedOnDependencies(deps)
-        } else {
-            let secrets = if !row.declares_secrets {
-                SecretEligibility::None
-            } else if row.may_receive_secrets {
-                SecretEligibility::Allowed
-            } else {
-                SecretEligibility::Refused
-            };
-            QueuedJobWaitContext::Ready { secrets }
-        };
-        contexts.insert(row.id, context);
-    }
-    Ok(contexts)
-}
-
-async fn load_busy_deploy_workers(
-    connection: &mut crate::ReadConnection<'_>,
-    workers: &[crate::queries::ci_workers::Worker],
-) -> Result<std::collections::BTreeSet<crate::types::WorkerId>, crate::Error> {
-    let deploy_workers: Vec<&crate::queries::ci_workers::Worker> = workers
-        .iter()
-        .filter(|worker| worker.labels.reserve_for_deploys() && worker.lifecycle.is_schedulable())
-        .collect();
-    if deploy_workers.is_empty() {
-        return Ok(std::collections::BTreeSet::new());
-    }
-    let ids: Vec<crate::types::WorkerId> = deploy_workers.iter().map(|worker| worker.id).collect();
-    let active = load_active_jobs(connection, &ids, JOB_GATE_RELEASES_LOAD_MAX_NZ).await?;
-    let mut counts: std::collections::BTreeMap<crate::types::WorkerId, usize> =
-        std::collections::BTreeMap::new();
-    for row in active {
-        if let Some(worker_id) = row.worker_id {
-            *counts.entry(worker_id).or_insert(0) += 1;
+            reasons.insert(row.id, UnreadyReason::DependenciesUnfinished(dependencies));
+        } else if row.declares_secrets && !row.may_receive_secrets {
+            reasons.insert(row.id, UnreadyReason::SecretsRefused);
         }
     }
-    Ok(deploy_workers
-        .into_iter()
-        .filter(|worker| {
-            let max = usize::try_from(worker.max_concurrency.get())
-                .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
-            counts.get(&worker.id).copied().unwrap_or(0) >= max
-        })
-        .map(|worker| worker.id)
-        .collect())
+    Ok(reasons)
 }
 
 const JOB_GATE_RELEASES_LOAD_MAX: u16 = 4_096;
@@ -2091,7 +1974,7 @@ pub async fn load_job_wait_reasons(
     if queued_ids.is_empty() {
         return Ok(JobWaitReasons::new());
     }
-    let contexts = load_queued_job_wait_contexts(connection, &queued_ids).await?;
+    let unready = load_unready_reasons(connection, &queued_ids).await?;
     let mut releases = Vec::new();
     for chunk in queued_ids.chunks(usize::from(RUN_JOBS_MAX)) {
         let batch: Vec<JobWorkerGateRelease> = crate::schema::job_worker_gate_releases::table
@@ -2107,6 +1990,7 @@ pub async fn load_job_wait_reasons(
     }
     let workers = crate::queries::ci_workers::list_non_revoked_workers(connection).await?;
     let mut ready = Vec::new();
+    let mut deploys = Vec::new();
     for chunk in queued_ids.chunks(usize::from(RUN_JOBS_MAX)) {
         let rows: Vec<ReadyJobRow> = crate::schema::runs::table
             .inner_join(
@@ -2117,12 +2001,17 @@ pub async fn load_job_wait_reasons(
             .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
             .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
             .filter(job_ready(connection.now().get()))
-            .filter(declares_no_secrets())
+            .filter(declares_no_secrets().or(run_may_receive_secrets()))
             .select(ReadyJobRow::as_select())
             .load_at_most(connection, RUN_JOBS_MAX)
             .await?;
-        ready.extend(rows.into_iter().map(|row| {
-            let lane = match row.lane() {
+        for row in rows {
+            let spec = row.spec_json.as_value();
+            if is_ci_toml_deploy_step(row.job.kind, spec) {
+                deploys.push(row.job);
+                continue;
+            }
+            let lane = match row.lane.lane() {
                 crate::types::JobLeaseLane::NixEval => {
                     crate::queries::placement::ReadyLane::NixEval
                 },
@@ -2131,37 +2020,64 @@ pub async fn load_job_wait_reasons(
                 },
                 crate::types::JobLeaseLane::Build => crate::queries::placement::ReadyLane::Build,
                 crate::types::JobLeaseLane::Batch => crate::queries::placement::ReadyLane::Batch {
-                    size: batch_spec_size(row.spec_json.as_value()),
-                    lane_request: BatchLaneRequest::from_spec(row.spec_json.as_value()),
+                    size: batch_spec_size(spec),
+                    lane_request: BatchLaneRequest::from_spec(spec),
                 },
             };
-            crate::queries::placement::ReadyJob { placement: row.job, lane }
-        }));
+            ready.push(crate::queries::placement::ReadyJob { placement: row.job, lane });
+        }
     }
     let waits =
-        crate::queries::placement::load_placement_waits(connection, &ready, &workers).await?;
-    let has_eligible_deploy = targets.iter().any(|job| {
-        job.state == crate::types::JobState::Queued
-            && matches!(
-                contexts.get(&job.id),
-                Some(QueuedJobWaitContext::Ready { secrets: SecretEligibility::Allowed })
-            )
-    });
-    let busy_deploy_workers = if has_eligible_deploy {
-        load_busy_deploy_workers(connection, &workers).await?
-    } else {
-        std::collections::BTreeSet::new()
-    };
-    Ok(resolve_job_wait_reasons(
-        targets,
-        &contexts,
-        &releases,
-        &workers,
-        &waits.refusals,
-        &busy_deploy_workers,
-        waits.reasons,
-        connection.now().get(),
-    ))
+        crate::queries::placement::load_placement_waits(connection, &ready, &deploys, &workers)
+            .await?;
+    let now = connection.now().get();
+    Ok(resolve_job_wait_reasons(targets, &unready, &releases, &workers, waits, now))
+}
+
+type SpecText = diesel::dsl::Nullable<
+    diesel::dsl::RetrieveAsText<crate::schema::jobs::spec_json, &'static str>,
+>;
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs)]
+pub(super) struct JobLaneRow {
+    pub(super) kind: crate::types::JobKind,
+    pub(super) require_build_slot: Option<crate::types::Tautology>,
+    #[diesel(
+        select_expression = crate::schema::jobs::spec_json
+            .retrieve_as_text("cache_status")
+            .nullable(),
+        select_expression_type = SpecText,
+    )]
+    pub(super) cache_status: Option<String>,
+    #[diesel(
+        select_expression = crate::schema::jobs::spec_json
+            .retrieve_as_text("rebuild")
+            .nullable(),
+        select_expression_type = SpecText,
+    )]
+    pub(super) rebuild: Option<String>,
+}
+
+impl JobLaneRow {
+    pub(super) fn lane(&self) -> crate::types::JobLeaseLane {
+        let cached = matches!(self.cache_status.as_deref(), Some("local" | "cached"));
+        let rebuild = self.rebuild.as_deref() == Some("true");
+        match self.kind {
+            crate::types::JobKind::NixEval => crate::types::JobLeaseLane::NixEval,
+            crate::types::JobKind::NixBuild
+                if cached && !rebuild && self.require_build_slot.is_none() =>
+            {
+                crate::types::JobLeaseLane::CachedBuild
+            },
+            crate::types::JobKind::NixBuild | crate::types::JobKind::Step => {
+                crate::types::JobLeaseLane::Build
+            },
+            crate::types::JobKind::Fuzz | crate::types::JobKind::Mutation => {
+                crate::types::JobLeaseLane::Batch
+            },
+        }
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -2169,7 +2085,8 @@ pub async fn load_job_wait_reasons(
 struct ReadyJobRow {
     #[diesel(embed)]
     job: crate::queries::placement::PlacementJob,
-    require_build_slot: Option<crate::types::Tautology>,
+    #[diesel(embed)]
+    lane: JobLaneRow,
     spec_json: crate::types::ci::JobSpecJson,
 }
 
@@ -2260,31 +2177,6 @@ fn batch_spec_size(spec: &serde_json::Value) -> Option<scheduler::PlacementHeadr
             crate::queries::ci_workers::WORKER_BUDGET_CORES_MILLICORES_MAX,
         )?,
     })
-}
-
-impl ReadyJobRow {
-    fn lane(&self) -> crate::types::JobLeaseLane {
-        let spec = self.spec_json.as_value();
-        let cached = matches!(
-            spec.get("cache_status").and_then(serde_json::Value::as_str),
-            Some("local" | "cached")
-        );
-        let rebuild = spec.get("rebuild").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        match self.job.kind {
-            crate::types::JobKind::NixEval => crate::types::JobLeaseLane::NixEval,
-            crate::types::JobKind::NixBuild
-                if cached && !rebuild && self.require_build_slot.is_none() =>
-            {
-                crate::types::JobLeaseLane::CachedBuild
-            },
-            crate::types::JobKind::NixBuild | crate::types::JobKind::Step => {
-                crate::types::JobLeaseLane::Build
-            },
-            crate::types::JobKind::Fuzz | crate::types::JobKind::Mutation => {
-                crate::types::JobLeaseLane::Batch
-            },
-        }
-    }
 }
 
 fn wait_targets_for_records(jobs: &[JobRecord]) -> Vec<JobWaitTarget> {
@@ -11421,7 +11313,7 @@ mod budget_selector_tests {
                 lost_on_workers: None,
             },
         ];
-        let mut reasons = crate::queries::ci_runs::compute_job_wait_reasons(
+        let reasons = crate::queries::ci_runs::compute_job_wait_reasons(
             &targets,
             &[],
             &[],
@@ -11429,21 +11321,9 @@ mod budget_selector_tests {
             now,
         );
         assert!(!reasons.contains_key(&job_id(2)));
-        let mut placed = reasons.clone();
-        placed.insert(job_id(2), "no free build slot on homelab-01".to_owned());
-        crate::queries::ci_runs::explain_lost_leases(&mut placed, &targets);
-        assert_eq!(
-            placed.get(&job_id(2)).map(String::as_str),
-            Some("no free build slot on homelab-01"),
-        );
-        crate::queries::ci_runs::explain_lost_leases(&mut reasons, &targets);
         assert_eq!(
             reasons.get(&job_id(1)).map(String::as_str),
             Some("retry backoff — next attempt in 42s"),
-        );
-        assert_eq!(
-            reasons.get(&job_id(2)).map(String::as_str),
-            Some("lost lease on homelab-02 — requeued 1/2, preferring fallback worker"),
         );
         assert_eq!(
             reasons.get(&job_id(3)).map(String::as_str),
@@ -11455,193 +11335,75 @@ mod budget_selector_tests {
         assert!(!reasons.contains_key(&job_id(4)));
     }
 
-    fn sample_deploy_worker(
-        id: i64,
-        name: &str,
-        lifecycle: crate::queries::ci_workers::WorkerLifecycle,
-        now: time::OffsetDateTime,
-    ) -> crate::queries::ci_workers::Worker {
-        crate::queries::ci_workers::Worker {
-            id: crate::types::WorkerId::try_from(id).unwrap(),
-            name: crate::types::WorkerName::try_from(name.to_owned()).unwrap(),
-            lifecycle,
-            target: crate::types::ci::WorkerTarget::from_parts(
-                crate::types::WorkerOs::Linux,
-                crate::types::WorkerArch::X86_64,
-            )
-            .unwrap(),
-            hardware: Box::new(crate::queries::ci_workers::WorkerHardware {
-                cpu_cores: crate::types::PositiveInteger::try_from(4).unwrap(),
-                memory_mib: crate::types::PositiveInteger::try_from(8_192).unwrap(),
-                disk_free_mib: crate::types::NonNegativeBigint::try_from(50_000).unwrap(),
-            }),
-            headroom: None,
-            capabilities: crate::types::ci::WorkerCapabilities::new(
-                crate::types::ci::NixCapability::Available { eval_jobs: false },
-                false,
-                false,
+    #[test]
+    fn only_a_ready_job_waits_for_a_worker() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let name = |name: &str| crate::types::JobName::try_from(name.to_owned()).unwrap();
+        let queued = |id| crate::queries::ci_runs::JobWaitTarget {
+            id: job_id(id),
+            kind: crate::types::JobKind::Step,
+            state: crate::types::JobState::Queued,
+            required_arch: crate::types::WorkerArch::X86_64,
+            required_labels: crate::types::ci::Labels::empty(),
+            is_deploy: false,
+            retry_at: Some(now + time::Duration::seconds(30)),
+            lost_on_workers: None,
+        };
+        let mut targets: Vec<crate::queries::ci_runs::JobWaitTarget> =
+            (10..=16).map(queued).collect();
+        targets[4].retry_at = None;
+        targets[5].retry_at = None;
+        targets[6].state = crate::types::JobState::Running;
+        let unready = std::collections::BTreeMap::from([
+            (job_id(10), crate::queries::ci_runs::UnreadyReason::RunHeld),
+            (
+                job_id(11),
+                crate::queries::ci_runs::UnreadyReason::DependenciesUnfinished(vec![
+                    name("build"),
+                    name("lint"),
+                ]),
             ),
-            labels: crate::types::ci::Labels::parse(vec![
-                crate::types::ci::DEPLOY_LABEL.to_owned(),
-            ])
-            .unwrap(),
-            max_concurrency: crate::types::ci::MaxConcurrency::try_new(1).unwrap(),
-            blocked_ci_slots: None,
-            scheduling: Box::new(crate::queries::ci_workers::WorkerScheduling::FixedSlots {
-                saved_budget: None,
-            }),
-            supports_budget_leasing: false,
-            owner_budget: None,
-            budget_limit: None,
-            nix_daemon_memory: None,
-            fallback: false,
-            code_rule: Box::new(crate::types::ci::CodeRule::AnyRun),
-            created_at: now,
-            last_heartbeat_at: now,
-        }
+            (job_id(12), crate::queries::ci_runs::UnreadyReason::SecretsRefused),
+        ]);
+        let mut placement = crate::queries::placement::PlacementWaits::default();
+        placement.reasons.insert(job_id(13), "no free build slot on homelab-2".to_owned());
+        placement.reasons.insert(job_id(14), "no free build slot on homelab-2".to_owned());
+
+        let reasons = crate::queries::ci_runs::resolve_job_wait_reasons(
+            &targets,
+            &unready,
+            &[],
+            &[],
+            placement,
+            now,
+        );
+
+        let expected = [
+            (job_id(10), "run is held — waiting for a person to release it"),
+            (job_id(11), "waiting for jobs build, lint"),
+            (job_id(12), "secrets are not allowed for this run"),
+            (job_id(13), "retry backoff — next attempt in 30s"),
+            (job_id(14), "no free build slot on homelab-2"),
+            (job_id(15), "waiting for next worker poll"),
+        ];
+        let expected: std::collections::BTreeMap<_, _> =
+            expected.map(|(id, reason)| (id, reason.to_owned())).into();
+        assert_eq!(reasons, expected);
     }
 
     #[test]
-    fn resolve_job_wait_reasons_covers_held_depends_on_secret_policy_and_deploy_waits() {
-        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
-        let dep_build = crate::types::JobName::try_from("build".to_owned()).unwrap();
-        let dep_lint = crate::types::JobName::try_from("lint".to_owned()).unwrap();
-        let targets = [
-            crate::queries::ci_runs::JobWaitTarget {
-                id: job_id(10),
-                kind: crate::types::JobKind::Step,
-                state: crate::types::JobState::Queued,
-                required_arch: crate::types::WorkerArch::X86_64,
-                required_labels: crate::types::ci::Labels::empty(),
-                is_deploy: false,
-                retry_at: Some(now + time::Duration::seconds(30)),
-                lost_on_workers: None,
-            },
-            crate::queries::ci_runs::JobWaitTarget {
-                id: job_id(11),
-                kind: crate::types::JobKind::Step,
-                state: crate::types::JobState::Queued,
-                required_arch: crate::types::WorkerArch::X86_64,
-                required_labels: crate::types::ci::Labels::empty(),
-                is_deploy: false,
-                retry_at: Some(now + time::Duration::seconds(30)),
-                lost_on_workers: None,
-            },
-            crate::queries::ci_runs::JobWaitTarget {
-                id: job_id(12),
-                kind: crate::types::JobKind::Step,
-                state: crate::types::JobState::Queued,
-                required_arch: crate::types::WorkerArch::X86_64,
-                required_labels: crate::types::ci::Labels::empty(),
-                is_deploy: true,
-                retry_at: None,
-                lost_on_workers: None,
-            },
-            crate::queries::ci_runs::JobWaitTarget {
-                id: job_id(13),
-                kind: crate::types::JobKind::Step,
-                state: crate::types::JobState::Queued,
-                required_arch: crate::types::WorkerArch::X86_64,
-                required_labels: crate::types::ci::Labels::empty(),
-                is_deploy: true,
-                retry_at: None,
-                lost_on_workers: None,
-            },
-        ];
-        let mut contexts = std::collections::BTreeMap::new();
-        contexts.insert(job_id(10), crate::queries::ci_runs::QueuedJobWaitContext::Held);
-        contexts.insert(
-            job_id(11),
-            crate::queries::ci_runs::QueuedJobWaitContext::BlockedOnDependencies(vec![
-                dep_build, dep_lint,
-            ]),
-        );
-        contexts.insert(
-            job_id(12),
-            crate::queries::ci_runs::QueuedJobWaitContext::Ready {
-                secrets: crate::queries::ci_runs::SecretEligibility::Refused,
-            },
-        );
-        contexts.insert(
-            job_id(13),
-            crate::queries::ci_runs::QueuedJobWaitContext::Ready {
-                secrets: crate::queries::ci_runs::SecretEligibility::Allowed,
-            },
-        );
-
-        let paused_deploy = sample_deploy_worker(
-            50,
-            "deploy-01",
-            crate::queries::ci_workers::WorkerLifecycle::Online {
-                paused: true,
-                accepting_work: true,
-            },
-            now,
-        );
-        let reasons = crate::queries::ci_runs::resolve_job_wait_reasons(
-            &targets,
-            &contexts,
-            &[],
-            &[paused_deploy],
-            &std::collections::BTreeSet::new(),
-            &std::collections::BTreeSet::new(),
-            std::collections::BTreeMap::new(),
-            now,
-        );
-        assert_eq!(
-            reasons.get(&job_id(10)).map(String::as_str),
-            Some("run is held — waiting for a person to release it"),
-        );
-        assert_eq!(reasons.get(&job_id(11)).map(String::as_str), Some("waiting for build, lint"));
-        assert_eq!(
-            reasons.get(&job_id(12)).map(String::as_str),
-            Some("secrets are not allowed for this run"),
-        );
-        assert_eq!(
-            reasons.get(&job_id(13)).map(String::as_str),
-            Some("deploy-01 is paused by an operator"),
-        );
-
-        let online_deploy = sample_deploy_worker(
-            51,
-            "deploy-02",
-            crate::queries::ci_workers::WorkerLifecycle::Online {
-                paused: false,
-                accepting_work: true,
-            },
-            now,
-        );
-        let mut busy = std::collections::BTreeSet::new();
-        busy.insert(online_deploy.id);
-        let busy_reasons = crate::queries::ci_runs::resolve_job_wait_reasons(
-            &targets[3..4],
-            &contexts,
-            &[],
-            &[online_deploy],
-            &std::collections::BTreeSet::new(),
-            &busy,
-            std::collections::BTreeMap::new(),
-            now,
-        );
-        assert_eq!(
-            busy_reasons.get(&job_id(13)).map(String::as_str),
-            Some("no free deploy slot on deploy-02"),
-        );
-
-        let missing_reasons = crate::queries::ci_runs::resolve_job_wait_reasons(
-            &targets[3..4],
-            &contexts,
-            &[],
-            &[],
-            &std::collections::BTreeSet::new(),
-            &std::collections::BTreeSet::new(),
-            std::collections::BTreeMap::new(),
-            now,
-        );
-        assert_eq!(
-            missing_reasons.get(&job_id(13)).map(String::as_str),
-            Some("no x86_64 deploy worker is configured"),
-        );
+    fn a_dependency_wait_names_a_few_jobs_and_counts_the_rest() {
+        let names = |count: usize| -> Vec<crate::types::JobName> {
+            (1..=count)
+                .map(|index| crate::types::JobName::try_from(format!("check-{index}")).unwrap())
+                .collect()
+        };
+        let describe = crate::queries::ci_runs::describe_dependency_wait;
+        assert_eq!(describe(&[]), "waiting for upstream dependencies");
+        assert_eq!(describe(&names(1)), "waiting for job check-1");
+        let shown = "waiting for jobs check-1, check-2, check-3, check-4, check-5";
+        assert_eq!(describe(&names(5)), shown);
+        assert_eq!(describe(&names(7)), format!("{shown} and 2 more"));
     }
 }
 
