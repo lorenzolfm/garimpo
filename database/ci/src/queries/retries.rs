@@ -318,6 +318,22 @@ pub async fn of_runs(
     Ok(attempts)
 }
 
+pub async fn of_job(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+) -> Result<Vec<EarlierAttempt>, crate::Error> {
+    crate::schema::job_retries::table
+        .inner_join(
+            crate::schema::workers::table
+                .on(crate::schema::workers::id.eq(crate::schema::job_retries::worker_id)),
+        )
+        .filter(crate::schema::job_retries::job_id.eq(job_id))
+        .order(crate::schema::job_retries::attempt.asc())
+        .select(EarlierAttempt::as_select())
+        .load_up_to(connection, EARLIER_ATTEMPTS_MAX)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     fn summary(text: impl Into<String>) -> crate::types::SummaryMarkdown {
