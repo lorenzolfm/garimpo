@@ -761,17 +761,25 @@ pub(crate) fn record_terminal_events(events: &[TerminalJobEvent]) {
 
 fn collect_worker_ids(
     items: impl Iterator<Item = Option<database::types::WorkerId>>,
-) -> Vec<database::types::WorkerId> {
-    items.flatten().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+) -> std::collections::BTreeSet<database::types::WorkerId> {
+    items.flatten().collect()
 }
 
 async fn resolve_worker_names(
     connection: &mut database::ReadConnection<'_>,
-    worker_ids: &[database::types::WorkerId],
+    worker_ids: &std::collections::BTreeSet<database::types::WorkerId>,
 ) -> Result<database::queries::metrics::WorkerNameById, database::Error> {
+    if worker_ids.is_empty() {
+        return Ok(database::queries::metrics::WorkerNameById::new());
+    }
+    let ids: Vec<database::types::WorkerId> = worker_ids.iter().copied().collect();
     let worker_names =
-        database::queries::metrics::get_worker_names_by_ids(connection, worker_ids).await?;
+        database::queries::metrics::get_worker_names_by_ids(connection, &ids).await?;
     assert_eq!(worker_names.len(), worker_ids.len(), "every job worker_id must exist in workers");
+    assert!(
+        worker_ids.iter().all(|id| worker_names.contains_key(id)),
+        "resolved worker_names must contain every requested worker_id",
+    );
     Ok(worker_names)
 }
 
@@ -791,7 +799,7 @@ fn build_terminal_events<'a>(
     items: impl ExactSizeIterator<Item = (&'a database::types::ProjectSlug, &'a TerminalJobLookup)>,
     worker_names: &database::queries::metrics::WorkerNameById,
 ) -> Vec<TerminalJobEvent> {
-    let expected = items.len();
+    let expected_count = items.len();
     let events: Vec<TerminalJobEvent> = items
         .map(|(project_slug, job)| TerminalJobEvent {
             project_slug: project_slug.clone(),
@@ -803,7 +811,7 @@ fn build_terminal_events<'a>(
             finished_at: job.finished_at,
         })
         .collect();
-    assert_eq!(events.len(), expected);
+    assert_eq!(events.len(), expected_count);
     events
 }
 
@@ -855,11 +863,11 @@ pub(crate) async fn resolve_run_terminal_events(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let worker_ids =
-        collect_worker_ids(jobs.iter().map(|(_, job)| job.worker.map(|w| w.worker_id)));
     let project_slugs: database::queries::metrics::ProjectSlugByRun =
         database::queries::metrics::get_project_slugs_by_run_ids(connection, &run_ids).await?;
     assert_eq!(project_slugs.len(), run_ids.len(), "every job run_id must resolve to a project");
+    let worker_ids =
+        collect_worker_ids(jobs.iter().map(|(_, job)| job.worker.map(|w| w.worker_id)));
     let worker_names = resolve_worker_names(connection, &worker_ids).await?;
     Ok(build_terminal_events(
         jobs.iter().map(|(run_id, job)| {
@@ -2131,7 +2139,7 @@ mod tests {
                     check_name: job_name("fmt"),
                     state: database::types::TerminalJobState::Cancelled,
                     failure_cause: Some(database::types::FailureCause::Dependency),
-                    retried: Some(database::types::RetryKind::Manual),
+                    retried: None,
                     worker: None,
                     finished_at: t3,
                 },
@@ -2175,11 +2183,34 @@ mod tests {
                     check_name: job_name("fmt"),
                     state: database::types::TerminalJobState::Cancelled,
                     failure_cause: Some(database::types::FailureCause::Dependency),
-                    retried: Some(database::types::RetryKind::Manual),
+                    retried: None,
                     execution: None,
                     finished_at: t3,
                 },
             ]
+        );
+    }
+
+    #[test]
+    #[should_panic = "references an existing worker row"]
+    fn build_terminal_events_panics_when_worker_name_is_missing() {
+        let missing_worker = database::types::WorkerId::try_from(99).unwrap();
+        let worker_names = database::queries::metrics::WorkerNameById::new();
+        let project = slug("alpha");
+        let lookup = crate::metrics::TerminalJobLookup {
+            check_name: job_name("clippy"),
+            state: database::types::TerminalJobState::Failed,
+            failure_cause: Some(database::types::FailureCause::Code),
+            retried: None,
+            worker: Some(database::queries::ci_runs::TerminatedJobWorker {
+                worker_id: missing_worker,
+                started_at: None,
+            }),
+            finished_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_000),
+        };
+        let _ = crate::metrics::build_terminal_events(
+            std::iter::once((&project, &lookup)),
+            &worker_names,
         );
     }
 }
