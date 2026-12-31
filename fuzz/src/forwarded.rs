@@ -38,7 +38,7 @@ impl Cidr {
 #[derive(Debug, arbitrary::Arbitrary)]
 enum ProxiesInput<'bytes> {
     None,
-    Networks(Vec<Cidr>),
+    Networks { networks: Vec<Cidr>, trust_peer: bool },
     Raw(&'bytes str),
 }
 
@@ -59,18 +59,17 @@ enum LineInput<'bytes> {
 struct Input<'bytes> {
     proxies: ProxiesInput<'bytes>,
     peer: std::net::IpAddr,
-    trust_peer: bool,
     lines: Vec<LineInput<'bytes>>,
 }
 
-fn format_proxies(proxies: &ProxiesInput<'_>, peer: std::net::IpAddr, trust_peer: bool) -> String {
+fn format_proxies(proxies: &ProxiesInput<'_>, peer: std::net::IpAddr) -> String {
     match proxies {
         ProxiesInput::None => "none".to_owned(),
         ProxiesInput::Raw(raw) => (*raw).to_owned(),
-        ProxiesInput::Networks(networks) => {
+        ProxiesInput::Networks { networks, trust_peer } => {
             let mut parts: Vec<String> =
                 networks.iter().take(PROXIES_MAX).map(Cidr::format).collect();
-            if trust_peer && parts.len() < features::forwarded::NETWORKS_MAX {
+            if *trust_peer && parts.len() < features::forwarded::NETWORKS_MAX {
                 parts.push(peer.to_canonical().to_string());
             }
             parts.join(",")
@@ -111,14 +110,14 @@ fn format_line(line: &LineInput<'_>) -> Vec<u8> {
 }
 
 pub fn run(data: &[u8]) {
-    let Ok(Input { proxies, peer, trust_peer, lines }) =
+    let Ok(Input { proxies, peer, lines }) =
         <Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(arbitrary::Unstructured::new(
             data,
         ))
     else {
         return;
     };
-    let proxies = format_proxies(&proxies, peer, trust_peer);
+    let proxies = format_proxies(&proxies, peer);
     let rendered_lines: Vec<Vec<u8>> = lines.iter().map(format_line).collect();
     let line_slices: Vec<&[u8]> = rendered_lines.iter().map(Vec::as_slice).collect();
     check(&proxies, peer, &line_slices);
@@ -158,15 +157,17 @@ mod tests {
         let peer = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
         let client_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7));
         let proxies = crate::forwarded::format_proxies(
-            &crate::forwarded::ProxiesInput::Networks(vec![crate::forwarded::Cidr {
-                address: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3)),
-                prefix: Some(8),
-                clear_host_bits: true,
-            }]),
+            &crate::forwarded::ProxiesInput::Networks {
+                networks: vec![crate::forwarded::Cidr {
+                    address: std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3)),
+                    prefix: Some(8),
+                    clear_host_bits: true,
+                }],
+                trust_peer: true,
+            },
             peer,
-            false,
         );
-        assert_eq!(proxies, "10.0.0.0/8");
+        assert_eq!(proxies, "10.0.0.0/8,10.0.0.5");
         let trusted: features::forwarded::TrustedProxies = proxies.parse().unwrap();
         let line = crate::forwarded::format_line(&crate::forwarded::LineInput::Hops(vec![
             crate::forwarded::Hop::Address(client_ip),
@@ -185,14 +186,12 @@ mod tests {
     #[test]
     fn none_and_raw_variants_run_without_panicking() {
         let peer = std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-        let none =
-            crate::forwarded::format_proxies(&crate::forwarded::ProxiesInput::None, peer, true);
+        let none = crate::forwarded::format_proxies(&crate::forwarded::ProxiesInput::None, peer);
         assert_eq!(none, "none");
         crate::forwarded::check(&none, peer, &[b"\xffnot-utf8"]);
         let raw = crate::forwarded::format_proxies(
             &crate::forwarded::ProxiesInput::Raw("10.0.0.1/8,bad"),
             peer,
-            false,
         );
         crate::forwarded::check(&raw, peer, &[]);
     }

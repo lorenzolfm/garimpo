@@ -21,47 +21,44 @@ fn check(data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn structured_keys_reach_from_cose_ok_and_error_paths() {
-        let mut saw_es256 = false;
-        let mut saw_ed25519 = false;
-        for selector in 0_u32..4 {
-            for choice in 0_u8..4 {
-                let mut data = selector.to_le_bytes().to_vec();
-                data.extend_from_slice(&[choice, 0x01, 0x02, 0x03]);
-                let parsed: arbitrary::Result<crate::webauthn_response::Key<'_>> =
-                    arbitrary::Arbitrary::arbitrary_take_rest(arbitrary::Unstructured::new(&data));
-                let Ok(input) = parsed else {
-                    continue;
-                };
-                let bytes = input.cose();
-                if let Ok(key) = webauthn::PublicKey::from_cose(&bytes) {
-                    match key.algorithm() {
-                        webauthn::Algorithm::Es256 => saw_es256 = true,
-                        webauthn::Algorithm::Ed25519 => saw_ed25519 = true,
-                    }
-                }
-                crate::cose_public_key::run(&data);
-            }
-        }
-        assert!(saw_es256, "Key::Of should reach ES256 PublicKey::from_cose");
-        assert!(saw_ed25519, "Key::Of should reach Ed25519 PublicKey::from_cose");
+    fn decoded(data: &[u8]) -> crate::webauthn_response::Key<'_> {
+        arbitrary::Arbitrary::arbitrary_take_rest(arbitrary::Unstructured::new(data)).unwrap()
     }
 
     #[test]
-    fn raw_and_malformed_cose_variants_do_not_panic() {
-        for variant in [
-            crate::webauthn_response::Key::Ec2 {
-                algorithm: -7,
-                curve: 1,
-                x: &[1; 32],
-                y: &[2; 32],
-            },
-            crate::webauthn_response::Key::Okp { algorithm: -8, curve: 6, x: &[3; 32] },
-            crate::webauthn_response::Key::Raw(&[0xa0, 0xff]),
-        ] {
-            let bytes = variant.cose();
-            crate::cose_public_key::check(&bytes);
+    fn built_and_raw_inputs_reach_a_key_of_each_algorithm() {
+        for (choice, algorithm) in (0_u8..).zip(webauthn::ALGORITHMS) {
+            let built = [0, 0, 0, 0, choice];
+            let input = decoded(&built);
+            assert!(matches!(input, crate::webauthn_response::Key::Of(_)), "{input:?}");
+            let cose = input.cose();
+            let key = webauthn::PublicKey::from_cose(&cose).unwrap();
+            assert_eq!(key.algorithm(), algorithm);
+            crate::cose_public_key::run(&built);
+
+            let raw = [&[0, 0, 0, 0xc0], cose.as_slice()].concat();
+            let input = decoded(&raw);
+            assert!(matches!(input, crate::webauthn_response::Key::Raw(_)), "{input:?}");
+            assert_eq!(input.cose(), cose);
+            crate::cose_public_key::run(&raw);
         }
+    }
+
+    #[test]
+    fn malformed_keys_are_refused_without_a_panic() {
+        for (selector, algorithm) in [(0x40, -7_i64), (0x80, -999)] {
+            let mut data = vec![0, 0, 0, selector];
+            data.extend_from_slice(&algorithm.to_le_bytes());
+            data.extend_from_slice(&1_i64.to_le_bytes());
+            data.extend_from_slice(&[1; 32]);
+            let input = decoded(&data);
+            match selector {
+                0x40 => assert!(matches!(input, crate::webauthn_response::Key::Ec2 { .. })),
+                _ => assert!(matches!(input, crate::webauthn_response::Key::Okp { .. })),
+            }
+            assert!(webauthn::PublicKey::from_cose(&input.cose()).is_err(), "{input:?}");
+            crate::cose_public_key::run(&data);
+        }
+        crate::cose_public_key::check(&[0xa0, 0xff]);
     }
 }

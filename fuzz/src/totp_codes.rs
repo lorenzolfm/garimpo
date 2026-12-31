@@ -23,6 +23,13 @@ impl StepOffset {
             Self::NextTwo => step.saturating_add(2),
         }
     }
+
+    fn accepted(self) -> bool {
+        match self {
+            Self::Previous | Self::Current | Self::Next => true,
+            Self::PreviousTwo | Self::NextTwo => false,
+        }
+    }
 }
 
 #[derive(Debug, arbitrary::Arbitrary)]
@@ -90,20 +97,29 @@ pub fn run(data: &[u8]) {
                 assert!(uri.starts_with("otpauth://totp/"), "{}", *uri);
                 assert!(uri.is_ascii(), "{}", *uri);
             }
-            let generated;
-            let code_text = match code {
+            let (code, accepted) = match code {
                 CodeInput::AtOffset(offset) => {
-                    generated =
-                        totp::testing::code_text(&secret, totp::Step::new(offset.apply(step)));
-                    generated.as_str()
+                    let at = totp::Step::new(offset.apply(step));
+                    let text = totp::testing::code_text(&secret, at);
+                    let code = totp::Code::from_text(&text)
+                        .unwrap_or_else(|error| unreachable!("{text}: {error}"));
+                    (code, offset.accepted())
                 },
-                CodeInput::Raw(raw) => raw,
+                CodeInput::Raw(raw) => {
+                    let Ok(code) = totp::Code::from_text(raw) else {
+                        return;
+                    };
+                    (code, false)
+                },
             };
-            if let Ok(code) = totp::Code::from_text(code_text)
-                && (1..u64::MAX).contains(&step)
-                && let Some(matched) = secret.matched(&code, totp::Step::new(step))
-            {
-                assert!(matched.get().abs_diff(step) <= 1, "{matched:?} for {step}");
+            if (1..u64::MAX).contains(&step) {
+                let matched = secret.matched(&code, totp::Step::new(step));
+                if accepted {
+                    assert!(matched.is_some(), "a code of a step beside {step} is accepted");
+                }
+                if let Some(matched) = matched {
+                    assert!(matched.get().abs_diff(step) <= 1, "{matched:?} for {step}");
+                }
             }
         },
     }
@@ -112,22 +128,37 @@ pub fn run(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn structured_secret_and_adjacent_steps_reach_secret_matched() {
+    fn a_code_at_each_offset_is_matched_only_one_step_either_side() {
         let secret = totp::Secret::from_bytes(&[0x42; totp::SECRET_BYTES]).unwrap();
-        let step = 1000_u64;
-        for offset in [
-            crate::totp_codes::StepOffset::Previous,
-            crate::totp_codes::StepOffset::Current,
-            crate::totp_codes::StepOffset::Next,
-        ] {
-            let text = totp::testing::code_text(&secret, totp::Step::new(offset.apply(step)));
-            let code = totp::Code::from_text(&text).unwrap();
-            let matched = secret.matched(&code, totp::Step::new(step));
-            assert!(matched.is_some(), "expected match for {offset:?}");
+        for (selector, step_of_code) in
+            [(0x00, 998), (0x40, 999), (0x80, 1000), (0xc0, 1001), (0xff, 1002)]
+        {
+            let mut data = vec![0, 0, 0, 0xff, 0, 0, 0, 0];
+            data.extend_from_slice(&[0x42; totp::SECRET_BYTES]);
+            data.extend_from_slice(b"ga");
+            data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, selector]);
+            data.extend_from_slice(&1000_u64.to_le_bytes());
+            data.extend_from_slice(&[1, 1]);
+            let input: crate::totp_codes::Input<'_> =
+                arbitrary::Arbitrary::arbitrary_take_rest(arbitrary::Unstructured::new(&data))
+                    .unwrap();
+            let crate::totp_codes::Input::Secret {
+                bytes: crate::totp_codes::SecretBytes::Valid(bytes),
+                issuer: "g",
+                account: "a",
+                code: crate::totp_codes::CodeInput::AtOffset(offset),
+                step: 1000,
+            } = input
+            else {
+                panic!("{input:?}");
+            };
+            assert_eq!(bytes, [0x42; totp::SECRET_BYTES]);
+            assert_eq!(offset.apply(1000), step_of_code);
+
+            let code = totp::testing::code(&secret, totp::Step::new(step_of_code));
+            let matched = secret.matched(&code, totp::Step::new(1000));
+            assert_eq!(matched.is_some(), offset.accepted(), "{offset:?}");
+            crate::totp_codes::run(&data);
         }
-        let mut data = vec![2, 0];
-        data.extend_from_slice(&[0x42; totp::SECRET_BYTES]);
-        data.extend_from_slice(&[1, b'g', 1, b'a', 0, 2, 0, 0, 0, 0, 0, 0, 0, 10]);
-        crate::totp_codes::run(&data);
     }
 }
