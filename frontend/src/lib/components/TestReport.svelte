@@ -4,18 +4,19 @@
   }
 
   export function handleFailureFilterKeydown(
-    event: Pick<KeyboardEvent, "key" | "stopPropagation">,
+    event: Pick<KeyboardEvent, "key" | "isComposing" | "stopPropagation"> & {
+      readonly currentTarget: Pick<HTMLInputElement, "blur">;
+    },
     currentQuery: string,
-    inputElement: Pick<HTMLInputElement, "blur"> | undefined,
   ): string {
-    if (event.key !== "Escape") {
+    if (event.isComposing || event.key !== "Escape") {
       return currentQuery;
     }
     if (currentQuery !== "") {
       event.stopPropagation();
       return "";
     }
-    inputElement?.blur();
+    event.currentTarget.blur();
     return currentQuery;
   }
 </script>
@@ -53,7 +54,6 @@
 
   let expandedIndices = $state<Set<number>>(new Set());
   let failureQuery = $state("");
-  let filterInputElement = $state<HTMLInputElement | undefined>(undefined);
 
   const totalTests = $derived(totalTestCount(report));
   const totalDuration = $derived(formatDurationMs(report.durationMs));
@@ -124,8 +124,8 @@
     expandedIndices = next;
   }
 
-  function onFilterKeydown(event: KeyboardEvent) {
-    failureQuery = handleFailureFilterKeydown(event, failureQuery, filterInputElement);
+  function onFilterKeydown(event: KeyboardEvent & { currentTarget: HTMLInputElement }) {
+    failureQuery = handleFailureFilterKeydown(event, failureQuery);
   }
 </script>
 
@@ -220,19 +220,17 @@
   {#if report.failures.length > 0}
     <div class="space-y-2.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h4
-          role="status"
-          class="font-mono text-xs font-semibold text-status-error-text tabular-nums"
-        >
-          Failing tests ({failureCountSummary})
-        </h4>
+        <div role="status">
+          <h4 class="font-mono text-xs font-semibold text-status-error-text tabular-nums">
+            Failing tests ({failureCountSummary})
+          </h4>
+        </div>
         <div class="flex flex-wrap items-center gap-2">
           <TextInput
             type="search"
             size="sm"
             mono
             bind:value={failureQuery}
-            bind:element={filterInputElement}
             onkeydown={onFilterKeydown}
             placeholder="Filter failing tests..."
             aria-label="Filter failing tests"

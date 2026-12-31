@@ -111,19 +111,21 @@ describe("TestReport accessibility and mobile layout", () => {
     );
   });
 
-  it("renders role=status on the failing tests count heading and empty-filter state", () => {
+  it("announces the failing tests count heading and the empty-filter state", () => {
     const report = makeReport({
       failed: 1,
       failures: [makeFailure({ name: "test_timeout", message: "timed out" })],
     });
 
     const { body } = render(TestReport, { props: { report } });
-    const headingMatch = body.match(/<h4\b([^>]*)>[\s\S]*?Failing tests \(1\)[\s\S]*?<\/h4>/);
-    assert.ok(headingMatch, "expected failing tests count heading");
-    assert.match(
+    const headingMatch = body.match(
+      /<div role="status">\s*<h4\b([^>]*)>\s*Failing tests \(1\)\s*<\/h4>\s*<\/div>/,
+    );
+    assert.ok(headingMatch, "expected a status region wrapping the failing tests count heading");
+    assert.doesNotMatch(
       headingMatch[1],
-      /\brole="status"/,
-      "failing tests count heading must expose role=status",
+      /\brole=/,
+      "an explicit role on the <h4> would remove it from the heading outline",
     );
 
     assert.match(
@@ -157,57 +159,54 @@ describe("TestReport accessibility and mobile layout", () => {
   });
 
   it("handles Escape by clearing a non-empty query or blurring an empty input", () => {
-    let stopped = 0;
-    let blurred = 0;
-    const input = {
-      blur() {
-        blurred += 1;
-      },
-    };
-
-    const ignored = handleFailureFilterKeydown(
-      {
-        key: "Enter",
-        stopPropagation() {
-          stopped += 1;
+    /**
+     * @param {string} query
+     * @param {{ key: string; isComposing?: boolean }} keydown
+     */
+    function pressKey(query, { key, isComposing = false }) {
+      let stopped = 0;
+      let blurred = 0;
+      const nextQuery = handleFailureFilterKeydown(
+        {
+          key,
+          isComposing,
+          stopPropagation() {
+            stopped += 1;
+          },
+          currentTarget: {
+            blur() {
+              blurred += 1;
+            },
+          },
         },
-      },
-      "auth",
-      input,
-    );
-    assert.equal(ignored, "auth");
-    assert.equal(stopped, 0);
-    assert.equal(blurred, 0);
+        query,
+      );
+      return { nextQuery, stopped, blurred };
+    }
 
-    const cleared = handleFailureFilterKeydown(
-      {
-        key: "Escape",
-        stopPropagation() {
-          stopped += 1;
-        },
-      },
-      "auth",
-      input,
+    assert.deepEqual(
+      pressKey("auth", { key: "Enter" }),
+      { nextQuery: "auth", stopped: 0, blurred: 0 },
+      "other keys must leave the filter alone",
     );
-    assert.equal(cleared, "");
-    assert.equal(stopped, 1, "clearing a non-empty filter query must stop Escape propagation");
-    assert.equal(blurred, 0, "clearing a non-empty filter query must keep focus in the input");
-
-    const keptEmpty = handleFailureFilterKeydown(
-      {
-        key: "Escape",
-        stopPropagation() {
-          stopped += 1;
-        },
-      },
-      "",
-      input,
+    assert.deepEqual(
+      pressKey("auth", { key: "Escape" }),
+      { nextQuery: "", stopped: 1, blurred: 0 },
+      "Escape must clear a non-empty query, stop propagation, and keep focus",
     );
-    assert.equal(keptEmpty, "");
-    assert.equal(stopped, 1, "Escape on an empty input must not stop propagation");
-    assert.equal(blurred, 1, "Escape on an empty input must blur the input");
+    assert.deepEqual(
+      pressKey("", { key: "Escape" }),
+      { nextQuery: "", stopped: 0, blurred: 1 },
+      "Escape on an empty input must blur it and let the event propagate",
+    );
+    for (const query of ["auth", ""]) {
+      assert.deepEqual(
+        pressKey(query, { key: "Escape", isComposing: true }),
+        { nextQuery: query, stopped: 0, blurred: 0 },
+        "Escape that cancels an IME composition must leave the filter alone",
+      );
+    }
 
-    assert.match(testReportSource, /bind:element=\{filterInputElement\}/);
     assert.match(testReportSource, /onkeydown=\{onFilterKeydown\}/);
   });
 
