@@ -399,6 +399,13 @@ describe("CiScheduleEntry metadata and non-link accessibility", () => {
       compactVisibleText.includes(expectedTzText),
       "expected cross-timezone scheduleTime visible in compact layout without hover",
     );
+    for (const detail of ["0 1 * * *", expectedTzText]) {
+      assert.match(
+        compactAnchor[1],
+        new RegExp(`<span class="min-w-0 wrap-anywhere[^"]*">${escapeRegExp(detail)}</span>`),
+        "expected compact schedule details to wrap, because a day column cuts off one line",
+      );
+    }
   });
 
   it("gives non-link CI entries role='group' and aria-label with cron and timezone", () => {
