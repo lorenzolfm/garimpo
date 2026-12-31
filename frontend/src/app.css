@@ -216,16 +216,7 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--color-fg-primary);
-    outline-offset: 2px;
-    box-shadow: 0 0 0 2px var(--color-canvas);
-  }
-
-  @media (forced-colors: active) {
-    :focus-visible {
-      outline: 2px solid Highlight;
-      outline-offset: 2px;
-    }
+    @apply focus-ring;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -237,6 +228,17 @@
       transition-duration: 0.01ms !important;
       scroll-behavior: auto !important;
     }
+  }
+}
+
+@utility focus-ring {
+  outline: 2px solid var(--color-fg-primary);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--color-canvas);
+
+  @media (forced-colors: active) {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 }
 

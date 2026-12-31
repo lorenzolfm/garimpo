@@ -1,7 +1,7 @@
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { parseId } from "$lib/server/ci";
 import { listSourceChecks } from "$lib/server/inbox";
-import { loopsProblem } from "$lib/server/loops";
+import { inboxProblem } from "$lib/server/inbox";
 import {
   decideChange,
   getLearning,
@@ -29,7 +29,7 @@ async function part<T>(
 export const load: PageServerLoad = async ({ locals }) => {
   const { token } = requireAuthenticatedSession(locals);
   const [checks, status, learning] = await Promise.all([
-    part(listSourceChecks(token), loopsProblem),
+    part(listSourceChecks(token), inboxProblem),
     part(getSentinelStatus(), sentinelProblem),
     part(getLearning(), sentinelProblem),
   ]);

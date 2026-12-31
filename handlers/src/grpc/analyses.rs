@@ -23,8 +23,6 @@ const fn proto_kind(kind: database::types::analyses::AnalysisKind) -> crate::pro
         database::types::analyses::AnalysisKind::Investigate => {
             crate::proto::AnalysisKind::Investigate
         },
-        database::types::analyses::AnalysisKind::Suggest => crate::proto::AnalysisKind::Suggest,
-        database::types::analyses::AnalysisKind::Revise => crate::proto::AnalysisKind::Revise,
     }
 }
 
@@ -37,9 +35,6 @@ pub(super) const fn proto_trigger(
             crate::proto::AnalysisTrigger::Finding
         },
         database::types::analyses::AnalysisTrigger::Daily => crate::proto::AnalysisTrigger::Daily,
-        database::types::analyses::AnalysisTrigger::Cadence => {
-            crate::proto::AnalysisTrigger::Cadence
-        },
     }
 }
 
@@ -81,9 +76,6 @@ pub(super) const fn proto_failure(
         database::types::analyses::AnalysisFailure::VerificationUnavailable => {
             crate::proto::AnalysisFailure::VerificationUnavailable
         },
-        database::types::analyses::AnalysisFailure::PageUnreadable => {
-            crate::proto::AnalysisFailure::PageUnreadable
-        },
     }
 }
 
@@ -118,9 +110,6 @@ const fn proto_rejection(
         database::types::analyses::AnalysisRejection::TooMany => {
             crate::proto::AnalysisRejectionReason::TooMany
         },
-        database::types::analyses::AnalysisRejection::LacksTemplateEvidence => {
-            crate::proto::AnalysisRejectionReason::LacksTemplateEvidence
-        },
     }
 }
 
@@ -150,9 +139,6 @@ pub(super) fn proto_rejected(
     let item = match rejection.item {
         database::types::analyses::AnalysisItem::Probe => crate::proto::AnalysisItem::Probe,
         database::types::analyses::AnalysisItem::Insight => crate::proto::AnalysisItem::Insight,
-        database::types::analyses::AnalysisItem::Suggestion => {
-            crate::proto::AnalysisItem::Suggestion
-        },
     };
     crate::proto::AnalysisRejection {
         item: item.into(),
@@ -247,118 +233,6 @@ fn parse_usage(
     })
 }
 
-pub(super) fn proto_tour(tour: &database::types::loops::Tour) -> Vec<crate::proto::TourPage> {
-    tour.pages()
-        .iter()
-        .map(|page| crate::proto::TourPage {
-            url: page.url.as_str().to_owned(),
-            label: page.label.as_str().to_owned(),
-            is_competitor: page.is_competitor,
-        })
-        .collect()
-}
-
-fn proto_subject(subject: features::designs::Subject) -> crate::proto::DesignSubject {
-    let subject = match subject {
-        features::designs::Subject::Page(url) => {
-            crate::proto::design_subject::Subject::PageUrl(url.into_string())
-        },
-        features::designs::Subject::Tour(tour) => {
-            crate::proto::design_subject::Subject::Tour(crate::proto::Tour {
-                pages: proto_tour(&tour),
-            })
-        },
-        features::designs::Subject::Draft { html, css } => {
-            crate::proto::design_subject::Subject::Draft(crate::proto::DesignDraft {
-                html: html.into_string(),
-                css: css.into_string(),
-            })
-        },
-    };
-    crate::proto::DesignSubject { subject: Some(subject) }
-}
-
-pub(super) fn parse_viewport(
-    raw: crate::proto::DesignViewport,
-) -> Result<database::types::design::DesignViewport, tonic::Status> {
-    match raw {
-        crate::proto::DesignViewport::Desktop => {
-            Ok(database::types::design::DesignViewport::Desktop)
-        },
-        crate::proto::DesignViewport::Mobile => Ok(database::types::design::DesignViewport::Mobile),
-        crate::proto::DesignViewport::Unspecified => Err(invalid("viewport", "must be given")),
-    }
-}
-
-fn parse_length(raw: u32) -> Result<database::types::PositiveSmallint, tonic::Status> {
-    i16::try_from(raw)
-        .ok()
-        .and_then(|raw| raw.try_into().ok())
-        .ok_or_else(|| invalid("rendering.screens", "a side must be from 1 to 32767 pixels"))
-}
-
-fn parse_screens(
-    raw: Vec<crate::grpc::whole::public::RenderedScreen>,
-) -> Result<Vec<database::queries::designs::NewScreen>, tonic::Status> {
-    let screens = parse_images(raw)?;
-    if !features::designs::is_at_each_size(&screens) {
-        return Err(invalid("rendering.screens", "must have one screen of each viewport"));
-    }
-    Ok(screens)
-}
-
-fn parse_images(
-    raw: Vec<crate::grpc::whole::public::RenderedScreen>,
-) -> Result<Vec<database::queries::designs::NewScreen>, tonic::Status> {
-    let mut screens = Vec::with_capacity(raw.len());
-    for screen in raw {
-        screens.push(database::queries::designs::NewScreen {
-            viewport: parse_viewport(screen.viewport)?,
-            width: parse_length(screen.width)?,
-            height: parse_length(screen.height)?,
-            image: screen
-                .image_webp
-                .try_into()
-                .map_err(|error| invalid("rendering.screens", error))?,
-        });
-    }
-    Ok(screens)
-}
-
-fn parse_rendering(
-    raw: crate::grpc::whole::public::DesignRendering,
-) -> Result<features::designs::Rendering, tonic::Status> {
-    let page = match raw.page {
-        None => None,
-        Some(page) => Some(features::designs::Page {
-            system: features::designs::System::parse(&page.facts_json)
-                .map_err(|error| invalid("rendering.page", error))?,
-            screens: parse_screens(page.screens)?,
-        }),
-    };
-    let mut variants = Vec::with_capacity(raw.variants.len());
-    for variant in raw.variants {
-        variants.push(features::designs::Rendered {
-            findings: features::designs::parse_findings(&variant.findings_json)
-                .map_err(|error| invalid("rendering.variants", error))?,
-            screens: parse_screens(variant.screens)?,
-        });
-    }
-    if raw.visited.len() > database::types::loops::TOUR_PAGES_MAX {
-        return Err(invalid("rendering.visited", "a tour has at most 8 pages"));
-    }
-    let mut visited = Vec::with_capacity(raw.visited.len());
-    for page in raw.visited {
-        let index = usize::try_from(page.page).unwrap_or(usize::MAX);
-        let screens = parse_images(page.screens)?;
-        visited.push(
-            features::tours::Visited::parse(index, &page.facts_json, screens)
-                .map_err(|error| invalid("rendering.visited", error))?,
-        );
-    }
-    Ok(features::designs::Rendering { page, variants, visited })
-}
-
 fn token_status(error: &features::analyses::Error) -> tonic::Status {
     match error {
         features::analyses::Error::Database(error) => crate::grpc::database_status(error),
@@ -407,7 +281,7 @@ impl Analyst {
 #[tonic::async_trait]
 impl crate::grpc::whole::public::AnalystService for Analyst {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const RENEW_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const COMPLETE_TRANSACTIONS: database::Budget =
         database::Budget::of(4 + QUOTES_READS_MAX + VERIFY_READS_MAX);
@@ -441,13 +315,7 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         request: tonic::Request<crate::grpc::whole::public::AnalystServiceLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::AnalystServiceLeaseResponse>, tonic::Status> {
         let analyst_id = self.authenticate(request.metadata()).await?;
-        let asked = request.into_inner();
-        let renders = match (asked.renders_pages, asked.tours_pages) {
-            (_, true) => database::queries::analyses::Renders::Tours,
-            (true, false) => database::queries::analyses::Renders::Pages,
-            (false, false) => database::queries::analyses::Renders::Nothing,
-        };
-        let leased = features::analyses::lease(&self.state.database, analyst_id, renders)
+        let leased = features::analyses::lease(&self.state.database, analyst_id)
             .await
             .map_err(|error| token_status(&error))?;
         let assignment = match leased {
@@ -474,7 +342,6 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
                     turns_max: features::analyses::TURNS_MAX,
                     renew_every_seconds: seconds(features::analyses::RENEW_EVERY),
                     run_seconds_max: seconds(features::analyses::RUN_MAX - REPORT_MARGIN),
-                    design: assignment.subject.map(proto_subject),
                 })
             },
         };
@@ -502,7 +369,6 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         let (metadata, _, req) = request.into_parts();
         let claim = self.claim(&metadata, &req.claim).await?;
         let usage = parse_usage(req.usage)?;
-        let rendering = req.rendering.map(parse_rendering).transpose()?.unwrap_or_default();
         let Some(reader) = self.state.signal_reader.as_deref() else {
             return Err(tonic::Status::unavailable("this server reads no signals"));
         };
@@ -514,10 +380,9 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         let integrations =
             self.state.integrations.as_ref().map(|source| source.on(&self.state.database));
         let sources = features::analyses::verify::Sources { garimpo, integrations };
-        let outcome =
-            features::analyses::complete(sources, claim, usage, req.result_json, rendering)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
+        let outcome = features::analyses::complete(sources, claim, usage, req.result_json)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
         let (held, state) = ended(outcome);
         Ok(tonic::Response::new(crate::proto::AnalystServiceCompleteResponse { held, state }))
     }
@@ -537,9 +402,6 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             },
             crate::proto::AnalysisFailure::Timeout => {
                 database::types::analyses::AnalysisFailure::Timeout
-            },
-            crate::proto::AnalysisFailure::PageUnreadable => {
-                database::types::analyses::AnalysisFailure::PageUnreadable
             },
             crate::proto::AnalysisFailure::Unspecified
             | crate::proto::AnalysisFailure::LeaseExpired
@@ -621,9 +483,6 @@ fn parse_ask(
             .map_err(|error| invalid("finding_fingerprint", error)),
         (crate::proto::AnalysisKind::Observe, Some(_)) => {
             Err(invalid("finding_fingerprint", "only an investigation explains a finding"))
-        },
-        (crate::proto::AnalysisKind::Suggest | crate::proto::AnalysisKind::Revise, _) => {
-            Err(invalid("kind", "is run by a loop"))
         },
         (crate::proto::AnalysisKind::Unspecified, _) => Err(invalid("kind", "must be given")),
     }
@@ -963,7 +822,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
                     .map(usize::try_from)
                     .transpose()
                     .map_err(|error| invalid("option", error))?;
-                let draft = features::loops::brief::Draft::parse(&req.issue_title, &req.issue_body)
+                let draft = features::brief::Draft::parse(&req.issue_title, &req.issue_body)
                     .map_err(|error| invalid("issue", error))?;
                 let opener = self.state.issue_opener.as_deref();
                 let outcome = features::analyses::review::file(

@@ -2,19 +2,17 @@
   import { enhance } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
-  import OptionCards from "$lib/components/loops/OptionCards.svelte";
-  import SignalChart from "$lib/components/loops/SignalChart.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    SectionHeading,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import OptionCards from "$lib/components/analyses/OptionCards.svelte";
+  import SignalChart from "$lib/components/analyses/SignalChart.svelte";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import { dueText } from "$lib/inbox";
   import {
     INSIGHT_DISMISSALS,
@@ -23,7 +21,7 @@
     insightNextStep,
     type InsightDetailView,
   } from "$lib/analyses";
-  import { ISSUE_TITLE_MAX_LENGTH, PROSE_MAX_LENGTH, formatPoint, labelOf } from "$lib/loops";
+  import { ISSUE_TITLE_MAX_LENGTH, PROSE_MAX_LENGTH, formatPoint, labelOf } from "$lib/solutions";
   import { untrack } from "svelte";
 
   interface Props {

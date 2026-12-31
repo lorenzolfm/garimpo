@@ -161,6 +161,13 @@ pub fn plan_mutation_diff_job(
         .iter()
         .find(|candidate| candidate.name() == diff_cfg.target())
         .unwrap_or_else(|| unreachable!("validated mutation_diff.target must exist"));
+    if target.tool() != project_config::MutationTool::CargoMutants {
+        return Err(format!(
+            "mutation_diff target `{}` uses unsupported tool `{}`",
+            target.name(),
+            target.tool().as_str(),
+        ));
+    }
     let required_arch = match crate::proto::WorkerArch::try_from(eval_job.required_arch) {
         Ok(crate::proto::WorkerArch::X8664) => crate::proto::worker_arch_input::Arch::X8664(()),
         Ok(crate::proto::WorkerArch::Aarch64) => crate::proto::worker_arch_input::Arch::Aarch64(()),
@@ -174,6 +181,7 @@ pub fn plan_mutation_diff_job(
     };
     let mut spec = serde_json::Map::new();
     spec.insert("mode".to_owned(), serde_json::json!("diff"));
+    spec.insert("tool".to_owned(), serde_json::json!(target.tool()));
     spec.insert("target".to_owned(), serde_json::json!(target.name()));
     spec.insert("image".to_owned(), serde_json::json!(target.image()));
     if let Some(package) = target.package() {
@@ -923,13 +931,39 @@ pub fn classify_mutation_outcome(
     diff_policy: Option<MutationDiffPolicy>,
     summary: String,
 ) -> crate::job::Ending {
+    classify_mutation_outcome_for_tool(
+        project_config::MutationTool::CargoMutants,
+        report,
+        total,
+        batch_state,
+        interrupted,
+        diff_policy,
+        summary,
+    )
+}
+
+#[must_use]
+pub fn classify_mutation_outcome_for_tool(
+    tool: project_config::MutationTool,
+    report: &artifacts::mutants::MutationReport,
+    total: Option<u64>,
+    batch_state: &runner::JobState,
+    interrupted: bool,
+    diff_policy: Option<MutationDiffPolicy>,
+    summary: String,
+) -> crate::job::Ending {
     assert!(!summary.contains('\0'));
     assert!(summary.len() <= SUMMARY_MARKDOWN_BUDGET_BYTES);
     let tested = report.total();
-    let normal_exit = matches!(
-        batch_state,
-        runner::JobState::Succeeded | runner::JobState::Failed { exit_code: Some(2 | 3), .. }
-    );
+    let normal_exit = match tool {
+        project_config::MutationTool::CargoMutants => matches!(
+            batch_state,
+            runner::JobState::Succeeded | runner::JobState::Failed { exit_code: Some(2 | 3), .. }
+        ),
+        project_config::MutationTool::Stryker => {
+            matches!(batch_state, runner::JobState::Succeeded)
+        },
+    };
     let partial = total.is_some_and(|planned| tested < planned);
     let fail_on_survivor = diff_policy.is_some_and(|policy| policy.fail_on_survivor);
 
@@ -986,7 +1020,10 @@ pub fn classify_mutation_outcome(
     crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
         crate::proto::JobFailedInput {
             exit_code: None,
-            summary_markdown: Some(format!("cargo-mutants failed: {clean_state}. {summary}")),
+            summary_markdown: Some(format!(
+                "{} failed: {clean_state}. {summary}",
+                tool.display_name()
+            )),
         },
     ))
 }
@@ -1319,6 +1356,25 @@ fail_on_survivor = true
         assert!(summary.contains("diff, advisory"));
         assert!(summary.contains("`src/lib.rs:12:5` `add` -> `0`"), "{summary}");
 
+        let nightly = |report, state| {
+            super::classify_mutation_outcome(report, Some(4), state, false, None, summary.clone())
+        };
+        assert!(matches!(
+            nightly(&with_survivor, &exit_missed),
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+        ));
+        let baseline =
+            artifacts::mutants::MutationReport { baseline_failed: true, ..with_survivor.clone() };
+        let killed = runner::JobState::Failed { exit_code: Some(137), reason: "killed".into() };
+        for ending in [nightly(&baseline, &exit_missed), nightly(&with_survivor, &killed)] {
+            assert!(matches!(
+                ending,
+                crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+                    _
+                ))
+            ));
+        }
+
         let advisory_ending = super::classify_mutation_outcome(
             &with_survivor,
             Some(4),
@@ -1404,6 +1460,26 @@ fail_on_survivor = true
                 _
             ))
         ));
+
+        let stryker_failure = super::classify_mutation_outcome_for_tool(
+            project_config::MutationTool::Stryker,
+            &clean,
+            Some(4),
+            &runner::JobState::Failed { exit_code: Some(1), reason: "runner crashed".into() },
+            false,
+            None,
+            "summary".to_owned(),
+        );
+        match stryker_failure {
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+                failed,
+            )) => {
+                let text = failed.summary_markdown.unwrap();
+                assert!(text.starts_with("stryker failed:"), "{text}");
+                assert!(!text.contains("cargo-mutants"), "{text}");
+            },
+            other => panic!("expected failed ending, got {other:?}"),
+        }
     }
 
     #[test]

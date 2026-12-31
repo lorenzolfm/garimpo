@@ -275,17 +275,14 @@ pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
     "enqueue-analyses",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_secs(30),
-    database::Budget::of(2),
+    database::Budget::of(1),
     |context, _stop| {
         Box::pin(async move {
-            let looped = features::loops::enqueue_due(&context.database.pool()).await?;
             let enqueued = features::analyses::enqueue_due(&context.database.pool()).await?;
             tracing::info!(
                 findings = enqueued.findings,
                 reviews = enqueued.reviews,
                 over_budget = enqueued.over_budget,
-                loop_runs = looped.runs,
-                loops_over_budget = looped.over_budget,
                 "queued the analyses that were due"
             );
             Ok(crate::cron::JobEnd::Finished)
@@ -293,23 +290,24 @@ pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-pub const TRACK_SUGGESTIONS: crate::cron::Cron = crate::cron::Cron::new(
-    "track-suggestions",
+pub const FOLLOW_ISSUES: crate::cron::Cron = crate::cron::Cron::new(
+    "follow-issues",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_mins(4),
-    database::Budget::of(features::loops::TRACK_TRANSACTIONS_MAX),
+    database::Budget::of(features::fixes::tracking::TRANSACTIONS_MAX),
     |context, _stop| {
         Box::pin(async move {
             let Some(tracker) = context.github.as_deref() else {
                 return Ok(crate::cron::JobEnd::Finished);
             };
-            let tracked = features::loops::track(&context.database.pool(), tracker).await?;
+            let tracked =
+                features::fixes::tracking::follow(&context.database.pool(), tracker).await?;
             if tracked.moved > 0 || tracked.errors > 0 {
                 tracing::info!(
                     read = tracked.read,
                     moved = tracked.moved,
                     errors = tracked.errors,
-                    "followed the issues of started suggestions"
+                    "followed issues from the inbox"
                 );
             }
             Ok(crate::cron::JobEnd::Finished)
@@ -362,7 +360,7 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 11] {
         SENTINEL_SWEEP,
         PRUNE_WEBHOOK_PAYLOADS,
         ENQUEUE_ANALYSES,
-        TRACK_SUGGESTIONS,
+        FOLLOW_ISSUES,
         CHECK_FIXES,
     ]
 }

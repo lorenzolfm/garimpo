@@ -329,7 +329,7 @@ pub async fn again(
     opener: Option<&dyn crate::insights::IssueOpener>,
     around: crate::inbox::detail::Around<'_>,
     id: crate::inbox::item::ItemId,
-    draft: &crate::loops::brief::Draft,
+    draft: &crate::brief::Draft,
     by: crate::inbox::deeds::By,
 ) -> Result<AnswerOutcome, database::Error> {
     let Some(opener) = opener else { return Ok(AnswerOutcome::NotNow(NO_GITHUB)) };

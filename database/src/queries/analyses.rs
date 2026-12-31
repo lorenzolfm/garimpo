@@ -1,26 +1,22 @@
 use crate::Run as _;
-use diesel::PgAnyJsonExpressionMethods as _;
 use diesel::PgExpressionMethods as _;
-use diesel::expression::IntoSql as _;
 use diesel::expression::SelectableHelper as _;
-use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
-use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const LISTED_MAX: u16 = 50;
 pub const PROPOSALS_PER_ANALYSIS_MAX: u16 = 8;
 pub const INSIGHTS_PER_ANALYSIS_MAX: u16 = 8;
 pub const EVIDENCE_PER_INSIGHT_MAX: u16 = 8;
-pub const SUGGESTIONS_PER_ANALYSIS_MAX: u16 = 5;
 pub const REJECTIONS_PER_ANALYSIS_MAX: u16 = PROPOSALS_PER_ANALYSIS_MAX + INSIGHTS_PER_ANALYSIS_MAX;
-
-const _: () = assert!(SUGGESTIONS_PER_ANALYSIS_MAX <= REJECTIONS_PER_ANALYSIS_MAX);
 
 pub const TITLES_COMPARED_MAX: u16 = 500;
 pub const OPTED_IN_MAX: u16 = 200;
+pub const DUE_FINDINGS_PER_PROJECT_MAX: u16 = 50;
+pub const ENQUEUE_BATCH_MAX: u16 = OPTED_IN_MAX;
 
 const _: () = assert!(LISTED_MAX.checked_mul(REJECTIONS_PER_ANALYSIS_MAX).is_some());
+const _: () = assert!(OPTED_IN_MAX.checked_mul(DUE_FINDINGS_PER_PROJECT_MAX).is_some());
 
 const fn nonzero(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -53,12 +49,7 @@ pub struct Analysis {
     pub summary: Option<crate::types::analyses::AnalystProse>,
     pub requested_at: time::OffsetDateTime,
     pub finished_at: Option<time::OffsetDateTime>,
-    pub loop_id: Option<crate::types::LoopId>,
     pub cost_microusd: Option<crate::types::NonNegativeBigint>,
-    pub page_url: Option<crate::types::loops::ContextUrl>,
-    pub revises_version_id: Option<crate::types::DesignVersionId>,
-    #[diesel(column_name = tour_json)]
-    pub tour: crate::types::loops::Tour,
     pub fix_title: Option<crate::types::insights::InsightTitle>,
     pub fix_brief: Option<crate::types::analyses::AnalystProse>,
     pub solutions_json: Option<serde_json::Value>,
@@ -82,9 +73,6 @@ pub enum Ask {
     Observe,
     Review,
     Explain(crate::types::sentinel::SentinelFingerprint),
-    Suggest { loop_id: crate::types::LoopId, tour: crate::types::loops::Tour },
-    Design { loop_id: crate::types::LoopId, page: crate::types::loops::ContextUrl },
-    Revise { loop_id: crate::types::LoopId, version_id: crate::types::DesignVersionId },
 }
 
 impl Ask {
@@ -93,10 +81,6 @@ impl Ask {
         match self {
             Self::Observe => crate::types::analyses::AnalysisKind::Observe,
             Self::Review | Self::Explain(_) => crate::types::analyses::AnalysisKind::Investigate,
-            Self::Suggest { .. } | Self::Design { .. } => {
-                crate::types::analyses::AnalysisKind::Suggest
-            },
-            Self::Revise { .. } => crate::types::analyses::AnalysisKind::Revise,
         }
     }
 
@@ -104,57 +88,7 @@ impl Ask {
     pub const fn finding(&self) -> Option<&crate::types::sentinel::SentinelFingerprint> {
         match self {
             Self::Explain(fingerprint) => Some(fingerprint),
-            Self::Observe
-            | Self::Review
-            | Self::Suggest { .. }
-            | Self::Design { .. }
-            | Self::Revise { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn loop_id(&self) -> Option<crate::types::LoopId> {
-        match self {
-            Self::Observe | Self::Review | Self::Explain(_) => None,
-            Self::Suggest { loop_id, .. }
-            | Self::Design { loop_id, .. }
-            | Self::Revise { loop_id, .. } => Some(*loop_id),
-        }
-    }
-
-    #[must_use]
-    pub const fn page(&self) -> Option<&crate::types::loops::ContextUrl> {
-        match self {
-            Self::Design { page, .. } => Some(page),
-            Self::Observe
-            | Self::Review
-            | Self::Explain(_)
-            | Self::Suggest { .. }
-            | Self::Revise { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn tour(&self) -> crate::types::loops::Tour {
-        match self {
-            Self::Suggest { tour, .. } => tour.clone(),
-            Self::Observe
-            | Self::Review
-            | Self::Explain(_)
-            | Self::Design { .. }
-            | Self::Revise { .. } => crate::types::loops::Tour::default(),
-        }
-    }
-
-    #[must_use]
-    pub const fn revises(&self) -> Option<crate::types::DesignVersionId> {
-        match self {
-            Self::Revise { version_id, .. } => Some(*version_id),
-            Self::Observe
-            | Self::Review
-            | Self::Explain(_)
-            | Self::Suggest { .. }
-            | Self::Design { .. } => None,
+            Self::Observe | Self::Review => None,
         }
     }
 }
@@ -162,20 +96,6 @@ impl Ask {
 impl Analysis {
     #[must_use]
     pub fn ask(&self) -> Ask {
-        if let Some(loop_id) = self.loop_id {
-            return match (self.kind, &self.page_url, self.revises_version_id) {
-                (crate::types::analyses::AnalysisKind::Suggest, None, None) => {
-                    Ask::Suggest { loop_id, tour: self.tour.clone() }
-                },
-                (crate::types::analyses::AnalysisKind::Suggest, Some(page), None) => {
-                    Ask::Design { loop_id, page: page.clone() }
-                },
-                (crate::types::analyses::AnalysisKind::Revise, None, Some(version_id)) => {
-                    Ask::Revise { loop_id, version_id }
-                },
-                _ => unreachable!("analyses_revision_by_kind and analyses_page_by_kind"),
-            };
-        }
         match (self.kind, &self.finding_fingerprint) {
             (crate::types::analyses::AnalysisKind::Observe, None) => Ask::Observe,
             (crate::types::analyses::AnalysisKind::Investigate, None) => Ask::Review,
@@ -185,11 +105,6 @@ impl Analysis {
             (crate::types::analyses::AnalysisKind::Observe, Some(_)) => {
                 unreachable!("analyses_kind_by_trigger keeps a finding to an investigation")
             },
-            (
-                crate::types::analyses::AnalysisKind::Suggest
-                | crate::types::analyses::AnalysisKind::Revise,
-                _,
-            ) => unreachable!("analyses_loop_by_kind gives a suggesting analysis its loop"),
         }
     }
 }
@@ -233,86 +148,35 @@ pub async fn opt_out(
     )
     .execute_at_most_one(connection)
     .await?;
-    let open: Vec<Analysis> = crate::schema::analyses::table
+    let open: Vec<crate::types::AnalysisId> = crate::schema::analyses::table
         .filter(crate::schema::analyses::project_id.eq(project_id))
-        .filter(crate::schema::analyses::loop_id.is_null())
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
         .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
         .order(crate::schema::analyses::id.asc())
-        .select(Analysis::as_select())
+        .select(crate::schema::analyses::id)
         .for_update()
         .load_up_to(connection, const { nonzero(u16::MAX) })
         .await?;
     cancel(connection, &open).await?;
     Ok(open.len())
-}
-
-pub async fn cancel_for_loop(
-    connection: &mut crate::WriteConnection<'_>,
-    loop_id: crate::types::LoopId,
-) -> Result<usize, crate::Error> {
-    let open: Vec<Analysis> = crate::schema::analyses::table
-        .filter(crate::schema::analyses::loop_id.eq(Some(loop_id)))
-        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
-        .order(crate::schema::analyses::id.asc())
-        .select(Analysis::as_select())
-        .for_update()
-        .load_up_to(connection, const { nonzero(u16::MAX) })
-        .await?;
-    cancel(connection, &open).await?;
-    Ok(open.len())
-}
-
-pub async fn cancel_revisions(
-    connection: &mut crate::WriteConnection<'_>,
-    suggestion_id: crate::types::SuggestionId,
-) -> Result<(), crate::Error> {
-    let versions = crate::schema::design_versions::table
-        .filter(crate::schema::design_versions::suggestion_id.eq(suggestion_id))
-        .select(crate::schema::design_versions::id.nullable());
-    let open: Vec<Analysis> = crate::schema::analyses::table
-        .filter(crate::schema::analyses::revises_version_id.eq_any(versions))
-        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
-        .order(crate::schema::analyses::id.asc())
-        .select(Analysis::as_select())
-        .for_update()
-        .load_up_to(connection, const { nonzero(u16::MAX) })
-        .await?;
-    cancel(connection, &open).await
-}
-
-pub async fn latest_revision_of(
-    connection: &mut crate::ReadConnection<'_>,
-    version_ids: &[crate::types::DesignVersionId],
-) -> Result<Option<Analysis>, crate::Error> {
-    let asked: Vec<Option<crate::types::DesignVersionId>> =
-        version_ids.iter().copied().map(Some).collect();
-    let found: Vec<Analysis> = crate::schema::analyses::table
-        .filter(crate::schema::analyses::revises_version_id.eq_any(asked))
-        .order(crate::schema::analyses::id.desc())
-        .select(Analysis::as_select())
-        .load_up_to(connection, const { nonzero(1) })
-        .await?;
-    Ok(found.into_iter().next())
 }
 
 async fn cancel(
     connection: &mut crate::WriteConnection<'_>,
-    open: &[Analysis],
+    open: &[crate::types::AnalysisId],
 ) -> Result<(), crate::Error> {
     let now = connection.now().get();
-    for analysis in open {
-        crate::queries::mcp_tokens::revoke_for_analysis(connection, analysis.id).await?;
-        diesel::update(
-            crate::schema::analyses::table.filter(crate::schema::analyses::id.eq(analysis.id)),
-        )
-        .set((
-            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Cancelled),
-            crate::schema::analyses::lease_expires_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::analyses::deadline_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::analyses::finished_at.eq(Some(now)),
-        ))
-        .execute_one(connection)
-        .await?;
+    for &id in open {
+        crate::queries::mcp_tokens::revoke_for_analysis(connection, id).await?;
+        diesel::update(crate::schema::analyses::table.filter(crate::schema::analyses::id.eq(id)))
+            .set((
+                crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Cancelled),
+                crate::schema::analyses::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::analyses::deadline_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::analyses::finished_at.eq(Some(now)),
+            ))
+            .execute_one(connection)
+            .await?;
     }
     Ok(())
 }
@@ -352,6 +216,7 @@ pub async fn count_requested_since(
     since: time::OffsetDateTime,
 ) -> Result<u32, crate::Error> {
     let count: i64 = crate::schema::analyses::table
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
         .filter(crate::schema::analyses::requested_at.ge(since))
         .count()
         .load_one(connection)
@@ -366,7 +231,7 @@ pub async fn count_requested_for_project_since(
 ) -> Result<u32, crate::Error> {
     let count: i64 = crate::schema::analyses::table
         .filter(crate::schema::analyses::project_id.eq(project_id))
-        .filter(crate::schema::analyses::kind.ne(crate::types::analyses::AnalysisKind::Revise))
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
         .filter(crate::schema::analyses::requested_at.ge(since))
         .count()
         .load_one(connection)
@@ -388,19 +253,71 @@ pub async fn count_requested_for_finding_since(
     Ok(counted(count))
 }
 
-pub async fn count_daily_since(
-    connection: &mut crate::ReadConnection<'_>,
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::analyses)]
+struct ProjectCountRow {
     project_id: crate::types::ProjectId,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    count: i64,
+}
+
+pub async fn count_requested_for_projects_since(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
     since: time::OffsetDateTime,
-) -> Result<u32, crate::Error> {
-    let count: i64 = crate::schema::analyses::table
-        .filter(crate::schema::analyses::project_id.eq(project_id))
+) -> Result<std::collections::BTreeMap<crate::types::ProjectId, u32>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<ProjectCountRow> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
+        .filter(crate::schema::analyses::requested_at.ge(since))
+        .group_by(crate::schema::analyses::project_id)
+        .select(ProjectCountRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let mut by_project = std::collections::BTreeMap::new();
+    for row in rows {
+        assert!(row.count >= 1, "GROUP BY count(*) is positive: {}", row.count);
+        assert!(
+            by_project.insert(row.project_id, counted(row.count)).is_none(),
+            "grouped by project_id"
+        );
+    }
+    assert!(by_project.len() <= project_ids.len());
+    Ok(by_project)
+}
+
+pub async fn projects_with_daily_since(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    since: time::OffsetDateTime,
+) -> Result<std::collections::BTreeSet<crate::types::ProjectId>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<crate::types::ProjectId> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
         .filter(crate::schema::analyses::trigger.eq(crate::types::analyses::AnalysisTrigger::Daily))
         .filter(crate::schema::analyses::requested_at.ge(since))
-        .count()
-        .load_one(connection)
+        .select(crate::schema::analyses::project_id)
+        .distinct()
+        .load_at_most(connection, count)
         .await?;
-    Ok(counted(count))
+    let mut seen = std::collections::BTreeSet::new();
+    for project_id in rows {
+        assert!(seen.insert(project_id), "distinct project_id");
+    }
+    assert!(seen.len() <= project_ids.len());
+    Ok(seen)
 }
 
 #[derive(
@@ -418,35 +335,94 @@ pub fn is_evidence_of(evidence: &serde_json::Value, slug: &crate::types::Project
     evidence.get("project_slug").and_then(serde_json::Value::as_str) == Some(slug.as_str())
 }
 
-pub async fn list_findings_never_analyzed(
+pub async fn list_findings_never_analyzed_for_projects(
     connection: &mut crate::ReadConnection<'_>,
-    slug: &crate::types::ProjectSlug,
-    first_seen_after: time::OffsetDateTime,
-    limit: std::num::NonZeroU16,
-) -> Result<Vec<RecentFinding>, crate::Error> {
-    let analyzed = crate::schema::analyses::table
-        .filter(crate::schema::analyses::finding_fingerprint.is_not_null())
-        .select(crate::schema::analyses::finding_fingerprint.assume_not_null());
-    crate::schema::sentinel_findings::table
-        .filter(
-            crate::schema::sentinel_findings::evidence_json
-                .retrieve_as_text("project_slug")
-                .eq(slug.as_str()),
-        )
-        .filter(crate::schema::sentinel_findings::first_seen.ge(first_seen_after))
-        .filter(crate::schema::sentinel_findings::state.eq_any([
-            crate::types::sentinel::SentinelFindingState::Held,
-            crate::types::sentinel::SentinelFindingState::Open,
-        ]))
-        .filter(diesel::dsl::not(crate::schema::sentinel_findings::fingerprint.eq_any(analyzed)))
-        .order((
-            crate::schema::sentinel_findings::severity.desc(),
-            crate::schema::sentinel_findings::first_seen.asc(),
-            crate::schema::sentinel_findings::fingerprint.asc(),
+    projects: &[OptedIn],
+    finding_is_new_since: time::OffsetDateTime,
+    per_project_limit: std::num::NonZeroU16,
+) -> Result<Vec<(crate::types::ProjectId, RecentFinding)>, crate::Error> {
+    assert!(projects.len() <= usize::from(OPTED_IN_MAX));
+    assert!(per_project_limit.get() <= DUE_FINDINGS_PER_PROJECT_MAX);
+    if projects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_slugs = std::collections::BTreeSet::new();
+    let mut project_ids = Vec::with_capacity(projects.len());
+    let mut project_slugs = Vec::with_capacity(projects.len());
+    let mut cutoffs = Vec::with_capacity(projects.len());
+    for project in projects {
+        assert!(seen_ids.insert(project.project_id), "opted-in project ids are unique");
+        assert!(seen_slugs.insert(project.slug.as_str()), "opted-in project slugs are unique");
+        project_ids.push(project.project_id);
+        project_slugs.push(&project.slug);
+        cutoffs.push(project.enabled_at.max(finding_is_new_since));
+    }
+    let limit = crate::types::PositiveInteger::try_from(i32::from(per_project_limit.get()))
+        .unwrap_or_else(|_| unreachable!("NonZeroU16 is positive"));
+    let rows_max = u16::try_from(projects.len())
+        .ok()
+        .and_then(|count| count.checked_mul(per_project_limit.get()))
+        .unwrap_or_else(|| unreachable!("bounded by OPTED_IN_MAX * DUE_FINDINGS_PER_PROJECT_MAX"));
+    let rows: Vec<database_schema::sql_functions::DueProjectFindingRow> =
+        diesel::select(database_schema::sql_functions::list_findings_never_analyzed_for_projects(
+            &project_ids,
+            &project_slugs,
+            &cutoffs,
+            limit,
         ))
-        .select(RecentFinding::as_select())
-        .load_up_to(connection, limit)
-        .await
+        .load_at_most(connection, rows_max)
+        .await?;
+    let mut seen_fingerprints = std::collections::BTreeSet::new();
+    let mut per_project_counts: std::collections::BTreeMap<crate::types::ProjectId, u16> =
+        std::collections::BTreeMap::new();
+    let mut due = Vec::with_capacity(rows.len());
+    for row in rows {
+        assert!(seen_ids.contains(&row.project_id), "returned project_id was requested");
+        assert!(
+            seen_fingerprints.insert(row.fingerprint.clone()),
+            "sentinel_findings.fingerprint is unique"
+        );
+        let count = per_project_counts.entry(row.project_id).or_insert(0);
+        *count += 1;
+        assert!(*count <= per_project_limit.get(), "LATERAL LIMIT caps per-project findings");
+        due.push((
+            row.project_id,
+            RecentFinding {
+                fingerprint: row.fingerprint,
+                first_seen: row.first_seen,
+                severity: row.severity,
+            },
+        ));
+    }
+    assert!(due.len() <= usize::from(rows_max));
+    Ok(due)
+}
+
+pub async fn open_reviews_for_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<std::collections::BTreeSet<crate::types::ProjectId>, crate::Error> {
+    assert!(project_ids.len() <= usize::from(OPTED_IN_MAX));
+    if project_ids.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by OPTED_IN_MAX"));
+    let rows: Vec<crate::types::ProjectId> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::project_id.eq_any(project_ids))
+        .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Investigate))
+        .filter(crate::schema::analyses::finding_fingerprint.is_null())
+        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
+        .select(crate::schema::analyses::project_id)
+        .load_at_most(connection, count)
+        .await?;
+    let mut open = std::collections::BTreeSet::new();
+    for project_id in rows {
+        assert!(open.insert(project_id), "analyses_one_open allows at most one open review");
+    }
+    assert!(open.len() <= project_ids.len());
+    Ok(open)
 }
 
 pub async fn latest_explanation_of(
@@ -463,11 +439,130 @@ pub async fn latest_explanation_of(
     Ok(latest.into_iter().next())
 }
 
+pub async fn latest_explanations_of(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprints: &[crate::types::sentinel::SentinelFingerprint],
+) -> Result<Vec<Analysis>, crate::Error> {
+    let max_batch = crate::queries::sentinel::BATCH_ITEMS_MAX;
+    assert!(
+        fingerprints.len() <= max_batch,
+        "latest_explanations_of batch size {} exceeds {max_batch}",
+        fingerprints.len()
+    );
+    if fingerprints.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique: Vec<_> = fingerprints
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let chunk_size = usize::from(crate::queries::sentinel::LIST_LIMIT_MAX);
+    let mut rows = Vec::with_capacity(unique.len());
+    for chunk in unique.chunks(chunk_size) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= chunk_size);
+        let asked: Vec<Option<crate::types::sentinel::SentinelFingerprint>> =
+            chunk.iter().cloned().map(Some).collect();
+        let rows_max = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
+        let latest = crate::schema::analyses::table
+            .filter(crate::schema::analyses::finding_fingerprint.eq_any(asked))
+            .filter(
+                crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Completed),
+            )
+            .distinct_on(crate::schema::analyses::finding_fingerprint)
+            .order((
+                crate::schema::analyses::finding_fingerprint.asc(),
+                crate::schema::analyses::finished_at.desc(),
+                crate::schema::analyses::id.desc(),
+            ))
+            .select(Analysis::as_select())
+            .load_at_most(connection, rows_max)
+            .await?;
+        for row in &latest {
+            assert_eq!(row.state, crate::types::analyses::AnalysisState::Completed);
+            assert!(row.finding_fingerprint.is_some());
+        }
+        rows.extend(latest);
+    }
+    assert!(rows.len() <= unique.len());
+    Ok(rows)
+}
+
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnqueueOutcome {
     Enqueued(Box<Analysis>),
     AlreadyOpen(Box<Analysis>),
+}
+
+async fn insert_queued(
+    connection: &mut crate::WriteConnection<'_>,
+    new: &NewAnalysis,
+) -> Result<Analysis, crate::Error> {
+    let now = connection.now();
+    let unused = crate::types::NonNegativeBigint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    let attempts = crate::types::NonNegativeSmallint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    diesel::insert_into(crate::schema::analyses::table)
+        .values((
+            crate::schema::analyses::public_id.eq(crate::types::Uuidv7::new(now)),
+            crate::schema::analyses::project_id.eq(new.project_id),
+            crate::schema::analyses::kind.eq(new.ask.kind()),
+            crate::schema::analyses::trigger.eq(new.trigger),
+            crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
+            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
+            crate::schema::analyses::attempts.eq(attempts),
+            crate::schema::analyses::input_tokens.eq(unused),
+            crate::schema::analyses::output_tokens.eq(unused),
+            crate::schema::analyses::requested_at.eq(now),
+        ))
+        .returning(Analysis::as_returning())
+        .get_one(connection)
+        .await
+        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))
+}
+
+pub async fn insert_queued_batch(
+    connection: &mut crate::WriteConnection<'_>,
+    batch: &[NewAnalysis],
+) -> Result<(), crate::Error> {
+    assert!(batch.len() <= usize::from(ENQUEUE_BATCH_MAX));
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let now = connection.now();
+    let unused = crate::types::NonNegativeBigint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    let attempts = crate::types::NonNegativeSmallint::try_from(0)
+        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
+    let mut keys = std::collections::BTreeSet::new();
+    let mut rows = Vec::with_capacity(batch.len());
+    for new in batch {
+        let key = (new.project_id, new.ask.kind(), new.ask.finding());
+        assert!(keys.insert(key), "batch contains duplicate open-analysis key");
+        rows.push((
+            crate::schema::analyses::public_id.eq(crate::types::Uuidv7::new(now)),
+            crate::schema::analyses::project_id.eq(new.project_id),
+            crate::schema::analyses::kind.eq(new.ask.kind()),
+            crate::schema::analyses::trigger.eq(new.trigger),
+            crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
+            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
+            crate::schema::analyses::attempts.eq(attempts),
+            crate::schema::analyses::input_tokens.eq(unused),
+            crate::schema::analyses::output_tokens.eq(unused),
+            crate::schema::analyses::requested_at.eq(now),
+        ));
+    }
+    assert_eq!(rows.len(), batch.len());
+    diesel::insert_into(crate::schema::analyses::table)
+        .values(rows)
+        .execute_exact(connection, batch.len())
+        .await
+        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))
 }
 
 pub async fn enqueue(
@@ -480,8 +575,6 @@ pub async fn enqueue(
         .filter(
             crate::schema::analyses::finding_fingerprint.is_not_distinct_from(new.ask.finding()),
         )
-        .filter(crate::schema::analyses::loop_id.is_not_distinct_from(new.ask.loop_id()))
-        .filter(crate::schema::analyses::revises_version_id.is_not_distinct_from(new.ask.revises()))
         .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
         .select(Analysis::as_select())
         .load_at_most_one(connection)
@@ -489,45 +582,12 @@ pub async fn enqueue(
     if let Some(open) = open {
         return Ok(EnqueueOutcome::AlreadyOpen(Box::new(open)));
     }
-    let now = connection.now();
-    let unused = crate::types::NonNegativeBigint::try_from(0)
-        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
-    let attempts = crate::types::NonNegativeSmallint::try_from(0)
-        .unwrap_or_else(|_| unreachable!("zero isn't negative"));
-    let row: Analysis = diesel::insert_into(crate::schema::analyses::table)
-        .values((
-            crate::schema::analyses::public_id.eq(crate::types::Uuidv7::new(now)),
-            crate::schema::analyses::project_id.eq(new.project_id),
-            crate::schema::analyses::kind.eq(new.ask.kind()),
-            crate::schema::analyses::trigger.eq(new.trigger),
-            crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
-            crate::schema::analyses::loop_id.eq(new.ask.loop_id()),
-            crate::schema::analyses::page_url.eq(new.ask.page()),
-            crate::schema::analyses::tour_json.eq(new.ask.tour()),
-            crate::schema::analyses::revises_version_id.eq(new.ask.revises()),
-            crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
-            crate::schema::analyses::attempts.eq(attempts),
-            crate::schema::analyses::input_tokens.eq(unused),
-            crate::schema::analyses::output_tokens.eq(unused),
-            crate::schema::analyses::requested_at.eq(now),
-        ))
-        .returning(Analysis::as_returning())
-        .get_one(connection)
-        .await
-        .map_err(|error| crate::queries::retried_on(error, &["analyses_one_open"]))?;
+    let row = insert_queued(connection, new).await?;
     Ok(EnqueueOutcome::Enqueued(Box::new(row)))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Renders {
-    Nothing,
-    Pages,
-    Tours,
 }
 
 pub async fn next_queued(
     connection: &mut crate::WriteConnection<'_>,
-    renders: Renders,
 ) -> Result<Option<Analysis>, crate::Error> {
     let allowed = crate::schema::project_analysis_opt_ins::table
         .inner_join(crate::schema::projects::table)
@@ -535,34 +595,10 @@ pub async fn next_queued(
         .filter(crate::schema::project_observability::enabled.eq(true))
         .filter(crate::schema::projects::enabled.eq(true))
         .select(crate::schema::project_analysis_opt_ins::project_id);
-    let looping = crate::schema::loops::table
-        .inner_join(crate::schema::projects::table)
-        .filter(crate::schema::loops::paused_at.is_null())
-        .filter(crate::schema::projects::enabled.eq(true))
-        .select(crate::schema::loops::id.nullable());
-    let renders_pages = (renders != Renders::Nothing).into_sql::<diesel::sql_types::Bool>();
-    let tours_pages = (renders == Renders::Tours).into_sql::<diesel::sql_types::Bool>();
     let found: Vec<Analysis> = crate::schema::analyses::table
         .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued))
-        .filter(
-            crate::schema::analyses::page_url
-                .is_null()
-                .and(crate::schema::analyses::revises_version_id.is_null())
-                .or(renders_pages),
-        )
-        .filter(
-            crate::schema::analyses::tour_json
-                .eq(crate::types::loops::Tour::default())
-                .or(tours_pages),
-        )
-        .filter(
-            crate::schema::analyses::loop_id
-                .is_null()
-                .and(crate::schema::analyses::project_id.eq_any(allowed))
-                .or(crate::schema::analyses::loop_id
-                    .is_not_null()
-                    .and(crate::schema::analyses::loop_id.eq_any(looping))),
-        )
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
+        .filter(crate::schema::analyses::project_id.eq_any(allowed))
         .order(crate::schema::analyses::id.asc())
         .select(Analysis::as_select())
         .for_update()
@@ -597,17 +633,32 @@ pub async fn lease(
         .map_err(|error| crate::queries::retried_on(error, &["analyses_one_held_by_analyst"]))
 }
 
-pub async fn held_by(
+pub async fn return_held(
     connection: &mut crate::WriteConnection<'_>,
     analyst_id: crate::types::AnalystId,
-) -> Result<Option<Analysis>, crate::Error> {
-    crate::schema::analyses::table
+    why: Return,
+) -> Result<(), crate::Error> {
+    let held = crate::schema::analyses::table
         .filter(crate::schema::analyses::analyst_id.eq(Some(analyst_id)))
         .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Leased))
-        .select(Analysis::as_select())
+        .select(crate::schema::analyses::id)
         .for_update()
         .load_at_most_one(connection)
-        .await
+        .await?;
+    let Some(id) = held else { return Ok(()) };
+    let supported = crate::schema::analyses::table
+        .find(id)
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
+        .select(Analysis::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    match supported {
+        Some(analysis) => {
+            give_back(connection, &analysis, why).await?;
+            Ok(())
+        },
+        None => cancel(connection, &[id]).await,
+    }
 }
 
 pub async fn leased(
@@ -618,6 +669,7 @@ pub async fn leased(
 ) -> Result<Option<Analysis>, crate::Error> {
     let now = connection.now();
     crate::schema::analyses::table
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
         .filter(crate::schema::analyses::public_id.eq(public_id))
         .filter(crate::schema::analyses::analyst_id.eq(Some(analyst_id)))
         .filter(crate::schema::analyses::attempts.eq(attempt))
@@ -796,6 +848,7 @@ pub async fn expire(
 ) -> Result<usize, crate::Error> {
     let now = connection.now();
     let expired: Vec<Analysis> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
         .filter(crate::schema::analyses::state.eq_any([
             crate::types::analyses::AnalysisState::Leased,
             crate::types::analyses::AnalysisState::Verifying,
@@ -864,8 +917,8 @@ pub struct NewInsight {
     pub title: crate::types::insights::InsightTitle,
     pub summary: crate::types::analyses::AnalystProse,
     pub importance: crate::types::analyses::AnalystProse,
-    pub confidence: crate::types::loops::SuggestionLevel,
-    pub options: Vec<crate::queries::suggestions::SuggestedOption>,
+    pub confidence: crate::types::analyses::SolutionLevel,
+    pub options: Vec<crate::queries::reviews::SolutionOption>,
     pub recommended: usize,
     pub tracked: Option<Tracked>,
     pub fingerprint: crate::types::Sha256Digest,
@@ -886,7 +939,7 @@ pub struct Rejected {
     pub reason: crate::types::analyses::AnalysisRejection,
 }
 
-fn position(index: usize) -> crate::types::NonNegativeSmallint {
+pub(super) fn position(index: usize) -> crate::types::NonNegativeSmallint {
     i16::try_from(index)
         .ok()
         .and_then(|index| crate::types::NonNegativeSmallint::try_from(index).ok())
@@ -936,8 +989,8 @@ pub async fn insert_insight(
 ) -> Result<(), crate::Error> {
     let cited = new.evidence.len() + new.database_evidence.len();
     assert!((1..=usize::from(EVIDENCE_PER_INSIGHT_MAX)).contains(&cited));
-    let choices = crate::queries::suggestions::OPTIONS_MIN
-        ..=usize::from(crate::queries::suggestions::OPTIONS_MAX);
+    let choices =
+        crate::queries::reviews::OPTIONS_MIN..=usize::from(crate::queries::reviews::OPTIONS_MAX);
     assert!(choices.contains(&new.options.len()));
     assert!(new.tracked.is_none_or(|tracked| tracked.evidence < new.evidence.len()));
     let Some(recommended) = new.options.get(new.recommended) else {
@@ -1013,7 +1066,7 @@ pub async fn insert_insight(
 async fn insert_options(
     connection: &mut crate::WriteConnection<'_>,
     insight_id: crate::types::AnalystInsightId,
-    options: &[crate::queries::suggestions::SuggestedOption],
+    options: &[crate::queries::reviews::SolutionOption],
 ) -> Result<(), crate::Error> {
     let rows: Vec<_> = options
         .iter()
@@ -1208,7 +1261,7 @@ pub async fn list_for_project(
     assert!(limit.get() <= LISTED_MAX);
     crate::schema::analyses::table
         .filter(crate::schema::analyses::project_id.eq(project_id))
-        .filter(crate::schema::analyses::loop_id.is_null())
+        .filter(crate::schema::analyses::kind.eq_any(crate::types::analyses::AnalysisKind::ALL))
         .order(crate::schema::analyses::id.desc())
         .select(Analysis::as_select())
         .load_up_to(connection, limit)
@@ -1273,7 +1326,7 @@ pub struct Insight {
     pub action: crate::types::analyses::AnalystProse,
     pub created_at: time::OffsetDateTime,
     pub importance: Option<crate::types::analyses::AnalystProse>,
-    pub confidence: Option<crate::types::loops::SuggestionLevel>,
+    pub confidence: Option<crate::types::analyses::SolutionLevel>,
     pub recommended_position: Option<crate::types::NonNegativeSmallint>,
     pub tracked_position: Option<crate::types::NonNegativeSmallint>,
     pub tracked_better: Option<crate::types::analyses::BetterDirection>,
@@ -1283,7 +1336,7 @@ pub struct Insight {
     pub handoff_until: Option<time::OffsetDateTime>,
     pub chosen_position: Option<crate::types::NonNegativeSmallint>,
     pub issue_number: Option<crate::types::PositiveInteger>,
-    pub issue_url: Option<crate::types::loops::GithubIssueUrl>,
+    pub issue_url: Option<crate::types::analyses::GithubIssueUrl>,
     pub filed_at: Option<time::OffsetDateTime>,
     pub issue_closed_at: Option<time::OffsetDateTime>,
     pub measure_after: Option<time::OffsetDateTime>,

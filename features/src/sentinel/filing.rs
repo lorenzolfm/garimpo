@@ -1,6 +1,6 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
-    pub draft: crate::loops::brief::Draft,
+    pub draft: crate::brief::Draft,
     pub digest: crate::sentinel::suggestions::TextDigest,
     pub solution: Option<database::types::NonEmptyText>,
 }
@@ -81,7 +81,7 @@ impl Filing {
 
     pub(crate) fn written(
         &self,
-        draft: &crate::loops::brief::Draft,
+        draft: &crate::brief::Draft,
         ending: &str,
     ) -> Option<crate::sentinel::suggestions::SentinelWrite> {
         let mut written = self.write.clone();

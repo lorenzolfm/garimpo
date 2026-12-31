@@ -177,13 +177,11 @@ pub async fn revoke_by_name(
     let Some(revoked) = revoked else {
         return Ok(RevokeAnalystOutcome::NotFound);
     };
-    if let Some(held) = crate::queries::analyses::held_by(connection, revoked.id).await? {
-        crate::queries::analyses::give_back(
-            connection,
-            &held,
-            crate::queries::analyses::Return::Unused,
-        )
-        .await?;
-    }
+    crate::queries::analyses::return_held(
+        connection,
+        revoked.id,
+        crate::queries::analyses::Return::Unused,
+    )
+    .await?;
     Ok(RevokeAnalystOutcome::Revoked(revoked))
 }

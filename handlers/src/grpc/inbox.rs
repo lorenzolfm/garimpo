@@ -1,5 +1,6 @@
 pub(super) mod detail;
 pub(super) mod fix;
+pub(super) mod service;
 
 const SEARCH_CHARS_MAX: usize = 200;
 const GROUP_CHARS_MAX: usize = 200;
@@ -8,7 +9,6 @@ const fn proto_kind(kind: features::inbox::item::Kind) -> crate::proto::InboxKin
     match kind {
         features::inbox::item::Kind::Finding => crate::proto::InboxKind::Finding,
         features::inbox::item::Kind::Insight => crate::proto::InboxKind::Insight,
-        features::inbox::item::Kind::Suggestion => crate::proto::InboxKind::Suggestion,
     }
 }
 
@@ -23,13 +23,10 @@ pub(super) const fn proto_grade(grade: sentinel::grade::Grade) -> crate::proto::
 
 const fn proto_state(state: features::inbox::item::State) -> crate::proto::InboxState {
     match state {
-        features::inbox::item::State::ReadyForReview => crate::proto::InboxState::ReadyForReview,
         features::inbox::item::State::Suggested => crate::proto::InboxState::Suggested,
         features::inbox::item::State::Held => crate::proto::InboxState::Held,
-        features::inbox::item::State::Reflect => crate::proto::InboxState::Reflect,
         features::inbox::item::State::Filing => crate::proto::InboxState::Filing,
         features::inbox::item::State::Filed => crate::proto::InboxState::Filed,
-        features::inbox::item::State::InProgress => crate::proto::InboxState::InProgress,
         features::inbox::item::State::Measuring => crate::proto::InboxState::Measuring,
         features::inbox::item::State::Snoozed => crate::proto::InboxState::Snoozed,
         features::inbox::item::State::Muted => crate::proto::InboxState::Muted,
@@ -49,15 +46,10 @@ const fn proto_state(state: features::inbox::item::State) -> crate::proto::Inbox
 const fn parse_state(state: crate::proto::InboxState) -> Option<features::inbox::item::State> {
     match state {
         crate::proto::InboxState::Unspecified => None,
-        crate::proto::InboxState::ReadyForReview => {
-            Some(features::inbox::item::State::ReadyForReview)
-        },
         crate::proto::InboxState::Suggested => Some(features::inbox::item::State::Suggested),
         crate::proto::InboxState::Held => Some(features::inbox::item::State::Held),
-        crate::proto::InboxState::Reflect => Some(features::inbox::item::State::Reflect),
         crate::proto::InboxState::Filing => Some(features::inbox::item::State::Filing),
         crate::proto::InboxState::Filed => Some(features::inbox::item::State::Filed),
-        crate::proto::InboxState::InProgress => Some(features::inbox::item::State::InProgress),
         crate::proto::InboxState::Measuring => Some(features::inbox::item::State::Measuring),
         crate::proto::InboxState::Snoozed => Some(features::inbox::item::State::Snoozed),
         crate::proto::InboxState::Muted => Some(features::inbox::item::State::Muted),
@@ -103,8 +95,6 @@ pub(super) fn parse_ref(
             .and_then(|id| database::types::InsightId::try_from(id).ok())
             .map(features::inbox::item::ItemId::Insight)
             .ok_or_else(|| crate::grpc::analyses::invalid("item.id", "must be a positive number")),
-        crate::proto::InboxKind::Suggestion => crate::grpc::domain::parse_uuid("item.id", &raw.id)
-            .map(features::inbox::item::ItemId::Suggestion),
     }
 }
 
@@ -141,9 +131,6 @@ pub(super) fn parse_query(
                 crate::proto::InboxKind::Unspecified => None,
                 crate::proto::InboxKind::Finding => Some(features::inbox::item::Kind::Finding),
                 crate::proto::InboxKind::Insight => Some(features::inbox::item::Kind::Insight),
-                crate::proto::InboxKind::Suggestion => {
-                    Some(features::inbox::item::Kind::Suggestion)
-                },
             },
             grade: parse_grade(raw.grade),
             state: parse_state(raw.state),
@@ -174,13 +161,6 @@ fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember 
         subject: item.subject.unwrap_or_default(),
         probe: item.probe.unwrap_or_default(),
         project_slug: item.project.unwrap_or_default(),
-        loop_name: match item.goal {
-            features::inbox::item::Goal::Loop { name, .. } => name,
-            features::inbox::item::Goal::Reliability
-            | features::inbox::item::Goal::Delivery
-            | features::inbox::item::Goal::Tests
-            | features::inbox::item::Goal::Performance => String::new(),
-        },
         state: proto_state(item.state).into(),
         note: item.note.unwrap_or_default(),
         grade: proto_grade(item.grade).into(),
@@ -233,7 +213,6 @@ fn proto_group(card: features::inbox::view::Card) -> crate::proto::InboxGroup {
         name: card.group.name().to_owned(),
         suggested: card.suggested,
         in_progress: card.in_progress,
-        ready_for_review: card.ready_for_review,
         new_by_day: card.new_by_day.to_vec(),
         rows_total: card.rows_total,
         rows: card.rows.into_iter().map(proto_row).collect(),
@@ -254,7 +233,6 @@ pub(super) fn proto_summary(
         pending_by_kind: Some(crate::proto::InboxKindCounts {
             findings: summary.findings,
             insights: summary.insights,
-            suggestions: summary.suggestions,
         }),
         is_partial: !inbox.missing.is_empty(),
         missing: inbox.missing.into_iter().map(|kind| proto_kind(kind).into()).collect(),

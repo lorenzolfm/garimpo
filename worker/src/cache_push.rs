@@ -611,8 +611,8 @@ pub(crate) async fn run_nix_capture(
         .stderr(std::process::Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    let mut child =
-        command.spawn().map_err(|error| format!("failed to spawn {nix_binary}: {error}"))?;
+    let mut child = crate::local_work::TrackedChild::spawn(&mut command)
+        .map_err(|error| format!("failed to spawn {nix_binary}: {error}"))?;
     let group =
         child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
     let stdout = child.stdout.take();
@@ -1207,7 +1207,7 @@ async fn dump_and_compress(
         .process_group(0)
         .kill_on_drop(true);
 
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = crate::local_work::TrackedChild::spawn(&mut command).map_err(|error| {
         format!("{}: failed to spawn '{nix_binary} store dump-path': {error}", info.store_path)
     })?;
     let group =

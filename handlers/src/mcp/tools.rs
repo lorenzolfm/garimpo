@@ -21,39 +21,7 @@ pub(crate) enum ToolKind {
 }
 
 impl ToolKind {
-    const fn read(self) -> Option<database::types::loops::LoopRead> {
-        match self {
-            Self::ListRuns | Self::GetRun => Some(database::types::loops::LoopRead::Runs),
-            Self::JobLog => Some(database::types::loops::LoopRead::JobLogs),
-            Self::ListCrashes
-            | Self::ListSchedules
-            | Self::ListFuzzTargetsAndRuns
-            | Self::ListMutationRuns => Some(database::types::loops::LoopRead::Tests),
-            Self::GetProjectObservability | Self::Signal(_) => {
-                Some(database::types::loops::LoopRead::Signals)
-            },
-            Self::ListInsights => Some(database::types::loops::LoopRead::Insights),
-            Self::ListProjects
-            | Self::ListWorkers
-            | Self::Inbox(_)
-            | Self::Integration(_)
-            | Self::Write(_) => None,
-        }
-    }
-
-    pub(crate) fn refusal(self, caller: Caller) -> Option<&'static str> {
-        if caller.loop_reads.is_some() && matches!(self, Self::Integration(_)) {
-            return Some("a loop may not read integrations");
-        }
-        if let (Some(reads), Some(read)) = (caller.loop_reads, self.read())
-            && !reads.allows(read)
-        {
-            return Some("this loop may not read that");
-        }
-        self.refusal_of_scope(caller.scope)
-    }
-
-    const fn refusal_of_scope(
+    pub(crate) const fn refusal(
         self,
         scope: database::types::mcp::McpTokenScope,
     ) -> Option<&'static str> {
@@ -65,18 +33,6 @@ impl ToolKind {
             Self::Inbox(_) if analyst => Some("an analyst token may not read the inbox"),
             _ => None,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Caller {
-    pub(crate) scope: database::types::mcp::McpTokenScope,
-    pub(crate) loop_reads: Option<database::queries::loops::LoopReads>,
-}
-
-impl Caller {
-    pub(crate) const fn of(token: &database::queries::mcp_tokens::AuthenticatedMcpToken) -> Self {
-        Self { scope: token.scope, loop_reads: token.loop_reads }
     }
 }
 
@@ -253,10 +209,10 @@ pub(crate) fn find_tool(name: &str) -> Option<ToolSpec> {
 const INBOX_POINTER: &str = " For what needs a person now, with grades and solutions, use \
                              list_inbox: it holds the insights too.";
 
-fn tool_description(spec: ToolSpec, caller: Caller) -> String {
+fn tool_description(spec: ToolSpec, scope: database::types::mcp::McpTokenScope) -> String {
     let inbox = ToolKind::Inbox(crate::mcp::inbox::InboxTool::List);
     let pointer = match spec.kind {
-        ToolKind::ListInsights if inbox.refusal(caller).is_none() => INBOX_POINTER,
+        ToolKind::ListInsights if inbox.refusal(scope).is_none() => INBOX_POINTER,
         _ => "",
     };
     format!("{}{pointer} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
@@ -734,16 +690,16 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     }
 }
 
-pub(crate) fn tools_list_json(caller: Caller) -> serde_json::Value {
+pub(crate) fn tools_list_json(scope: database::types::mcp::McpTokenScope) -> serde_json::Value {
     let tools: Vec<serde_json::Value> = TOOLS
         .iter()
         .copied()
-        .filter(|spec| spec.kind.refusal(caller).is_none())
+        .filter(|spec| spec.kind.refusal(scope).is_none())
         .map(|spec| {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
                 "name": spec.name,
-                "description": tool_description(spec, caller),
+                "description": tool_description(spec, scope),
                 "inputSchema": tool_input_schema(spec.kind),
                 "annotations": {
                     "readOnlyHint": !write,
@@ -1394,6 +1350,7 @@ pub(crate) struct McpMutationRunOutput {
     pub(crate) project_public_id: String,
     pub(crate) project_slug: String,
     pub(crate) target_name: String,
+    pub(crate) tool: String,
     pub(crate) job_name: String,
     pub(crate) head_sha: String,
     pub(crate) state: String,
@@ -2115,7 +2072,7 @@ pub(crate) async fn execute(
     raw_arguments: serde_json::Value,
 ) -> Result<crate::mcp::integrations::Output, ToolCallError> {
     if let ToolKind::Integration(_) | ToolKind::Inbox(_) = kind
-        && kind.refusal(Caller::of(token)).is_some()
+        && kind.refusal(token.scope).is_some()
     {
         return Err(ToolCallError::Forbidden);
     }
@@ -2147,7 +2104,7 @@ async fn execute_json(
     if let ToolKind::Write(tool) = kind {
         return execute_write(state, token, tool, raw_arguments).await;
     }
-    if kind.refusal(Caller::of(token)).is_some() {
+    if kind.refusal(token.scope).is_some() {
         return Err(ToolCallError::Forbidden);
     }
     let arguments = object_arguments(raw_arguments)?;
@@ -2767,6 +2724,7 @@ async fn execute_json(
                                 project_public_id: row.project_public_id.to_string(),
                                 project_slug: row.project_slug.into_string(),
                                 target_name: row.target_name,
+                                tool: row.tool.as_str().to_owned(),
                                 job_name: row.job.name.into_string(),
                                 head_sha: row.head_sha.to_string(),
                                 state: row.job.state.as_str().to_owned(),

@@ -1,9 +1,7 @@
-import { DESIGN_VIEWPORTS, type DesignRegionView } from "$lib/design-canvas";
+import { inboxProblem } from "$lib/server/inbox";
 import { VERDICTS, parsePlanEdit } from "$lib/fix-check";
 import { itemHref, parseKind } from "$lib/inbox";
 import { ARCHIVE_NOTE_MAX_LENGTH, ARCHIVE_REASONS } from "$lib/inbox-item";
-import { SUGGESTION_OUTCOMES } from "$lib/loops";
-import { isValidUuid } from "$lib/observability";
 import { SNOOZE_LENGTHS } from "$lib/sentinel";
 import {
   checkPasskeyEnrollment,
@@ -24,14 +22,6 @@ import {
   unmuteInboxItem,
   type ItemRef,
 } from "$lib/server/inbox";
-import {
-  commentOnDesign,
-  getSuggestion,
-  loopsProblem,
-  reflectSuggestion,
-  removeDesignComment,
-  reviseDesign,
-} from "$lib/server/loops";
 import { hasFilingFailed, sentinelProblem } from "$lib/server/sentinel";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -39,7 +29,6 @@ import type { Actions, PageServerLoad } from "./$types";
 const IDS: Record<ItemRef["kind"], (id: string) => boolean> = {
   finding: (id) => /^[0-9a-f]{16}$/.test(id),
   insight: (id) => /^[1-9]\d{0,18}$/.test(id),
-  suggestion: isValidUuid,
 };
 
 function readItem(params: { kind: string; id: string }): ItemRef {
@@ -64,15 +53,14 @@ async function hasFailedFiling({ kind, id }: ItemRef, action: string | null): Pr
 
 async function loadItem(token: string, ref: ItemRef, action: string | null) {
   try {
-    const [item, suggestion, hasFailed, passkeyEnrollment] = await Promise.all([
+    const [item, hasFailed, passkeyEnrollment] = await Promise.all([
       getInboxItem(token, ref),
-      ref.kind === "suggestion" ? getSuggestion(token, ref.id) : null,
       hasFailedFiling(ref, action),
       ref.kind === "finding" ? checkPasskeyEnrollment(token) : null,
     ]);
-    return { item, suggestion, hasFailed, passkeyEnrollment };
+    return { item, hasFailed, passkeyEnrollment };
   } catch (caught) {
-    const { status, message } = loopsProblem(caught);
+    const { status, message } = inboxProblem(caught);
     error(status, message);
   }
 }
@@ -80,7 +68,7 @@ async function loadItem(token: string, ref: ItemRef, action: string | null) {
 export const load: PageServerLoad = async ({ depends, locals, params, url }) => {
   const { token, totpEnabled } = requireAuthenticatedSession(locals);
   const ref = readItem(params);
-  depends("garimpo:inbox-item", "garimpo:suggestion");
+  depends("garimpo:inbox-item");
   const loaded = await loadItem(token, ref, url.searchParams.get("action"));
   if (loaded.item.coveringFinding !== null) {
     redirect(307, itemHref({ kind: "finding", id: loaded.item.coveringFinding }));
@@ -99,45 +87,18 @@ async function act(
     await write(token, item);
     return { message };
   } catch (caught) {
-    const problem = loopsProblem(caught);
+    const problem = inboxProblem(caught);
     return fail(problem.status, { problem: problem.message });
   }
 }
 
-type SuggestionWrite = (token: string, id: string) => Promise<unknown>;
-
-function onSuggestion(write: SuggestionWrite) {
-  return (token: string, { kind, id }: ItemRef) => {
-    if (kind !== "suggestion") {
-      error(404, "Only a suggestion has this.");
-    }
-    return write(token, id);
-  };
-}
-
-function readRegion(form: FormData): DesignRegionView | null | undefined {
-  const raw = readFormString(form, "region");
-  if (raw === "") {
-    return null;
-  }
-  if (!/^\d{1,4}(?:,\d{1,4}){3}$/.test(raw)) {
-    return undefined;
-  }
-  const [left, top, width, height] = raw.split(",").map(Number);
-  return { left, top, width, height };
-}
-
 function readStart(form: FormData) {
   const option = readFormString(form, "option");
-  const version = readFormString(form, "version");
   const digest = readFormString(form, "digest");
   const title = readFormString(form, "title");
   const body = readFormString(form, "body").replaceAll("\r\n", "\n");
   if (!/^\d$/.test(option)) {
     return "Choose a solution.";
-  }
-  if (version !== "" && !isValidUuid(version)) {
-    return "Pick a version of the design.";
   }
   const hasText = form.has("title") || form.has("body");
   if (hasText && (title.trim() === "" || body.trim() === "")) {
@@ -154,7 +115,6 @@ function readStart(form: FormData) {
     solutionTitle: readFormString(form, "solution"),
     text: hasText ? { title, body } : null,
     digest: digest || null,
-    designVersion: version || null,
   };
 }
 
@@ -277,69 +237,4 @@ export const actions = {
     act(event, "Unmuted. It is held until the next sweep decides.", (token, item) =>
       unmuteInboxItem(token, item),
     ),
-  reflect: async (event) => {
-    const form = await event.request.formData();
-    const outcome = SUGGESTION_OUTCOMES.find(({ id }) => id === readFormString(form, "outcome"));
-    if (outcome === undefined) {
-      return fail(400, { problem: "Choose whether it worked." });
-    }
-    return act(
-      event,
-      "Recorded. The loop reads this before it runs again.",
-      onSuggestion((token, id) =>
-        reflectSuggestion(token, id, outcome.id, readFormString(form, "note")),
-      ),
-    );
-  },
-  comment: async (event) => {
-    const form = await event.request.formData();
-    const version = readFormString(form, "version");
-    const viewport = DESIGN_VIEWPORTS.find(({ value }) => value === form.get("viewport"));
-    const region = readRegion(form);
-    const body = readFormString(form, "comment").trim();
-    if (body === "") {
-      return fail(400, { problem: "Write the comment." });
-    }
-    if (
-      viewport === undefined ||
-      region === undefined ||
-      (version !== "" && !isValidUuid(version))
-    ) {
-      return fail(400, { problem: "Choose what to comment on." });
-    }
-    return act(
-      event,
-      "Commented.",
-      onSuggestion((token, id) =>
-        commentOnDesign(token, id, {
-          version: version === "" ? null : version,
-          viewport: viewport.value,
-          region,
-          body,
-        }),
-      ),
-    );
-  },
-  uncomment: async (event) => {
-    const comment = readFormString(await event.request.formData(), "comment");
-    if (!isValidUuid(comment)) {
-      return fail(400, { problem: "No such comment." });
-    }
-    return act(
-      event,
-      "Comment removed.",
-      onSuggestion((token, id) => removeDesignComment(token, id, comment)),
-    );
-  },
-  revise: async (event) => {
-    const version = readFormString(await event.request.formData(), "version");
-    if (!isValidUuid(version)) {
-      return fail(400, { problem: "Choose a version to revise." });
-    }
-    return act(
-      event,
-      "The revision is in the queue.",
-      onSuggestion((token, id) => reviseDesign(token, id, version)),
-    );
-  },
-} satisfies Actions;
+};

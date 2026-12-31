@@ -1,22 +1,24 @@
 <script lang="ts">
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    SegmentedToggle,
-    StatusBadge,
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import SegmentedToggle, {
     type SegmentedToggleOption,
-  } from "$lib/components/ui";
+  } from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     DEFAULT_MUTANT_CLUSTER_FILTER,
     PRIORITY_TIER_FILTERS,
     filterMutationClusters,
     firstClusterSampleDiff,
     formatClusterHeading,
+    mutationToolLabel,
     priorityTierFilterLabel,
     priorityTierLabel,
     priorityTierTone,
     resolveMutationClusters,
+    resolveMutationTool,
+    type ExclusionHelperView,
     type MutantClusterView,
     type PriorityTierFilter,
   } from "$lib/mutants";
@@ -41,8 +43,15 @@
       label: priorityTierFilterLabel(tier),
     }));
   const details = $derived(report.details);
+  const tool = $derived(resolveMutationTool(details?.tool, report.tool));
+  const isStryker = $derived(tool === "stryker");
   const shardLabel = $derived(formatShardLabel(report.shardIndex, report.shardCount));
-  const clustered = $derived(details ? resolveMutationClusters(details) : null);
+  const clustered = $derived(details ? resolveMutationClusters(details, tool) : null);
+  const headingLevels = $derived(
+    projectPage
+      ? ({ report: "h3", clusters: "h4", cosmetic: "h5" } as const)
+      : ({ report: "h2", clusters: "h3", cosmetic: "h4" } as const),
+  );
 
   let priorityTierFilter = $state<PriorityTierFilter>(DEFAULT_MUTANT_CLUSTER_FILTER.priorityTier);
   let newlyMissedOnly = $state(DEFAULT_MUTANT_CLUSTER_FILTER.newlyMissedOnly);
@@ -82,7 +91,7 @@
   }
 </script>
 
-{#snippet exclusionSnippetPanel(cluster: MutantClusterView, emphasize: boolean)}
+{#snippet exclusionSnippetPanel(exclusion: ExclusionHelperView, emphasize: boolean)}
   <div
     class={emphasize
       ? "space-y-2 rounded-control border border-status-warning-border bg-surface p-3"
@@ -93,17 +102,18 @@
         .cargo/mutants.toml exclusion preview
       </span>
       <code class="break-all font-mono text-[11px] text-fg-muted">
-        {cluster.exclusion.excludeRe}
+        {exclusion.excludeRe}
       </code>
     </div>
     <pre
       class="overflow-x-auto rounded-control border border-border-subtle bg-canvas p-2 font-mono
-             text-xs text-fg-secondary"><code>{cluster.exclusion.mutantsTomlSnippet}</code></pre>
+             text-xs text-fg-secondary"><code>{exclusion.mutantsTomlSnippet}</code></pre>
   </div>
 {/snippet}
 
 {#snippet clusterCard(cluster: MutantClusterView, cosmeticBucket: boolean)}
   {@const previewDiff = firstClusterSampleDiff(cluster)}
+  {@const clusterLabel = formatClusterHeading(cluster.file, cluster.functionName)}
   <article
     class={cosmeticBucket
       ? "min-w-0 space-y-3 rounded-lg border border-status-warning-border bg-surface p-3.5"
@@ -147,7 +157,7 @@
           {/if}
         </div>
         <div class="break-words font-mono text-xs font-semibold text-fg-primary">
-          {formatClusterHeading(cluster.file, cluster.functionName)}
+          {clusterLabel}
         </div>
         {#if cluster.mutantKinds.length > 0}
           <div class="flex flex-wrap gap-1.5">
@@ -164,26 +174,39 @@
       </div>
 
       <div class="flex shrink-0 flex-wrap items-center gap-2">
-        <CopyButton
-          value={cluster.exclusion.mutantsTomlSnippet}
-          label="Copy .cargo/mutants.toml"
-          statusMessage="Copied .cargo/mutants.toml exclude_re snippet"
-          variant="secondary"
-          size="sm"
-          class="font-mono"
-        />
-        <CopyButton
-          value={cluster.exclusion.skipAttributeSnippet}
-          label="Copy #[mutants::skip]"
-          statusMessage="Copied #[mutants::skip] attribute"
-          variant="secondary"
-          size="sm"
-          class="font-mono"
-        />
+        {#if cluster.exclusion}
+          <CopyButton
+            value={cluster.exclusion.mutantsTomlSnippet}
+            label="Copy .cargo/mutants.toml"
+            ariaLabels={{
+              idle: `Copy .cargo/mutants.toml exclusion for ${clusterLabel}`,
+              copied: `Copied .cargo/mutants.toml exclusion for ${clusterLabel}`,
+              failed: `Copy failed for .cargo/mutants.toml exclusion for ${clusterLabel}`,
+            }}
+            statusMessage="Copied .cargo/mutants.toml exclude_re snippet"
+            variant="secondary"
+            size="sm"
+            class="font-mono"
+          />
+          <CopyButton
+            value={cluster.exclusion.skipAttributeSnippet}
+            label="Copy #[mutants::skip]"
+            ariaLabels={{
+              idle: `Copy #[mutants::skip] attribute for ${clusterLabel}`,
+              copied: `Copied #[mutants::skip] attribute for ${clusterLabel}`,
+              failed: `Copy failed for #[mutants::skip] attribute for ${clusterLabel}`,
+            }}
+            statusMessage="Copied #[mutants::skip] attribute"
+            variant="secondary"
+            size="sm"
+            class="font-mono"
+          />
+        {/if}
         {#if onCreateInsight}
           <Button
             variant="secondary"
             size="sm"
+            aria-label={`Create insight for ${clusterLabel}`}
             onclick={() => onCreateInsight(cluster, report.target)}
           >
             Create insight
@@ -210,14 +233,18 @@
       >
         {#if cluster.mutants.length > 0}
           Inspect {cluster.mutants.length}
-          {cluster.mutants.length === 1 ? "mutant" : "mutants"} and exclusion snippet
-        {:else}
+          {cluster.mutants.length === 1 ? "mutant" : "mutants"}{#if cluster.exclusion}
+            {" "}and exclusion snippet{/if}
+        {:else if cluster.exclusion}
           Inspect exclusion snippet
+        {:else}
+          Inspect mutants
         {/if}
       </summary>
 
       <div class="space-y-2.5 border-t border-border-subtle p-3">
         {#each cluster.mutants as mutant}
+          {@const mutantLocation = `${mutant.file}:${mutant.line}:${mutant.column}`}
           <div
             class="min-w-0 space-y-2 rounded-control border border-border-default bg-surface p-2.5"
           >
@@ -226,8 +253,9 @@
                 {#if mutant.newlyMissed}
                   <span class="text-status-warning-text">New · </span>
                 {/if}
-                {mutant.file}:{mutant.line}:{mutant.column}
-                {mutant.functionName ?? ""} → {mutant.replacement}
+                {mutantLocation}
+                {mutant.functionName ?? ""}{#if mutant.replacement}
+                  → {mutant.replacement}{/if}
               </span>
               <span
                 class="rounded-control bg-surface-elevated px-1.5 py-0.5 text-[11px]
@@ -243,19 +271,26 @@
             {:else}
               <p class="text-xs text-fg-secondary">Diff unavailable.</p>
             {/if}
-            <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-              <code class="break-all font-mono text-[11px] text-fg-muted">
-                {mutant.excludeRe}
-              </code>
-              <CopyButton
-                value={mutant.mutantsTomlSnippet}
-                label="Copy mutant exclude_re"
-                statusMessage="Copied mutant exclude_re snippet"
-                variant="secondary"
-                size="sm"
-                class="font-mono"
-              />
-            </div>
+            {#if mutant.excludeRe && mutant.mutantsTomlSnippet}
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <code class="break-all font-mono text-[11px] text-fg-muted">
+                  {mutant.excludeRe}
+                </code>
+                <CopyButton
+                  value={mutant.mutantsTomlSnippet}
+                  label="Copy mutant exclude_re"
+                  ariaLabels={{
+                    idle: `Copy mutant exclude_re for ${mutantLocation}`,
+                    copied: `Copied mutant exclude_re for ${mutantLocation}`,
+                    failed: `Copy failed for mutant exclude_re for ${mutantLocation}`,
+                  }}
+                  statusMessage="Copied mutant exclude_re snippet"
+                  variant="secondary"
+                  size="sm"
+                  class="font-mono"
+                />
+              </div>
+            {/if}
           </div>
         {/each}
         {#if cluster.mutants.length < cluster.survivorCount}
@@ -263,7 +298,9 @@
             Showing {cluster.mutants.length} of {cluster.survivorCount} survivors in this cluster.
           </p>
         {/if}
-        {@render exclusionSnippetPanel(cluster, cosmeticBucket)}
+        {#if cluster.exclusion}
+          {@render exclusionSnippetPanel(cluster.exclusion, cosmeticBucket)}
+        {/if}
       </div>
     </details>
   </article>
@@ -274,7 +311,15 @@
   class="min-w-0 space-y-4 rounded-lg border border-border-default bg-canvas p-4 text-sm"
 >
   <header class="flex flex-wrap items-center gap-3">
-    <h2 class="font-mono font-semibold text-fg-primary">{report.target}</h2>
+    <svelte:element this={headingLevels.report} class="font-mono font-semibold text-fg-primary">
+      {report.target}
+    </svelte:element>
+    <span
+      class="rounded-control border border-border-default bg-surface-elevated px-2 py-0.5 font-mono
+             text-xs text-fg-secondary"
+    >
+      {mutationToolLabel(tool)}
+    </span>
     {#if shardLabel}
       <span
         class="rounded-full border border-category-border bg-category-bg px-2.5 py-0.5 font-mono
@@ -310,7 +355,9 @@
     </dl>
     <div class="flex flex-wrap items-baseline justify-between gap-2">
       <div class="flex flex-wrap items-baseline gap-2">
-        <h3 class="font-semibold text-fg-primary">Surviving mutant clusters</h3>
+        <svelte:element this={headingLevels.clusters} class="font-semibold text-fg-primary">
+          Surviving mutant clusters
+        </svelte:element>
         {#if details.missed > 0n}
           <span class="font-mono text-xs text-fg-secondary">
             {clustered.actionableCount} actionable · {clustered.cosmeticCount} likely cosmetic
@@ -401,15 +448,23 @@
                    p-4"
           >
             <div class="space-y-1">
-              <h4 class="font-semibold text-status-warning-text">
+              <svelte:element
+                this={headingLevels.cosmetic}
+                class="font-semibold text-status-warning-text"
+              >
                 Likely cosmetic / review for exclusion ({filtered.hasActiveFilter
                   ? `${filteredCosmeticSurvivorCount} of ${clustered.cosmeticCount}`
                   : clustered.cosmeticCount})
-              </h4>
+              </svelte:element>
               <p class="text-xs text-fg-secondary">
-                Logging, telemetry, and Display/Debug formatting mutations — review and mute cleanly
-                in <code class="font-mono">.cargo/mutants.toml</code> or with
-                <code class="font-mono">#[mutants::skip]</code>.
+                {#if isStryker}
+                  Logging, telemetry, and formatting mutations — review and disable in your Stryker
+                  config or with a Stryker disable comment.
+                {:else}
+                  Logging, telemetry, and Display/Debug formatting mutations — review and mute
+                  cleanly in <code class="font-mono">.cargo/mutants.toml</code> or with
+                  <code class="font-mono">#[mutants::skip]</code>.
+                {/if}
               </p>
             </div>
             {#if filtered.cosmetic.length > 0}

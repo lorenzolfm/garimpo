@@ -1,12 +1,10 @@
 pub mod agent;
 pub mod api;
-pub mod browser;
 pub mod claude;
 pub mod credential;
 pub mod harness;
 pub mod options;
 mod process;
-mod proxy;
 pub mod work_dir;
 
 #[expect(
@@ -32,7 +30,6 @@ pub enum Error {
     Refused(tonic::Status),
     WorkRoot(std::path::PathBuf, std::io::Error),
     Home,
-    Browser(crate::browser::Error),
     Api(crate::api::Error),
 }
 
@@ -52,7 +49,6 @@ impl std::fmt::Display for Error {
             Self::WorkRoot(path, error) => {
                 write!(formatter, "failed to use {} for work: {error}", path.display())
             },
-            Self::Browser(error) => write!(formatter, "--browser-binary: {error}"),
             Self::Api(error) => write!(formatter, "API harness: {error}"),
             Self::Home => {
                 formatter.write_str("HOME isn't set, and a harness finds its login through it")
@@ -122,10 +118,6 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
             PreparedHarness::Claude { binary, model, environment }
         },
     };
-    let browser_setup = match options.browser_binary {
-        None => None,
-        Some(binary) => Some((binary, process_environment()?)),
-    };
     let runtime = tokio::runtime::Runtime::new().map_err(Error::Runtime)?;
     runtime.block_on(async move {
         let stop = stop_on_signals()?;
@@ -134,20 +126,6 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let work_root = crate::work_dir::WorkRoot::open(work_path.clone())
             .map_err(|error| Error::WorkRoot(work_path, error))?;
         let work_root = std::sync::Arc::new(work_root);
-        let browser = match browser_setup {
-            None => None,
-            Some((binary, env)) => {
-                let chrome =
-                    crate::browser::Chrome::new(binary, env, std::sync::Arc::clone(&work_root));
-                let chrome = match &options.axe_script {
-                    None => chrome,
-                    Some(script) => chrome.with_axe(script).map_err(Error::Browser)?,
-                };
-                let version = chrome.check().await.map_err(Error::Browser)?;
-                tracing::info!(version, "design loops can run here");
-                Some(chrome)
-            },
-        };
         let paired = crate::credential::load_or_pair(
             &options.state_dir,
             options.token_file.as_deref(),
@@ -171,8 +149,7 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         };
         let settings = crate::agent::Settings::new(options.mcp_url.to_string());
         let client = crate::agent::client(channel, bearer);
-        let browser = browser.as_ref().map(|chrome| -> &dyn crate::browser::Browser { chrome });
-        crate::agent::work(&client, &harnesses, browser, &settings, &stop).await
+        crate::agent::work(&client, &harnesses, &settings, &stop).await
     })
 }
 

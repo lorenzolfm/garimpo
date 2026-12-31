@@ -81,10 +81,6 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_analyst(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Admin(crate::commands::AdminCommand::LoopsApply) => {
-            crate::commands::admin_loops_apply(crate::environment::Settings::read()?).await?;
-            Ok(std::process::ExitCode::SUCCESS)
-        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Sentinel(command)) => {
             Box::pin(crate::commands::admin_sentinel(
                 crate::environment::Settings::read()?,

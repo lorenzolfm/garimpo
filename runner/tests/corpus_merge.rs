@@ -478,3 +478,22 @@ fn rejects_invalid_slugs_images_and_over_budget_resources() {
     request_value["unknown_field"] = serde_json::json!(true);
     assert!(serde_json::from_value::<runner::CorpusMergeRequest>(request_value).is_err());
 }
+
+#[test]
+fn parse_merge_spec_paths_rejects_entrypoint_commands_and_seed_corpus_dir() {
+    let request = sample_request();
+    let canonical = runner::build_merge_run_spec(&request).unwrap();
+    assert!(runner::parse_merge_spec_paths(&canonical).is_some());
+
+    let mut wrapped = canonical.clone();
+    wrapped.command = vec!["garimpo-job-run".to_owned(), "/usr/local/bin/cbor_reader".to_owned()];
+    assert_eq!(runner::parse_merge_spec_paths(&wrapped), None);
+
+    let mut relative_cmd = canonical.clone();
+    relative_cmd.command = vec!["garimpo-job-run".to_owned()];
+    assert_eq!(runner::parse_merge_spec_paths(&relative_cmd), None);
+
+    let mut with_seed = canonical;
+    with_seed.seed_corpus_dir = Some("/corpus/cbor_reader".to_owned());
+    assert_eq!(runner::parse_merge_spec_paths(&with_seed), None);
+}

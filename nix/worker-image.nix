@@ -159,96 +159,33 @@ let
     + "\n"
   );
 
-  verifyScript = pkgs.writeShellApplication {
-    name = "verify-garimpo-worker-image";
-    runtimeInputs = [
-      pkgs.binutils
-      pkgs.coreutils
-      pkgs.diffutils
-      pkgs.findutils
-      pkgs.gnugrep
-      pkgs.gnutar
-      pkgs.gzip
-      pkgs.jq
+  verified = import ./verify-image.nix {
+    inherit pkgs;
+    name = "worker";
+    uncheckedImage = uncheckedWorkerImage;
+    expectedEntrypoint = [ "/usr/bin/garimpo-worker" ];
+    expectedEnv = [
+      "RUST_LOG=info"
+      "HOME=/var/lib/garimpo-worker"
+      "PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin"
+      "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+      "NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+      "GIT_SSL_CAINFO=/etc/ssl/certs/ca-bundle.crt"
     ];
-    text = ''
-      if [ "$#" -ne 1 ]; then
-        echo "usage: verify-garimpo-worker-image <image.tar.gz>" >&2
-        exit 2
-      fi
-
-      tarball="$1"
-      if [ ! -f "$tarball" ]; then
-        echo "worker image tarball not found: $tarball" >&2
-        exit 1
-      fi
-
-      work="$(mktemp --directory)"
-      trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
-
-      tar --extract --gzip --file "$tarball" --directory "$work"
-
-      manifest_ok='type == "array" and length == 1'
-      manifest_ok+=' and (.[0].Config | type == "string" and length > 0)'
-      manifest_ok+=' and (.[0].Layers | type == "array" and length > 0)'
-      if ! jq -e "$manifest_ok" "$work/manifest.json" >/dev/null; then
-        echo "worker image manifest.json is missing expected Config or Layers" >&2
-        exit 1
-      fi
-
-      config="$work/$(jq -r '.[0].Config' "$work/manifest.json")"
-      user="$(jq -r '.config.User // ""' "$config")"
-      if [ "$user" != "65532:65532" ]; then
-        echo "expected worker image default User 65532:65532, got: $user" >&2
-        exit 1
-      fi
-
-      entrypoint="$(jq -c '.config.Entrypoint // []' "$config")"
-      if [ "$entrypoint" != '["/usr/bin/garimpo-worker"]' ]; then
-        echo "unexpected worker image Entrypoint: $entrypoint" >&2
-        exit 1
-      fi
-
-      for expected_env in \
-        'RUST_LOG=info' \
-        'HOME=/var/lib/garimpo-worker' \
-        'PATH=/nix/var/nix/profiles/default/bin:/usr/bin:/bin' \
-        'SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt' \
-        'NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt' \
-        'GIT_SSL_CAINFO=/etc/ssl/certs/ca-bundle.crt'; do
-        if ! jq -e --arg v "$expected_env" '.config.Env | index($v) != null' "$config" >/dev/null
-        then
-          echo "worker image missing expected Env entry: $expected_env" >&2
-          exit 1
-        fi
-      done
-
-      if ! jq -e '.config.Env | any(startswith("SERVICE_VERSION=") and length > 16)' \
-        "$config" >/dev/null
-      then
-        echo "worker image missing non-empty SERVICE_VERSION Env entry" >&2
-        exit 1
-      fi
-
-      for expected_label in \
-        'org.opencontainers.image.revision' \
-        'org.opencontainers.image.source'; do
-        if ! jq -e --arg k "$expected_label" \
-          '(.config.Labels[$k] | type == "string" and length > 0)' "$config" >/dev/null
-        then
-          echo "worker image missing non-empty OCI label: $expected_label" >&2
-          exit 1
-        fi
-      done
-
-      rootfs="$work/rootfs"
-      mkdir -p "$rootfs"
-      : > "$work/raw-entries"
-      while IFS= read -r layer; do
-        tar --list --file "$work/$layer" >> "$work/raw-entries"
-        tar --extract --preserve-permissions --file "$work/$layer" --directory "$rootfs"
-      done < <(jq -r '.[0].Layers[]' "$work/manifest.json")
-
+    requiredDirs = [
+      "nix/store"
+      "nix/var/nix/daemon-socket"
+      "nix/var/nix/profiles"
+      "tmp"
+      "usr/share/git-core/templates"
+      "var/lib/garimpo-worker"
+    ];
+    recordRawEntries = true;
+    extraRuntimeInputs = [
+      pkgs.binutils
+      pkgs.diffutils
+    ];
+    extraChecks = ''
       store_grep_status=0
       grep --extended-regexp '^(\./|/)?nix/store/.' "$work/raw-entries" || store_grep_status=$?
       case "$store_grep_status" in
@@ -264,25 +201,6 @@ let
         > "$work/actual-files"
       if ! diff -u ${allowedFiles} "$work/actual-files"; then
         echo "worker image contents differ from the allowlist above" >&2
-        exit 1
-      fi
-
-      for required_dir in \
-        nix/store \
-        nix/var/nix/daemon-socket \
-        nix/var/nix/profiles \
-        tmp \
-        usr/share/git-core/templates \
-        var/lib/garimpo-worker; do
-        if [ ! -d "$rootfs/$required_dir" ] || [ -L "$rootfs/$required_dir" ]; then
-          echo "worker image missing required directory: $required_dir" >&2
-          exit 1
-        fi
-      done
-
-      tmp_mode="$(stat --format '%a' "$rootfs/tmp")"
-      if [ "$tmp_mode" != "1777" ]; then
-        echo "expected worker image /tmp mode 1777, got: $tmp_mode" >&2
         exit 1
       fi
 
@@ -365,11 +283,7 @@ let
       fi
     '';
   };
-
-  image = pkgs.runCommand "garimpo-worker-image.tar.gz" { } ''
-    ${lib.getExe verifyScript} ${uncheckedWorkerImage}
-    ln -s ${uncheckedWorkerImage} "$out"
-  '';
+  inherit (verified) verifyScript image;
 
   nixProbeStub = pkgs.writeShellScript "nix" ''
     if [ "''${1:-}" != "--version" ]; then

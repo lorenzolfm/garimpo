@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { assertInvariant } from "./invariant.ts";
 import { parseMachineName, type WorkerStatusName } from "./machines.ts";
 
@@ -758,10 +758,6 @@ export function annotationEncoding(state: InsightStateName): AnnotationEncoding 
       throw new Error(`unexpected insight state: ${String(unexpected)}`);
     }
   }
-}
-
-export function annotationStroke(state: InsightStateName): string {
-  return annotationEncoding(state).stroke;
 }
 
 export function buildAnnotations(

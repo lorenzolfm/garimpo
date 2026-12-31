@@ -3,18 +3,16 @@
   import type { SubmitFunction } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
-  import SignalChart from "$lib/components/loops/SignalChart.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    TextareaInput,
-  } from "$lib/components/ui";
+  import SignalChart from "$lib/components/analyses/SignalChart.svelte";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import { severityLabel } from "$lib/inbox";
   import {
     firingOf,
@@ -22,7 +20,7 @@
     type ProposedProbeView,
     type TriedProbeView,
   } from "$lib/analyses";
-  import { PROSE_MAX_LENGTH } from "$lib/loops";
+  import { PROSE_MAX_LENGTH } from "$lib/solutions";
   import {
     COMPARATOR_OPTIONS,
     OBSERVABILITY_PROBE_NAME_MAX_BYTES,

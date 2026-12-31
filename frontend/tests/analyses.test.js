@@ -98,7 +98,7 @@ function insight(over = {}) {
     summary: "One in ten requests fails.",
     action: "Roll back the deploy.",
     state: proto.AnalystInsightState.OPEN,
-    confidence: proto.SuggestionLevel.HIGH,
+    confidence: proto.SolutionLevel.HIGH,
     harness: "claude",
     model: "sonnet",
     ...over,
@@ -331,5 +331,168 @@ describe("a threshold that a person changes", () => {
     }
     const partly = { ...tried, pointsEvaluated: 4 };
     assert.equal(analysesLib.firingOf(partly, same), null, "a point has no number to compare");
+  });
+});
+
+describe("solutions and charts", () => {
+  /** @type {typeof import("../src/lib/solutions")} */
+  let solutions;
+  before(async () => {
+    solutions = /** @type {typeof solutions} */ (await vite.ssrLoadModule("/src/lib/solutions.ts"));
+  });
+  it("chooses options by number", () => {
+    assert.deepEqual(
+      ["1", "2", "3", "a"].map((key) => solutions.optionOfKey(key, 2)),
+      [0, 1, null, null],
+    );
+  });
+
+  it("draws the points of a signal and lists them", async () => {
+    const points = [1, 2, 3, 9].map((step) => ({
+      unixSeconds: 1_790_000_000n + BigInt(step * 60),
+      value: step / 2,
+    }));
+    const view = points.map(({ unixSeconds, value }) => ({
+      at: new Date(Number(unixSeconds) * 1_000).toISOString(),
+      value,
+    }));
+    const chart = solutions.chartOf(view, 80, 90);
+    assert.equal(chart?.path, "M0.0 80.0L10.0 70.0L20.0 60.0M80.0 0.0");
+    assert.deepEqual([chart?.low, chart?.high, chart?.zeroY], [0, 4.5, 90]);
+    assert.equal(chart?.lineY, null);
+    const above = solutions.chartOf(view, 80, 90, 9);
+    assert.deepEqual([above?.high, above?.lineY], [9, 0], "a line above the points is in view");
+    const below = solutions.chartOf(
+      view.map((point) => ({ ...point, value: -point.value })),
+      80,
+      90,
+    );
+    assert.equal(below?.zeroY, 0);
+    assert.equal(solutions.chartOf(view.slice(1, 2), 80, 90), null);
+  });
+
+  it("scrubs charts by pointer and keyboard and renders single-point series", async () => {
+    const placed = [{ x: 0 }, { x: 200 }, { x: 400 }, { x: 600 }];
+    assert.equal(solutions.nearestChartPointIndex(placed, 10, 10, 0, 600), null);
+    assert.equal(solutions.nearestChartPointIndex(placed, 10, 10, -5, 600), null);
+    assert.equal(solutions.nearestChartPointIndex([], 10, 0, 100, 600), null);
+    assert.equal(solutions.nearestChartPointIndex(placed, 10, 10, 300, 600), 0);
+    assert.equal(solutions.nearestChartPointIndex(placed, 110, 10, 300, 600), 1);
+    assert.equal(solutions.nearestChartPointIndex(placed, 310, 10, 300, 600), 3);
+    assert.equal(
+      solutions.nearestChartPointIndex(
+        [{ x: Number.NaN }, { x: 200 }, { x: 400 }],
+        110,
+        10,
+        300,
+        600,
+      ),
+      1,
+    );
+    assert.equal(
+      solutions.nearestChartPointIndex([{ x: Number.NaN }, { x: Number.NaN }], 110, 10, 300, 600),
+      null,
+    );
+    assert.equal(solutions.nearestChartPointIndex(placed, 1e308, -1e308, 1e-10, 600), null);
+
+    assert.equal(solutions.stepChartPointIndex("ArrowLeft", 3, 4), 2);
+    assert.equal(solutions.stepChartPointIndex("ArrowLeft", 0, 4), 0);
+    assert.equal(solutions.stepChartPointIndex("ArrowDown", 3, 4), 2);
+    assert.equal(solutions.stepChartPointIndex("ArrowRight", 0, 4), 1);
+    assert.equal(solutions.stepChartPointIndex("ArrowRight", 3, 4), 3);
+    assert.equal(solutions.stepChartPointIndex("ArrowUp", 0, 4), 1);
+    assert.equal(solutions.stepChartPointIndex("PageUp", 2, 21), 4);
+    assert.equal(solutions.stepChartPointIndex("PageDown", 4, 21), 2);
+    assert.equal(solutions.stepChartPointIndex("Home", 2, 4), 0);
+    assert.equal(solutions.stepChartPointIndex("End", 1, 4), 3);
+    assert.equal(solutions.stepChartPointIndex("Tab", 1, 4), null);
+    assert.equal(solutions.stepChartPointIndex("ArrowLeft", 0, 0), null);
+    assert.equal(solutions.stepChartPointIndex("ArrowLeft", Number.NaN, 4), null);
+    assert.equal(solutions.stepChartPointIndex("ArrowLeft", 1.5, 4), null);
+    assert.equal(solutions.stepChartPointIndex("ArrowLeft", 1, 4.5), null);
+
+    assert.deepEqual(
+      solutions.formatChartAxisBounds("2026-12-27T08:00:00Z", "2026-12-27T14:00:00Z", "UTC"),
+      ["08:00", "14:00"],
+    );
+    assert.deepEqual(
+      solutions.formatChartAxisBounds("2026-12-27T08:00:15Z", "2026-12-27T08:00:45Z", "UTC"),
+      ["08:00:15", "08:00:45"],
+    );
+    assert.deepEqual(
+      solutions.formatChartAxisBounds("2026-12-26T08:00:00Z", "2026-12-27T14:00:00Z", "UTC"),
+      ["12-26 08:00", "12-27 14:00"],
+    );
+    assert.deepEqual(
+      solutions.formatChartAxisBounds("2025-12-31T23:00:00Z", "2026-01-01T01:00:00Z", "UTC"),
+      ["2025-12-31 23:00", "2026-01-01 01:00"],
+    );
+    assert.deepEqual(solutions.formatChartAxisBounds("invalid", "2026-12-27T14:00:00Z", "UTC"), [
+      "—",
+      "2026-12-27 14:00",
+    ]);
+
+    const SignalChart = (
+      await vite.ssrLoadModule("/src/lib/components/analyses/SignalChart.svelte")
+    ).default;
+
+    const multi = render(SignalChart, {
+      props: {
+        label: "p95 latency",
+        points: [
+          { at: "2026-12-27T08:00:00Z", value: 225 },
+          { at: "2026-12-27T11:00:00Z", value: 310 },
+          { at: "2026-12-27T14:00:00Z", value: 412 },
+        ],
+        line: { label: "Baseline", value: 280 },
+      },
+    });
+    assert.match(multi.body, /role="slider"/);
+    assert.match(multi.body, /tabindex="0"/);
+    assert.match(multi.body, /touch-none/);
+    assert.match(multi.body, /cursor-crosshair/);
+    assert.match(multi.body, /aria-valuemin="1"/);
+    assert.match(multi.body, /aria-valuemax="3"/);
+    assert.match(multi.body, /aria-valuenow="3"/);
+    assert.match(multi.body, /aria-valuetext="412 at 2026-12-27 14:00:00 UTC, point 3 of 3"/);
+    assert.doesNotMatch(multi.body, /aria-live=/);
+    assert.match(multi.body, /<time datetime="2026-12-27T08:00:00Z"[^>]*>08:00<\/time>/);
+    assert.match(multi.body, /<time datetime="2026-12-27T14:00:00Z"[^>]*>14:00<\/time>/);
+    assert.match(multi.body, /<summary[^>]*min-h-7[^>]*>\s*Values \(3\)\s*<\/summary>/);
+    assert.match(
+      multi.body,
+      /tabindex="0"[^>]*role="region"[^>]*aria-label="Values of p95 latency"/,
+    );
+    assert.match(multi.body, /sticky top-0/);
+
+    const badTime = render(SignalChart, {
+      props: {
+        label: "bad timestamps",
+        points: [
+          { at: "invalid", value: 10 },
+          { at: "2026-12-27T14:00:00Z", value: 20 },
+        ],
+      },
+    });
+    assert.doesNotMatch(badTime.body, /<time datetime="invalid"/);
+    assert.match(badTime.body, /<span>—<\/span>/);
+
+    const single = render(SignalChart, {
+      props: {
+        label: "single sample",
+        points: [{ at: "2026-12-27T14:00:00Z", value: 412 }],
+        line: { label: "Baseline", value: 280 },
+      },
+    });
+    assert.match(single.body, /<figure/);
+    assert.match(single.body, />412</);
+    assert.match(single.body, /2026-12-27 14:00:00 UTC/);
+    assert.match(single.body, /Baseline \(280\)/);
+    assert.match(single.body, /Values \(1\)/);
+
+    const empty = render(SignalChart, {
+      props: { label: "empty series", points: [] },
+    });
+    assert.doesNotMatch(empty.body, /<figure/);
   });
 });

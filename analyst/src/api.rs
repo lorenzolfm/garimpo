@@ -1,4 +1,3 @@
-use base64::Engine as _;
 use http_body_util::BodyExt as _;
 use rustls_pki_types::pem::PemObject as _;
 use std::io::Read as _;
@@ -847,22 +846,6 @@ fn map_provider_status(
     }
 }
 
-fn user_content(
-    ask: &crate::harness::Ask<'_>,
-    image_block: impl Fn(String) -> serde_json::Value,
-) -> serde_json::Value {
-    if ask.images.is_empty() {
-        return serde_json::Value::String(ask.prompt.to_owned());
-    }
-    let mut blocks = vec![serde_json::json!({ "type": "text", "text": ask.prompt })];
-    for image in ask.images {
-        let data = base64::engine::general_purpose::STANDARD.encode(&image.webp);
-        blocks.push(serde_json::json!({ "type": "text", "text": image.label }));
-        blocks.push(image_block(data));
-    }
-    serde_json::Value::Array(blocks)
-}
-
 #[derive(serde::Deserialize)]
 struct AnthropicResponse {
     #[serde(default)]
@@ -986,12 +969,6 @@ struct AnthropicProtocol {
 
 impl AnthropicProtocol {
     fn new(harness: &ApiHarness, ask: &crate::harness::Ask<'_>, tools: &[McpToolSpec]) -> Self {
-        let content = user_content(ask, |data| {
-            serde_json::json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": "image/webp", "data": data },
-            })
-        });
         let tool_defs = tools
             .iter()
             .map(|spec| {
@@ -1002,7 +979,7 @@ impl AnthropicProtocol {
             })
             .collect();
         Self {
-            messages: vec![serde_json::json!({ "role": "user", "content": content })],
+            messages: vec![serde_json::json!({ "role": "user", "content": ask.prompt })],
             system: system_prompt(ask.result_schema_json),
             tool_defs,
             path: harness.api_url.path_with_suffix(ANTHROPIC_PATH),
@@ -1120,12 +1097,6 @@ struct OpenAiProtocol {
 
 impl OpenAiProtocol {
     fn new(harness: &ApiHarness, ask: &crate::harness::Ask<'_>, tools: &[McpToolSpec]) -> Self {
-        let content = user_content(ask, |data| {
-            serde_json::json!({
-                "type": "image_url",
-                "image_url": { "url": format!("data:image/webp;base64,{data}") },
-            })
-        });
         let tool_defs = tools
             .iter()
             .map(|spec| {
@@ -1143,7 +1114,7 @@ impl OpenAiProtocol {
                 serde_json::json!({
                     "role": "system", "content": system_prompt(ask.result_schema_json),
                 }),
-                serde_json::json!({ "role": "user", "content": content }),
+                serde_json::json!({ "role": "user", "content": ask.prompt }),
             ],
             tool_defs,
             path: harness.api_url.path_with_suffix(OPENAI_PATH),
@@ -1601,7 +1572,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_multi_turn_tool_loop_multimodal_and_usage() {
+    async fn anthropic_multi_turn_tool_loop_and_usage() {
         let mcp = MockServer::start(vec![
             mcp_tools_list_response(),
             mcp_tool_call_response(r#"{"runs":[{"id":"r1"}]}"#),
@@ -1649,14 +1620,9 @@ mod tests {
         .unwrap();
         assert_eq!(harness.name(), "anthropic");
 
-        let images = [crate::harness::Image {
-            label: "Desktop screenshot:".to_owned(),
-            webp: vec![0x52, 0x49, 0x46, 0x46],
-        }];
         let mcp_url = format!("{}/mcp", mcp.url);
         let ask = crate::harness::Ask {
             prompt: "Analyze this project",
-            images: &images,
             result_schema_json: r#"{"type":"object","required":["summary"]}"#,
             mcp_url: &mcp_url,
             mcp_token: "gmcp_token_123",
@@ -1685,11 +1651,6 @@ mod tests {
         let tools = provider_reqs[0].body["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "list_runs");
-        let user_content = provider_reqs[0].body["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(user_content.len(), 3);
-        assert_eq!(user_content[2]["type"], "image");
-        assert_eq!(user_content[2]["source"]["media_type"], "image/webp");
-        assert_eq!(user_content[2]["source"]["data"], "UklGRg==");
 
         let mcp_reqs = mcp.requests();
         assert_eq!(mcp_reqs.len(), 2);
@@ -1700,7 +1661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_multi_turn_tool_loop_multimodal_and_usage() {
+    async fn openai_multi_turn_tool_loop_and_usage() {
         let mcp = MockServer::start(vec![
             mcp_tools_list_response(),
             mcp_tool_call_response(r#"{"runs":[]}"#),
@@ -1749,14 +1710,9 @@ mod tests {
         .unwrap();
         assert_eq!(harness.name(), "openai");
 
-        let images = [crate::harness::Image {
-            label: "Mobile screenshot:".to_owned(),
-            webp: vec![0x52, 0x49, 0x46, 0x46],
-        }];
         let mcp_url = format!("{}/mcp", mcp.url);
         let ask = crate::harness::Ask {
             prompt: "Inspect mobile layout",
-            images: &images,
             result_schema_json: r#"{"type":"object","required":["summary"]}"#,
             mcp_url: &mcp_url,
             mcp_token: "gmcp_token_456",
@@ -1785,9 +1741,6 @@ mod tests {
         let tools = provider_reqs[0].body["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["function"]["name"], "list_runs");
-        let user_content = provider_reqs[0].body["messages"][1]["content"].as_array().unwrap();
-        assert_eq!(user_content[2]["type"], "image_url");
-        assert_eq!(user_content[2]["image_url"]["url"], "data:image/webp;base64,UklGRg==");
         assert_eq!(provider_reqs[1].body["messages"][3]["role"], "tool");
         assert_eq!(provider_reqs[1].body["messages"][3]["tool_call_id"], "call_1");
     }
@@ -1823,7 +1776,6 @@ mod tests {
             let mcp_url = format!("{}/mcp", mcp.url);
             let ask = crate::harness::Ask {
                 prompt: "check",
-                images: &[],
                 result_schema_json: r#"{"type":"object"}"#,
                 mcp_url: &mcp_url,
                 mcp_token: "gmcp_tok",
@@ -1864,7 +1816,6 @@ mod tests {
         let mcp_url = format!("{}/mcp", mcp.url);
         let ask = crate::harness::Ask {
             prompt: "check",
-            images: &[],
             result_schema_json: r#"{"type":"object"}"#,
             mcp_url: &mcp_url,
             mcp_token: "gmcp_tok",
@@ -1910,7 +1861,6 @@ mod tests {
         let mcp_url = format!("{}/mcp", mcp.url);
         let ask = crate::harness::Ask {
             prompt: "check",
-            images: &[],
             result_schema_json: r#"{"type":"object","required":["summary"]}"#,
             mcp_url: &mcp_url,
             mcp_token: "gmcp_tok",
@@ -2021,7 +1971,6 @@ mod tests {
         let mcp_url = format!("{}/mcp", mcp.url);
         let ask = crate::harness::Ask {
             prompt: "check",
-            images: &[],
             result_schema_json: r#"{"type":"object"}"#,
             mcp_url: &mcp_url,
             mcp_token: "gmcp_tok",
@@ -2133,7 +2082,6 @@ mod tests {
         let mcp_url = format!("{}/mcp", mcp.url);
         let ask = crate::harness::Ask {
             prompt: "check",
-            images: &[],
             result_schema_json: r#"{"type":"object"}"#,
             mcp_url: &mcp_url,
             mcp_token: "gmcp_tok",
@@ -2209,7 +2157,6 @@ mod tests {
         let mcp_url = format!("{}/mcp", mcp.url);
         let ask = crate::harness::Ask {
             prompt: "check",
-            images: &[],
             result_schema_json: r#"{"type":"object","required":["summary"]}"#,
             mcp_url: &mcp_url,
             mcp_token: "gmcp_tok",
@@ -2339,7 +2286,6 @@ mod tests {
             let mcp_url = format!("{}/mcp", mcp.url);
             let ask = crate::harness::Ask {
                 prompt: "check",
-                images: &[],
                 result_schema_json: r#"{"type":"object"}"#,
                 mcp_url: &mcp_url,
                 mcp_token: "gmcp_tok",

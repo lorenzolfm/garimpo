@@ -254,18 +254,6 @@ you roll back, remove the key and revert the migration
    - `/projects` lists the repo with the **managed in git** badge (or fails loudly if the GitHub App cannot see that repository).
    - Pushing a commit or opening a PR triggers a build with no UI configuration step, and `/projects` displays whether the repo's root flake has `checks.x86_64-linux`.
 
-### Turn On Its Loops
-
-A project starts without [loops](design/009-loops.md). Add them in the app, or from
-[a file](design/011-loop-templates.md#set-up-projects-from-a-file):
-
-```sh
-kubectl exec -i deploy/garimpo -c garimpo -- /proc/1/exe admin loops apply < loops.toml
-```
-
-It prints what it added and what it kept, and changes nothing that the project already has. Loops with
-pages wait until [a runner with a browser](analyst.md#pages-need-a-browser) runs.
-
 ### Remove or Disable a Repo
 
 1. Either delete its `[[projects]]` block from `projects.toml` (or set `enabled = false`), open a PR in `lorenzolfm/homelab`, and let Argo CD sync.
@@ -675,6 +663,12 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
    already ran them, homelab's pins no longer show that, and `lint` rejects a commit that edits or
    removes one. Until then, a rerun of the broken commit's `deploy` step, or the next push, deploys
    it again.
+
+The migration `2026-12-30-194113-0000_retire_loops` keeps writing an empty tour for analyses
+that omit it, so the previous server can read them. It cancels open loop analyses and revokes
+their tokens. A rollback leaves those cancellations in place. The migration copies the issue
+tracking switch once. If you changed it after the upgrade, check the old switch in **Admin**
+after rolling back.
 
 **Deploy from GitHub**
 

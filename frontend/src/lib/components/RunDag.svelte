@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button, StatusBadge } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     buildVisibleDagFocusColumns,
     nextDagFocusId,

@@ -9,8 +9,7 @@ pair_not_equal!(crate::schema::admin_sessions::table, crate::schema::admin_user_
 pair_not_equal!(crate::schema::admin_sessions::table, crate::schema::admin_users::table);
 pair_not_equal!(crate::schema::admin_user_permissions::table, crate::schema::admin_users::table);
 pair_not_equal!(crate::schema::admin_users::table, crate::schema::admin_user_passwords::table);
-pair_not_equal!(crate::schema::analyses::table, crate::schema::design_versions::table);
-pair_not_equal!(crate::schema::analyses::table, crate::schema::loops::table);
+pair_not_equal!(crate::schema::analyses::table, crate::schema::mcp_tokens::table);
 pair_not_equal!(crate::schema::analyses::table, crate::schema::project_analysis_opt_ins::table);
 pair_not_equal!(crate::schema::analyses::table, crate::schema::project_observability::table);
 pair_not_equal!(crate::schema::analyses::table, crate::schema::projects::table);
@@ -37,9 +36,6 @@ pair_not_equal!(crate::schema::commit_pushes::table, crate::schema::projects::ta
 pair_not_equal!(crate::schema::commit_pushes::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::crons::table, crate::schema::admin_users::table);
 pair_not_equal!(crate::schema::data_source_feeds::table, crate::schema::data_sources::table);
-pair_not_equal!(crate::schema::design_comments::table, crate::schema::suggestions::table);
-pair_not_equal!(crate::schema::design_screens::table, crate::schema::suggestions::table);
-pair_not_equal!(crate::schema::design_versions::table, crate::schema::suggestions::table);
 pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::github_run_refs::table);
 pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::github_run_refs::table, crate::schema::runs::table);
@@ -55,6 +51,8 @@ pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::runs::table)
 pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_attempt_resources::table, crate::schema::jobs::table);
+pair_not_equal!(crate::schema::job_daemon_leases::table, crate::schema::jobs::table);
+pair_not_equal!(crate::schema::job_daemon_leases::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_failed_tests::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_failed_tests::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_log_chunks::table, crate::schema::jobs::table);
@@ -64,11 +62,11 @@ pair_not_equal!(crate::schema::job_retries::table, crate::schema::workers::table
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::workers::table);
+pair_not_equal!(crate::schema::jobs::table, crate::schema::mutation_survivors::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::run_annotations::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::targets::table);
-pair_not_equal!(crate::schema::loops::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::mcp_run_actions::table, crate::schema::mcp_tokens::table);
 pair_not_equal!(crate::schema::mcp_tokens::table, crate::schema::projects::table);
 pair_not_equal!(
@@ -128,12 +126,6 @@ pair_not_equal!(crate::schema::slots::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::slots::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::slots::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::slots::table, crate::schema::schedules::table);
-pair_not_equal!(crate::schema::suggestion_pages::table, crate::schema::suggestions::table);
-pair_not_equal!(crate::schema::suggestion_runs::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::suggestions::table, crate::schema::loops::table);
-pair_not_equal!(crate::schema::suggestions::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::tour_screens::table, crate::schema::suggestion_pages::table);
-pair_not_equal!(crate::schema::tour_screens::table, crate::schema::suggestions::table);
 pair_not_equal!(crate::schema::workers::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::workers::table, crate::schema::runs::table);
 
