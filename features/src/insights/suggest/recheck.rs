@@ -4,7 +4,6 @@ const FASTER: &str =
     "The check got clearly faster, and its recent runs no longer confirm this suggestion.";
 const SHARED_REPLACED: &str = "The insight about the build that this check shares now covers it.";
 const FLEET_REPLACED: &str = "The insight about the wait for workers now covers this.";
-const COPIED: &str = "The inbox shows its Sentinel finding instead of this copy.";
 
 pub(super) type Confirmed =
     std::collections::BTreeSet<database::types::insights::InsightFingerprint>;
@@ -49,9 +48,6 @@ pub(super) fn judge_open(
     confirmed: &Confirmed,
     card: &database::queries::insights::OpenSuggestion,
 ) -> database::queries::insights::RecheckVerdict {
-    if card.fingerprint.copied_finding().is_some() {
-        return database::queries::insights::RecheckVerdict::Expire(COPIED.into());
-    }
     if crate::insights::suggest::fuzz_trends::is_about_a_single_target(&card.fingerprint) {
         return database::queries::insights::RecheckVerdict::Expire(
             crate::insights::suggest::fuzz_trends::SINGLE_TARGET_REPLACED.into(),

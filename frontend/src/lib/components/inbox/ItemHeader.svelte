@@ -9,16 +9,7 @@
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
-  import {
-    COMEBACKS_WINDOW,
-    INBOX_GRADES,
-    INBOX_KINDS,
-    comebacksText,
-    itemHref,
-    labelIn,
-    placeText,
-    stateText,
-  } from "$lib/inbox";
+  import { INBOX_GRADES, INBOX_KINDS, itemHref, labelIn, placeText, stateText } from "$lib/inbox";
   import {
     ARCHIVE_NOTE_MAX_LENGTH,
     ARCHIVE_REASONS,
@@ -33,7 +24,7 @@
     type NeighbourView,
   } from "$lib/inbox-item";
   import { assertInvariant } from "$lib/invariant";
-  import { SNOOZE_LENGTHS } from "$lib/sentinel";
+  import { SNOOZE_LENGTHS } from "$lib/inbox-item";
   import GradeLabel from "./GradeLabel.svelte";
   import ItemAnswers from "./ItemAnswers.svelte";
 
@@ -194,9 +185,6 @@
     {#if member.stoppedAt}
       <span>stopped <RelativeTime iso={member.stoppedAt} {now} /></span>
     {/if}
-    {#if member.comebacks > 0}
-      <span>{comebacksText(member.comebacks)} {COMEBACKS_WINDOW}</span>
-    {/if}
   </div>
 
   <div class="space-y-4">
@@ -242,11 +230,6 @@
         Useful
       </Button>
     </form>
-    {#if item.canUnmute}
-      <form method="POST" action="?/unmute" use:enhance={submittingAction}>
-        <Button type="submit" variant="secondary" size="sm" disabled={isPending}>Unmute</Button>
-      </form>
-    {/if}
     {#if canSnooze(member)}
       <form
         method="POST"

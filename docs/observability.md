@@ -36,25 +36,13 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `garimpo.job.peak_memory` | `garimpo_job_peak_memory_{bucket,count,sum}` | Histogram (`f64`) | `MiBy` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.peak_memory_mib` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_time` | `garimpo_job_cpu_time_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_time_ms` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_cores` | `garimpo_job_cpu_cores_{bucket,count,sum}` | Histogram (`f64`) | `{core}` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_cores_millicores` (no PR-controlled `check.name` label). |
-| `garimpo.sentinel.sweeps` | `garimpo_sentinel_sweeps` | Counter (`u64`) | `{sweep}` | `sentinel.trigger`, `sentinel.result` | When a Sentinel sweep ends, or is refused because another runs or Sentinel is paused. |
-| `garimpo.sentinel.probe.failures` | `garimpo_sentinel_probe_failures` | Counter (`u64`) | `{probe}` | *(none)* | When a finished sweep had probes that failed. |
-| `garimpo.sentinel.budget.refusals` | `garimpo_sentinel_budget_refusals` | Counter (`u64`) | `{suggestion}` | `sentinel.budget` | When a finished sweep held a suggestion back because a budget was spent. A finding counts again in each sweep that holds it. |
-| `garimpo.sentinel.github.writes` | `garimpo_sentinel_github_writes` | Counter (`u64`) | `{write}` | `sentinel.write`, `sentinel.result` | When the outbox delivers a write that a person filed, or gives up on it. Issues filed are `sentinel.write="open"` with `sentinel.result="written"`. |
-| `garimpo.sentinel.findings` | `garimpo_sentinel_findings` | Gauge (`u64`) | `{finding}` | `sentinel.state` | Leader-only periodic DB query (`60s`); always emits all six states. |
-| `garimpo.sentinel.suggestions.waiting` | `garimpo_sentinel_suggestions_waiting` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`60s`); suggestions that wait for a person. |
-| `garimpo.sentinel.suggestions.last_day` | `garimpo_sentinel_suggestions_last_day` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`60s`); suggestions made in the last 24 hours and not withdrawn, which the daily budget counts. |
-| `garimpo.sentinel.paused` | `garimpo_sentinel_paused` | Gauge (`u64`) | `{state}` | *(none)* | Leader-only periodic DB query (`60s`); `1` while Sentinel is paused, else `0`. |
-| `garimpo.sentinel.outcomes` | `garimpo_sentinel_outcomes` | Gauge (`u64`) | `{finding}` | `sentinel.outcome` | Leader-only periodic DB query (`60s`) of the scorecard that the last hourly sweep stored; findings raised in the last 28 days. Absent until the first scorecard. |
-| `garimpo.sentinel.precision` | `garimpo_sentinel_precision` | Gauge (`f64`) | `1` | *(none)* | Same scorecard; acted on / (acted on + dismissed + ignored). Absent while nothing is decided. |
-| `garimpo.sentinel.time_to_action` | `garimpo_sentinel_time_to_action` | Gauge (`f64`) | `s` | *(none)* | Same scorecard; median time from raising a finding to acting on it. Absent while nobody acted. |
-| `garimpo.sentinel.fixes` | `garimpo_sentinel_fixes` | Gauge (`u64`) | `{fix}` | `sentinel.fix` | Same scorecard; issues closed as completed in the last 28 days, by what happened to their signal. |
 
 > Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters, `_seconds` to durations and `_ratio` to gauges with the unit `1`.
 
 ### Delivery Gauges
 
 The leader reads these from Postgres once a minute, and they stop when it stops leading. The
-[Sentinel probes](design/007-sentinel.md#the-homelab-probes) of the homelab read them.
+Grafana alerts in the homelab read them.
 
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Value |
 | --- | --- | --- | --- | --- | --- |
@@ -100,16 +88,6 @@ The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 | `disk.mount` | Headroom disk mount enum: `root` or `nix_store`. | `garimpo.worker.headroom.disk_free` |
 | `job.kind` | Job kind enum: `nix_eval`, `nix_build`, `step`, `fuzz`, `mutation`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores`, `garimpo.schedule.failing_slots` |
 | `worker.arch` | Required worker architecture enum: `x86_64`, `aarch64`, `i686`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
-| `sentinel.trigger` | What started the sweep: `schedule` or `person`. | `garimpo.sentinel.sweeps` |
-| `sentinel.result` | Sweeps: `finished`, `paused`, `already_running`, `timed_out`, `failed`. Writes: `written`, `refused`. | `garimpo.sentinel.sweeps`, `garimpo.sentinel.github.writes` |
-| `sentinel.budget` | The spent budget: `hour`, `day`, `repository_hour`, `repository_day`. | `garimpo.sentinel.budget.refusals` |
-| `sentinel.write` | `open`, `comment`, `reopen`, `quiet`. | `garimpo.sentinel.github.writes` |
-| `sentinel.state` | Finding state: `held`, `open`, `quiet`, `closed_completed`, `closed_not_planned`, `muted`. | `garimpo.sentinel.findings` |
-| `sentinel.outcome` | What people did with a finding: `acted`, `dismissed`, `ignored`, `undecided`. | `garimpo.sentinel.outcomes` |
-| `sentinel.fix` | The signal after a fix: `gone`, `reduced`, `unchanged`, `too_early`, `unknown`. | `garimpo.sentinel.fixes` |
-
-[`dashboards/sentinel.json`](dashboards/sentinel.json) is a Grafana dashboard of the Sentinel
-metrics. Import it and choose the Mimir data source.
 
 #### Time Held, Waiting and Running
 
@@ -206,8 +184,6 @@ A message that was handled but couldn't be deleted isn't counted yet: it is deli
 counts when it ends. A dead message that is revived counts again when it ends.
 
 Neither counts a message when the answer to its commit is lost, as the commit may have failed.
-`garimpo admin` commands export no metrics, so `garimpo.outbox.created` misses what
-`garimpo admin sentinel file` sends, and `garimpo.outbox.processed` still counts it.
 
 Every database transaction that fails with a serialization failure (`40001`) or a deadlock
 (`40P01`) is retried, up to 10 attempts, after a jittered pause that doubles from 10 ms to 500 ms
@@ -303,34 +279,3 @@ histogram_quantile(0.5, sum by (le) (
    ```
 
 3. Open Grafana at <http://127.0.0.1:3000> -> **Explore** -> **Mimir** and query any of the PromQL series above (for example, `garimpo_jobs`, `garimpo_jobs_leases_overdue`, `garimpo_workers`, `garimpo_jobs_completed`, `garimpo_job_queue_wait_bucket`, `garimpo_job_run_duration_bucket`, `garimpo_github_webhooks`, `garimpo_github_check_run_failures`).
-
-## Data Sources
-
-A signed-in admin connects a Grafana under **Data sources** (`/data-sources`), with no deployment
-change. Project probes then read its Loki, Prometheus (or Mimir) and Tempo datasources, which
-garimpo calls **feeds**.
-
-1. **Create a token.** In Grafana, add a service account with the **Viewer** role and create a
-   token for it. garimpo warns when a token can do more than read.
-2. **Connect.** Paste the Grafana URL and the token. garimpo first checks that the URL answers as
-   a Grafana, without the token, then lists the datasources. An unreachable host, a redirect,
-   something other than Grafana, a refused token and a token that sees no usable feed each show
-   their own error, and nothing is saved.
-3. **Map the project.** On the project's observability page, choose feeds and **Suggest scope**.
-   garimpo proposes the services named like the project's slug (for `elo`: `elo`, `elo-signet`,
-   `elo-testnet4`). Nothing is saved until a person saves the scope.
-4. **Add a probe** and choose its feed. Metrics need a Prometheus feed, logs a Loki feed, and
-   traces a Tempo or Prometheus feed. The next sweep runs it.
-
-Rules garimpo keeps:
-
-- The token is sealed in Postgres, bound to its own row. No page, API answer, log line or trace
-  shows it. To change it, paste a new one. To change the URL, connect a new data source.
-- Requests go only to the host of the base URL, with a timeout and a size limit. Redirects are
-  never followed.
-- The URL must use `https`. Plain `http` is an explicit choice for a private or in-cluster host,
-  and garimpo refuses it when the name resolves to a public address.
-- A data source that probes use can't be disconnected. The error names the probes.
-- garimpo keeps at most 64 feeds of one Grafana: first those that probes use, then those it
-  already knows.
-- A datasource that disappears from Grafana is marked missing at the next check. Its probes stay.

@@ -497,7 +497,7 @@
 
   <SurfaceCard padding="sm" class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
     <div>
-      <SectionHeading title="Insights & Sentinel Alerts">
+      <SectionHeading title="CI insights">
         {#snippet icon()}
           <svg
             class="h-4 w-4"
@@ -560,60 +560,6 @@
                           tone={signalKindTone(insight.signalKind)}
                           label={signalKindLabel(insight.signalKind)}
                         />
-                      </a>
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
-            {/if}
-          </div>
-
-          <div class="space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <h3
-                class="font-mono text-xs font-semibold tracking-wider text-fg-secondary uppercase"
-              >
-                Sentinel Findings
-              </h3>
-              <a href={kindHref("finding")} class={linkClass}>All findings</a>
-            </div>
-
-            {#if alerts.findings.status === "error"}
-              {@render inlineError(alerts.findings.problem, "Retry loading Sentinel findings")}
-            {:else}
-              {@const findings = alerts.findings.data}
-              <StatusBadge
-                size="sm"
-                live={false}
-                tone={findings.openCount > 0 ? "warning" : "ok"}
-                state={findings.openCount > 0 ? "error" : "ok"}
-                label={`${findings.openCount}${findings.hasMore ? "+" : ""} open`}
-              />
-              {#if findings.items.length === 0 && findings.openCount === 0}
-                <p class="text-sm leading-relaxed text-fg-secondary">
-                  No open Sentinel alerts across monitored services.
-                </p>
-              {:else if findings.items.length === 0}
-                <p class="text-sm leading-relaxed text-fg-secondary">
-                  {findings.openCount} waiting in the
-                  <a href={kindHref("finding")} class={inlineLinkClass}>inbox</a>.
-                </p>
-              {:else}
-                <ul class="space-y-2">
-                  {#each findings.items as finding (finding.fingerprint)}
-                    <li>
-                      <a href={finding.href} class={rowLinkClass}>
-                        <div class="min-w-0 flex-1 space-y-0.5">
-                          <p class={rowTitleClass} title={finding.title}>
-                            {finding.title}
-                          </p>
-                          <p class="truncate font-mono text-xs text-fg-muted">
-                            {finding.subject}
-                          </p>
-                        </div>
-                        {#if finding.grade}
-                          <GradeLabel grade={finding.grade} />
-                        {/if}
                       </a>
                     </li>
                   {/each}

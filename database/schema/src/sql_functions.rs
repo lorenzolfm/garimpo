@@ -184,6 +184,15 @@ pub fn pg_numeric_to_u64_saturating(value: diesel::pg::data_types::PgNumeric) ->
 }
 
 diesel::define_sql_function! {
+    #[sql_name = "translate"]
+    fn translate_text(
+        value: diesel::sql_types::Text,
+        from: diesel::sql_types::Text,
+        to: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Text;
+}
+
+diesel::define_sql_function! {
     #[sql_name = "concat_ws"]
     fn concat_github_repo_full_name(
         separator: diesel::sql_types::Text,
@@ -230,16 +239,6 @@ diesel::define_sql_function! {
         left: diesel::sql_types::Timestamptz,
         right: diesel::sql_types::Timestamptz,
     ) -> diesel::sql_types::Timestamptz;
-}
-
-diesel::define_sql_function! {
-    #[sql_name = "starts_with"]
-    fn insight_fingerprint_starts_with(
-        fingerprint: diesel::sql_types::Nullable<
-            crate::schema::sql_types::InsightFingerprint,
-        >,
-        prefix: diesel::sql_types::Text,
-    ) -> diesel::sql_types::Nullable<diesel::sql_types::Bool>;
 }
 
 diesel::define_sql_function! {

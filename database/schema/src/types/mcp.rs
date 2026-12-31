@@ -60,17 +60,6 @@ crate::types::diesel_macros::sql_enum! {
     }
 }
 
-crate::types::diesel_macros::sql_enum! {
-    pub McpObservabilityTool as crate::schema::sql_types::McpObservabilityTool,
-    error: McpTokenValueError,
-    message: "observability tool must be 'set_project_observability', \
-              'upsert_project_probe', or 'delete_project_probe'" {
-        SetProjectObservability => "set_project_observability",
-        UpsertProjectProbe => "upsert_project_probe",
-        DeleteProjectProbe => "delete_project_probe",
-    }
-}
-
 crate::types::diesel_macros::text_newtype!(McpTokenName as crate::schema::sql_types::McpTokenName);
 
 const INVALID_MCP_TOKEN_NAME: McpTokenValueError = McpTokenValueError(
@@ -249,13 +238,6 @@ mod tests {
         }
         for bad in ["", "trigger_run", "BookSlot"] {
             assert!(bad.parse::<crate::types::mcp::McpScheduleTool>().is_err(), "{bad:?}");
-        }
-
-        for tool in crate::types::mcp::McpObservabilityTool::ALL {
-            assert_eq!(tool.as_str().parse::<crate::types::mcp::McpObservabilityTool>(), Ok(*tool));
-        }
-        for bad in ["", "book_slot", "UpsertProjectProbe"] {
-            assert!(bad.parse::<crate::types::mcp::McpObservabilityTool>().is_err(), "{bad:?}");
         }
 
         assert_eq!(

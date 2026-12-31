@@ -286,7 +286,6 @@ scope = [
   "--package",
   "seal",
   "--package",
-  "sentinel",
   "--package",
   "stop",
   "--package",

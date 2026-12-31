@@ -7,12 +7,10 @@ export type ItemActivityComponent =
   typeof import("$lib/components/inbox/ItemActivity.svelte").default;
 export type ItemEvidenceComponent =
   typeof import("$lib/components/inbox/ItemEvidence.svelte").default;
-export type RunbookComponent = typeof import("$lib/components/inbox/Runbook.svelte").default;
 
 export interface PreloadedInboxPanels {
   readonly fixPlan: FixPlanComponent | null;
   readonly fixResult: FixResultComponent | null;
-  readonly runbook: RunbookComponent | null;
 }
 
 export interface OptionalInboxPanelMap extends PreloadedInboxPanels {
@@ -34,19 +32,16 @@ export const ssrOptionalInboxPanels: OptionalInboxPanelMap = import.meta.env.SSR
       import("$lib/components/inbox/FixResult.svelte"),
       import("$lib/components/inbox/ItemActivity.svelte"),
       import("$lib/components/inbox/ItemEvidence.svelte"),
-      import("$lib/components/inbox/Runbook.svelte"),
-    ]).then(([fixPlan, fixResult, itemActivity, itemEvidence, runbook]) => {
+    ]).then(([fixPlan, fixResult, itemActivity, itemEvidence]) => {
       assertValidPanelComponent(fixPlan.default, "fix plan");
       assertValidPanelComponent(fixResult.default, "fix result");
       assertValidPanelComponent(itemActivity.default, "activity");
       assertValidPanelComponent(itemEvidence.default, "evidence");
-      assertValidPanelComponent(runbook.default, "runbook");
       return Object.freeze({
         fixPlan: fixPlan.default,
         fixResult: fixResult.default,
         itemActivity: itemActivity.default,
         itemEvidence: itemEvidence.default,
-        runbook: runbook.default,
       });
     })
   : Object.freeze({
@@ -54,5 +49,4 @@ export const ssrOptionalInboxPanels: OptionalInboxPanelMap = import.meta.env.SSR
       fixResult: null,
       itemActivity: null,
       itemEvidence: null,
-      runbook: null,
     });

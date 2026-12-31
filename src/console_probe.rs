@@ -53,14 +53,14 @@ impl std::fmt::Display for ProbeError {
 impl std::error::Error for ProbeError {}
 
 pub async fn verify(
-    console_url: &sentinel::config::ConsoleUrl,
+    console_url: &features::console::ConsoleUrl,
     ca_cert_file: Option<&std::path::Path>,
 ) -> Result<(), ProbeError> {
     verify_with_timeout(console_url, ca_cert_file, PROBE_TIMEOUT).await
 }
 
 pub async fn verify_with_timeout(
-    console_url: &sentinel::config::ConsoleUrl,
+    console_url: &features::console::ConsoleUrl,
     ca_cert_file: Option<&std::path::Path>,
     timeout: std::time::Duration,
 ) -> Result<(), ProbeError> {
@@ -112,7 +112,7 @@ mod tests {
 
     async fn spawn_once(
         response: &'static str,
-    ) -> (sentinel::config::ConsoleUrl, tokio::sync::oneshot::Receiver<String>) {
+    ) -> (features::console::ConsoleUrl, tokio::sync::oneshot::Receiver<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (path_tx, path_rx) = tokio::sync::oneshot::channel();
@@ -129,7 +129,7 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
             let _ = stream.shutdown().await;
         });
-        let url = sentinel::config::ConsoleUrl::parse(&format!("http://{addr}")).unwrap();
+        let url = features::console::ConsoleUrl::parse(&format!("http://{addr}")).unwrap();
         (url, path_rx)
     }
 
@@ -198,7 +198,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let url = sentinel::config::ConsoleUrl::parse(&format!("http://{addr}")).unwrap();
+        let url = features::console::ConsoleUrl::parse(&format!("http://{addr}")).unwrap();
         let error = super::verify_with_timeout(&url, None, std::time::Duration::from_millis(500))
             .await
             .unwrap_err();

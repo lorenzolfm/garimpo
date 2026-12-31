@@ -57,7 +57,6 @@ let
     inherit tests;
     examples = at "examples";
     garimpoToml = at "garimpo.toml";
-    probeCases = at "sentinel/tests/probes.toml";
   };
 
   frontend = fileset.maybeMissing (at "frontend");
@@ -154,7 +153,6 @@ let
     "nix"
     "prototypes"
     "scripts/check-quickstart.py"
-    "scripts/check-sentinel-probes.py"
     "scripts/fake-control-plane.py"
     "scripts/fake-github.py"
     "scripts/test-quickstart.py"

@@ -421,11 +421,6 @@
             root = ./.;
           };
 
-          sentinelProbes = import ./nix/sentinel-probes.nix {
-            inherit pkgs;
-            root = ./.;
-          };
-
           clippyRun = "--all-targets --workspace";
 
           clippyFuzzRun = "-p fuzz --features libfuzzer --lib --bins";
@@ -1944,7 +1939,6 @@
             inherit
               lint
               migrations
-              sentinelProbes
               testOnlyQueries
               webCheck
               workerDeploy

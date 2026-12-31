@@ -7373,25 +7373,6 @@ mod tests {
         assert_eq!(patch.fallback, None);
     }
 
-    struct UnusedConnector;
-
-    impl features::data_sources::Connector for UnusedConnector {
-        fn inspect<'a>(
-            &'a self,
-            _: features::data_sources::Target<'a>,
-        ) -> features::data_sources::Answer<'a, features::data_sources::Inspection> {
-            unreachable!("not used in lease_job test")
-        }
-
-        fn label_values<'a>(
-            &'a self,
-            _: features::data_sources::Target<'a>,
-            _: features::data_sources::LabelQuery<'a>,
-        ) -> features::data_sources::Answer<'a, Vec<String>> {
-            unreachable!("not used in lease_job test")
-        }
-    }
-
     struct BlockingCloneTokenMinter {
         entered: std::sync::Arc<tokio::sync::Notify>,
         gate: std::sync::Arc<tokio::sync::Notify>,
@@ -7456,15 +7437,11 @@ mod tests {
             accessible_repo_lister: None,
             repo_file_fetcher: None,
             issue_opener: None,
-            data_source_connector: std::sync::Arc::new(UnusedConnector),
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),
