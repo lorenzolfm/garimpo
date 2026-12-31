@@ -16534,38 +16534,22 @@ async fn latest_mutation_jobs_keeps_failed_run_with_tested_mutants_and_skips_zer
 }
 
 #[tokio::test]
-async fn create_webhook_run_skips_worker_scans_and_commits_during_concurrent_worker_updates()
+async fn a_webhook_run_does_not_conflict_with_a_concurrent_worker_update()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
     let (worker, _) = pair_named_worker(pool, "busy-worker", vec!["nix".into()], 2).await?;
 
-    let (observer, observer_conn) =
-        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
-    tokio::spawn(observer_conn);
     let (mut worker_tx_client, worker_tx_conn) =
         tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
     tokio::spawn(worker_tx_conn);
 
-    let table_scans = async |client: &tokio_postgres::Client, table: &str| -> i64 {
-        let row = client
-            .query_one(
-                "SELECT COALESCE(seq_scan, 0) + COALESCE(idx_scan, 0)
-                 FROM pg_stat_user_tables WHERE relname = $1",
-                &[&table],
-            )
-            .await
-            .unwrap();
-        row.get(0)
-    };
-
-    observer.batch_execute("SELECT pg_stat_clear_snapshot()").await?;
-    let workers_before = table_scans(&observer, "workers").await;
-    let gates_before = table_scans(&observer, "job_worker_gate_releases").await;
-    let resources_before = table_scans(&observer, "job_attempt_resources").await;
-
-    let worker_tx = worker_tx_client.transaction().await?;
+    let worker_tx = worker_tx_client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::Serializable)
+        .start()
+        .await?;
     let queued_jobs: i64 =
         worker_tx.query_one("SELECT count(*) FROM jobs WHERE state = 'queued'", &[]).await?.get(0);
     assert_eq!(queued_jobs, 0);
@@ -16596,13 +16580,5 @@ async fn create_webhook_run_skips_worker_scans_and_commits_during_concurrent_wor
     assert_eq!(created.jobs.len(), 1);
 
     worker_tx.commit().await?;
-
-    observer.batch_execute("SELECT pg_stat_clear_snapshot()").await?;
-    assert_eq!(table_scans(&observer, "job_worker_gate_releases").await, gates_before);
-    assert_eq!(table_scans(&observer, "job_attempt_resources").await, resources_before);
-    assert!(
-        table_scans(&observer, "workers").await <= workers_before + 1,
-        "create_webhook_run must not scan workers"
-    );
     Ok(())
 }

@@ -1608,7 +1608,6 @@ diesel::table! {
         id -> Tautology,
         settled_until -> Nullable<Timestamptz>,
         truncated_cursor -> Nullable<NonEmptyText>,
-        truncated_since -> Nullable<Timestamptz>,
         truncated_recorded_at -> Nullable<Timestamptz>,
         truncated_settled_until -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,

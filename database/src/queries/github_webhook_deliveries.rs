@@ -164,12 +164,11 @@ impl WebhookRecoveryCursor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TruncatedRecoveryScan {
     pub cursor: WebhookRecoveryCursor,
-    pub since: time::OffsetDateTime,
     pub recorded_at: time::OffsetDateTime,
     pub settled_until: time::OffsetDateTime,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebhookRecoveryState {
     pub settled_until: Option<time::OffsetDateTime>,
     pub truncated: Option<TruncatedRecoveryScan>,
@@ -376,20 +375,11 @@ struct DeliveryProjectScopeRow {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
-    table_name = crate::schema::github_webhook_deliveries,
-)]
-struct DeliveryReceivedAtRow {
-    received_at: time::OffsetDateTime,
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(
     table_name = crate::schema::github_webhook_recovery_state,
 )]
 struct RecoveryStateRow {
     settled_until: Option<time::OffsetDateTime>,
     truncated_cursor: Option<crate::types::NonEmptyText>,
-    truncated_since: Option<time::OffsetDateTime>,
     truncated_recorded_at: Option<time::OffsetDateTime>,
     truncated_settled_until: Option<time::OffsetDateTime>,
 }
@@ -844,50 +834,32 @@ pub async fn delete_stale_unverified_deliveries(
     .await
 }
 
-pub async fn latest_received_at(
-    connection: &mut crate::ReadConnection<'_>,
-) -> Result<Option<time::OffsetDateTime>, crate::Error> {
-    let rows: Vec<DeliveryReceivedAtRow> = crate::schema::github_webhook_deliveries::table
-        .select(DeliveryReceivedAtRow::as_select())
-        .order(newest_delivery_order())
-        .load_up_to(connection, std::num::NonZeroU16::MIN)
-        .await?;
-    Ok(rows.into_iter().next().map(|row| row.received_at))
-}
-
 pub async fn load_recovery_state(
     connection: &mut crate::ReadConnection<'_>,
-) -> Result<Option<WebhookRecoveryState>, crate::Error> {
+) -> Result<WebhookRecoveryState, crate::Error> {
     let row: Option<RecoveryStateRow> = crate::schema::github_webhook_recovery_state::table
         .find(crate::types::Tautology)
         .select(RecoveryStateRow::as_select())
         .load_at_most_one(connection)
         .await?;
     let Some(row) = row else {
-        return Ok(None);
+        return Ok(WebhookRecoveryState::default());
     };
-    let truncated = match (
-        row.truncated_cursor,
-        row.truncated_since,
-        row.truncated_recorded_at,
-        row.truncated_settled_until,
-    ) {
-        (None, None, None, None) => None,
-        (Some(cursor), Some(since), Some(recorded_at), Some(settled_until)) => {
-            Some(TruncatedRecoveryScan {
+    let truncated =
+        match (row.truncated_cursor, row.truncated_recorded_at, row.truncated_settled_until) {
+            (None, None, None) => None,
+            (Some(cursor), Some(recorded_at), Some(settled_until)) => Some(TruncatedRecoveryScan {
                 cursor: WebhookRecoveryCursor(cursor),
-                since,
                 recorded_at,
                 settled_until,
-            })
-        },
-        _ => {
-            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
-                "inconsistent github_webhook_recovery_state truncation fields".into(),
-            )));
-        },
-    };
-    Ok(Some(WebhookRecoveryState { settled_until: row.settled_until, truncated }))
+            }),
+            _ => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    "inconsistent github_webhook_recovery_state truncation fields".into(),
+                )));
+            },
+        };
+    Ok(WebhookRecoveryState { settled_until: row.settled_until, truncated })
 }
 
 pub async fn save_recovery_state(
@@ -895,21 +867,17 @@ pub async fn save_recovery_state(
     state: &WebhookRecoveryState,
 ) -> Result<(), crate::Error> {
     let now = connection.now();
-    let (cursor, since, recorded_at, truncated_settled_until) = match &state.truncated {
-        Some(truncated) => (
-            Some(&truncated.cursor.0),
-            Some(truncated.since),
-            Some(truncated.recorded_at),
-            Some(truncated.settled_until),
-        ),
-        None => (None, None, None, None),
+    let (cursor, recorded_at, truncated_settled_until) = match &state.truncated {
+        Some(truncated) => {
+            (Some(&truncated.cursor.0), Some(truncated.recorded_at), Some(truncated.settled_until))
+        },
+        None => (None, None, None),
     };
     diesel::insert_into(crate::schema::github_webhook_recovery_state::table)
         .values((
             crate::schema::github_webhook_recovery_state::id.eq(crate::types::Tautology),
             crate::schema::github_webhook_recovery_state::settled_until.eq(state.settled_until),
             crate::schema::github_webhook_recovery_state::truncated_cursor.eq(cursor),
-            crate::schema::github_webhook_recovery_state::truncated_since.eq(since),
             crate::schema::github_webhook_recovery_state::truncated_recorded_at.eq(recorded_at),
             crate::schema::github_webhook_recovery_state::truncated_settled_until
                 .eq(truncated_settled_until),
@@ -920,7 +888,6 @@ pub async fn save_recovery_state(
         .set((
             crate::schema::github_webhook_recovery_state::settled_until.eq(state.settled_until),
             crate::schema::github_webhook_recovery_state::truncated_cursor.eq(cursor),
-            crate::schema::github_webhook_recovery_state::truncated_since.eq(since),
             crate::schema::github_webhook_recovery_state::truncated_recorded_at.eq(recorded_at),
             crate::schema::github_webhook_recovery_state::truncated_settled_until
                 .eq(truncated_settled_until),
@@ -1304,23 +1271,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_state_and_latest_received_at_round_trip() {
+    async fn recovery_state_round_trips() {
         let fixture = setup().await;
-        let initial_latest = crate::within(
-            crate::Budget::of(1),
-            fixture.pool.read(async |connection| super::latest_received_at(connection).await),
-        )
-        .await
-        .unwrap();
-        assert_eq!(initial_latest, None);
-
         let initial_state = crate::within(
             crate::Budget::of(1),
             fixture.pool.read(async |connection| super::load_recovery_state(connection).await),
         )
         .await
         .unwrap();
-        assert_eq!(initial_state, None);
+        assert_eq!(initial_state, super::WebhookRecoveryState::default());
 
         assert!(matches!(
             super::WebhookRecoveryCursor::parse(""),
@@ -1336,43 +1295,12 @@ mod tests {
         ));
 
         let now = fixture.pool.now().get().replace_nanosecond(0).unwrap();
-        let older = now - time::Duration::hours(2);
-        let newer = now - time::Duration::minutes(15);
-        crate::within(
-            crate::Budget::of(1),
-            fixture.pool.write(async |connection| {
-                let event = super::WebhookEventName::parse("push").unwrap();
-                let older_id = super::WebhookDeliveryId::parse("older-delivery").unwrap();
-                let newer_id = super::WebhookDeliveryId::parse("newer-delivery").unwrap();
-                assert_eq!(
-                    super::record_missed_delivery(connection, &older_id, &event, older).await?,
-                    super::RecordDeliveryOutcome::Recorded,
-                );
-                assert_eq!(
-                    super::record_missed_delivery(connection, &newer_id, &event, newer).await?,
-                    super::RecordDeliveryOutcome::Recorded,
-                );
-                Ok(())
-            }),
-        )
-        .await
-        .unwrap();
-
-        let latest = crate::within(
-            crate::Budget::of(1),
-            fixture.pool.read(async |connection| super::latest_received_at(connection).await),
-        )
-        .await
-        .unwrap();
-        assert_eq!(latest, Some(newer));
-
         let truncated_state = super::WebhookRecoveryState {
             settled_until: None,
             truncated: Some(super::TruncatedRecoveryScan {
                 cursor: super::WebhookRecoveryCursor::parse("v1_100").unwrap(),
-                since: older,
-                recorded_at: newer,
-                settled_until: newer,
+                recorded_at: now,
+                settled_until: now - time::Duration::hours(2),
             }),
         };
         crate::within(
@@ -1389,7 +1317,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(loaded, Some(truncated_state));
+        assert_eq!(loaded, truncated_state);
 
         let settled_state =
             super::WebhookRecoveryState { settled_until: Some(now), truncated: None };
@@ -1407,6 +1335,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(loaded, Some(settled_state));
+        assert_eq!(loaded, settled_state);
     }
 }

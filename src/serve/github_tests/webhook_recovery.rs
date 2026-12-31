@@ -16,7 +16,7 @@ pub(super) struct MockDelivery {
 pub(super) struct MockHook {
     newest_first: std::sync::Mutex<Vec<MockDelivery>>,
     page_max: std::sync::atomic::AtomicUsize,
-    fail_payloads: std::sync::atomic::AtomicBool,
+    payload_failure: std::sync::Mutex<Option<http::StatusCode>>,
     fail_next_pages: std::sync::atomic::AtomicBool,
 }
 
@@ -28,8 +28,8 @@ impl MockHook {
     pub(super) fn respond(&self, rest: &str, query: &str) -> axum::response::Response {
         let deliveries = self.deliveries().clone();
         if let Some(raw_id) = rest.strip_prefix('/') {
-            if self.fail_payloads.load(std::sync::atomic::Ordering::SeqCst) {
-                return http::StatusCode::BAD_GATEWAY.into_response();
+            if let Some(status) = *self.payload_failure.lock().unwrap() {
+                return status.into_response();
             }
             let id: u64 = raw_id.parse().unwrap();
             let found = deliveries.iter().find(|delivery| delivery.id == id).unwrap();
@@ -553,13 +553,13 @@ async fn a_complete_sweep_is_not_repeated_past_its_overlap() {
     assert_eq!(Recovery::requests_of(&requests, "/app/hook/deliveries"), 5 + 2);
 
     let hook = &recovery.harness.mock_state.hook;
-    hook.fail_payloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    *hook.payload_failure.lock().unwrap() = Some(http::StatusCode::BAD_GATEWAY);
     let head = "e".repeat(40);
     recovery.github_lists("held", "push", &push(None, &head), seconds(5), 502);
     let failed = recovery.sweep().await;
     assert_eq!((failed.missed, failed.failed), (1, 1));
     let hook = &recovery.harness.mock_state.hook;
-    hook.fail_payloads.store(false, std::sync::atomic::Ordering::SeqCst);
+    *hook.payload_failure.lock().unwrap() = None;
     assert_eq!(recovery.sweep().await.recovered, 1);
     assert_eq!(recovery.heads().await, [head]);
 }
@@ -621,14 +621,14 @@ async fn a_delivery_that_keeps_failing_does_not_make_each_sweep_scan_all_three_d
         recovery.github_lists(&format!("{hours}-hours"), "push", &answered, ago, 202);
     }
     let hook = &recovery.harness.mock_state.hook;
-    hook.fail_payloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    *hook.payload_failure.lock().unwrap() = Some(http::StatusCode::BAD_GATEWAY);
     let first = recovery.sweep().await;
     assert_eq!((first.scanned, first.failed), (4, 1));
     let second = recovery.sweep().await;
     assert_eq!((second.scanned, second.failed), (2, 1));
 
     let hook = &recovery.harness.mock_state.hook;
-    hook.fail_payloads.store(false, std::sync::atomic::Ordering::SeqCst);
+    *hook.payload_failure.lock().unwrap() = None;
     assert_eq!(recovery.sweep().await.recovered, 1);
     assert_eq!(recovery.heads().await, [head]);
 }
@@ -641,7 +641,7 @@ struct RecordedMeanwhile {
 impl features::webhook_recovery::HookDeliveries for RecordedMeanwhile {
     fn list_hook_deliveries<'a>(
         &'a self,
-        _cursor: Option<&'a str>,
+        _cursor: Option<&'a database::queries::github_webhook_deliveries::WebhookRecoveryCursor>,
     ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
     {
         let guid =
@@ -965,23 +965,37 @@ async fn a_restarted_sweeper_uses_persisted_settled_until_instead_of_three_day_w
 }
 
 #[tokio::test]
-async fn cold_start_seeds_initial_since_from_latest_recorded_delivery() {
+async fn a_first_sweep_recovers_deliveries_missed_long_before_the_newest_recorded_one() {
     let mut recovery = Recovery::start().await;
-    recovery.harness.mock_state.hook.page_max.store(1, std::sync::atomic::Ordering::SeqCst);
+    let head = "1".repeat(40);
+    recovery.github_lists("missed", "push", &push(None, &head), time::Duration::hours(5), 502);
     recovery
         .client
         .batch_execute(
             "INSERT INTO github_webhook_deliveries (delivery_id, event_name, received_at)
-             VALUES ('prior-delivery', 'push', now() - INTERVAL '2 hours')",
+             VALUES ('newest', 'push', now())",
         )
         .await
         .unwrap();
-    let ignored = push(None, &"d".repeat(40));
-    recovery.github_lists("within-window", "push", &ignored, time::Duration::minutes(30), 202);
-    recovery.github_lists("within-overlap", "push", &ignored, time::Duration::minutes(150), 202);
-    recovery.github_lists("before-seed", "push", &ignored, time::Duration::hours(10), 202);
 
-    assert_eq!(recovery.sweep().await.scanned, 2);
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    assert_eq!(recovery.heads().await, [head]);
+}
+
+#[tokio::test]
+async fn a_payload_that_github_refuses_for_now_is_asked_for_again() {
+    let mut recovery = Recovery::start().await;
+    let head = "1".repeat(40);
+    recovery.github_lists("refused", "push", &push(None, &head), seconds(5), 502);
+    for status in [http::StatusCode::BAD_REQUEST, http::StatusCode::UNPROCESSABLE_ENTITY] {
+        *recovery.harness.mock_state.hook.payload_failure.lock().unwrap() = Some(status);
+        let refused = recovery.sweep().await;
+        assert_eq!((refused.failed, refused.unrecoverable), (1, 0), "{status}");
+    }
+
+    *recovery.harness.mock_state.hook.payload_failure.lock().unwrap() = None;
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    assert_eq!(recovery.heads().await, [head]);
 }
 
 #[tokio::test]
@@ -1050,10 +1064,10 @@ async fn expired_and_invalid_persisted_cursors_fall_back_to_timestamp_scan() {
         .client
         .batch_execute(
             "INSERT INTO github_webhook_recovery_state (
-               id, settled_until, truncated_cursor, truncated_since,
+               id, settled_until, truncated_cursor,
                truncated_recorded_at, truncated_settled_until, updated_at
              ) VALUES (
-               TRUE, NULL, 'v1_999', now() - INTERVAL '4 days',
+               TRUE, NULL, 'v1_999',
                now() - INTERVAL '4 days', now() - INTERVAL '4 days', now()
              )",
         )
@@ -1071,7 +1085,6 @@ async fn expired_and_invalid_persisted_cursors_fall_back_to_timestamp_scan() {
         .batch_execute(
             "UPDATE github_webhook_recovery_state
              SET truncated_cursor = 'bad-cursor',
-                 truncated_since = now() - INTERVAL '1 hour',
                  truncated_recorded_at = now() - INTERVAL '1 minute',
                  truncated_settled_until = now() - INTERVAL '1 minute'",
         )
