@@ -11,9 +11,9 @@
     "build": "npm run proto && vite build",
     "preview": "vite preview",
     "check:only": "svelte-check --tsconfig ./tsconfig.json",
-    "check": "npm run sync && npm run check:only",
-    "test:only": "node scripts/test.js",
-    "test": "npm run sync && npm run test:only",
+    "check": "npm run sync && npm run check:only --",
+    "test:only": "node scripts/run-tests.js",
+    "test": "npm run sync && npm run test:only --",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "audit": "npm audit --package-lock-only"
