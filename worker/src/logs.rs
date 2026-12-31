@@ -39,25 +39,21 @@ pub trait LogSink: Send + Sync {
     fn emit(&self, chunk: LogChunk);
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
-pub struct MemoryLogSink {
+pub(crate) struct MemoryLogSink {
     chunks: std::sync::Mutex<Vec<LogChunk>>,
 }
 
+#[cfg(test)]
 impl MemoryLogSink {
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     #[must_use]
-    pub fn chunks(&self) -> Vec<LogChunk> {
-        let guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clone()
-    }
-
-    #[must_use]
-    pub fn combined_text(&self) -> String {
+    pub(crate) fn combined_text(&self) -> String {
         let guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut combined = Vec::new();
         for chunk in guard.iter() {
@@ -67,7 +63,7 @@ impl MemoryLogSink {
     }
 
     #[must_use]
-    pub fn stream_text(&self, stream: LogStream) -> String {
+    pub(crate) fn stream_text(&self, stream: LogStream) -> String {
         let guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut combined = Vec::new();
         for chunk in guard.iter().filter(|chunk| chunk.stream == stream) {
@@ -77,6 +73,7 @@ impl MemoryLogSink {
     }
 }
 
+#[cfg(test)]
 impl LogSink for MemoryLogSink {
     fn emit(&self, chunk: LogChunk) {
         let mut guard = self.chunks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -84,18 +81,21 @@ impl LogSink for MemoryLogSink {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
-pub struct ChannelLogSink {
+pub(crate) struct ChannelLogSink {
     sender: tokio::sync::mpsc::UnboundedSender<LogChunk>,
 }
 
+#[cfg(test)]
 impl ChannelLogSink {
     #[must_use]
-    pub const fn new(sender: tokio::sync::mpsc::UnboundedSender<LogChunk>) -> Self {
+    pub(crate) const fn new(sender: tokio::sync::mpsc::UnboundedSender<LogChunk>) -> Self {
         Self { sender }
     }
 }
 
+#[cfg(test)]
 impl LogSink for ChannelLogSink {
     fn emit(&self, chunk: LogChunk) {
         drop(self.sender.send(chunk));

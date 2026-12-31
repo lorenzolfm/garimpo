@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const FRONTEND_ROOT = resolve(import.meta.dirname, "..");
 
@@ -32,12 +32,7 @@ describe("1,280 px list-page overflow containment and sticky action columns", ()
   let vite;
 
   before(async () => {
-    vite = await createServer({
-      root: FRONTEND_ROOT,
-      server: { middlewareMode: true },
-      appType: "custom",
-      logLevel: "error",
-    });
+    vite = await createTestViteServer({ root: FRONTEND_ROOT, appType: "custom" });
   });
 
   after(async () => {

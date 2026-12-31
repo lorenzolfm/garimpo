@@ -694,21 +694,22 @@ async fn reflect_does_not_mark_zero_sample_tracking_insight_as_improved() {
 
 struct MergedAt(time::OffsetDateTime);
 
-impl features::loops::IssueTracker for MergedAt {
+impl features::fixes::tracking::IssueTracker for MergedAt {
     fn track_issue<'a>(
         &'a self,
         _: &'a database::types::GithubLogin,
         _: &'a database::types::GithubRepoName,
         _: Option<database::types::PositiveBigint>,
         _: database::types::PositiveInteger,
-    ) -> features::loops::Tracking<'a> {
-        let merge = features::loops::Merge { at: self.0, commit: Some(fixed_sha(8)) };
-        let pull = features::loops::ClosingPullRequest {
-            number: 8.try_into().unwrap(),
-            state: features::loops::PullRequestState::Merged,
-            merge: Some(merge),
+    ) -> features::fixes::tracking::Tracking<'a> {
+        let merge = database::queries::fixes::Merge {
+            pull_request: 8.try_into().unwrap(),
+            at: self.0,
+            commit: Some(fixed_sha(8)),
         };
-        let issue = features::loops::TrackedIssue { is_open: false, closed_by: vec![pull] };
+        let pull = features::fixes::tracking::ClosingPullRequest::Merged(merge);
+        let issue =
+            features::fixes::tracking::TrackedIssue { is_open: false, closed_by: vec![pull] };
         Box::pin(std::future::ready(Ok(issue)))
     }
 }
@@ -813,7 +814,6 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
                 eyes: None,
                 github: Some(&merged),
                 signals: None,
-                integrations: None,
             };
             let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
             let looking = features::fixes::watch::look_at_due(sources, || false);

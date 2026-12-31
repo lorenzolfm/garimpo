@@ -5,10 +5,12 @@ on:
     branches:
       - main
     paths:
+      - llms.txt
       - site/**
       - .github/workflows/site.yml
   pull_request:
     paths:
+      - llms.txt
       - site/**
       - .github/workflows/site.yml
   workflow_dispatch:
@@ -36,6 +38,9 @@ jobs:
       - name: Test link-preview checker
         run: python3 site/test-check-link-preview.py
 
+      - name: Test llms.txt renderer
+        run: python3 site/test-render-llms-txt.py
+
       - name: Check link-preview metadata
         run: python3 site/check-link-preview.py
 
@@ -45,7 +50,7 @@ jobs:
       - name: Build site image for validation
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
-          context: site
+          context: .
           file: site/Dockerfile
           platforms: linux/amd64
           push: false
@@ -55,10 +60,13 @@ jobs:
       - name: Validate Nginx configuration
         run: docker run --rm garimpo-site:validate nginx -t
 
+      - name: Validate site HTTP responses
+        run: python3 site/validate-image.py garimpo-site:validate
+
       - name: Verify linux/arm64 image build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
-          context: site
+          context: .
           file: site/Dockerfile
           platforms: linux/arm64
           push: false
@@ -105,19 +113,28 @@ jobs:
             case "$status" in
               ahead)
                 head_site="$(git rev-parse HEAD:site)"
+                head_llms="$(git rev-parse HEAD:llms.txt)"
                 head_wf="$(git rev-parse HEAD:.github/workflows/site.yml)"
-                tip_site="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tip" \
-                  --jq '.tree[] | select(.path == "site") | .sha')"
+                tip_tree="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$tip")"
+                tip_site="$(jq -r \
+                  '.tree[] | select(.path == "site" and .type == "tree") | .sha' \
+                  <<<"$tip_tree")"
+                tip_llms="$(jq -r \
+                  '.tree[] | select(.path == "llms.txt" and .type == "blob") | .sha' \
+                  <<<"$tip_tree")"
                 tip_wf="$(gh api \
                   "repos/$GITHUB_REPOSITORY/contents/.github/workflows/site.yml?ref=$tip" \
                   --jq .sha)"
-                for sha in "$head_site" "$head_wf" "$tip_site" "$tip_wf"; do
+                for sha in \
+                  "$head_site" "$head_llms" "$head_wf" "$tip_site" "$tip_llms" "$tip_wf"; do
                   if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
                     echo "unexpected git object sha while checking latest: $sha" >&2
                     exit 1
                   fi
                 done
-                if [[ "$head_site" == "$tip_site" && "$head_wf" == "$tip_wf" ]]; then
+                if [[ "$head_site" == "$tip_site" \
+                  && "$head_llms" == "$tip_llms" \
+                  && "$head_wf" == "$tip_wf" ]]; then
                   is_latest=true
                 else
                   is_latest=false
@@ -154,7 +171,7 @@ jobs:
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
-          context: site
+          context: .
           file: site/Dockerfile
           platforms: linux/arm64
           push: true

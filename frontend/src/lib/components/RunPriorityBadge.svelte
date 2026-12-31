@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { StatusBadge } from "$lib/components/ui";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import { runPriorityBadge, type RunPriorityContext } from "$lib/runs";
 
   interface Props {

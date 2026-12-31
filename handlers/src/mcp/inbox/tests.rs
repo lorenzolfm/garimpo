@@ -40,7 +40,7 @@ fn offer(option: usize, body: String) -> features::inbox::detail::Offer {
         scope: unrated(),
         risk: unrated(),
         is_runbook: false,
-        draft: features::loops::brief::Draft { title: "Do it".to_owned(), body },
+        draft: features::brief::Draft { title: "Do it".to_owned(), body },
         checks: Vec::new(),
     }
 }
@@ -94,7 +94,7 @@ fn cut(
 #[test]
 fn every_state_of_the_page_can_be_asked_for_by_its_own_name() {
     let mut states = Vec::new();
-    for raw in 1..=i32::MAX {
+    for raw in (1..=i32::MAX).filter(|raw| !matches!(raw, 1 | 4 | 7)) {
         let Ok(state) = crate::proto::InboxState::try_from(raw) else { break };
         states.push(state.as_str_name().trim_start_matches("INBOX_STATE_").to_lowercase());
     }
@@ -156,10 +156,7 @@ fn both_results_start_with_the_notice() {
     };
     let listed = crate::mcp::inbox::map_inbox(listed, features::inbox::item::Tray::NeedsYou, BASE);
     let found = crate::mcp::inbox::map_detail(detail(), BASE);
-    for text in [
-        crate::mcp::integrations::Output::of(&listed).text,
-        crate::mcp::integrations::Output::of(&found).text,
-    ] {
+    for text in [crate::mcp::inbox::encode(&listed), crate::mcp::inbox::encode(&found)] {
         let start = format!("{{\"notice\":\"{}\",", crate::mcp::inbox::NOTICE);
         assert!(text.starts_with(&start), "{text}");
     }

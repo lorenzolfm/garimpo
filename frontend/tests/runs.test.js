@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -18,11 +18,7 @@ let runsPage;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   runsLib = /** @type {typeof runsLib} */ (await vite.ssrLoadModule("/src/lib/runs.ts"));
   markdownLib = /** @type {typeof markdownLib} */ (
@@ -112,6 +108,74 @@ describe("runs helpers", () => {
         { branch: "main", actor: null, sha: null },
       ),
       { branch: true, actor: false, sha: false, any: true },
+    );
+  });
+
+  it("merges valid pending text filter drafts into preset and table filter link URLs", () => {
+    const current = {
+      projectId: "42",
+      state: /** @type {import("../src/lib/runs").RunStateFilter | null} */ (null),
+      branch: null,
+      trigger: /** @type {import("../src/lib/runs").RunTriggerFilter | null} */ ("push"),
+      actor: null,
+      sha: null,
+    };
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: " main ", actor: " lorenzolfm ", sha: " A1B2C3D " },
+        { state: "failed" },
+      ),
+      "/runs?project=42&state=failed&branch=main&trigger=push&actor=lorenzolfm&sha=a1b2c3d",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        { ...current, branch: "release", actor: "alice", sha: "deadbeef" },
+        { branch: "bad ref", actor: "-bad", sha: "abc" },
+        { state: "running" },
+      ),
+      "/runs?project=42&state=running&branch=release&trigger=push&actor=alice&sha=deadbeef",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        { ...current, branch: "release", actor: "alice", sha: "deadbeef" },
+        { branch: "   ", actor: "", sha: "" },
+        { state: "succeeded" },
+      ),
+      "/runs?project=42&state=succeeded&trigger=push",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "feature/draft", actor: "bob", sha: "1234abcd" },
+        { branch: "main" },
+      ),
+      "/runs?project=42&branch=main&trigger=push&actor=bob&sha=1234abcd",
+    );
+
+    const partial = /** @type {import("../src/lib/runs").RunsFilters} */ (
+      /** @type {unknown} */ ({ projectId: null, state: null })
+    );
+    assert.deepEqual(
+      runsLib.mergeValidTextFilterDrafts(partial, {
+        branch: "bad ref",
+        actor: "-bad",
+        sha: "abc",
+      }),
+      { projectId: null, state: null, branch: null, actor: null, sha: null },
+    );
+
+    assert.throws(
+      () =>
+        runsLib.mergeValidTextFilterDrafts(
+          current,
+          /** @type {any} */ ({ branch: 123, actor: "", sha: "" }),
+        ),
+      /text filter draft must be a string/,
     );
   });
 

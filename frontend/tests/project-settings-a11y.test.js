@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const OBSERVABILITY_PAGE_PATH = new URL(
   "../src/routes/projects/[slug]/observability/+page.svelte",
@@ -31,11 +31,7 @@ let observabilityLib;
 let secretsLib;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   observabilityPage = (
     await vite.ssrLoadModule("/src/routes/projects/[slug]/observability/+page.svelte")
@@ -104,8 +100,6 @@ const baseObservabilityData = {
   dataSources: 1,
   feeds: [prometheusFeed],
   feedsProblem: null,
-  analysis: null,
-  analysisProblem: null,
   pageTitle: "garimpo · Observability",
   canManage: true,
   project: {

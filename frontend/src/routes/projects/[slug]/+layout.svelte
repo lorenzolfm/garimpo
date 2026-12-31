@@ -4,9 +4,15 @@
   } from "$lib/components/DispatchRunModal.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
-  import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import { kindHref } from "$lib/inbox";
-  import { normalizeDefaultBranch } from "$lib/projects";
+  import {
+    GITHUB_APP_SETTINGS_URL,
+    normalizeDefaultBranch,
+    projectHeaderStatus,
+  } from "$lib/projects";
   import {
     isProjectTabActive,
     PROJECT_TABS,
@@ -23,7 +29,7 @@
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
   const defaultBranch = $derived(normalizeDefaultBranch(data.project.defaultBranch));
-  const canDispatch = $derived(data.project.enabled && data.project.appVisible);
+  const headerStatus = $derived(projectHeaderStatus(data.project));
   const dispatchProject = $derived<DispatchRunProject>({
     id: data.project.id,
     slug,
@@ -124,12 +130,7 @@
           <h1 class="font-mono text-2xl font-semibold tracking-tight text-fg-primary">
             {slug}
           </h1>
-          <StatusBadge
-            tone={data.project.enabled ? "ok" : "neutral"}
-            label={data.project.enabled ? "Enabled" : "Disabled"}
-            size="sm"
-            live={false}
-          />
+          <StatusBadge tone={headerStatus.tone} label={headerStatus.label} size="sm" live={false} />
           {#if data.project.mode === "shadow"}
             <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
           {/if}
@@ -159,7 +160,8 @@
           variant="primary"
           size="sm"
           class="min-h-9"
-          disabled={dispatchSubmitting || !canDispatch}
+          disabled={dispatchSubmitting || !headerStatus.canDispatch}
+          aria-haspopup="dialog"
           aria-label={`Run now for ${slug}`}
           onclick={() => {
             dispatchModalOpen = true;
@@ -244,6 +246,24 @@
     </nav>
   </div>
 
+  {#if headerStatus.kind === "app_access_needed"}
+    <AlertBanner tone="error" title="GitHub App access needed">
+      <p class="text-xs">
+        Manual dispatch and builds require GitHub App access for
+        <code class="font-mono text-fg-primary">{data.project.repository}</code>.
+        <a
+          href={GITHUB_APP_SETTINGS_URL}
+          rel="noreferrer"
+          target="_blank"
+          class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
+                 hover:decoration-2"
+        >
+          Open GitHub App settings
+        </a>
+      </p>
+    </AlertBanner>
+  {/if}
+
   {#if data.project.configSyncError}
     <AlertBanner tone="error" title="garimpo.toml sync failed">
       <p class="font-mono text-xs break-words whitespace-pre-wrap">
@@ -268,7 +288,7 @@
   action={`/projects/${encodeURIComponent(slug)}?/run`}
   submitting={dispatchSubmitting}
   onSubmitStart={() => {
-    if (dispatchSubmitting || !canDispatch) {
+    if (dispatchSubmitting || !headerStatus.canDispatch) {
       return false;
     }
     dispatchSubmitting = true;

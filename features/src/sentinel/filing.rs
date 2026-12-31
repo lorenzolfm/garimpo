@@ -1,6 +1,6 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
-    pub draft: crate::loops::brief::Draft,
+    pub draft: crate::brief::Draft,
     pub digest: crate::sentinel::suggestions::TextDigest,
     pub solution: Option<database::types::NonEmptyText>,
 }
@@ -81,7 +81,7 @@ impl Filing {
 
     pub(crate) fn written(
         &self,
-        draft: &crate::loops::brief::Draft,
+        draft: &crate::brief::Draft,
         ending: &str,
     ) -> Option<crate::sentinel::suggestions::SentinelWrite> {
         let mut written = self.write.clone();
@@ -174,7 +174,5 @@ pub(crate) async fn plan(
         let audience = context.audience;
         (crate::sentinel::suggestions::SentinelWrite { audience, write }, None)
     };
-    let write =
-        crate::sentinel::investigation::enrich(connection, &row.fingerprint, &write).await?;
     Ok(Planned::Ready(Box::new(Filing { write, issue, waiting: None, waiting_digest: None })))
 }

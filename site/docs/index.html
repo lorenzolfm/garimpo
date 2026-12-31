@@ -197,16 +197,17 @@ garimpo-worker run-local . --event pull_request</code></pre>
         <section id="scheduled-tests">
           <h2>Schedule deeper tests</h2>
           <p>Once the library parses packets, use libFuzzer to exercise the parser
-            with generated inputs and Rust’s cargo-mutants to find changes your tests
-            miss. Other mutation tools are on the <a href="/#roadmap">roadmap</a>.</p>
+            with generated inputs and Rust’s cargo-mutants or JavaScript/TypeScript’s
+            StrykerJS (<code>tool = "stryker"</code>) to find changes your tests miss.</p>
           <p>Ask the operator for a batch worker with an image backend such as Podman
             and storage for results. Publish two images the worker can pull.
             Include <code>garimpo-job-run</code> on the PATH in both images.
             In the fuzz image, put a compiled libFuzzer harness at
             <code>/targets/packet</code> that calls the parser.
-            The mutation image needs the parser source, Rust,
-            cargo-mutants and dependencies ready for offline tests. Set its working
-            directory to the Cargo workspace root.</p>
+            The mutation image needs the source, tool (<code>cargo-mutants</code> or
+            <code>stryker</code>), and dependencies ready for offline tests. Set its working
+            directory to the repository root (for Stryker targets in a subdirectory such as
+            <code>frontend</code>, set <code>directory = "frontend"</code>).</p>
           <p>In the parser repository, add the optional <code>garimpo.toml</code>
             beside <code>ci.toml</code>. Match the registration and replace both example
             image references with your builds. Scheduled jobs run the code in the

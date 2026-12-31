@@ -1,7 +1,7 @@
 <script lang="ts">
   import { failureCauseDescription } from "$lib/failures";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { viewerZone } from "$lib/viewer-zone.svelte";
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
@@ -29,17 +29,16 @@
     type MutantClusterView,
     type MutationClusterInsightDraft,
   } from "$lib/mutants";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    LiveRefreshControl,
-    PageHeader,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { itemHref } from "$lib/inbox";
   import {
     jobStateLabel,
@@ -88,6 +87,8 @@
   } from "$lib/runs";
   import { buildRunSummaryItems } from "$lib/run-summary";
   import { stripAnsi } from "$lib/ansi";
+  import { assertNever } from "$lib/invariant";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
     appendSegment,
@@ -169,6 +170,8 @@
     focusSearch(): void;
     nextMatch(): void;
     prevMatch(): void;
+    nextError(): void;
+    prevError(): void;
     jumpToFirstError(): void;
   };
   type ArtifactsSectionHandle = {
@@ -417,10 +420,6 @@
   function closeDispatchModal(): void {
     dispatchModalOpen = false;
     dispatchRunModalLoader.resetFailed();
-  }
-
-  function focusDialogOnMount(node: HTMLElement) {
-    node.focus();
   }
 
   $effect(() => {
@@ -1134,18 +1133,7 @@
     if (event.defaultPrevented) {
       return;
     }
-    if (insightDraft !== null) {
-      if (event.key === "Escape" && createInsightDrawerLoader.state.kind !== "loaded") {
-        event.preventDefault();
-        closeInsightDrawer();
-      }
-      return;
-    }
-    if (dispatchModalOpen) {
-      if (event.key === "Escape" && dispatchRunModalLoader.state.kind !== "loaded") {
-        event.preventDefault();
-        closeDispatchModal();
-      }
+    if (insightDraft !== null || dispatchModalOpen) {
       return;
     }
     if (event.key === "Escape") {
@@ -1162,35 +1150,61 @@
     if (cancelState !== "idle") {
       return;
     }
-    const shortcut = matchRunDetailShortcut(event);
-    if (shortcut === "first_failure") {
-      if (failedJob !== null) {
-        event.preventDefault();
-        void jumpToJob(failedJob, "failure");
-      }
+    if (typeof document !== "undefined" && hasExternalOpenDialog(document, null)) {
       return;
     }
+    const shortcut = matchRunDetailShortcut(event);
     if (shortcut === null) {
       return;
     }
-    if (shortcut === "next_job" || shortcut === "prev_job") {
-      const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
-      if (next !== null) {
-        event.preventDefault();
-        selectJob(next);
+    switch (shortcut) {
+      case "first_failure":
+        if (failedJob !== null) {
+          event.preventDefault();
+          void jumpToJob(failedJob, "failure");
+        }
+        return;
+      case "next_job":
+      case "prev_job": {
+        const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
+        if (next !== null) {
+          event.preventDefault();
+          selectJob(next);
+        }
+        return;
       }
-      return;
-    }
-    if (selectedJobEntry === null) {
-      return;
-    }
-    event.preventDefault();
-    if (shortcut === "focus_search") {
-      logViewer?.focusSearch();
-    } else if (shortcut === "next_match") {
-      logViewer?.nextMatch();
-    } else {
-      logViewer?.prevMatch();
+      case "focus_search":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.focusSearch();
+        }
+        return;
+      case "next_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextMatch();
+        }
+        return;
+      case "prev_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevMatch();
+        }
+        return;
+      case "next_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextError();
+        }
+        return;
+      case "prev_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevError();
+        }
+        return;
+      default:
+        return assertNever(shortcut, "run detail shortcut");
     }
   }
 </script>
@@ -1261,7 +1275,7 @@
         {/each}
       </span>
     {/if}
-    <span class="mt-1 block font-mono text-xs text-fg-muted">
+    <span class="mt-1 block font-mono text-xs text-fg-muted tabular-nums">
       created <Timestamp iso={run.createdAt} />
       {#if times !== null && times.held > 0}
         · held {formatRunSeconds(times.held)}
@@ -2216,7 +2230,7 @@
               {/if}
             </div>
             <div class="flex flex-wrap items-center gap-3">
-              <div class="font-mono text-xs text-fg-muted">
+              <div class="font-mono text-xs text-fg-muted tabular-nums">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
                 · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
@@ -2242,7 +2256,9 @@
                 value={() =>
                   joinJobLogText(
                     logs[selectedJob.id],
-                    showTimes ? { startedAt: selectedJob.startedAt, zone: $viewerZone } : null,
+                    showTimes
+                      ? { startedAt: selectedJob.startedAt, zone: viewerZone.current }
+                      : null,
                   )}
                 resetKey={`${runId}:${selectedJob.id}`}
                 disabled={!hasOutput}
@@ -2564,6 +2580,9 @@
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
               onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
+              onAnnounce={(message) => {
+                statusAnnouncement = message;
+              }}
             />
           {/key}
         </SurfaceCard>
@@ -2596,60 +2615,49 @@
     onRetry: () => void;
     onClose: () => void;
   })}
-    <div
-      role="presentation"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4
-             backdrop-blur-xs"
-      onclick={(event) => {
-        if (event.target === event.currentTarget) {
-          options.onClose();
-        }
-      }}
+    <OverlaySurface
+      open={true}
+      variant="modal"
+      size="md"
+      title={options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
+      titleId={options.titleId}
+      closeLabel={`Close ${options.label}`}
+      bodyClass="overflow-y-auto px-6 py-4"
+      onClose={options.onClose}
     >
-      <div
-        use:focusDialogOnMount
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={options.titleId}
-        tabindex="-1"
-        class="surface-card w-full max-w-md rounded-card border border-border-default p-5
-               shadow-2xl"
-      >
-        <div class="flex items-start justify-between gap-3">
-          <h2 id={options.titleId} class="text-base font-semibold text-fg-primary">
-            {options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
-          </h2>
+      {#if options.failed}
+        <AlertBanner tone="error">
+          <p>The {options.noun} failed to load. Check your connection and try again.</p>
+        </AlertBanner>
+      {:else}
+        <p role="status" class="text-xs text-fg-secondary">
+          Loading {options.label}…
+        </p>
+      {/if}
+
+      {#snippet footer()}
+        <Button
+          type="button"
+          size="md"
+          variant="secondary"
+          class="min-h-11"
+          onclick={options.onClose}
+        >
+          {options.failed ? "Close" : "Cancel"}
+        </Button>
+        {#if options.failed}
           <Button
             type="button"
-            variant="secondary"
-            size="sm"
-            aria-label={`Close ${options.label}`}
-            onclick={options.onClose}
+            size="md"
+            variant="primary"
+            class="min-h-11"
+            onclick={options.onRetry}
           >
-            <span aria-hidden="true" class="text-base leading-none">×</span>
+            Retry
           </Button>
-        </div>
-        {#if options.failed}
-          <div class="mt-3">
-            <AlertBanner tone="error">
-              <p>The {options.noun} failed to load. Check your connection and try again.</p>
-            </AlertBanner>
-          </div>
-          <div class="mt-4 flex items-center justify-end gap-2">
-            <Button type="button" size="sm" variant="secondary" onclick={options.onClose}>
-              Close
-            </Button>
-            <Button type="button" size="sm" variant="primary" onclick={options.onRetry}>
-              Retry
-            </Button>
-          </div>
-        {:else}
-          <p role="status" class="mt-3 text-xs text-fg-secondary">
-            Loading {options.label}…
-          </p>
         {/if}
-      </div>
-    </div>
+      {/snippet}
+    </OverlaySurface>
   {/snippet}
 
   {#if insightDraft && data.project}

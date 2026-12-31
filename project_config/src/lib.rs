@@ -89,6 +89,7 @@ pub use crate::validate::TRIGGER_SCHEDULE_NAME_MAX_LEN;
 pub use crate::validate::TRIGGER_SCHEDULE_TIME_ZONE_DEFAULT;
 pub use crate::validate::TRIGGER_SCHEDULE_TIME_ZONE_MAX_LEN;
 pub use crate::validate::TRIGGER_SCHEDULES_MAX;
+pub use crate::validate::is_forbidden_mutation_scope_arg;
 pub use crate::validate::normalize_priority_path_prefix;
 pub use crate::webhook::COMMENT_COMMAND_LINE_MAX_LEN;
 pub use crate::webhook::CheckRerunEvent;

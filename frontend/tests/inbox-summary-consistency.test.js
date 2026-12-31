@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const token = "consistency-admin-token";
 const fingerprint = "b".repeat(16);
@@ -30,7 +30,6 @@ let includeInFlightActNow = false;
  *   done: number;
  *   findings: number;
  *   insights: number;
- *   suggestions: number;
  * }} */
 let summaryState = {
   actNow: 3,
@@ -40,7 +39,6 @@ let summaryState = {
   done: 9,
   findings: 20,
   insights: 2,
-  suggestions: 1,
 };
 
 /**
@@ -90,10 +88,7 @@ before(async () => {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { GarimpoService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/garimpo.ts");
   const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
@@ -101,7 +96,7 @@ before(async () => {
   const { RunsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
   const { SchedulesService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/schedules.ts");
   const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
-  const loops = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts");
+  const inboxProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts");
 
   register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
   register(GarimpoService, () => ({ message: "pong" }), false);
@@ -116,7 +111,7 @@ before(async () => {
     },
     false,
   );
-  register(loops.LoopsService, (method) => {
+  register(inboxProto.LoopsService, (method) => {
     if (method === "GetInboxSummary") {
       return {
         actNow: summaryState.actNow,
@@ -127,7 +122,6 @@ before(async () => {
         pendingByKind: {
           findings: summaryState.findings,
           insights: summaryState.insights,
-          suggestions: summaryState.suggestions,
         },
         isPartial: false,
         missing: [],
@@ -141,24 +135,23 @@ before(async () => {
             {
               title: "Critical in-flight finding",
               sharesCause: false,
-              grade: loops.InboxGrade.CRITICAL,
+              grade: inboxProto.InboxGrade.CRITICAL,
               reason: "already filed",
               startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
               problems: 1,
               members: [
                 {
-                  item: { kind: loops.InboxKind.FINDING, id: inFlightFingerprint },
+                  item: { kind: inboxProto.InboxKind.FINDING, id: inFlightFingerprint },
                   title: "Critical in-flight finding",
                   subject: "api",
                   probe: "http-errors",
                   projectSlug: "garimpo",
-                  loopName: "",
-                  state: loops.InboxState.FILED,
+                  state: inboxProto.InboxState.FILED,
                   note: "",
-                  grade: loops.InboxGrade.CRITICAL,
+                  grade: inboxProto.InboxGrade.CRITICAL,
                   reason: "already filed",
-                  ruledGrade: loops.InboxGrade.CRITICAL,
-                  chosenGrade: loops.InboxGrade.UNSPECIFIED,
+                  ruledGrade: inboxProto.InboxGrade.CRITICAL,
+                  chosenGrade: inboxProto.InboxGrade.UNSPECIFIED,
                   startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
                   changedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 60), nanos: 0 },
                   issueUrl: "",
@@ -188,31 +181,29 @@ before(async () => {
             suggested: 2,
             held: 18,
             inProgress: 0,
-            readyForReview: 0,
             newByDay: new Array(14).fill(0),
             rowsTotal: 20,
             rows: [
               {
                 title: "Held finding waiting for review",
                 sharesCause: false,
-                grade: loops.InboxGrade.MEDIUM,
+                grade: inboxProto.InboxGrade.MEDIUM,
                 reason: "held by policy",
                 startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
                 problems: 1,
                 members: [
                   {
-                    item: { kind: loops.InboxKind.FINDING, id: fingerprint },
+                    item: { kind: inboxProto.InboxKind.FINDING, id: fingerprint },
                     title: "Held finding waiting for review",
                     subject: "api",
                     probe: "http-errors",
                     projectSlug: "garimpo",
-                    loopName: "",
-                    state: loops.InboxState.HELD,
+                    state: inboxProto.InboxState.HELD,
                     note: "",
-                    grade: loops.InboxGrade.MEDIUM,
+                    grade: inboxProto.InboxGrade.MEDIUM,
                     reason: "held by policy",
-                    ruledGrade: loops.InboxGrade.MEDIUM,
-                    chosenGrade: loops.InboxGrade.UNSPECIFIED,
+                    ruledGrade: inboxProto.InboxGrade.MEDIUM,
+                    chosenGrade: inboxProto.InboxGrade.UNSPECIFIED,
                     startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
                     changedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 60), nanos: 0 },
                     issueUrl: "",
@@ -362,7 +353,6 @@ describe("GetInboxSummary consistency across Home, Inbox, and nav badge", () => 
       inFlight: 1,
       findings: 1,
       insights: 0,
-      suggestions: 0,
     };
     try {
       const { load: loadHome } = await vite.ssrLoadModule("/src/routes/+page.server.ts");

@@ -1,11 +1,9 @@
 <script lang="ts">
-  import {
-    Button,
-    SectionHeading,
-    SegmentedToggle,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import JobRerunActions from "$lib/components/JobRerunActions.svelte";
   import RunDag from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
@@ -102,7 +100,7 @@
         onclick={toggleCriticalPath}
         class={[
           "inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono " +
-            "text-xs transition-colors",
+            "text-xs tabular-nums transition-colors",
           criticalPathActive
             ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
             : "border-border-control bg-surface text-fg-secondary hover:border-fg-secondary " +
@@ -132,10 +130,18 @@
           type="button"
           variant="danger"
           size="sm"
-          class="min-h-8"
+          class="min-h-8 gap-2"
+          aria-keyshortcuts="f"
           onclick={() => onJumpToJob(failedJob, "failure")}
         >
-          Jump to first failure
+          <span>Jump to first failure</span>
+          <kbd
+            aria-hidden="true"
+            class="rounded-xs border border-status-error-border bg-canvas/60 px-1.5 py-0.5
+                   font-mono text-[10px] leading-none text-status-error-text"
+          >
+            f
+          </kbd>
         </Button>
       {/if}
     </div>

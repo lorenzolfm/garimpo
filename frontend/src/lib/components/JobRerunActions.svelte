@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { Button, HiddenInput } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import type { JobView } from "$lib/runs";
 

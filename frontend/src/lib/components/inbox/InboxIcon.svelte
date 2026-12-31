@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { StateIcon } from "$lib/components/ui";
+  import StateIcon from "$lib/components/ui/StateIcon.svelte";
   import type { InboxGradeName, InboxStateName } from "$lib/inbox";
   import { assertInvariant } from "$lib/invariant";
   import { isLifecycleState } from "$lib/visual-system";
 
-  type GroupIcon = "reliability" | "delivery" | "tests" | "performance" | "loop" | "project";
+  type GroupIcon = "reliability" | "delivery" | "tests" | "performance" | "project";
   type NonStateIcon = InboxGradeName | GroupIcon | "expand";
   export type InboxIconName = InboxStateName | NonStateIcon;
 
@@ -33,12 +33,6 @@
       "M7 15h10",
     ],
     performance: ["M22 12h-4l-3 9L9 3l-3 9H2"],
-    loop: [
-      "M17 2l4 4-4 4",
-      "M3 11V9a3 3 0 0 1 3-3h15",
-      "M7 22l-4-4 4-4",
-      "M21 13v2a3 3 0 0 1-3 3H3",
-    ],
     project: ["M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"],
     expand: ["M6 9l6 6 6-6"],
   };

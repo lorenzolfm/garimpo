@@ -97,7 +97,6 @@ pub(crate) struct InboxGroupOutput {
     pub(crate) name: String,
     pub(crate) suggested: u32,
     pub(crate) in_progress: u32,
-    pub(crate) ready_for_review: u32,
     pub(crate) rows_total: u32,
 }
 
@@ -308,7 +307,6 @@ const fn kind_name(kind: features::inbox::item::Kind) -> &'static str {
     match kind {
         features::inbox::item::Kind::Finding => "finding",
         features::inbox::item::Kind::Insight => "insight",
-        features::inbox::item::Kind::Suggestion => "suggestion",
     }
 }
 
@@ -336,13 +334,10 @@ pub(crate) const fn state_name(state: features::inbox::item::State) -> &'static 
         features::inbox::item::State::NotFixed => "not_fixed",
         features::inbox::item::State::CheckNow => "check_now",
         features::inbox::item::State::CantTell => "cant_tell",
-        features::inbox::item::State::ReadyForReview => "ready_for_review",
         features::inbox::item::State::Suggested => "suggested",
         features::inbox::item::State::Held => "held",
-        features::inbox::item::State::Reflect => "reflect",
         features::inbox::item::State::Filing => "filing",
         features::inbox::item::State::Filed => "filed",
-        features::inbox::item::State::InProgress => "in_progress",
         features::inbox::item::State::Measuring => "measuring",
         features::inbox::item::State::Verifying => "verifying",
         features::inbox::item::State::Fixed => "fixed",
@@ -357,11 +352,9 @@ pub(crate) const fn state_name(state: features::inbox::item::State) -> &'static 
 
 const fn origin_name(origin: features::inbox::detail::Origin) -> &'static str {
     match origin {
-        features::inbox::detail::Origin::Investigation => "investigation",
         features::inbox::detail::Origin::Model => "model",
         features::inbox::detail::Origin::Runbook => "runbook",
         features::inbox::detail::Origin::Rules => "rules",
-        features::inbox::detail::Origin::Loop => "loop",
         features::inbox::detail::Origin::Evidence => "evidence",
     }
 }
@@ -404,8 +397,8 @@ const fn level_name(level: sentinel::solution::Level) -> &'static str {
 pub(crate) const fn summary(tool: InboxTool) -> &'static str {
     match tool {
         InboxTool::List => {
-            "List the inbox, the same rows as its page in the web app: findings, insights and \
-             suggestions, ranked and grouped by goal, with what a person sees of each one. \
+            "List the inbox, the same rows as its page in the web app: findings and insights, \
+             ranked and grouped by goal, with what a person sees of each one. \
              Filters by project, kind, grade, tray (default needs_you) and state. Critical rows \
              that aren't done or snoozed come in act_now on the first page, whatever the filters, \
              and not in rows. failed_sources names the kinds that could not be loaded. Bounded to \
@@ -682,7 +675,6 @@ pub(crate) fn map_inbox(
                 name: listed.group.name().to_owned(),
                 suggested: listed.suggested,
                 in_progress: listed.in_progress,
-                ready_for_review: listed.ready_for_review,
                 rows_total: listed.rows_total,
             })
             .collect(),
@@ -709,11 +701,7 @@ fn map_rating(
     }
 }
 
-fn map_prompt(
-    draft: features::loops::brief::Draft,
-    part: &str,
-    cuts: &mut Cuts,
-) -> InboxPromptOutput {
+fn map_prompt(draft: features::brief::Draft, part: &str, cuts: &mut Cuts) -> InboxPromptOutput {
     InboxPromptOutput {
         title: cuts.text(format!("{part}.title"), draft.title, SHORT_TEXT_BYTES_MAX),
         text: cuts.text(format!("{part}.text"), draft.body, PROMPT_BYTES_MAX),
@@ -999,11 +987,9 @@ pub(crate) fn map_detail(
                 evidence.map(|offer| map_prompt(offer.draft, "evidence_prompt", &mut cuts));
             (Vec::new(), prompt)
         },
-        features::inbox::detail::Origin::Investigation
-        | features::inbox::detail::Origin::Model
+        features::inbox::detail::Origin::Model
         | features::inbox::detail::Origin::Runbook
-        | features::inbox::detail::Origin::Rules
-        | features::inbox::detail::Origin::Loop => {
+        | features::inbox::detail::Origin::Rules => {
             let solutions = offers.enumerate().map(|(index, offer)| {
                 map_solution(index, offer, detail.recommended, detail.chosen, &mut cuts)
             });
@@ -1053,7 +1039,7 @@ pub(crate) async fn execute(
     state: &crate::mcp::McpState,
     tool: InboxTool,
     raw: serde_json::Value,
-) -> Result<crate::mcp::integrations::Output, crate::mcp::tools::ToolCallError> {
+) -> Result<String, crate::mcp::tools::ToolCallError> {
     let pool = &state.database;
     let around = state.inbox.around();
     match tool {
@@ -1066,7 +1052,7 @@ pub(crate) async fn execute(
             {
                 features::inbox::ListOutcome::Listed(inbox) => {
                     let listed = map_inbox(*inbox, tray, around.base_url);
-                    Ok(crate::mcp::integrations::Output::of(&listed))
+                    Ok(crate::mcp::inbox::encode(&listed))
                 },
                 features::inbox::ListOutcome::ProjectNotFound => {
                     let message = "project not found".to_owned();
@@ -1082,7 +1068,7 @@ pub(crate) async fn execute(
             {
                 features::inbox::detail::GetAloneOutcome::Found(detail) => {
                     let shown = map_detail(*detail, around.base_url);
-                    Ok(crate::mcp::integrations::Output::of(&shown))
+                    Ok(crate::mcp::inbox::encode(&shown))
                 },
                 features::inbox::detail::GetAloneOutcome::NotFound => {
                     let message = "inbox item not found".to_owned();
@@ -1095,3 +1081,8 @@ pub(crate) async fn execute(
 
 #[cfg(test)]
 mod tests;
+
+fn encode(output: &impl serde::Serialize) -> String {
+    serde_json::to_string(output)
+        .unwrap_or_else(|error| unreachable!("a tool output serializes: {error}"))
+}

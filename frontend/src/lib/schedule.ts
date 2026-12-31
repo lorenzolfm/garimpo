@@ -1,4 +1,4 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { runCancelReasonLabel, runStateLabel, workerArchLabel } from "$lib/labels";
@@ -247,6 +247,41 @@ export function filterCiSchedulesByProject<T extends { projectSlug: string }>(
     return [...schedules];
   }
   return schedules.filter((schedule) => schedule.projectSlug === projectSlug);
+}
+
+export interface IdleRunView {
+  id: string;
+  publicId: string | null;
+  projectId: string;
+  projectSlug: string | null;
+  trigger: "idle";
+  state: RunStateName;
+  createdAt: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export function isActiveIdleRun(run: Pick<IdleRunView, "state">): boolean {
+  return (
+    run.state === "held" ||
+    run.state === "pending" ||
+    run.state === "waiting" ||
+    run.state === "running"
+  );
+}
+
+export function filterIdleRuns(
+  runs: readonly IdleRunView[],
+  filters: Pick<ScheduleFilters, "project" | "kind">,
+): IdleRunView[] {
+  if (filters.kind === "mutation") {
+    return [];
+  }
+  const project = filters.project?.toLowerCase();
+  if (!project) {
+    return [...runs];
+  }
+  return runs.filter((run) => run.projectSlug?.toLowerCase() === project);
 }
 
 export type CiScheduleSkipReason = Exclude<CiScheduleReadiness, "ready">;
@@ -1321,6 +1356,58 @@ export function formatSlotTimeRange(
     return `${startText}–${endText} (+${dayDelta}d)`;
   }
   return `${startText}–${endText}`;
+}
+
+export function formatScheduleWindowInTimeZone(
+  schedule: Pick<ScheduleView, "timeZone" | "startMinuteOfDay" | "durationSeconds">,
+  targetTimeZone: string,
+  referenceDate: Date = new Date(),
+): string | null {
+  assertInvariant(
+    referenceDate instanceof Date,
+    "formatScheduleWindowInTimeZone referenceDate must be a Date",
+  );
+  assertInvariant(
+    Number.isFinite(referenceDate.getTime()),
+    "formatScheduleWindowInTimeZone referenceDate must be a valid Date",
+  );
+  assertInvariant(
+    Number.isInteger(schedule.startMinuteOfDay),
+    "formatScheduleWindowInTimeZone startMinuteOfDay must be an integer",
+  );
+  assertInvariant(
+    schedule.startMinuteOfDay >= 0 && schedule.startMinuteOfDay < MINUTES_PER_DAY,
+    "formatScheduleWindowInTimeZone startMinuteOfDay must be within 0..1439",
+  );
+  assertInvariant(
+    Number.isInteger(schedule.durationSeconds),
+    "formatScheduleWindowInTimeZone durationSeconds must be an integer",
+  );
+  assertInvariant(
+    schedule.durationSeconds >= 1 && schedule.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
+    "formatScheduleWindowInTimeZone durationSeconds must be within 1..86400",
+  );
+  if (
+    !isValidIanaTimeZone(targetTimeZone) ||
+    !isValidIanaTimeZone(schedule.timeZone) ||
+    !isDifferentTimeZone(schedule.timeZone, targetTimeZone)
+  ) {
+    return null;
+  }
+  const todayInScheduleTz = localDateKey(referenceDate, schedule.timeZone);
+  const utcMs = localDateTimeToUtcMs(
+    todayInScheduleTz,
+    schedule.startMinuteOfDay,
+    schedule.timeZone,
+  );
+  if (utcMs === null) {
+    return null;
+  }
+  return formatSlotTimeRange(
+    new Date(utcMs).toISOString(),
+    new Date(utcMs + schedule.durationSeconds * MS_PER_SECOND).toISOString(),
+    targetTimeZone,
+  );
 }
 
 export function formatSlotDateTimeRange(

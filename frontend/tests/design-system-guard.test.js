@@ -30,6 +30,8 @@ const TAILWIND_PALETTE_CLASS_PATTERN = new RegExp(
 );
 
 const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
+const RAW_DIALOG_PATTERN = /<(dialog)(?=[\s/>]|$)/g;
+const BACKDROP_CANVAS_PATTERN = /(?:^|[\s"'`{:!])(backdrop:bg-canvas\/[\w./[\]-]*)/g;
 const COPY_BUTTON_TAG_PATTERN = /<CopyButton\b([\s\S]*?)\/>/g;
 const SELECT_INPUT_TAG_PATTERN = /<SelectInput\b(?:=>|\S >=?\s|[^>])*>/g;
 const SELECT_INPUT_FORBIDDEN_CLASS_PATTERN = /[\s"'`:!]((?:font|p[xrlse]?)-[\w.[\]-]+)/g;
@@ -52,7 +54,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
  * @type {Readonly<Record<string, number>>}
  */
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
-  "routes/+error.svelte": 1,
   "routes/admin/+page.svelte": 2,
   "routes/admin/passkeys/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
@@ -66,7 +67,6 @@ const ACCENT_ALLOWED_FILES = new Set([
   "error.html",
   "lib/components/BrandMark.svelte",
   "lib/components/ui/Button.svelte",
-  "routes/+error.svelte",
 ]);
 
 /**
@@ -476,16 +476,23 @@ describe("design system token and primitive guard", () => {
 
   it("keeps visual-system primitives and typed token constants in sync with app.css", async () => {
     const tokensPath = path.join(SRC_DIR, "lib", "visual-system.ts");
-    const uiIndexPath = path.join(SRC_DIR, "lib", "components", "ui", "index.ts");
-    const [css, tokenSource, uiIndex] = await Promise.all([
+    const uiDir = path.join(SRC_DIR, "lib", "components", "ui");
+    const [css, tokenSource, stateIcon, skeleton, overlaySurface, pageHeader] = await Promise.all([
       readFile(APP_CSS_PATH, "utf8"),
       readFile(tokensPath, "utf8"),
-      readFile(uiIndexPath, "utf8"),
+      readFile(path.join(uiDir, "StateIcon.svelte"), "utf8"),
+      readFile(path.join(uiDir, "Skeleton.svelte"), "utf8"),
+      readFile(path.join(uiDir, "OverlaySurface.svelte"), "utf8"),
+      readFile(path.join(uiDir, "PageHeader.svelte"), "utf8"),
     ]);
     assert.match(css, /^\s*--color-accent\s*:/m);
-    assert.match(uiIndex, /export \{ default as StateIcon \} from "\.\/StateIcon\.svelte";/);
-    assert.match(uiIndex, /export \{ default as Skeleton \} from "\.\/Skeleton\.svelte";/);
-    assert.match(uiIndex, /export \{ default as PageHeader \} from "\.\/PageHeader\.svelte";/);
+    assert.ok(stateIcon.length > 0, "expected StateIcon.svelte to exist and be non-empty");
+    assert.ok(skeleton.length > 0, "expected Skeleton.svelte to exist and be non-empty");
+    assert.ok(
+      overlaySurface.length > 0,
+      "expected OverlaySurface.svelte to exist and be non-empty",
+    );
+    assert.ok(pageHeader.length > 0, "expected PageHeader.svelte to exist and be non-empty");
     assert.match(tokenSource, /COMPACT_ROW_MAX_HEIGHT_PX = 40/);
     assert.match(tokenSource, /SKELETON_DELAY_MS = 200/);
     assert.match(tokenSource, /LIFECYCLE_VISUALS/);
@@ -498,5 +505,57 @@ describe("design system token and primitive guard", () => {
         `expected visual-system.ts PRIMARY_ACTION_RULE.allowedSources to list ${allowedFile}`,
       );
     }
+  });
+
+  it("blocks raw <dialog> elements and backdrop:bg-canvas/ classes outside ui/", async () => {
+    const sample = [
+      "<dialog open>",
+      "<dialog",
+      '  class="backdrop:bg-canvas/60 backdrop:backdrop-blur-[1px]"',
+      "></dialog>",
+      '<div class="backdrop:bg-canvas/70"></div>',
+      '<OverlaySurface open={true} variant="drawer" title="Example" onClose={() => {}} />',
+      '<div class="bg-surface-overlay backdrop-blur-xs"></div>',
+    ].join("\n");
+
+    assert.deepEqual(findMatchesByLine("sample.svelte", sample, RAW_DIALOG_PATTERN), [
+      "sample.svelte:1: dialog",
+      "sample.svelte:2: dialog",
+    ]);
+    assert.deepEqual(findMatchesByLine("sample.svelte", sample, BACKDROP_CANVAS_PATTERN), [
+      "sample.svelte:3: backdrop:bg-canvas/60",
+      "sample.svelte:5: backdrop:bg-canvas/70",
+    ]);
+
+    const files = await listSourceFiles(SRC_DIR);
+    /** @type {string[]} */
+    const dialogViolations = [];
+    /** @type {string[]} */
+    const backdropViolations = [];
+
+    for (const file of files) {
+      const relative = path.relative(SRC_DIR, file).split(path.sep).join("/");
+      if (relative.startsWith(UI_PRIMITIVES_PREFIX)) {
+        continue;
+      }
+      const content = await readFile(file, "utf8");
+      if (relative.endsWith(".svelte")) {
+        dialogViolations.push(...findMatchesByLine(relative, content, RAW_DIALOG_PATTERN));
+      }
+      backdropViolations.push(...findMatchesByLine(relative, content, BACKDROP_CANVAS_PATTERN));
+    }
+
+    assert.deepEqual(
+      dialogViolations,
+      [],
+      "Raw <dialog> elements are forbidden outside src/lib/components/ui/ " +
+        `(use OverlaySurface instead):\n${dialogViolations.join("\n")}`,
+    );
+    assert.deepEqual(
+      backdropViolations,
+      [],
+      "backdrop:bg-canvas/ classes are forbidden outside src/lib/components/ui/ " +
+        `(use OverlaySurface with bg-surface-overlay instead):\n${backdropViolations.join("\n")}`,
+    );
   });
 });

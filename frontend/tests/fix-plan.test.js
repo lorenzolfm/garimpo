@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const EXTRACTED_BUTTONS_MAX = 64;
 
@@ -77,11 +77,7 @@ function extractButtons(html) {
 }
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   FixPlan = (await vite.ssrLoadModule("/src/lib/components/inbox/FixPlan.svelte")).default;
   fixCheck = /** @type {typeof import("../src/lib/fix-check")} */ (

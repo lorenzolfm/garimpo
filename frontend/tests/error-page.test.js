@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 // Every page sits behind admin sign-in, so the shell renders only for a session the admin
 // service accepts. A stand-in AdminService answers WhoAmI for this token and no other call.
@@ -63,10 +63,7 @@ before(async () => {
   process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
   process.env.GARIMPO_GRPC_URL = "http://invalid-grpc-target";
 
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   http = createHttpServer(vite.middlewares);
   // `once` rejects on "error", so a failed bind fails the suite instead of hanging it.
   http.listen(0, "127.0.0.1");
@@ -97,14 +94,22 @@ describe("sign-in gate", () => {
 describe("error page", () => {
   it("renders an unknown route as a 404 inside the app shell with a way back", async () => {
     const response = await signedInFetch("/no-such-page");
-    const body = await response.text();
+    const body = (await response.text()).replaceAll(/<!--[^>]*-->/g, "");
     assert.equal(response.status, 404);
     assert.match(body, /<title>Error 404 \| garimpo<\/title>/);
     assert.match(body, /<nav aria-label="Primary"/);
     assert.match(body, /Error 404/);
     assert.match(body, /<h1 id="error-heading"[^>]*>\s*Page not found\s*<\/h1>/);
     assert.match(body, /<a href="\/"[^>]*>\s*Back to Overview\s*<\/a>/);
+    assert.match(body, /<a href="\/"[^>]*class="[^"]*\bbg-accent\b[^"]*\bmin-h-11\b[^"]*"[^>]*>/);
     assert.match(body, /<button[^>]*type="button"[^>]*>\s*Try again\s*<\/button>/);
+    assert.match(
+      body,
+      new RegExp(
+        '<button[^>]*type="button"[^>]*' +
+          'class="[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-11\\b[^"]*"[^>]*>',
+      ),
+    );
     assert.doesNotMatch(body, /Error reference:/);
   });
 
@@ -123,7 +128,7 @@ describe("error page", () => {
     console.error = (...args) => logged.push(args);
     try {
       const response = await signedInFetch("/runs/1");
-      const body = await response.text();
+      const body = (await response.text()).replaceAll(/<!--[^>]*-->/g, "");
       assert.equal(response.status, 500);
       assert.match(body, /<title>Error 500 \| garimpo<\/title>/);
       assert.match(body, /Error 500/);

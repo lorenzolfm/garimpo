@@ -109,6 +109,10 @@ pub struct FuzzRunSummary {
 pub enum ListFuzzTargetsAndRunsOutcome {
     Listed {
         targets: Vec<database::queries::mcp_read::TargetWithProjectRow>,
+        admissibility: std::collections::BTreeMap<
+            database::types::TargetId,
+            crate::batch::BatchTargetAdmissibility,
+        >,
         recent_runs: Vec<FuzzRunSummary>,
         crashes: Vec<database::queries::mcp_read::UnacknowledgedCrashRow>,
         next_before_job_id: Option<database::types::JobId>,
@@ -124,6 +128,7 @@ pub struct MutationRunSummary {
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
     pub target_name: String,
+    pub tool: project_config::MutationTool,
     pub killed: Option<u64>,
     pub surviving: Option<u64>,
     pub timeout: Option<u64>,
@@ -462,8 +467,15 @@ pub async fn list_fuzz_targets_and_runs(
         )
         .await?;
 
+        let admissibility = crate::batch::evaluate_targets_admissibility_for_projects(
+            connection,
+            targets.iter().map(|row| &row.target),
+        )
+        .await?;
+
         Ok(ListFuzzTargetsAndRunsOutcome::Listed {
             targets,
+            admissibility,
             recent_runs,
             crashes,
             next_before_job_id,
@@ -581,6 +593,7 @@ pub async fn list_mutation_runs(
                     .unwrap_or_else(|_| unreachable!("bounded by SURVIVORS_PER_RUN_MAX"));
                 assert!(returned >= count);
             }
+            let tool = crate::mutants::job_tool(&row.job);
             runs.push(MutationRunSummary {
                 job: row.job,
                 run_public_id: row.run_public_id,
@@ -588,6 +601,7 @@ pub async fn list_mutation_runs(
                 project_public_id: row.project_public_id,
                 project_slug: row.project_slug,
                 target_name,
+                tool,
                 killed,
                 surviving,
                 timeout,
@@ -606,7 +620,6 @@ pub async fn list_mutation_runs(
 
 pub async fn list_insights(
     pool: &database::Pool,
-    reach: database::types::mcp::McpTokenReach,
     project: Option<crate::mcp::ProjectFilter>,
     state: Option<database::types::insights::InsightState>,
     before_id: Option<database::types::InsightId>,
@@ -623,16 +636,9 @@ pub async fn list_insights(
                 Some(found.id)
             },
         };
-        let of = match (reach, found) {
-            (database::types::mcp::McpTokenReach::OneProject(own), _) => {
-                database::queries::mcp_read::InsightsOf::ProjectOnly(own)
-            },
-            (database::types::mcp::McpTokenReach::EveryProject, Some(project)) => {
-                database::queries::mcp_read::InsightsOf::ProjectAndFleet(project)
-            },
-            (database::types::mcp::McpTokenReach::EveryProject, None) => {
-                database::queries::mcp_read::InsightsOf::EveryProject
-            },
+        let of = match found {
+            Some(project) => database::queries::mcp_read::InsightsOf::ProjectAndFleet(project),
+            None => database::queries::mcp_read::InsightsOf::EveryProject,
         };
         let (insights, next_before_id) = database::queries::mcp_read::list_insights_filtered(
             connection, of, state, before_id, limit,

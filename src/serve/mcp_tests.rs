@@ -30,7 +30,7 @@ pub(super) async fn mint_writer(pool: &database::Pool, name: &str) -> String {
 pub(super) async fn mint_token(
     pool: &database::Pool,
     name: &str,
-    grant: database::types::mcp::McpTokenGrant<database::types::ProjectSlug>,
+    grant: database::types::mcp::McpTokenGrant,
 ) -> String {
     let prepared = database::within(
         database::Budget::of(1),
@@ -871,7 +871,7 @@ async fn per_token_rate_limit_caps_calls_per_minute_independently() {
 }
 
 #[tokio::test]
-async fn job_log_pages_small_chunks_and_masks_secrets_from_an_analyst() {
+async fn job_log_pages_small_chunks() {
     let test_database = database::testing::test_database().await;
     let (pool, closer, client) = pool_of(&test_database).await;
     let router = handlers::mcp::router(handlers::mcp::McpState::new(
@@ -1007,45 +1007,6 @@ async fn job_log_pages_small_chunks_and_masks_secrets_from_an_analyst() {
     assert_eq!(tail["has_more_before"], serde_json::json!(true));
     assert_eq!(tail["start_byte"], serde_json::json!((1200 - 1024) * 10));
     assert!(tail["content"].as_str().unwrap().ends_with("FINAL-LINE"), "{tail}");
-
-    let secret = format!("ghp_{}", "0123456789abcdefghijABCDEFGHIJ012345");
-    let line = format!("\ncloning with {secret} now\n");
-    client
-        .execute(
-            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
-             VALUES ($1, 1200, 'stdout', convert_to($2, 'UTF8')::job_log_chunk_data,
-                 12000::non_negative_integer, now())",
-            &[&*job.id, &line],
-        )
-        .await
-        .unwrap();
-    let hours: database::types::mcp::McpTokenTtl = "4h".parse().unwrap();
-    let grant = database::types::mcp::McpTokenGrant::Analyst {
-        project: "small-chunks".parse().unwrap(),
-        ttl: hours.try_into().unwrap(),
-    };
-    let analyst = mint_token(&pool, "log-analyst", grant).await;
-    let read = async |token: &str, start: usize, max_bytes: usize| {
-        let arguments = serde_json::json!({
-            "job_id": job.public_id.to_string(), "start_byte": start, "max_bytes": max_bytes
-        });
-        let page = tool_json(&call_tool(&router, token, "job_log", arguments).await);
-        page["content"].as_str().unwrap().to_owned()
-    };
-    let end = 12_000 + line.len();
-    assert!(read(&token, 12_000, 200).await.contains(&secret));
-    for page_bytes in [7, 20, 100] {
-        let mut whole = String::new();
-        for start in (11_990..end).step_by(page_bytes) {
-            whole.push_str(&read(&analyst, start, page_bytes).await);
-        }
-        assert_eq!(whole.len(), end - 11_990, "masking keeps every offset");
-        assert!(whole.contains("cloning with ") && whole.ends_with(" now\n"), "{whole}");
-        for piece in secret.as_bytes()[4..].windows(6) {
-            let piece = std::str::from_utf8(piece).unwrap();
-            assert!(!whole.contains(piece), "{page_bytes}: {piece} in {whole}");
-        }
-    }
 
     closer.close();
 }
@@ -1947,7 +1908,7 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
         pool.clone(),
         std::sync::Arc::new(seal::testing::cipher()),
     ));
-    let reader = mint_read_token(&pool, "analyst", "1d").await;
+    let reader = mint_read_token(&pool, "reader", "1d").await;
 
     let project = upsert_test_project(&pool, "garimpo", 304, true).await;
 
@@ -2048,7 +2009,11 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
                 database::types::ci::NixCapability::Available { eval_jobs: true },
                 true,
                 false,
-            ),
+            )
+            .with_batch_lane(database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores: database::types::PositiveInteger::try_from(1_000).unwrap(),
+                max_memory_mib: database::types::PositiveInteger::try_from(4_096).unwrap(),
+            }),
             database::types::ci::Labels::parse(Vec::new()).unwrap(),
             database::types::ci::MaxConcurrency::try_new(2).unwrap(),
             true,
@@ -2270,6 +2235,17 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     );
     assert_eq!(fuzz_default["targets"].as_array().unwrap().len(), 1);
     assert_eq!(fuzz_default["targets"][0]["name"], serde_json::json!("parser"));
+    let parser = &fuzz_default["targets"][0];
+    assert_eq!(parser["admissibility_status"], "inadmissible");
+    let reason = parser["admissibility_reason"].as_str().unwrap();
+    assert!(reason.contains("batch-worker"), "{reason}");
+    assert!(reason.contains("1000m CPU"), "{reason}");
+    let listed =
+        tool_json(&call_tool(&router, &reader, "list_projects", serde_json::json!({})).await);
+    let targets = listed["projects"][0]["targets"].as_array().unwrap();
+    let listed_parser = targets.iter().find(|item| item["name"] == "parser").unwrap();
+    assert_eq!(listed_parser["admissibility_status"], "inadmissible");
+    assert_eq!(listed_parser["admissibility_reason"], reason);
     assert_eq!(fuzz_default["recent_runs"].as_array().unwrap().len(), 1);
     assert_eq!(fuzz_default["recent_runs"][0]["executions"], serde_json::json!(1_500_000));
     assert_eq!(fuzz_default["recent_runs"][0]["execs_per_sec"], serde_json::json!(5_000));
@@ -3413,5 +3389,56 @@ async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
         serde_json::json!("measured")
     );
 
+    closer.close();
+}
+
+#[tokio::test]
+async fn a_stored_analyst_token_cannot_list_or_call_any_tool() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(pool.clone(), cipher));
+    let writer = mint_writer(&pool, "writer").await;
+    let retired = format!("gmcp_{}", "a".repeat(43));
+    let digest = sha2::Sha256::digest(retired.as_bytes());
+    upsert_test_project(&pool, "elo", 1, true).await;
+    let inserted = client
+        .execute(
+            "INSERT INTO mcp_tokens
+                (public_id, name, scope, token_sha256, created_at, expires_at, project_id)
+             SELECT uuidv7(), 'retired', 'analyst', ($1::bytea)::sha256, now(),
+                    now() + interval '1 hour', id FROM projects WHERE slug = 'elo'",
+            &[&digest.as_slice()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(inserted, 1);
+
+    let list = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let denied = async |body: &serde_json::Value| {
+        let (status, _, _) = post_mcp(&router, Some(&retired), body).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED, "{body}");
+    };
+    denied(&list).await;
+    let (_, _, bytes) = post_mcp(&router, Some(&writer), &list).await;
+    let listed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 24);
+    for tool in tools {
+        denied(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":tool["name"],"arguments":{}}}))
+        .await;
+    }
+    let revoked = database::within(
+        database::Budget::of(1),
+        features::mcp_tokens::revoke_by_name(&pool, "retired".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(revoked, features::mcp_tokens::RevokeOutcome::Revoked(_)));
+    let replacement = mint_read_token(&pool, "retired", "1d").await;
+    denied(&list).await;
+    let (status, _, _) = post_mcp(&router, Some(&replacement), &list).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
     closer.close();
 }

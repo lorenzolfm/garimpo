@@ -209,6 +209,14 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
+    #[sql_name = "regexp_like"]
+    fn regexp_like_nullable(
+        value: diesel::sql_types::Nullable<diesel::sql_types::Text>,
+        pattern: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Bool>;
+}
+
+diesel::define_sql_function! {
     #[sql_name = "greatest"]
     fn greatest_with_optional_timestamp(
         left: diesel::sql_types::Timestamptz,
@@ -419,6 +427,14 @@ diesel::define_sql_function! {
         top_authors_max: crate::schema::sql_types::PositiveInteger,
         other_author: crate::schema::sql_types::PullRequestAuthor,
     ) -> PullRequestAuthorCountSql;
+}
+
+diesel::define_sql_function! {
+    fn latest_mutation_shards(
+        project: diesel::sql_types::BigInt,
+        target: diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
+        max_jobs: diesel::sql_types::Integer,
+    ) -> diesel::sql_types::BigInt;
 }
 
 #[cfg(test)]

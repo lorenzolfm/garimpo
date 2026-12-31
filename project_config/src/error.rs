@@ -89,6 +89,8 @@ pub enum ValidationError {
     InvalidSeedCorpusDir { path: String, value: String },
     InvalidNixFlakeAttr { path: String, value: String },
     InvalidPackageName { path: String, value: String },
+    InvalidMutationDirectory { path: String, value: String },
+    MutationFieldNotAllowed { path: String, field: &'static str, tool: &'static str },
     InvalidScopeArg { path: String, value: String },
     TooManyScopeArgs { path: String, count: usize, max: usize },
     OutOfBounds { path: String, value: u32, min: u32, max: u32 },
@@ -281,6 +283,15 @@ impl std::fmt::Display for ValidationError {
                 "{path} {:?} must be a valid Cargo package name",
                 preview_value(value),
             ),
+            Self::InvalidMutationDirectory { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid relative directory path of at most {} bytes",
+                preview_value(value),
+                crate::validate::PRIORITY_PATH_PREFIX_MAX_LEN,
+            ),
+            Self::MutationFieldNotAllowed { path, field, tool } => {
+                write!(formatter, "{path} ({field}) is not allowed when tool is {tool:?}")
+            },
             Self::InvalidScopeArg { path, value } => write!(
                 formatter,
                 "{path} {:?} must be a non-blank allowed scope argument",

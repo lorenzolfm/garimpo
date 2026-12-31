@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -16,11 +16,7 @@ let projectLayout;
 let projectOverviewPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   projectTabs = /** @type {typeof projectTabs} */ (
@@ -60,8 +56,6 @@ describe("project tab rail helpers", () => {
   it("maps all 10 project routes to the expected active tab", () => {
     const cases = [
       ["/projects/[slug]", "overview"],
-      ["/projects/[slug]/loops", "loops"],
-      ["/projects/[slug]/loops/[loop]", "loops"],
       ["/projects/[slug]/fuzzing", "fuzzing"],
       ["/projects/[slug]/crashes/[artifactId]", "fuzzing"],
       ["/projects/[slug]/mutants", "mutants"],
@@ -123,7 +117,6 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
 
     for (const [href, label] of [
       ["/projects/garimpo", "Overview"],
-      ["/projects/garimpo/loops", "Loops"],
       ["/projects/garimpo/fuzzing", "Fuzzing"],
       ["/projects/garimpo/mutants", "Mutants"],
       ["/projects/garimpo/observability", "Observability"],

@@ -53,7 +53,7 @@ impl Item {
 
     pub(super) async fn get(&self) -> crate::proto::GetInboxItemResponse {
         let request = self.signed(crate::proto::GetInboxItemRequest { item: Some(self.item()) });
-        self.harness.loops_client.clone().get_inbox_item(request).await.unwrap().into_inner()
+        self.harness.inbox_client.clone().get_inbox_item(request).await.unwrap().into_inner()
     }
 
     pub(super) async fn start_with(
@@ -78,11 +78,10 @@ impl Item {
                 body: text.1.to_owned(),
             }),
             digest,
-            design_version_public_id: None,
             solution_title: "Raise the pool size".to_owned(),
             plan,
         });
-        let started = self.harness.loops_client.clone().start_inbox_item(request).await?;
+        let started = self.harness.inbox_client.clone().start_inbox_item(request).await?;
         Ok(started.into_inner())
     }
 
@@ -185,7 +184,7 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
     let seen = "Last seen at 2026-12-01 10:05 UTC.";
     assert!(body.contains(seen), "it says when it last happened: {body}");
     for tag in [&solution.impact, &solution.scope, &solution.risk] {
-        let unrated = crate::proto::SuggestionLevel::Unspecified;
+        let unrated = crate::proto::SolutionLevel::Unspecified;
         assert_eq!(tag.as_ref().unwrap().level(), unrated, "it isn't a recommendation");
     }
     assert!(shown.no_recommendation.starts_with("garimpo has no fix for this one. "), "{shown:?}");
@@ -305,7 +304,7 @@ async fn an_edited_prompt_is_filed_exactly_as_shown_by_the_person_who_started_it
 #[tokio::test]
 async fn archiving_a_finding_needs_a_reason_and_the_scorecard_counts_it() {
     let item = Item::start(PRIVATE, "PoolEmpty").await;
-    let mut client = item.harness.loops_client.clone();
+    let mut client = item.harness.inbox_client.clone();
     for (hearted, times) in [(true, 1), (true, 1), (false, 2), (true, 3)] {
         let item_ref = Some(item.item());
         let request = crate::proto::SetInboxHeartRequest { item: item_ref, is_hearted: hearted };
@@ -395,7 +394,7 @@ async fn a_finding_starts_with_the_plan_on_screen_and_a_person_decides_the_rest(
     assert_eq!(fix.plan.as_ref().unwrap().watch_hours, 48);
     assert_eq!(fix.rows.len(), 1);
 
-    let mut client = item.harness.loops_client.clone();
+    let mut client = item.harness.inbox_client.clone();
     let overrule = |verdict: crate::proto::FixVerdict| crate::proto::OverruleFixRequest {
         item: Some(item.item()),
         verdict: verdict.into(),
@@ -507,7 +506,7 @@ impl features::insights::IssueOpener for Opener {
 }
 
 async fn read(
-    bench: &crate::serve::loops_tests::Bench,
+    bench: &crate::serve::inbox_tests::Bench,
     id: features::inbox::item::ItemId,
 ) -> features::inbox::detail::Detail {
     let cipher = seal::testing::cipher();
@@ -527,7 +526,7 @@ async fn read(
 
 #[tokio::test]
 async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_request() {
-    let bench = Box::pin(crate::serve::loops_tests::Bench::start()).await;
+    let bench = Box::pin(crate::serve::inbox_tests::Bench::start()).await;
     let title = "Slow clippy";
     let fingerprint = "metrics:slowest-check:clippy";
     let raw = crate::serve::inbox_tests::add_insight(&bench, title, fingerprint).await;
@@ -552,7 +551,7 @@ async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_requ
     assert_eq!(plan.deploy, sentinel::check::Deploy::Merge, "a CI change needs no deploy");
 
     let opener = Opener::default();
-    let draft = features::loops::brief::Draft::parse("Mine", "My own words.").unwrap();
+    let draft = features::brief::Draft::parse("Mine", "My own words.").unwrap();
     let starting = features::insights::handoff(
         bench.pool(),
         Some(&opener),
@@ -569,13 +568,21 @@ async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_requ
     let filed = opener.0.lock().unwrap().clone();
     assert_eq!(filed, [("Mine".to_owned(), "My own words.".to_owned())]);
 
-    for (state, moved) in [
-        (features::loops::PullRequestState::Draft, 1),
-        (features::loops::PullRequestState::Open, 0),
-        (features::loops::PullRequestState::Merged, 1),
-    ] {
-        let tracker = crate::serve::loops_tests::FakeTracker::saw(true, Some(state));
-        assert_eq!(bench.track(&tracker).await.moved, moved, "{state:?}");
+    let number = 8.try_into().unwrap();
+    let open = features::fixes::tracking::ClosingPullRequest::Open(number);
+    let merged =
+        features::fixes::tracking::ClosingPullRequest::Merged(database::queries::fixes::Merge {
+            pull_request: number,
+            at: time::OffsetDateTime::UNIX_EPOCH,
+            commit: None,
+        });
+    for (pull, is_open, moved) in [(open.clone(), true, 1), (open, true, 0), (merged, false, 1)] {
+        let tracker =
+            crate::serve::inbox_tests::FakeTracker(features::fixes::tracking::TrackedIssue {
+                is_open,
+                closed_by: vec![pull],
+            });
+        assert_eq!(bench.track(&tracker).await.moved, moved);
     }
     let shown = read(&bench, id).await;
     let titles: Vec<_> = shown.events.iter().map(|event| event.title.as_str()).collect();
@@ -589,35 +596,12 @@ async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_requ
         ]
     );
     assert!(matches!(shown.start, features::inbox::detail::Start::Blocked(_)));
-    bench.analyses.signals.closer.close();
-}
-
-#[tokio::test]
-async fn a_loop_suggestion_opens_the_same_page_with_its_options() {
-    let bench = Box::pin(crate::serve::loops_tests::Bench::start()).await;
-    let (_, suggestion) = bench.suggestion().await;
-    let id = features::inbox::item::ItemId::Suggestion(suggestion.parse().unwrap());
-    let shown = read(&bench, id).await;
-    assert_eq!(shown.origin, features::inbox::detail::Origin::Loop);
-    assert_eq!(shown.offers.len(), 2);
-    assert_eq!(shown.offers[0].option, shown.recommended, "the recommended one is first");
-    let features::inbox::detail::Start::Ready(ready) = &shown.start else {
-        panic!("{:?}", shown.start);
-    };
-    assert_eq!(ready.labels, ["garimpo-loop"]);
-    assert!(ready.ending.contains(&format!("/inbox/suggestion/{suggestion}")), "{}", ready.ending);
-    assert!(
-        shown
-            .sources
-            .iter()
-            .any(|source| { source.url.as_deref().is_some_and(|url| url.starts_with("/runs/")) })
-    );
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
 async fn the_option_that_was_started_stays_on_the_page_of_an_insight() {
-    let bench = Box::pin(crate::serve::loops_tests::Bench::start()).await;
+    let bench = Box::pin(crate::serve::inbox_tests::Bench::start()).await;
     let fingerprint = "metrics:slowest-check:clippy";
     let raw = crate::serve::inbox_tests::add_insight(&bench, "Slow clippy", fingerprint).await;
     let insight = raw.parse::<i64>().unwrap();
@@ -640,12 +624,12 @@ async fn the_option_that_was_started_stays_on_the_page_of_an_insight() {
     let titles: Vec<_> = shown.offers.iter().map(|offer| offer.title.as_str()).collect();
     assert_eq!(titles, ["Way 1", "Way 4", "Way 0"]);
     assert_eq!(shown.chosen, Some(4));
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]
 async fn an_option_that_nobody_saw_is_not_recorded_as_the_one_that_was_started() {
-    let bench = Box::pin(crate::serve::loops_tests::Bench::start()).await;
+    let bench = Box::pin(crate::serve::inbox_tests::Bench::start()).await;
     let fingerprint = "metrics:slowest-check:clippy";
     let raw = crate::serve::inbox_tests::add_insight(&bench, "Slow clippy", fingerprint).await;
     let insight: database::types::InsightId = raw.parse::<i64>().unwrap().try_into().unwrap();
@@ -677,7 +661,7 @@ async fn an_option_that_nobody_saw_is_not_recorded_as_the_one_that_was_started()
     let shown = read(&bench, id).await;
     assert_eq!(shown.chosen, None);
     assert!(shown.offers.iter().all(|offer| offer.title != empty), "{:?}", shown.offers);
-    bench.analyses.signals.closer.close();
+    bench.closer.close();
 }
 
 #[tokio::test]

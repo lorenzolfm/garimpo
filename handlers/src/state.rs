@@ -12,8 +12,6 @@ pub struct AppState {
     pub repo_file_fetcher: Option<std::sync::Arc<dyn features::github::RepoFileFetcher>>,
     pub issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>>,
     pub data_source_connector: std::sync::Arc<dyn features::data_sources::Connector>,
-    pub signal_reader: Option<std::sync::Arc<dyn features::signals::SignalReader>>,
-    pub integrations: Option<features::integrations::Source>,
     pub cache_url: Option<String>,
     pub nar_writer: Option<std::sync::Arc<dyn features::nix_cache::NarWriter>>,
     pub nar_reader: Option<std::sync::Arc<dyn features::nix_cache::NarReader>>,

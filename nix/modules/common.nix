@@ -179,7 +179,7 @@ let
       flag = "io-stall-percent";
       hold = 20;
       shed = 40;
-      description = "Percent of 10 s in which every task waited for IO (Linux).";
+      description = "Percent of 10 s in which every task in a CI cgroup waited for IO (Linux).";
     };
     loadPercent = {
       flag = "load-percent";
@@ -244,7 +244,12 @@ let
           }
         );
         default = [ ];
-        description = "Signed Garimpo caches to trust on the worker host.";
+        description = ''
+          Signed Garimpo caches to trust on the worker host. When non-empty,
+          also sets nix.settings.narinfo-cache-negative-ttl = 0 and
+          nix.settings.fallback = true with lib.mkDefault so unprivileged
+          workers do not inherit stale negative narinfo caches from nix-daemon.
+        '';
       };
 
       serverUrl = lib.mkOption {
@@ -495,9 +500,20 @@ let
 
   cacheSettings =
     cfg:
-    lib.mkIf (cfg.caches != [ ]) {
+    assert lib.assertMsg (builtins.isAttrs cfg) "cacheSettings: cfg must be an attrset";
+    let
+      hasCaches =
+        let
+          cachesIsList = builtins.isList cfg.caches;
+        in
+        assert lib.assertMsg cachesIsList "cacheSettings: cfg.caches must be a list";
+        cfg.caches != [ ];
+    in
+    lib.mkIf hasCaches {
       extra-substituters = map (cache: cache.url) cfg.caches;
       extra-trusted-public-keys = map (cache: cache.publicKey) cfg.caches;
+      narinfo-cache-negative-ttl = lib.mkDefault 0;
+      fallback = lib.mkDefault true;
     };
 
   nixGcSettings =

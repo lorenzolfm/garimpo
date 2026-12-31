@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const NOW_ISO = "2026-12-17T08:00:00.000Z";
 const VALID_FINGERPRINT_A = "aaaa1111bbbb2222";
@@ -23,11 +23,7 @@ let render;
 let cardsComponent;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   briefing = /** @type {typeof briefing} */ (
     await vite.ssrLoadModule("/src/lib/morning-briefing.ts")
@@ -856,7 +852,9 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /High disk usage/);
     assert.match(body, /<\/svg>(?:<!--[^>]*-->|\s)*Medium/);
     assert.doesNotMatch(body, />warning</);
-    assert.doesNotMatch(body, /role="status"/);
+    const statusRegions = body.match(/role="status"/g) ?? [];
+    assert.equal(statusRegions.length, 1);
+    assert.match(body, /<span role="status" class="sr-only">\s*<\/span>/);
 
     const targetSizePattern =
       '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
@@ -913,17 +911,24 @@ describe("MorningBriefingCards SSR", () => {
     const checking = render(cardsComponent, {
       props: { state: { kind: "checking" } },
     });
-    assert.match(checking.body, /Checking control plane status…/);
+    assert.match(
+      checking.body,
+      /<span role="status" class="sr-only">Checking control plane status…<\/span>/,
+    );
 
     const loading = render(cardsComponent, {
       props: { state: { kind: "loading" } },
     });
-    assert.match(loading.body, /Loading morning briefing…/);
+    assert.match(
+      loading.body,
+      /<span role="status" class="sr-only">Loading morning briefing…<\/span>/,
+    );
     assert.doesNotMatch(loading.body, /Checking control plane status…/);
 
     const disconnected = render(cardsComponent, {
       props: { state: { kind: "disconnected" } },
     });
+    assert.match(disconnected.body, /<span role="status" class="sr-only">\s*<\/span>/);
     assert.match(disconnected.body, /Status unavailable while disconnected\./);
     assert.match(disconnected.body, /opacity-75/);
   });
@@ -1076,8 +1081,36 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /0 running/);
     assert.match(body, /0 waiting/);
     assert.match(body, /0 pending/);
-    assert.match(body, /href="\/runs\?state=held"[^>]*>[\s\S]*?1 held/);
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/runs\\?state=held"[^>]*' +
+          'class="[^"]*\\bmin-h-6\\b[^"]*\\bunderline\\b[^"]*"[^>]*>[\\s\\S]*?1 held',
+      ),
+    );
     assert.match(body, /#801/);
+  });
+
+  it("renders inline prose inbox link without negative margins or block height", () => {
+    const base = briefing.deriveMorningBriefing(makeSources(), NOW_ISO);
+    const data = {
+      ...base,
+      alerts: {
+        ...base.alerts,
+        findings: {
+          status: /** @type {const} */ ("ok"),
+          data: { openCount: 2, hasMore: false, items: [] },
+        },
+      },
+    };
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+    const [proseLink] = body.match(/<a[^>]*href="\/inbox\?kind=finding"[^>]*>inbox<\/a>/) ?? [];
+    assert.ok(proseLink, "expected inline inbox link inside findings prose");
+    assert.match(proseLink, /\bunderline\b/);
+    assert.doesNotMatch(proseLink, /-mx-2/);
+    assert.doesNotMatch(proseLink, /\bmin-h-9\b/);
   });
 
   it("renders priority badges and tooltips on Active & Queued Runs rows", () => {

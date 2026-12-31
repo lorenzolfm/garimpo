@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -16,11 +16,7 @@ let cargoTimingsComponent;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   waterfall = /** @type {typeof import("../src/lib/run-waterfall")} */ (
     await vite.ssrLoadModule("/src/lib/run-waterfall.ts")
@@ -457,6 +453,44 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /data-waterfall-child-label="true"[^>]*\bpl-3\b/);
     assert.match(body, /test \(2\)/);
     assert.match(body, /1 failed/);
+    assert.match(body, /Queue wait/);
+    assert.match(body, /Execution/);
+    assert.match(body, /wait 10s · exec 20s/);
+    assert.match(body, /tabular-nums/);
+    assert.equal(waterfall.waterfallParentGroupKey("test"), "group:test");
+    assert.equal(
+      waterfall.formatEmbeddedWaterfallDuration(
+        { leftPct: 0, widthPct: 10, label: "6s" },
+        { leftPct: 10, widthPct: 20, label: "24s" },
+        false,
+        "Succeeded",
+      ),
+      "wait 6s · exec 24s",
+    );
+    assert.equal(
+      waterfall.formatEmbeddedWaterfallDuration(
+        { leftPct: 0, widthPct: 10, label: "6s" },
+        null,
+        false,
+        "Queued",
+      ),
+      "wait 6s · exec —",
+    );
+    assert.equal(
+      waterfall.formatEmbeddedWaterfallDuration(
+        null,
+        { leftPct: 0, widthPct: 20, label: "24s" },
+        false,
+        "Succeeded",
+      ),
+      "24s",
+    );
+    assert.equal(waterfall.formatEmbeddedWaterfallDuration(null, null, true, "Skipped"), "Skipped");
+    assert.throws(() => waterfall.waterfallParentGroupKey("  "), /Invariant violation/);
+    assert.throws(
+      () => waterfall.formatEmbeddedWaterfallDuration(null, null, true, " "),
+      /Invariant violation/,
+    );
   });
 
   it("gives a critical waterfall track one strong border and no competing border color", () => {
@@ -514,7 +548,7 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /zeroize, serde_json/);
     assert.match(body, /Failed/);
     assert.match(body, /Running/);
-    assert.match(body, /9s/);
+    assert.match(body, /9\.00s/);
     assert.match(body, /4 external crate builds or checks/);
     assert.doesNotMatch(body, /in total/);
     assert.match(body, /text-status-warning-text/);
@@ -554,6 +588,10 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /wall 1m 40s/);
     assert.match(body, /Pipeline and timeline \(5\)/);
     assert.match(body, /Jump to first failure/);
+    assert.match(body, /aria-keyshortcuts="f"/);
+    assert.match(body, /data-critical-path-toggle[^>]*tabular-nums/);
+    assert.match(body, /tabular-nums[^>]*>\s*created\b/);
+    assert.match(body, /tabular-nums[^>]*>\s*attempt 1\/3/);
     assert.match(body, /id="job-5"/);
     assert.match(body, /id="job-heading-5"/);
     assert.match(body, /aria-label="log of job-fail"/);

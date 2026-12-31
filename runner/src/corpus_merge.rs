@@ -40,6 +40,98 @@ pub struct CorpusMergeRequest {
     pub budget: crate::spec::ResourceBudget,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MergeSpecPaths {
+    pub source_rel: String,
+    pub staging_rel: String,
+    pub control_rel: Option<String>,
+}
+
+#[must_use]
+pub fn parse_merge_spec_paths(spec: &crate::spec::RunSpec) -> Option<MergeSpecPaths> {
+    if spec.kind != crate::spec::RunKind::Fuzz {
+        return None;
+    }
+    if spec.seed_corpus_dir.is_some() {
+        return None;
+    }
+    let [binary_path] = spec.command.as_slice() else {
+        return None;
+    };
+    if spec.args.first().map(String::as_str) != Some(MERGE_FLAG) {
+        return None;
+    }
+    validate_slug_component("project_slug", &spec.project_slug).ok()?;
+    validate_slug_component("target_name", &spec.target_name).ok()?;
+    crate::spec::validate_data_mount_path(&spec.data_mount_path).ok()?;
+    validate_normalized_abs_path(
+        "data_mount_path",
+        &spec.data_mount_path,
+        crate::spec::DATA_MOUNT_PATH_BYTES_MAX,
+    )
+    .ok()?;
+    validate_binary_path(binary_path, &spec.data_mount_path).ok()?;
+
+    let (control_arg, staging_arg, source_arg) = match spec.args.as_slice() {
+        [_, staging, source] => (None, staging.as_str(), source.as_str()),
+        [_, control, staging, source] => {
+            let path = control.strip_prefix(MERGE_CONTROL_FILE_FLAG_PREFIX)?;
+            (Some(path), staging.as_str(), source.as_str())
+        },
+        _ => return None,
+    };
+
+    let corpus_rel_root = format!("projects/{}/corpus", spec.project_slug);
+    let source_rel = format!("{corpus_rel_root}/{}", spec.target_name);
+    let staging_rel_simple = format!(
+        "{corpus_rel_root}/{STAGING_DIR_PREFIX}{}-{}",
+        spec.run_id.simple(),
+        spec.target_name
+    );
+    let staging_rel_hyphenated = format!(
+        "{corpus_rel_root}/{STAGING_DIR_PREFIX}{}-{}",
+        spec.run_id.hyphenated(),
+        spec.target_name,
+    );
+
+    let mount = spec.data_mount_path.as_str();
+    let expected_source = format!("{mount}/{source_rel}");
+    if source_arg != expected_source {
+        return None;
+    }
+    validate_corpus_path("source_corpus_path", source_arg, mount).ok()?;
+
+    let staging_rel = if staging_arg == format!("{mount}/{staging_rel_simple}") {
+        staging_rel_simple
+    } else if staging_arg == format!("{mount}/{staging_rel_hyphenated}") {
+        staging_rel_hyphenated
+    } else {
+        return None;
+    };
+    validate_corpus_path("staging_corpus_path", staging_arg, mount).ok()?;
+
+    let control_rel = match control_arg {
+        None => None,
+        Some(control_path) => {
+            validate_corpus_path("merge_control_file", control_path, mount).ok()?;
+            let expected_rel = format!("{staging_rel}{MERGE_CONTROL_SUFFIX}");
+            if control_path != format!("{mount}/{expected_rel}") {
+                return None;
+            }
+            Some(expected_rel)
+        },
+    };
+
+    assert_ne!(source_rel, "");
+    assert_ne!(staging_rel, "");
+    assert_ne!(source_rel, staging_rel);
+    if let Some(control) = control_rel.as_deref() {
+        assert_ne!(control, source_rel);
+        assert_ne!(control, staging_rel);
+    }
+    Some(MergeSpecPaths { source_rel, staging_rel, control_rel })
+}
+
 pub fn build_merge_run_spec(
     request: &CorpusMergeRequest,
 ) -> Result<crate::spec::RunSpec, crate::error::RunnerError> {

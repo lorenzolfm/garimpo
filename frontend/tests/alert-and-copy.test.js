@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const TAG_SCAN_STEPS_MAX = 4096;
 const EXTRACTED_ELEMENTS_MAX = 64;
@@ -139,17 +139,14 @@ function deferred() {
 }
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   copyButton = /** @type {typeof import("../src/lib/copy-button")} */ (
     await vite.ssrLoadModule("/src/lib/copy-button.ts")
   );
-  ({ AlertBanner, CopyButton } = await vite.ssrLoadModule("/src/lib/components/ui/index.ts"));
+  AlertBanner = (await vite.ssrLoadModule("/src/lib/components/ui/AlertBanner.svelte")).default;
+  CopyButton = (await vite.ssrLoadModule("/src/lib/components/ui/CopyButton.svelte")).default;
   machinesPage = (await vite.ssrLoadModule("/src/routes/machines/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;

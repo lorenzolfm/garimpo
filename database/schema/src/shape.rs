@@ -8,6 +8,7 @@ shapes_of_one_value!(
     crate::schema::sql_types::AdminEmailLowerBlindIndex,
     crate::schema::sql_types::AdminRecoveryCodeBlindIndex,
     crate::schema::sql_types::CiConfigToml,
+    crate::schema::sql_types::ContextKind,
     crate::schema::sql_types::GitCommit,
     crate::schema::sql_types::InsightFingerprint,
     crate::schema::sql_types::InsightMetric,

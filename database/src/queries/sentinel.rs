@@ -499,35 +499,97 @@ pub async fn explanation_of(
         .await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceExplanation {
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub explanation: Option<serde_json::Value>,
+}
+
+pub async fn replace_explanations(
+    connection: &mut crate::WriteConnection<'_>,
+    updates: &[ReplaceExplanation],
+) -> Result<(), crate::Error> {
+    assert!(
+        updates.len() <= BATCH_ITEMS_MAX,
+        "replace_explanations batch size {} exceeds {BATCH_ITEMS_MAX}",
+        updates.len()
+    );
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut to_delete = Vec::new();
+    let mut to_upsert = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for update in updates {
+        assert!(
+            seen.insert(&update.fingerprint),
+            "replace_explanations received duplicate fingerprint"
+        );
+        match &update.explanation {
+            Some(explanation) => to_upsert.push((&update.fingerprint, explanation)),
+            None => to_delete.push(&update.fingerprint),
+        }
+    }
+    to_delete.sort_unstable();
+    to_upsert.sort_by_key(|(fingerprint, _)| *fingerprint);
+    for chunk in to_delete.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+        let deleted = diesel::delete(
+            crate::schema::sentinel_explanations::table
+                .filter(crate::schema::sentinel_explanations::fingerprint.eq_any(chunk)),
+        )
+        .execute_at_most(connection, chunk.len())
+        .await?;
+        assert!(deleted <= chunk.len());
+    }
+    if !to_upsert.is_empty() {
+        let now = connection.now().get();
+        for chunk in to_upsert.chunks(usize::from(LIST_LIMIT_MAX)) {
+            assert_ne!(chunk.len(), 0);
+            assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+            let values: Vec<_> = chunk
+                .iter()
+                .map(|(fingerprint, explanation)| {
+                    (
+                        crate::schema::sentinel_explanations::fingerprint.eq(*fingerprint),
+                        crate::schema::sentinel_explanations::explanation_json.eq(*explanation),
+                        crate::schema::sentinel_explanations::explained_at.eq(now),
+                    )
+                })
+                .collect();
+            diesel::insert_into(crate::schema::sentinel_explanations::table)
+                .values(values)
+                .on_conflict(crate::schema::sentinel_explanations::fingerprint)
+                .do_update()
+                .set((
+                    crate::schema::sentinel_explanations::explanation_json.eq(
+                        diesel::upsert::excluded(
+                            crate::schema::sentinel_explanations::explanation_json,
+                        ),
+                    ),
+                    crate::schema::sentinel_explanations::explained_at.eq(
+                        diesel::upsert::excluded(
+                            crate::schema::sentinel_explanations::explained_at,
+                        ),
+                    ),
+                ))
+                .execute_exact(connection, chunk.len())
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "testing")]
 pub async fn replace_explanation(
     connection: &mut crate::WriteConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
     explanation: Option<&serde_json::Value>,
 ) -> Result<(), crate::Error> {
-    let Some(explanation) = explanation else {
-        diesel::delete(
-            crate::schema::sentinel_explanations::table
-                .filter(crate::schema::sentinel_explanations::fingerprint.eq(fingerprint)),
-        )
-        .execute_at_most_one(connection)
-        .await?;
-        return Ok(());
-    };
-    let now = connection.now().get();
-    diesel::insert_into(crate::schema::sentinel_explanations::table)
-        .values((
-            crate::schema::sentinel_explanations::fingerprint.eq(fingerprint),
-            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
-            crate::schema::sentinel_explanations::explained_at.eq(now),
-        ))
-        .on_conflict(crate::schema::sentinel_explanations::fingerprint)
-        .do_update()
-        .set((
-            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
-            crate::schema::sentinel_explanations::explained_at.eq(now),
-        ))
-        .execute_one(connection)
-        .await
+    let update =
+        ReplaceExplanation { fingerprint: fingerprint.clone(), explanation: explanation.cloned() };
+    replace_explanations(connection, std::slice::from_ref(&update)).await
 }
 
 pub async fn list_actions_for_finding(
@@ -710,23 +772,132 @@ pub async fn queue_suggestion(
     )
 }
 
-pub async fn refresh_suggestion(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshSuggestion {
+    pub id: crate::types::SentinelActionId,
+    pub payload_json: serde_json::Value,
+    pub issue: Option<IssueRef>,
+}
+
+struct RefreshSuggestions<'a> {
+    ids: &'a [crate::types::SentinelActionId],
+    payloads: &'a [serde_json::Value],
+    issue_repos: &'a [Option<crate::types::sentinel::SentinelRepo>],
+    issue_numbers: &'a [Option<crate::types::PositiveBigint>],
+    issue_urls: &'a [Option<crate::types::NonEmptyText>],
+    returning: diesel::dsl::AsSelect<SentinelAction, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for RefreshSuggestions<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
+}
+
+impl diesel::query_builder::QueryId for RefreshSuggestions<'_> {
+    type QueryId = RefreshSuggestions<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for RefreshSuggestions<'_> {
+    type SqlType = diesel::dsl::AsSelect<SentinelAction, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for RefreshSuggestions<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        assert_ne!(self.ids.len(), 0);
+        assert_eq!(self.payloads.len(), self.ids.len());
+        assert_eq!(self.issue_repos.len(), self.ids.len());
+        assert_eq!(self.issue_numbers.len(), self.ids.len());
+        assert_eq!(self.issue_urls.len(), self.ids.len());
+        out.push_sql(
+            "WITH updates AS (\
+             SELECT id, payload_json, issue_repo, issue_number, issue_url FROM unnest(",
+        );
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            [crate::types::SentinelActionId],
+        >(self.ids)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Jsonb>,
+            [serde_json::Value],
+        >(self.payloads)?;
+        out.push_sql(", ");
+        out.push_bind_param::<diesel::sql_types::Array<
+            diesel::sql_types::Nullable<crate::schema::sql_types::SentinelRepo>,
+        >, [Option<crate::types::sentinel::SentinelRepo>]>(self.issue_repos)?;
+        out.push_sql(", ");
+        out.push_bind_param::<diesel::sql_types::Array<
+            diesel::sql_types::Nullable<crate::schema::sql_types::PositiveBigint>,
+        >, [Option<crate::types::PositiveBigint>]>(self.issue_numbers)?;
+        out.push_sql(", ");
+        out.push_bind_param::<diesel::sql_types::Array<
+            diesel::sql_types::Nullable<crate::schema::sql_types::NonEmptyText>,
+        >, [Option<crate::types::NonEmptyText>]>(self.issue_urls)?;
+        out.push_sql(
+            ") AS u(id, payload_json, issue_repo, issue_number, issue_url)) \
+             UPDATE sentinel_actions \
+             SET payload_json = u.payload_json, \
+             issue_repo = u.issue_repo, \
+             issue_number = u.issue_number, \
+             issue_url = u.issue_url \
+             FROM updates AS u \
+             WHERE sentinel_actions.id = u.id \
+             AND sentinel_actions.status = 'suggested' \
+             RETURNING ",
+        );
+        self.returning.walk_ast(out)
+    }
+}
+
+pub async fn refresh_suggestions(
     connection: &mut crate::WriteConnection<'_>,
-    id: crate::types::SentinelActionId,
-    payload: &serde_json::Value,
-    issue: Option<&IssueRef>,
-) -> Result<Option<SentinelAction>, crate::Error> {
-    update_action_in_status!(
-        connection,
-        id,
-        crate::types::sentinel::SentinelActionStatus::Suggested,
-        (
-            crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
-            crate::schema::sentinel_actions::issue_repo.eq(issue.map(|issue| &issue.repo)),
-            crate::schema::sentinel_actions::issue_number.eq(issue.map(|issue| issue.number)),
-            crate::schema::sentinel_actions::issue_url.eq(issue.map(|issue| &issue.url)),
-        ),
-    )
+    updates: &[RefreshSuggestion],
+) -> Result<Vec<SentinelAction>, crate::Error> {
+    assert!(
+        updates.len() <= BATCH_ITEMS_MAX,
+        "refresh_suggestions batch size {} exceeds {BATCH_ITEMS_MAX}",
+        updates.len()
+    );
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted: Vec<&RefreshSuggestion> = updates.iter().collect();
+    sorted.sort_by_key(|item| item.id);
+    for pair in sorted.windows(2) {
+        assert_ne!(pair[0].id, pair[1].id, "refresh_suggestions received duplicate action id");
+    }
+    let mut refreshed = Vec::with_capacity(sorted.len());
+    for chunk in sorted.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+        let ids: Vec<_> = chunk.iter().map(|item| item.id).collect();
+        let payloads: Vec<_> = chunk.iter().map(|item| item.payload_json.clone()).collect();
+        let issue_repos: Vec<_> =
+            chunk.iter().map(|item| item.issue.as_ref().map(|issue| issue.repo.clone())).collect();
+        let issue_numbers: Vec<_> =
+            chunk.iter().map(|item| item.issue.as_ref().map(|issue| issue.number)).collect();
+        let issue_urls: Vec<_> =
+            chunk.iter().map(|item| item.issue.as_ref().map(|issue| issue.url.clone())).collect();
+        let rows_max = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
+        let rows: Vec<SentinelAction> = RefreshSuggestions {
+            ids: &ids,
+            payloads: &payloads,
+            issue_repos: &issue_repos,
+            issue_numbers: &issue_numbers,
+            issue_urls: &issue_urls,
+            returning: SentinelAction::as_select(),
+        }
+        .get_at_most(connection, rows_max)
+        .await?;
+        refreshed.extend(rows);
+    }
+    assert!(refreshed.len() <= updates.len());
+    Ok(refreshed)
 }
 
 pub async fn withdraw_suggestion(
@@ -989,12 +1160,34 @@ pub async fn filing_action(
     Ok(rows.pop())
 }
 
-pub async fn sync_github_issue(
-    connection: &mut crate::WriteConnection<'_>,
-    existing: SentinelFinding,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubIssueSync {
+    pub existing: SentinelFinding,
+    pub sync: SyncGithubIssue,
+}
+
+struct PlannedGithubIssueSync {
+    fingerprint: crate::types::sentinel::SentinelFingerprint,
+    state: crate::types::sentinel::SentinelFindingState,
+    issue_repo: crate::types::sentinel::SentinelRepo,
+    issue_number: crate::types::PositiveBigint,
+    issue_url: crate::types::NonEmptyText,
+    issue_created_at: time::OffsetDateTime,
+    issue_updated_at: time::OffsetDateTime,
+    hold_reason: Option<crate::types::NonEmptyText>,
+    quiet_notified_at: Option<time::OffsetDateTime>,
+}
+
+fn plan_github_issue_sync(
+    existing: &SentinelFinding,
     sync: &SyncGithubIssue,
-    now: time::OffsetDateTime,
-) -> Result<SentinelFinding, crate::Error> {
+) -> Option<PlannedGithubIssueSync> {
+    if existing.state == crate::types::sentinel::SentinelFindingState::Muted {
+        assert!(existing.mute_reason.is_some());
+    }
+    if existing.state == crate::types::sentinel::SentinelFindingState::Quiet {
+        assert!(existing.quiet_notified_at.is_some());
+    }
     let next_state = if existing.state == crate::types::sentinel::SentinelFindingState::Muted {
         crate::types::sentinel::SentinelFindingState::Muted
     } else {
@@ -1028,6 +1221,14 @@ pub async fn sync_github_issue(
         | crate::types::sentinel::SentinelFindingState::ClosedNotPlanned
         | crate::types::sentinel::SentinelFindingState::Muted => existing.quiet_notified_at,
     };
+    assert_ne!(next_state, crate::types::sentinel::SentinelFindingState::Held);
+    if next_state == crate::types::sentinel::SentinelFindingState::Quiet {
+        assert!(next_quiet_notified_at.is_some());
+    }
+    if next_state == crate::types::sentinel::SentinelFindingState::Open {
+        assert!(next_hold_reason.is_none());
+        assert!(next_quiet_notified_at.is_none());
+    }
     let unchanged = existing.state == next_state
         && existing.issue_repo.as_ref() == Some(&sync.issue.reference.repo)
         && existing.issue_number == Some(sync.issue.reference.number)
@@ -1037,21 +1238,223 @@ pub async fn sync_github_issue(
         && existing.hold_reason == next_hold_reason
         && existing.quiet_notified_at == next_quiet_notified_at;
     if unchanged {
-        return Ok(existing);
+        return None;
     }
+    Some(PlannedGithubIssueSync {
+        fingerprint: existing.fingerprint.clone(),
+        state: next_state,
+        issue_repo: sync.issue.reference.repo.clone(),
+        issue_number: sync.issue.reference.number,
+        issue_url: sync.issue.reference.url.clone(),
+        issue_created_at: sync.issue.created_at,
+        issue_updated_at: sync.issue.updated_at,
+        hold_reason: next_hold_reason,
+        quiet_notified_at: next_quiet_notified_at,
+    })
+}
+
+struct SyncGithubIssues<'a> {
+    fingerprints: &'a [crate::types::sentinel::SentinelFingerprint],
+    states: &'a [crate::types::sentinel::SentinelFindingState],
+    issue_repos: &'a [crate::types::sentinel::SentinelRepo],
+    issue_numbers: &'a [crate::types::PositiveBigint],
+    issue_urls: &'a [crate::types::NonEmptyText],
+    issue_created_ats: &'a [time::OffsetDateTime],
+    issue_updated_ats: &'a [time::OffsetDateTime],
+    hold_reasons: &'a [Option<crate::types::NonEmptyText>],
+    quiet_notified_ats: &'a [Option<time::OffsetDateTime>],
+    now: time::OffsetDateTime,
+    returning: diesel::dsl::AsSelect<SentinelFinding, diesel::pg::Pg>,
+}
+
+impl database_runtime::WritableCte for SyncGithubIssues<'_> {
+    const WRITE: database_runtime::CteWrite = database_runtime::CteWrite::Update;
+}
+
+impl diesel::query_builder::QueryId for SyncGithubIssues<'_> {
+    type QueryId = SyncGithubIssues<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for SyncGithubIssues<'_> {
+    type SqlType = diesel::dsl::AsSelect<SentinelFinding, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for SyncGithubIssues<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        let len = self.fingerprints.len();
+        assert_ne!(len, 0);
+        assert_eq!(self.states.len(), len);
+        assert_eq!(self.issue_repos.len(), len);
+        assert_eq!(self.issue_numbers.len(), len);
+        assert_eq!(self.issue_urls.len(), len);
+        assert_eq!(self.issue_created_ats.len(), len);
+        assert_eq!(self.issue_updated_ats.len(), len);
+        assert_eq!(self.hold_reasons.len(), len);
+        assert_eq!(self.quiet_notified_ats.len(), len);
+        out.push_sql(
+            "WITH updates AS (\
+             SELECT fingerprint, state, issue_repo, issue_number, issue_url, \
+             issue_created_at, issue_updated_at, hold_reason, quiet_notified_at FROM unnest(",
+        );
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::SentinelFingerprint>,
+            [crate::types::sentinel::SentinelFingerprint],
+        >(self.fingerprints)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::SentinelFindingState>,
+            [crate::types::sentinel::SentinelFindingState],
+        >(self.states)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::SentinelRepo>,
+            [crate::types::sentinel::SentinelRepo],
+        >(self.issue_repos)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::PositiveBigint>,
+            [crate::types::PositiveBigint],
+        >(self.issue_numbers)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::NonEmptyText>,
+            [crate::types::NonEmptyText],
+        >(self.issue_urls)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
+            [time::OffsetDateTime],
+        >(self.issue_created_ats)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
+            [time::OffsetDateTime],
+        >(self.issue_updated_ats)?;
+        out.push_sql(", ");
+        out.push_bind_param::<diesel::sql_types::Array<
+            diesel::sql_types::Nullable<crate::schema::sql_types::NonEmptyText>,
+        >, [Option<crate::types::NonEmptyText>]>(self.hold_reasons)?;
+        out.push_sql(", ");
+        out.push_bind_param::<
+            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>>,
+            [Option<time::OffsetDateTime>],
+        >(self.quiet_notified_ats)?;
+        out.push_sql(
+            ") AS u(fingerprint, state, issue_repo, issue_number, issue_url, \
+             issue_created_at, issue_updated_at, hold_reason, quiet_notified_at)) \
+             UPDATE sentinel_findings \
+             SET state = u.state, \
+             issue_repo = u.issue_repo, \
+             issue_number = u.issue_number, \
+             issue_url = u.issue_url, \
+             issue_created_at = u.issue_created_at, \
+             issue_updated_at = u.issue_updated_at, \
+             hold_reason = u.hold_reason, \
+             quiet_notified_at = u.quiet_notified_at, \
+             updated_at = ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, time::OffsetDateTime>(&self.now)?;
+        out.push_sql(
+            " FROM updates AS u \
+             WHERE sentinel_findings.fingerprint = u.fingerprint \
+             RETURNING ",
+        );
+        self.returning.walk_ast(out)
+    }
+}
+
+pub async fn sync_github_issues(
+    connection: &mut crate::WriteConnection<'_>,
+    updates: &[GithubIssueSync],
+    now: time::OffsetDateTime,
+) -> Result<Vec<SentinelFinding>, crate::Error> {
+    assert!(
+        updates.len() <= BATCH_ITEMS_MAX,
+        "sync_github_issues batch size {} exceeds {BATCH_ITEMS_MAX}",
+        updates.len()
+    );
+    if updates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut planned = Vec::with_capacity(updates.len());
+    for item in updates {
+        assert!(
+            seen.insert(&item.existing.fingerprint),
+            "sync_github_issues received duplicate fingerprint"
+        );
+        if let Some(change) = plan_github_issue_sync(&item.existing, &item.sync) {
+            planned.push(change);
+        }
+    }
+    if planned.is_empty() {
+        return Ok(Vec::new());
+    }
+    planned.sort_by(|left, right| left.fingerprint.cmp(&right.fingerprint));
+    let mut synced = Vec::with_capacity(planned.len());
+    for chunk in planned.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+        let fingerprints: Vec<_> = chunk.iter().map(|item| item.fingerprint.clone()).collect();
+        let states: Vec<_> = chunk.iter().map(|item| item.state).collect();
+        let issue_repos: Vec<_> = chunk.iter().map(|item| item.issue_repo.clone()).collect();
+        let issue_numbers: Vec<_> = chunk.iter().map(|item| item.issue_number).collect();
+        let issue_urls: Vec<_> = chunk.iter().map(|item| item.issue_url.clone()).collect();
+        let issue_created_ats: Vec<_> = chunk.iter().map(|item| item.issue_created_at).collect();
+        let issue_updated_ats: Vec<_> = chunk.iter().map(|item| item.issue_updated_at).collect();
+        let hold_reasons: Vec<_> = chunk.iter().map(|item| item.hold_reason.clone()).collect();
+        let quiet_notified_ats: Vec<_> = chunk.iter().map(|item| item.quiet_notified_at).collect();
+        let expected = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
+        let rows: Vec<SentinelFinding> = SyncGithubIssues {
+            fingerprints: &fingerprints,
+            states: &states,
+            issue_repos: &issue_repos,
+            issue_numbers: &issue_numbers,
+            issue_urls: &issue_urls,
+            issue_created_ats: &issue_created_ats,
+            issue_updated_ats: &issue_updated_ats,
+            hold_reasons: &hold_reasons,
+            quiet_notified_ats: &quiet_notified_ats,
+            now,
+            returning: SentinelFinding::as_select(),
+        }
+        .get_exact(connection, expected)
+        .await?;
+        synced.extend(rows);
+    }
+    assert_eq!(synced.len(), planned.len());
+    Ok(synced)
+}
+
+#[cfg(feature = "testing")]
+pub async fn sync_github_issue(
+    connection: &mut crate::WriteConnection<'_>,
+    existing: SentinelFinding,
+    sync: &SyncGithubIssue,
+    now: time::OffsetDateTime,
+) -> Result<SentinelFinding, crate::Error> {
+    let Some(change) = plan_github_issue_sync(&existing, sync) else {
+        return Ok(existing);
+    };
     diesel::update(
         crate::schema::sentinel_findings::table
-            .filter(crate::schema::sentinel_findings::fingerprint.eq(&existing.fingerprint)),
+            .filter(crate::schema::sentinel_findings::fingerprint.eq(&change.fingerprint)),
     )
     .set((
-        crate::schema::sentinel_findings::state.eq(next_state),
-        crate::schema::sentinel_findings::issue_repo.eq(Some(&sync.issue.reference.repo)),
-        crate::schema::sentinel_findings::issue_number.eq(Some(sync.issue.reference.number)),
-        crate::schema::sentinel_findings::issue_url.eq(Some(&sync.issue.reference.url)),
-        crate::schema::sentinel_findings::issue_created_at.eq(Some(sync.issue.created_at)),
-        crate::schema::sentinel_findings::issue_updated_at.eq(Some(sync.issue.updated_at)),
-        crate::schema::sentinel_findings::hold_reason.eq(next_hold_reason),
-        crate::schema::sentinel_findings::quiet_notified_at.eq(next_quiet_notified_at),
+        crate::schema::sentinel_findings::state.eq(change.state),
+        crate::schema::sentinel_findings::issue_repo.eq(Some(&change.issue_repo)),
+        crate::schema::sentinel_findings::issue_number.eq(Some(change.issue_number)),
+        crate::schema::sentinel_findings::issue_url.eq(Some(&change.issue_url)),
+        crate::schema::sentinel_findings::issue_created_at.eq(Some(change.issue_created_at)),
+        crate::schema::sentinel_findings::issue_updated_at.eq(Some(change.issue_updated_at)),
+        crate::schema::sentinel_findings::hold_reason.eq(change.hold_reason),
+        crate::schema::sentinel_findings::quiet_notified_at.eq(change.quiet_notified_at),
         crate::schema::sentinel_findings::updated_at.eq(now),
     ))
     .returning(SentinelFinding::as_returning())
@@ -1059,13 +1462,131 @@ pub async fn sync_github_issue(
     .await
 }
 
+pub async fn upsert_observed_findings(
+    connection: &mut crate::WriteConnection<'_>,
+    observed: &[UpsertObservedFinding],
+) -> Result<Vec<SentinelFinding>, crate::Error> {
+    assert!(
+        observed.len() <= BATCH_ITEMS_MAX,
+        "upsert_observed_findings batch size {} exceeds {BATCH_ITEMS_MAX}",
+        observed.len()
+    );
+    if observed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted: Vec<&UpsertObservedFinding> = observed.iter().collect();
+    sorted.sort_by(|left, right| left.fingerprint.cmp(&right.fingerprint));
+    for pair in sorted.windows(2) {
+        assert_ne!(
+            pair[0].fingerprint, pair[1].fingerprint,
+            "upsert_observed_findings received duplicate fingerprint"
+        );
+    }
+    let zero = crate::types::NonNegativeInteger::try_from(0)
+        .unwrap_or_else(|_| unreachable!("0 is non-negative"));
+    let updated_at = connection.now().get();
+    let no_quiet_notified_at: Option<time::OffsetDateTime> = None;
+    let monotonic_last_seen = database_schema::sql_functions::greatest_timestamptz(
+        crate::schema::sentinel_findings::last_seen,
+        diesel::upsert::excluded(crate::schema::sentinel_findings::last_seen),
+    );
+    let mut upserted = Vec::with_capacity(sorted.len());
+    for chunk in sorted.chunks(usize::from(LIST_LIMIT_MAX)) {
+        assert_ne!(chunk.len(), 0);
+        assert!(chunk.len() <= usize::from(LIST_LIMIT_MAX));
+        let values: Vec<_> = chunk
+            .iter()
+            .map(|row| {
+                let issue_repo = row.issue.as_ref().map(|link| &link.reference.repo);
+                let issue_number = row.issue.as_ref().map(|link| link.reference.number);
+                let issue_url = row.issue.as_ref().map(|link| &link.reference.url);
+                let issue_created_at = row.issue.as_ref().map(|link| link.created_at);
+                let issue_updated_at = row.issue.as_ref().map(|link| link.updated_at);
+                (
+                    crate::schema::sentinel_findings::fingerprint.eq(&row.fingerprint),
+                    crate::schema::sentinel_findings::first_seen.eq(row.seen_at),
+                    crate::schema::sentinel_findings::last_seen.eq(row.seen_at),
+                    crate::schema::sentinel_findings::probe.eq(&row.probe),
+                    crate::schema::sentinel_findings::kind.eq(row.kind),
+                    crate::schema::sentinel_findings::subject.eq(&row.subject),
+                    crate::schema::sentinel_findings::severity.eq(row.severity),
+                    crate::schema::sentinel_findings::title.eq(&row.title),
+                    crate::schema::sentinel_findings::state.eq(row.state),
+                    crate::schema::sentinel_findings::issue_repo.eq(issue_repo),
+                    crate::schema::sentinel_findings::issue_number.eq(issue_number),
+                    crate::schema::sentinel_findings::issue_url.eq(issue_url),
+                    crate::schema::sentinel_findings::issue_created_at.eq(issue_created_at),
+                    crate::schema::sentinel_findings::issue_updated_at.eq(issue_updated_at),
+                    crate::schema::sentinel_findings::hold_reason.eq(row.hold_reason.as_ref()),
+                    crate::schema::sentinel_findings::mute_reason.eq(row.mute_reason.as_ref()),
+                    crate::schema::sentinel_findings::runbook.eq(row.runbook.as_ref()),
+                    crate::schema::sentinel_findings::evidence_json.eq(&row.evidence_json),
+                    crate::schema::sentinel_findings::absent_sweeps.eq(zero),
+                    crate::schema::sentinel_findings::quiet_notified_at.eq(no_quiet_notified_at),
+                    crate::schema::sentinel_findings::updated_at.eq(updated_at),
+                )
+            })
+            .collect();
+        let expected = u16::try_from(chunk.len())
+            .unwrap_or_else(|_| unreachable!("chunk length is at most LIST_LIMIT_MAX"));
+        let rows = diesel::insert_into(crate::schema::sentinel_findings::table)
+            .values(values)
+            .on_conflict(crate::schema::sentinel_findings::fingerprint)
+            .do_update()
+            .set((
+                crate::schema::sentinel_findings::last_seen.eq(monotonic_last_seen),
+                crate::schema::sentinel_findings::probe
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::probe)),
+                crate::schema::sentinel_findings::kind
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::kind)),
+                crate::schema::sentinel_findings::subject
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::subject)),
+                crate::schema::sentinel_findings::severity
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::severity)),
+                crate::schema::sentinel_findings::title
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::title)),
+                crate::schema::sentinel_findings::state
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::state)),
+                crate::schema::sentinel_findings::issue_repo
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::issue_repo)),
+                crate::schema::sentinel_findings::issue_number
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::issue_number)),
+                crate::schema::sentinel_findings::issue_url
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::issue_url)),
+                crate::schema::sentinel_findings::issue_created_at.eq(diesel::upsert::excluded(
+                    crate::schema::sentinel_findings::issue_created_at,
+                )),
+                crate::schema::sentinel_findings::issue_updated_at.eq(diesel::upsert::excluded(
+                    crate::schema::sentinel_findings::issue_updated_at,
+                )),
+                crate::schema::sentinel_findings::hold_reason
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::hold_reason)),
+                crate::schema::sentinel_findings::mute_reason
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::mute_reason)),
+                crate::schema::sentinel_findings::runbook
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::runbook)),
+                crate::schema::sentinel_findings::evidence_json
+                    .eq(diesel::upsert::excluded(crate::schema::sentinel_findings::evidence_json)),
+                crate::schema::sentinel_findings::absent_sweeps.eq(zero),
+                crate::schema::sentinel_findings::quiet_notified_at.eq(no_quiet_notified_at),
+                crate::schema::sentinel_findings::updated_at.eq(updated_at),
+            ))
+            .returning(SentinelFinding::as_returning())
+            .get_exact(connection, expected)
+            .await?;
+        upserted.extend(rows);
+    }
+    assert_eq!(upserted.len(), observed.len());
+    Ok(upserted)
+}
+
 pub async fn upsert_observed_finding(
     connection: &mut crate::WriteConnection<'_>,
     observed: &UpsertObservedFinding,
 ) -> Result<SentinelFinding, crate::Error> {
-    let zero = crate::types::NonNegativeInteger::try_from(0)
-        .unwrap_or_else(|_| unreachable!("0 is non-negative"));
-    upsert_finding(connection, observed, zero, None).await
+    let mut rows = upsert_observed_findings(connection, std::slice::from_ref(observed)).await?;
+    assert_eq!(rows.len(), 1);
+    Ok(rows.pop().unwrap_or_else(|| unreachable!("upserting one finding returns one row")))
 }
 
 pub async fn update_alert_observation(
@@ -2610,14 +3131,18 @@ mod tests {
         crate::within(
             crate::Budget::of(1),
             pool.write(async |connection| {
-                let refreshed = crate::queries::sentinel::refresh_suggestion(
+                let [refreshed]: [_; 1] = crate::queries::sentinel::refresh_suggestions(
                     connection,
-                    open_suggestion_id,
-                    &serde_json::json!({ "v": 2 }),
-                    Some(&issue_ref(5)),
+                    &[crate::queries::sentinel::RefreshSuggestion {
+                        id: open_suggestion_id,
+                        payload_json: serde_json::json!({ "v": 2 }),
+                        issue: Some(issue_ref(5)),
+                    }],
                 )
                 .await?
+                .try_into()
                 .unwrap();
+                assert_eq!(refreshed.id, open_suggestion_id);
                 assert_eq!(
                     refreshed.status,
                     crate::types::sentinel::SentinelActionStatus::Suggested
@@ -3103,6 +3628,268 @@ mod tests {
                     crate::queries::sentinel::list_sightings_for_finding(connection, bloated)
                         .await?;
                 assert_eq!(bloated_top[0].evidence_json, serde_json::json!({ "latest": true }));
+                Ok(())
+            }),
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_sync_upsert_explanation_and_refresh_handle_empty_single_and_multi_chunk() {
+        let test_db = crate::testing::test_database().await;
+        let pool = crate::testing::pool(
+            test_db.url(),
+            std::num::NonZeroU16::new(4).unwrap(),
+            crate::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+        )
+        .unwrap();
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let earlier = now - time::Duration::minutes(5);
+        let later = now + time::Duration::minutes(5);
+        let count = usize::from(crate::queries::sentinel::LIST_LIMIT_MAX) + 5;
+        let fingerprints: Vec<_> =
+            (0..count).map(|index| fingerprint(&format!("600000000000{index:04x}"))).collect();
+
+        Box::pin(crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| {
+                assert_eq!(
+                    crate::queries::sentinel::upsert_observed_findings(connection, &[]).await?,
+                    Vec::new()
+                );
+                assert_eq!(
+                    crate::queries::sentinel::sync_github_issues(connection, &[], now).await?,
+                    Vec::new()
+                );
+                crate::queries::sentinel::replace_explanations(connection, &[]).await?;
+                assert_eq!(
+                    crate::queries::sentinel::refresh_suggestions(connection, &[]).await?,
+                    Vec::new()
+                );
+
+                let single_fp = fingerprint("6fffffffffffffff");
+                let single_row = observed_finding(
+                    single_fp.clone(),
+                    crate::types::sentinel::SentinelFindingState::Held,
+                    now,
+                );
+                let single_upserted = crate::queries::sentinel::upsert_observed_findings(
+                    connection,
+                    std::slice::from_ref(&single_row),
+                )
+                .await?;
+                assert_eq!(single_upserted.len(), 1);
+                assert_eq!(single_upserted[0].first_seen, now);
+                assert_eq!(single_upserted[0].last_seen, now);
+
+                let older_row = observed_finding(
+                    single_fp.clone(),
+                    crate::types::sentinel::SentinelFindingState::Held,
+                    earlier,
+                );
+                let monotonic = crate::queries::sentinel::upsert_observed_findings(
+                    connection,
+                    std::slice::from_ref(&older_row),
+                )
+                .await?;
+                assert_eq!(monotonic[0].first_seen, now);
+                assert_eq!(monotonic[0].last_seen, now);
+                assert_eq!(*monotonic[0].absent_sweeps, 0);
+
+                let single_sync = crate::queries::sentinel::GithubIssueSync {
+                    existing: monotonic[0].clone(),
+                    sync: crate::queries::sentinel::SyncGithubIssue {
+                        issue: crate::queries::sentinel::IssueLink {
+                            reference: issue_ref(9001),
+                            created_at: earlier,
+                            updated_at: now,
+                        },
+                        state: crate::queries::sentinel::GithubIssueState::Open,
+                    },
+                };
+                let synced_once = crate::queries::sentinel::sync_github_issues(
+                    connection,
+                    std::slice::from_ref(&single_sync),
+                    later,
+                )
+                .await?;
+                assert_eq!(synced_once.len(), 1);
+                assert_eq!(
+                    synced_once[0].state,
+                    crate::types::sentinel::SentinelFindingState::Open
+                );
+                assert_eq!(synced_once[0].issue_number, Some(issue_ref(9001).number));
+
+                let unchanged_sync = crate::queries::sentinel::GithubIssueSync {
+                    existing: synced_once[0].clone(),
+                    sync: single_sync.sync.clone(),
+                };
+                let synced_again = crate::queries::sentinel::sync_github_issues(
+                    connection,
+                    std::slice::from_ref(&unchanged_sync),
+                    later + time::Duration::seconds(10),
+                )
+                .await?;
+                assert_eq!(synced_again, Vec::new());
+
+                let single_explanation = crate::queries::sentinel::ReplaceExplanation {
+                    fingerprint: single_fp.clone(),
+                    explanation: Some(serde_json::json!({ "single": true })),
+                };
+                crate::queries::sentinel::replace_explanations(
+                    connection,
+                    std::slice::from_ref(&single_explanation),
+                )
+                .await?;
+                let stored_single =
+                    crate::queries::sentinel::explanation_of(connection, &single_fp).await?;
+                assert_eq!(
+                    stored_single.map(|row| row.explanation_json),
+                    Some(serde_json::json!({ "single": true }))
+                );
+                let delete_single = crate::queries::sentinel::ReplaceExplanation {
+                    fingerprint: single_fp.clone(),
+                    explanation: None,
+                };
+                crate::queries::sentinel::replace_explanations(
+                    connection,
+                    std::slice::from_ref(&delete_single),
+                )
+                .await?;
+                assert!(
+                    crate::queries::sentinel::explanation_of(connection, &single_fp)
+                        .await?
+                        .is_none()
+                );
+
+                let batch_findings: Vec<_> = fingerprints
+                    .iter()
+                    .map(|fp| {
+                        observed_finding(
+                            fp.clone(),
+                            crate::types::sentinel::SentinelFindingState::Held,
+                            now,
+                        )
+                    })
+                    .collect();
+                let upserted_batch =
+                    crate::queries::sentinel::upsert_observed_findings(connection, &batch_findings)
+                        .await?;
+                assert_eq!(upserted_batch.len(), count);
+
+                let sync_batch: Vec<_> = upserted_batch
+                    .iter()
+                    .enumerate()
+                    .map(|(index, existing)| crate::queries::sentinel::GithubIssueSync {
+                        existing: existing.clone(),
+                        sync: crate::queries::sentinel::SyncGithubIssue {
+                            issue: crate::queries::sentinel::IssueLink {
+                                reference: issue_ref(i64::try_from(index + 1).unwrap()),
+                                created_at: earlier,
+                                updated_at: now,
+                            },
+                            state: if index % 2 == 0 {
+                                crate::queries::sentinel::GithubIssueState::Open
+                            } else {
+                                crate::queries::sentinel::GithubIssueState::ClosedCompleted
+                            },
+                        },
+                    })
+                    .collect();
+                let synced_batch =
+                    crate::queries::sentinel::sync_github_issues(connection, &sync_batch, later)
+                        .await?;
+                assert_eq!(synced_batch.len(), count);
+
+                let explanation_batch: Vec<_> = fingerprints
+                    .iter()
+                    .enumerate()
+                    .map(|(index, fp)| crate::queries::sentinel::ReplaceExplanation {
+                        fingerprint: fp.clone(),
+                        explanation: Some(serde_json::json!({ "index": index })),
+                    })
+                    .collect();
+                crate::queries::sentinel::replace_explanations(connection, &explanation_batch)
+                    .await?;
+                let first_explanation =
+                    crate::queries::sentinel::explanation_of(connection, &fingerprints[0])
+                        .await?
+                        .unwrap();
+                assert_eq!(first_explanation.explanation_json, serde_json::json!({ "index": 0 }));
+
+                let mixed_explanations: Vec<_> = fingerprints
+                    .iter()
+                    .enumerate()
+                    .map(|(index, fp)| crate::queries::sentinel::ReplaceExplanation {
+                        fingerprint: fp.clone(),
+                        explanation: if index % 2 == 0 {
+                            Some(serde_json::json!({ "updated": index }))
+                        } else {
+                            None
+                        },
+                    })
+                    .collect();
+                crate::queries::sentinel::replace_explanations(connection, &mixed_explanations)
+                    .await?;
+                let updated_even =
+                    crate::queries::sentinel::explanation_of(connection, &fingerprints[0])
+                        .await?
+                        .unwrap();
+                assert_eq!(updated_even.explanation_json, serde_json::json!({ "updated": 0 }));
+                assert!(
+                    crate::queries::sentinel::explanation_of(connection, &fingerprints[1])
+                        .await?
+                        .is_none()
+                );
+
+                let suggested_actions: Vec<_> = fingerprints
+                    .iter()
+                    .enumerate()
+                    .map(|(index, fp)| crate::queries::sentinel::NewSentinelAction {
+                        fingerprint: fp.clone(),
+                        kind: crate::types::sentinel::SentinelActionKind::Open,
+                        status: if index == 0 {
+                            crate::types::sentinel::SentinelActionStatus::Enqueued
+                        } else {
+                            crate::types::sentinel::SentinelActionStatus::Suggested
+                        },
+                        reason: None,
+                        issue: None,
+                        payload_json: Some(serde_json::json!({ "initial": index })),
+                        grade: None,
+                        explained: false,
+                        created_at: now,
+                        completed_at: None,
+                    })
+                    .collect();
+                let inserted_actions =
+                    crate::queries::sentinel::insert_actions(connection, &suggested_actions)
+                        .await?;
+                let refresh_batch: Vec<_> = inserted_actions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, action)| crate::queries::sentinel::RefreshSuggestion {
+                        id: action.id,
+                        payload_json: serde_json::json!({ "refreshed": index }),
+                        issue: (index % 2 == 1)
+                            .then(|| issue_ref(i64::try_from(index + 1).unwrap())),
+                    })
+                    .collect();
+                let refreshed =
+                    crate::queries::sentinel::refresh_suggestions(connection, &refresh_batch)
+                        .await?;
+                assert_eq!(refreshed.len(), count - 1);
+                let refreshed_by_id: std::collections::BTreeMap<_, _> =
+                    refreshed.into_iter().map(|row| (row.id, row)).collect();
+                assert!(!refreshed_by_id.contains_key(&inserted_actions[0].id));
+                let second = refreshed_by_id.get(&inserted_actions[1].id).unwrap();
+                assert_eq!(second.payload_json, Some(serde_json::json!({ "refreshed": 1 })));
+                assert_eq!(second.issue_number, Some(issue_ref(2).number));
+                let third = refreshed_by_id.get(&inserted_actions[2].id).unwrap();
+                assert_eq!(third.payload_json, Some(serde_json::json!({ "refreshed": 2 })));
+                assert_eq!(third.issue_number, None);
+
                 Ok(())
             }),
         ))

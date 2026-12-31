@@ -1,18 +1,16 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { untrack } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    ChoiceInput,
-    DataTable,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
     COMMON_TIME_ZONES,
     DURATION_PRESETS_MINUTES,
@@ -88,6 +86,8 @@
     serverProblem: string | null;
     initialValues?: Partial<BookingFormValues> | null;
     resetKey?: string;
+    surface?: "card" | "drawer";
+    panelElement?: HTMLElement | null;
     onClose: () => void;
     onSuccess: (info: BookingSuccessInfo) => void;
   }
@@ -102,9 +102,13 @@
     serverProblem,
     initialValues = null,
     resetKey = "",
+    surface = "card",
+    panelElement = $bindable<HTMLElement | null>(null),
     onClose,
     onSuccess,
   }: Props = $props();
+
+  const formId = "slot-booking-form";
 
   const targetColumns: DataTableColumns = [
     { label: "Target" },
@@ -363,6 +367,8 @@
 
   const showShardConfig = $derived(batchKind === "mutation" && repeat !== "once");
 
+  const showSubmitAction = $derived(!(mode.kind === "new" && projects.length === 0));
+
   const canSubmit = $derived(
     !submitting &&
       projectPublicId.trim().length > 0 &&
@@ -389,7 +395,11 @@
   }
 
   const controlClass = "min-h-10 border-border-control bg-surface-elevated";
-  const submitBooking: SubmitFunction<BookingSuccessInfo> = () => {
+  const submitBooking: SubmitFunction<BookingSuccessInfo> = ({ cancel }) => {
+    if (submitting || !canSubmit) {
+      cancel();
+      return;
+    }
     submitting = true;
     return async ({ result, update }) => {
       try {
@@ -407,25 +417,7 @@
   };
 </script>
 
-<SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <h2
-      id="booking-form-heading"
-      tabindex="-1"
-      class="text-lg font-semibold tracking-tight text-fg-primary"
-    >
-      {headingTitle}
-    </h2>
-    <Button
-      variant="secondary"
-      size="sm"
-      onclick={onClose}
-      class="min-h-9 text-fg-secondary hover:text-fg-primary"
-    >
-      Cancel
-    </Button>
-  </div>
-
+{#snippet formBody()}
   {#if serverProblem}
     <AlertBanner tone="error">{serverProblem}</AlertBanner>
   {/if}
@@ -442,7 +434,13 @@
       page first.
     </AlertBanner>
   {:else}
-    <form method="POST" action={formAction} class="space-y-5" use:enhance={submitBooking}>
+    <form
+      id={formId}
+      method="POST"
+      action={formAction}
+      class="space-y-5"
+      use:enhance={submitBooking}
+    >
       {#if mode.kind === "edit-schedule"}
         <HiddenInput name="schedulePublicId" value={mode.schedule.publicId} />
         <HiddenInput name="enabled" value={scheduleEnabled ? "true" : "false"} />
@@ -833,25 +831,89 @@
         </p>
       {/if}
 
-      <div class="flex flex-wrap items-center justify-end gap-3 pt-1">
-        <Button
-          variant="secondary"
-          size="sm"
-          onclick={onClose}
-          class="min-h-10 bg-surface-elevated px-4 text-fg-secondary hover:text-fg-primary"
-        >
-          Cancel
-        </Button>
+      {#if surface !== "drawer"}
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <Button
+            variant="secondary"
+            size="md"
+            disabled={submitting}
+            onclick={onClose}
+            class="min-h-11 bg-surface-elevated"
+          >
+            Cancel
+          </Button>
+          <Button type="submit" variant="primary" size="md" disabled={!canSubmit} class="min-h-11">
+            {submitting ? "Saving…" : submitLabel}
+          </Button>
+        </div>
+      {/if}
+    </form>
+  {/if}
+{/snippet}
+
+{#if surface === "drawer"}
+  <OverlaySurface
+    open={true}
+    variant="drawer"
+    size="wide"
+    title={headingTitle}
+    titleId="booking-form-heading"
+    closeLabel="Close booking drawer"
+    {submitting}
+    restoreFocus={false}
+    bodyClass="overflow-y-auto p-5 sm:p-6"
+    bind:panelElement
+    {onClose}
+  >
+    <div class="space-y-5">
+      {@render formBody()}
+    </div>
+
+    {#snippet footer()}
+      <Button
+        type="button"
+        variant="secondary"
+        size="md"
+        class="min-h-11"
+        disabled={submitting}
+        onclick={onClose}
+      >
+        Cancel
+      </Button>
+      {#if showSubmitAction}
         <Button
           type="submit"
+          form={formId}
           variant="primary"
-          size="sm"
+          size="md"
+          class="min-h-11"
           disabled={!canSubmit}
-          class="min-h-10 px-4"
         >
           {submitting ? "Saving…" : submitLabel}
         </Button>
-      </div>
-    </form>
-  {/if}
-</SurfaceCard>
+      {/if}
+    {/snippet}
+  </OverlaySurface>
+{:else}
+  <SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h2
+        id="booking-form-heading"
+        tabindex="-1"
+        class="text-lg font-semibold tracking-tight text-fg-primary"
+      >
+        {headingTitle}
+      </h2>
+      <Button
+        variant="secondary"
+        size="sm"
+        disabled={submitting}
+        onclick={onClose}
+        class="min-h-9 text-fg-secondary hover:text-fg-primary"
+      >
+        Cancel
+      </Button>
+    </div>
+    {@render formBody()}
+  </SurfaceCard>
+{/if}

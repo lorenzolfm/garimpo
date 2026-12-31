@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -17,6 +17,8 @@ let InboxIcon;
 /** @type {import("svelte").Component<any>} */
 let PageHeader;
 /** @type {import("svelte").Component<any>} */
+let SectionHeading;
+/** @type {import("svelte").Component<any>} */
 let Skeleton;
 /** @type {import("svelte").Component<any>} */
 let InboxRow;
@@ -24,11 +26,7 @@ let InboxRow;
 let StatusBadge;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   visualSystem = /** @type {typeof visualSystem} */ (
@@ -37,6 +35,8 @@ before(async () => {
   StateIcon = (await vite.ssrLoadModule("/src/lib/components/ui/StateIcon.svelte")).default;
   InboxIcon = (await vite.ssrLoadModule("/src/lib/components/inbox/InboxIcon.svelte")).default;
   PageHeader = (await vite.ssrLoadModule("/src/lib/components/ui/PageHeader.svelte")).default;
+  SectionHeading = (await vite.ssrLoadModule("/src/lib/components/ui/SectionHeading.svelte"))
+    .default;
   Skeleton = (await vite.ssrLoadModule("/src/lib/components/ui/Skeleton.svelte")).default;
   InboxRow = (await vite.ssrLoadModule("/src/lib/components/inbox/InboxRow.svelte")).default;
   StatusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
@@ -60,13 +60,6 @@ describe("visual-system constants", () => {
     assert.equal(visualSystem.isLifecycleState("in-progress"), true);
     assert.equal(visualSystem.isLifecycleState("running"), true);
     assert.equal(visualSystem.isLifecycleState("expand"), false);
-    assert.equal(visualSystem.runLifecycleState("succeeded"), "succeeded");
-    assert.equal(visualSystem.runLifecycleState("failed"), "failed");
-    assert.equal(visualSystem.runLifecycleState("running"), "running");
-    assert.equal(visualSystem.runLifecycleState("queued"), "queued");
-    assert.equal(visualSystem.runLifecycleState("stopping"), "stopping");
-    assert.equal(visualSystem.runLifecycleState("incomplete"), "incomplete");
-    assert.equal(visualSystem.runLifecycleState("unknown_state"), null);
     assert.throws(
       () => visualSystem.lifecycleVisual(/** @type {any} */ ("unknown_state")),
       /unknown LifecycleState/,
@@ -75,10 +68,10 @@ describe("visual-system constants", () => {
 });
 
 describe("StateIcon and InboxIcon delegation", () => {
-  const familyStates = ["suggested", "in-progress", "ready-for-review", "done", "failed"];
+  const familyStates = ["suggested", "in-progress", "fixed", "done", "failed"];
   const inboxStates = [
     "suggested",
-    "in-progress",
+    "measuring",
     "filed",
     "snoozed",
     "muted",
@@ -161,10 +154,54 @@ describe("PageHeader", () => {
     assert.match(body, /<select>/);
     assert.match(body, /Check now/);
     assert.match(body, /3 open/);
+    assert.match(body, /<div[^>]*class="[^"]*\bjustify-start\b[^"]*\bsm:justify-end\b[^"]*"[^>]*>/);
+    assert.doesNotMatch(body, /class="[^"]*(?<!sm:)justify-end\b[^"]*"/);
     assert.throws(() => render(PageHeader, { props: { title: "   " } }).body, /title must be/);
     assert.throws(
       () => render(PageHeader, { props: { title: "Inbox", titleId: " " } }).body,
       /titleId must be/,
+    );
+  });
+});
+
+describe("SectionHeading", () => {
+  it("applies HEADING_CLASSES.sectionTitle instead of hardcoded heading sizes", () => {
+    const escapedSectionTitle = visualSystem.HEADING_CLASSES.sectionTitle.replace(
+      /[.*+?^${}()|[\]\\]/g,
+      "\\$&",
+    );
+    const { body } = render(SectionHeading, { props: { title: "Background crons" } });
+    assert.match(
+      body,
+      new RegExp(
+        `<h2[^>]*class="${escapedSectionTitle}"[^>]*>` +
+          `\\s*Background crons(?:<!---->)?\\s*<\\/h2>`,
+      ),
+    );
+    assert.doesNotMatch(body, /\btext-lg\b/);
+
+    const sub = render(SectionHeading, {
+      props: { title: "Worker setup platforms", level: "h3", id: "worker-platforms" },
+    });
+    assert.match(
+      sub.body,
+      new RegExp(
+        `<h3[^>]*id="worker-platforms"[^>]*class="${escapedSectionTitle}"` +
+          `[^>]*>\\s*Worker setup platforms(?:<!---->)?\\s*<\\/h3>`,
+      ),
+    );
+
+    assert.throws(
+      () => render(SectionHeading, { props: { title: "   " } }).body,
+      /SectionHeading title must be non-empty/,
+    );
+    assert.throws(
+      () => render(SectionHeading, { props: { title: "Valid", id: "   " } }).body,
+      /SectionHeading id must be non-empty/,
+    );
+    assert.throws(
+      () => render(SectionHeading, { props: { title: "Valid", level: "h1" } }).body,
+      /unexpected SectionHeading level/,
     );
   });
 });
@@ -241,7 +278,6 @@ describe("InboxRow compact layout and expandable details", () => {
         reason: "Disk is almost full",
         subject: "media",
         projectSlug: null,
-        loopName: null,
         comebacks: 0,
         changedAt: "2023-11-14T21:00:00.000Z",
         stoppedAt: null,

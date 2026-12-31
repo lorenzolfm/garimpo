@@ -235,6 +235,32 @@ pub(crate) const fn bytes_equal(left: &[u8], right: &[u8]) -> bool {
     true
 }
 
+struct PositiveBound<const BYTES_MAX: usize>;
+
+impl<const BYTES_MAX: usize> PositiveBound<BYTES_MAX> {
+    const OK: () = assert!(BYTES_MAX > 0);
+}
+
+pub(crate) const fn is_lowercase_word_identifier<const BYTES_MAX: usize>(text: &str) -> bool {
+    let () = PositiveBound::<BYTES_MAX>::OK;
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > BYTES_MAX {
+        return false;
+    }
+    let mut word_starts = true;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'a'..=b'z' | b'0'..=b'9' => word_starts = false,
+            b'.' | b'_' | b'-' if !word_starts => word_starts = true,
+            _ => return false,
+        }
+        index += 1;
+    }
+    assert!(index == bytes.len());
+    !word_starts
+}
+
 macro_rules! impl_sql_enum {
     (@to_sql $name:ident as $sql:ty, accessor: $accessor:ident) => {
         impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
@@ -506,6 +532,49 @@ macro_rules! impl_int_sql {
     };
 }
 
+macro_rules! binary_to_sql {
+    ($name:ident as $sql:ty, bytes: $len:expr) => {
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                const {
+                    assert!($len > 0);
+                    assert!(size_of::<$name>() == $len);
+                }
+                let bytes: &[u8] = self.0.as_slice();
+                assert_eq!(bytes.len(), $len);
+                diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+                    bytes,
+                    &mut out.reborrow(),
+                )
+            }
+        }
+    };
+    ($name:ident as $sql:ty, bytes_min: $min:expr, bytes_max: $max:expr) => {
+        impl diesel::serialize::ToSql<$sql, diesel::pg::Pg> for $name {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                const {
+                    assert!($min > 0);
+                    assert!($min <= $max);
+                }
+                let bytes: &[u8] = self.0.as_slice();
+                assert!(bytes.len() >= $min);
+                assert!(bytes.len() <= $max);
+                diesel::serialize::ToSql::<diesel::sql_types::Binary, diesel::pg::Pg>::to_sql(
+                    bytes,
+                    &mut out.reborrow(),
+                )
+            }
+        }
+    };
+}
+
+pub(crate) use binary_to_sql;
 pub(crate) use impl_int_sql;
 pub(crate) use impl_sql_enum;
 pub(crate) use impl_text_deref;
@@ -531,7 +600,7 @@ mod tests {
         }
     }
 
-    fn assert_encodes<Sql, T>(value: &T)
+    fn encode<Sql, T>(value: &T) -> Vec<u8>
     where
         diesel::pg::Pg: diesel::sql_types::HasSqlType<Sql>,
         T: diesel::serialize::ToSql<Sql, diesel::pg::Pg>,
@@ -542,6 +611,16 @@ mod tests {
             diesel::query_builder::bind_collector::RawBytesBindCollector::<diesel::pg::Pg>::new();
         let mut lookup = DummyMetadataLookup;
         collector.push_bound_value::<Sql, T>(value, &mut lookup).unwrap();
+        assert_eq!(collector.binds.len(), 1);
+        collector.binds.pop().unwrap().unwrap()
+    }
+
+    fn assert_encodes<Sql, T>(value: &T)
+    where
+        diesel::pg::Pg: diesel::sql_types::HasSqlType<Sql>,
+        T: diesel::serialize::ToSql<Sql, diesel::pg::Pg>,
+    {
+        let _ = encode::<Sql, T>(value);
     }
 
     fn decode<Sql, T>(raw: &[u8]) -> Result<T, String>
@@ -691,8 +770,6 @@ mod tests {
     fn a_stored_label_decodes_or_is_refused_with_the_error_of_its_type() {
         type Priority = crate::types::ci::RunPriority;
         type PrioritySql = crate::schema::sql_types::RunPriority;
-        type Analysis = crate::types::analyses::AnalysisKind;
-        type AnalysisSql = crate::schema::sql_types::AnalysisKind;
         type Metric = crate::types::insights::InsightMetric;
         type MetricSql = crate::schema::sql_types::InsightMetric;
         type Status = crate::types::WorkerStatus;
@@ -711,9 +788,6 @@ mod tests {
         assert_eq!(decode::<PrioritySql, Priority>(b"high"), Ok(Priority::High));
         assert_eq!(refused::<PrioritySql, Priority>(b"\xff"), "a run_priority of \"\u{fffd}\"");
 
-        assert_eq!(decode::<AnalysisSql, Analysis>(b"observe"), Ok(Analysis::Observe));
-        assert_eq!(refused::<AnalysisSql, Analysis>(b"other"), "an analysis_kind of \"other\"");
-
         assert_eq!(decode::<MetricSql, Metric>(b"failure_rate"), Ok(Metric::FailureRate));
         assert_eq!(refused::<MetricSql, Metric>(b"nope"), "unknown insight_metric value");
         assert!(refused::<MetricSql, Metric>(b"\xff").contains("invalid utf-8"));
@@ -722,12 +796,7 @@ mod tests {
         assert_eq!(refused::<StatusSql, Status>(b"nope"), "unknown worker_status value \"nope\"");
         assert!(refused::<StatusSql, Status>(b"\xff").contains("invalid utf-8"));
 
-        assert_eq!(decode::<ScopeSql, Scope>(b"analyst"), Ok(Scope::Analyst));
-        assert_encodes::<ScopeSql, Scope>(&Scope::Analyst);
-        assert_eq!(
-            refused::<ScopeSql, Scope>(b"admin"),
-            "scope must be 'read', 'write' or 'analyst'"
-        );
+        assert_eq!(refused::<ScopeSql, Scope>(b"analyst"), "scope must be 'read' or 'write'");
 
         assert_eq!(
             decode::<ScheduleToolSql, ScheduleTool>(b"book_slot"),
@@ -765,6 +834,83 @@ mod tests {
         assert_eq!(
             refused::<SlotStatusSql, SlotStatus>(b"other"),
             "unknown slot_status value \"other\""
+        );
+    }
+
+    #[test]
+    fn lowercase_word_identifier_accepts_words_and_rejects_boundaries() {
+        for good in ["a", "0", "abc123", "a.b_c-d", "linux-x86_64.v1"] {
+            assert!(
+                crate::types::diesel_macros::is_lowercase_word_identifier::<64>(good),
+                "{good:?}"
+            );
+        }
+        let max_len = "a".repeat(64);
+        assert!(crate::types::diesel_macros::is_lowercase_word_identifier::<64>(&max_len));
+        assert!(!crate::types::diesel_macros::is_lowercase_word_identifier::<64>(&"a".repeat(65)));
+        assert!(crate::types::diesel_macros::is_lowercase_word_identifier::<1>("a"));
+        assert!(!crate::types::diesel_macros::is_lowercase_word_identifier::<1>("ab"));
+
+        for bad in [
+            "", ".a", "_a", "-a", "a.", "a_", "a-", "a..b", "a__b", "a--b", "a.-b", "a_-b", "A",
+            "aB", "a b", "a/b", "café", "α",
+        ] {
+            assert!(
+                !crate::types::diesel_macros::is_lowercase_word_identifier::<64>(bad),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_wrappers_encode_to_sql() {
+        use sha2::Digest as _;
+
+        type Chunk = crate::types::ci::JobLogChunkData;
+        type ChunkSql = crate::schema::sql_types::JobLogChunkData;
+        type CiDigest = crate::types::ci::CiTokenDigest;
+        type McpDigest = crate::types::mcp::McpTokenDigest;
+        type Sha256Sql = crate::schema::sql_types::Sha256;
+        type PublicKey = crate::types::nix_cache::Ed25519PublicKey;
+        type PublicKeySql = crate::schema::sql_types::Ed25519PublicKey;
+
+        let chunk = Chunk::try_new(b"build output\n".to_vec()).unwrap();
+        let encoded_chunk = encode::<ChunkSql, Chunk>(&chunk);
+        assert_eq!(encoded_chunk, b"build output\n");
+        assert_eq!(decode::<ChunkSql, Chunk>(&encoded_chunk), Ok(chunk));
+        assert_eq!(
+            refused::<ChunkSql, Chunk>(b""),
+            "a job_log_chunk_data that log chunk must be 1..=65536 bytes"
+        );
+        assert_eq!(
+            refused::<ChunkSql, Chunk>(&vec![b'x'; crate::types::ci::JOB_LOG_CHUNK_BYTES_MAX + 1]),
+            "a job_log_chunk_data that log chunk must be 1..=65536 bytes"
+        );
+
+        let ci_digest = CiDigest::from_token_bytes(b"gci_secret");
+        assert_eq!(
+            encode::<Sha256Sql, CiDigest>(&ci_digest),
+            sha2::Sha256::digest(b"gci_secret").as_slice()
+        );
+
+        let mcp_digest = McpDigest::from_token_bytes(b"gmcp_secret");
+        assert_eq!(
+            encode::<Sha256Sql, McpDigest>(&mcp_digest),
+            sha2::Sha256::digest(b"gmcp_secret").as_slice()
+        );
+
+        let key_bytes = [7_u8; crate::types::nix_cache::ED25519_PUBLIC_KEY_BYTES];
+        let public_key = PublicKey::from_bytes(key_bytes);
+        let encoded_key = encode::<PublicKeySql, PublicKey>(&public_key);
+        assert_eq!(encoded_key, key_bytes);
+        assert_eq!(decode::<PublicKeySql, PublicKey>(&encoded_key), Ok(public_key));
+        assert_eq!(
+            refused::<PublicKeySql, PublicKey>(&[7_u8; 31]),
+            "an ed25519_public_key that Ed25519 public key must be 32 bytes"
+        );
+        assert_eq!(
+            refused::<PublicKeySql, PublicKey>(&[7_u8; 33]),
+            "an ed25519_public_key that Ed25519 public key must be 32 bytes"
         );
     }
 }

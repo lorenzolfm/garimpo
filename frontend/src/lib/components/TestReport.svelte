@@ -1,13 +1,16 @@
 <script lang="ts">
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import DiagnosticSection from "$lib/components/ui/DiagnosticSection.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    DataTable,
-    StatusBadge,
-    TextInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+    formatDurationMs,
+    MISSING_DURATION_LABEL,
+    MISSING_DURATION_SYMBOL,
+  } from "$lib/diagnostic-duration";
   import type { JunitTestReport } from "$lib/proto/garimpo/v1/control";
   import { assertInvariant } from "$lib/invariant";
   import {
@@ -15,7 +18,6 @@
     filterJunitFailures,
     formatFailureCountSummary,
     formatFailureDisplayName,
-    formatTestDuration,
     totalTestCount,
   } from "$lib/junit-report";
 
@@ -31,7 +33,16 @@
   let failureQuery = $state("");
 
   const totalTests = $derived(totalTestCount(report));
-  const totalDuration = $derived(formatTestDuration(report.durationMs));
+  const totalDuration = $derived(formatDurationMs(report.durationMs));
+  const reportSummaryMeta = $derived.by(() => {
+    if (totalTests <= 0) {
+      return undefined;
+    }
+    const unit = totalTests === 1 ? "test" : "tests";
+    return totalDuration !== null
+      ? `${totalTests} ${unit} · ${totalDuration}`
+      : `${totalTests} ${unit}`;
+  });
   const totalBroken = $derived(report.failed + report.errored);
   const filteredFailures = $derived(filterJunitFailures(report.failures, failureQuery));
   const trimmedFailureQuery = $derived(failureQuery.trim());
@@ -91,107 +102,98 @@
   }
 </script>
 
-<section
-  aria-label="Test report"
-  class="space-y-4 border-b border-border-subtle bg-surface-header/30 px-5 py-4 text-sm"
+{#snippet warningsAlert()}
+  <AlertBanner tone="warning" title="Test report warnings">
+    <ul class="list-disc space-y-1 pl-4 font-mono text-xs">
+      {#each report.warnings as warning}
+        <li class="wrap-anywhere">{warning}</li>
+      {/each}
+    </ul>
+  </AlertBanner>
+{/snippet}
+
+{#snippet suiteBreakdown()}
+  <DataTable
+    variant="embedded"
+    density="compact"
+    caption="Test suite breakdown"
+    columns={suiteColumns}
+  >
+    {#each report.suites as suite}
+      {@const suiteDur = formatDurationMs(suite.durationMs)}
+      <tr class="transition-colors hover:bg-surface-subtle">
+        <td class="px-4 py-2 font-mono text-xs wrap-anywhere text-fg-primary">{suite.name}</td>
+        <td class="px-4 py-2 text-right font-mono text-xs text-status-ok-text tabular-nums">
+          {suite.passed}
+        </td>
+        <td
+          class={[
+            "px-4 py-2 text-right font-mono text-xs tabular-nums",
+            suite.failed > 0 ? "font-semibold text-status-error-text" : "text-fg-muted",
+          ]}
+        >
+          {suite.failed}
+        </td>
+        <td
+          class={[
+            "px-4 py-2 text-right font-mono text-xs tabular-nums",
+            suite.errored > 0 ? "font-semibold text-status-warning-text" : "text-fg-muted",
+          ]}
+        >
+          {suite.errored}
+        </td>
+        <td class="px-4 py-2 text-right font-mono text-xs text-fg-secondary tabular-nums">
+          {suite.skipped}
+        </td>
+        <td
+          class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-muted
+                 tabular-nums"
+        >
+          {#if suiteDur !== null}
+            {suiteDur}
+          {:else}
+            <span aria-label={MISSING_DURATION_LABEL}>{MISSING_DURATION_SYMBOL}</span>
+          {/if}
+        </td>
+      </tr>
+    {/each}
+  </DataTable>
+{/snippet}
+
+<DiagnosticSection
+  title="Test Report"
+  ariaLabel="Test report"
+  meta={reportSummaryMeta}
+  alert={report.warnings.length > 0 ? warningsAlert : undefined}
+  disclosure={report.suites.length > 1
+    ? {
+        label: `Suites (${report.suites.length})`,
+        meta: `${report.suites.length} suites`,
+        content: suiteBreakdown,
+      }
+    : undefined}
+  spacing="relaxed"
 >
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-      <h3 class="font-mono text-xs font-semibold tracking-wide text-fg-primary uppercase">
-        Test Report
-      </h3>
-      {#if totalTests > 0}
-        <span class="font-mono text-xs text-fg-secondary">
-          {totalTests}
-          {totalTests === 1 ? "test" : "tests"}
-          {#if totalDuration !== null}· {totalDuration}{/if}
-        </span>
-      {/if}
-    </div>
-
-    <div class="flex flex-wrap items-center gap-2">
-      <StatusBadge tone="ok" label={`${report.passed} passed`} size="sm" live={false} />
-      <StatusBadge
-        tone={report.failed > 0 ? "error" : "neutral"}
-        label={`${report.failed} failed`}
-        size="sm"
-        live={false}
-      />
-      {#if report.errored > 0}
-        <StatusBadge tone="warning" label={`${report.errored} errored`} size="sm" live={false} />
-      {/if}
-      {#if report.skipped > 0}
-        <StatusBadge tone="neutral" label={`${report.skipped} skipped`} size="sm" live={false} />
-      {/if}
-    </div>
-  </div>
-
-  {#if report.warnings.length > 0}
-    <AlertBanner tone="warning" title="Test report warnings">
-      <ul class="list-disc space-y-1 pl-4 font-mono text-xs">
-        {#each report.warnings as warning}
-          <li class="wrap-anywhere">{warning}</li>
-        {/each}
-      </ul>
-    </AlertBanner>
-  {/if}
-
-  {#if report.suites.length > 1}
-    <details
-      class="overflow-hidden rounded-control border border-border-subtle bg-surface-elevated/30"
-    >
-      <summary
-        class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-fg-secondary
-               select-none hover:text-fg-primary"
-      >
-        Suites ({report.suites.length})
-      </summary>
-      <DataTable
-        variant="embedded"
-        density="compact"
-        caption="Test suite breakdown"
-        columns={suiteColumns}
-        class="border-t border-border-subtle"
-      >
-        {#each report.suites as suite}
-          {@const suiteDur = formatTestDuration(suite.durationMs)}
-          <tr class="transition-colors hover:bg-surface-subtle">
-            <td class="px-4 py-2 font-mono text-xs wrap-anywhere text-fg-primary">{suite.name}</td>
-            <td class="px-4 py-2 text-right font-mono text-xs text-status-ok-text">
-              {suite.passed}
-            </td>
-            <td
-              class={[
-                "px-4 py-2 text-right font-mono text-xs",
-                suite.failed > 0 ? "font-semibold text-status-error-text" : "text-fg-muted",
-              ]}
-            >
-              {suite.failed}
-            </td>
-            <td
-              class={[
-                "px-4 py-2 text-right font-mono text-xs",
-                suite.errored > 0 ? "font-semibold text-status-warning-text" : "text-fg-muted",
-              ]}
-            >
-              {suite.errored}
-            </td>
-            <td class="px-4 py-2 text-right font-mono text-xs text-fg-secondary">
-              {suite.skipped}
-            </td>
-            <td class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-muted">
-              {suiteDur ?? "—"}
-            </td>
-          </tr>
-        {/each}
-      </DataTable>
-    </details>
-  {/if}
+  {#snippet badges()}
+    <StatusBadge tone="ok" label={`${report.passed} passed`} size="sm" live={false} />
+    <StatusBadge
+      tone={report.failed > 0 ? "error" : "neutral"}
+      label={`${report.failed} failed`}
+      size="sm"
+      live={false}
+    />
+    {#if report.errored > 0}
+      <StatusBadge tone="warning" label={`${report.errored} errored`} size="sm" live={false} />
+    {/if}
+    {#if report.skipped > 0}
+      <StatusBadge tone="neutral" label={`${report.skipped} skipped`} size="sm" live={false} />
+    {/if}
+  {/snippet}
 
   {#if report.failures.length > 0}
     <div class="space-y-2.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h4 class="font-mono text-xs font-semibold text-status-error-text">
+        <h4 class="font-mono text-xs font-semibold text-status-error-text tabular-nums">
           Failing tests ({failureCountSummary})
         </h4>
         <div class="flex flex-wrap items-center gap-2">
@@ -241,7 +243,7 @@
         <ul class="space-y-2">
           {#each filteredFailures as { failure, index } (index)}
             {@const isExpanded = expandedIndices.has(index)}
-            {@const duration = formatTestDuration(failure.durationMs)}
+            {@const duration = formatDurationMs(failure.durationMs)}
             {@const displayName = formatFailureDisplayName(failure)}
             {@const panelId = `${panelPrefix}-failure-${index}`}
             <li>
@@ -303,7 +305,9 @@
                       </span>
                     </span>
                     {#if duration !== null}
-                      <span class="shrink-0 font-mono text-xs text-fg-muted">{duration}</span>
+                      <span class="shrink-0 font-mono text-xs text-fg-muted tabular-nums">
+                        {duration}
+                      </span>
                     {/if}
                   </Button>
                   {#if displayName.length > 0}
@@ -394,17 +398,17 @@
       {/if}
 
       {#if report.truncatedFailures > 0}
-        <p class="font-mono text-xs text-fg-muted">
+        <p class="font-mono text-xs text-fg-muted tabular-nums">
           +{report.truncatedFailures} more failing {truncatedLabel} omitted; see raw job log below.
         </p>
       {/if}
     </div>
   {:else if totalBroken === 0 && totalTests > 0}
-    <p class="font-mono text-xs text-status-ok-text">
+    <p class="font-mono text-xs text-status-ok-text tabular-nums">
       All {report.passed}
       {report.passed === 1 ? "test" : "tests"} passed{report.skipped > 0
         ? ` (${report.skipped} skipped)`
         : ""}.
     </p>
   {/if}
-</section>
+</DiagnosticSection>

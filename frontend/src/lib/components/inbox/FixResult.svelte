@@ -1,15 +1,15 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import {
-    AlertBanner,
-    Button,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable from "$lib/components/ui/DataTable.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { dueText } from "$lib/inbox";
+  import { assertInvariant } from "$lib/invariant";
   import {
     VERDICTS,
     beforeLines,
@@ -35,14 +35,63 @@
   const decision = $derived(fix.decision);
   const verdict = $derived(decision ? verdictOf(decision.verdict) : null);
   const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
-  const cell = "px-3 py-2 align-top text-sm";
+  const cell = "px-4 py-2.5 align-top text-sm";
+  const columns = [
+    { label: "Check" },
+    { label: "Before" },
+    { label: "After the deploy" },
+    { label: "Verdict" },
+  ] as const;
 
-  const submitting: SubmitFunction = () => {
+  const submitting: SubmitFunction = ({ cancel }) => {
+    if (isPending) {
+      cancel();
+      return;
+    }
     isPending = true;
     return async ({ update }) => {
       try {
         await update({ reset: false });
       } finally {
+        assertInvariant(isPending, "submitting must own pending state");
+        isPending = false;
+      }
+    };
+  };
+
+  const submittingAnswer: SubmitFunction = async (input) => {
+    if (isPending) {
+      input.cancel();
+      return;
+    }
+    isPending = true;
+    let cancelled = false;
+    let after: Awaited<ReturnType<SubmitFunction>>;
+    try {
+      after = await onanswer({
+        ...input,
+        cancel: () => {
+          cancelled = true;
+          input.cancel();
+        },
+      });
+    } catch (caught) {
+      isPending = false;
+      throw caught;
+    }
+    if (cancelled) {
+      isPending = false;
+      return;
+    }
+    return async (result) => {
+      try {
+        if (typeof after === "function") {
+          await after(result);
+        } else {
+          await result.update({ reset: false });
+        }
+      } finally {
+        assertInvariant(isPending, "submittingAnswer must own pending state");
         isPending = false;
       }
     };
@@ -96,65 +145,47 @@
 
   {#if fix.rollBack}<AlertBanner>{fix.rollBack}</AlertBanner>{/if}
 
-  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <div class="overflow-x-auto" tabindex="0" role="region" aria-label="Values before and after">
-    <table class="w-full min-w-[36rem] text-left">
-      <thead class="text-xs text-fg-secondary">
-        <tr>
-          <th scope="col" class="px-3 py-2">Check</th>
-          <th scope="col" class="px-3 py-2">Before</th>
-          <th scope="col" class="px-3 py-2">After the deploy</th>
-          <th scope="col" class="px-3 py-2">Verdict</th>
-        </tr>
-      </thead>
-      <tbody class="divide-y divide-border-subtle">
-        {#each fix.rows as row}
-          {@const rowVerdict = row.verdict === null ? null : verdictOf(row.verdict)}
-          <tr>
-            <th scope="row" class={[cell, "font-medium wrap-anywhere"]}>
-              {row.check.title}
-              <span class="block text-xs font-normal text-fg-secondary">
-                {roleText(row.check)}
-                {limitText(row.check)}
-              </span>
-            </th>
-            <td class={[cell, "wrap-anywhere"]}>
-              {#each beforeLines(row) as { text, when }}
-                <span class="block">
-                  {text}
-                  <span class="text-xs text-fg-secondary">{when}</span>
-                </span>
-              {:else}
-                Not read yet
-              {/each}
-            </td>
-            <td class={[cell, "wrap-anywhere"]}>
-              {#each row.readings as reading}
-                <span class="block">
-                  {outcomeText(reading.outcome)}
-                  <span class="text-xs text-fg-secondary">{reading.label.toLowerCase()}</span>
-                </span>
-              {:else}
-                Not read yet
-              {/each}
-            </td>
-            <td class={cell}>
-              {#if rowVerdict}
-                <StatusBadge
-                  tone={rowVerdict.tone}
-                  label={rowVerdict.label}
-                  size="sm"
-                  live={false}
-                />
-              {:else}
-                <span class="text-fg-secondary">{decision ? "None" : "Not yet"}</span>
-              {/if}
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
-  </div>
+  <DataTable variant="embedded" density="compact" caption="Values before and after" {columns}>
+    {#each fix.rows as row}
+      {@const rowVerdict = row.verdict === null ? null : verdictOf(row.verdict)}
+      <tr>
+        <th scope="row" class={[cell, "font-medium wrap-anywhere"]}>
+          {row.check.title}
+          <span class="block text-xs font-normal text-fg-secondary">
+            {roleText(row.check)}
+            {limitText(row.check)}
+          </span>
+        </th>
+        <td class={[cell, "wrap-anywhere"]}>
+          {#each beforeLines(row) as { text, when }}
+            <span class="block">
+              {text}
+              <span class="text-xs text-fg-secondary">{when}</span>
+            </span>
+          {:else}
+            Not read yet
+          {/each}
+        </td>
+        <td class={[cell, "wrap-anywhere"]}>
+          {#each row.readings as reading}
+            <span class="block">
+              {outcomeText(reading.outcome)}
+              <span class="text-xs text-fg-secondary">{reading.label.toLowerCase()}</span>
+            </span>
+          {:else}
+            Not read yet
+          {/each}
+        </td>
+        <td class={cell}>
+          {#if rowVerdict}
+            <StatusBadge tone={rowVerdict.tone} label={rowVerdict.label} size="sm" live={false} />
+          {:else}
+            <span class="text-fg-secondary">{decision ? "None" : "Not yet"}</span>
+          {/if}
+        </td>
+      </tr>
+    {/each}
+  </DataTable>
 
   <div class="flex flex-wrap items-center gap-2">
     {#if canCheck}
@@ -195,9 +226,15 @@
       </form>
     {/if}
     {#if fix.canReopen}
-      <form method="POST" action="?/answerFix" use:enhance={onanswer}>
+      <form method="POST" action="?/answerFix" use:enhance={submittingAnswer}>
         <HiddenInput name="answer" value="reopen" />
-        <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-9">
+        <Button
+          type="submit"
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          disabled={isPending}
+        >
           Reopen the issue
         </Button>
       </form>
@@ -205,14 +242,20 @@
   </div>
 
   {#if fix.comment}
-    <form method="POST" action="?/answerFix" use:enhance={onanswer} class="space-y-2">
+    <form method="POST" action="?/answerFix" use:enhance={submittingAnswer} class="space-y-2">
       <HiddenInput name="answer" value="comment" />
       <details class="text-sm">
         <summary class="cursor-pointer py-1">Tell the issue on GitHub</summary>
         <pre
           class="my-2 rounded-control bg-canvas p-4 font-mono text-xs whitespace-pre-wrap
                  wrap-anywhere">{fix.comment}</pre>
-        <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-9">
+        <Button
+          type="submit"
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          disabled={isPending}
+        >
           Add this comment
         </Button>
       </details>

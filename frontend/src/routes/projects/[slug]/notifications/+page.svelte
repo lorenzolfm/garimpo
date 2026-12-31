@@ -1,31 +1,38 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
-  import { tick } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    DataTable,
-    FormField,
-    HiddenInput,
-    SectionHeading,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import { afterNavigate } from "$app/navigation";
+  import { onDestroy, tick } from "svelte";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { assertInvariant } from "$lib/invariant";
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
+  import {
+    captureDeleteFocusNeighbors,
+    deleteFocusCandidateIds,
+    type DeleteFocusNeighbors,
+    type DeleteFocusOutcome,
+  } from "$lib/list-focus";
   import {
     CHANNEL_NAME_MAX_LENGTH,
     TRIGGER_EVENT_OPTIONS,
     editorSubmitLabel,
     formatSubscribedEvents,
+    resolveNotificationPanelState,
     shouldDismissNotificationPanelOnKeydown,
     type NotificationChannelKindView,
     type NotificationPendingAction,
     type ProjectNotificationChannelView,
+    type ScopedNotificationPanel,
     type TriggerEventFilterView,
   } from "$lib/notifications";
   import type { ActionData, PageData } from "./$types";
@@ -115,12 +122,66 @@
     return { mode: "closed" };
   }
 
-  let panel = $derived(panelFor(form, data.project.id));
+  const FOCUS_CANDIDATE_IDS_MAX = 4;
+
+  let localPanel = $state<ScopedNotificationPanel<Panel> | null>(null);
+  const channelIds = $derived(channels.map((item) => item.id));
+  const panel = $derived<Panel>(
+    resolveNotificationPanelState(
+      localPanel,
+      panelFor(form, data.project.id),
+      data.project.id,
+      channelIds,
+    ),
+  );
   let pending = $state<NotificationPendingAction | null>(null);
+  let activeMutationToken = 0;
+  let focusTransitionToken = 0;
+  let destroyed = false;
+
+  function currentPanel(): Panel {
+    return panel;
+  }
+
+  function isActiveMutation(token: number, projectId: string): boolean {
+    return !destroyed && token === activeMutationToken && data.project.id === projectId;
+  }
+
+  function canRestoreFocus(focusToken: number, mutationToken: number, projectId: string): boolean {
+    return (
+      typeof document !== "undefined" &&
+      isActiveMutation(mutationToken, projectId) &&
+      focusToken === focusTransitionToken &&
+      pending === null
+    );
+  }
+
+  function setLocalPanel(projectId: string, nextPanel: Panel): number {
+    assertInvariant(projectId.trim().length > 0, "projectId must be non-empty");
+    localPanel = { projectId, panel: nextPanel };
+    focusTransitionToken += 1;
+    return focusTransitionToken;
+  }
+
   let addChannelButton = $state<HTMLButtonElement | undefined>(undefined);
   let addFirstChannelButton = $state<HTMLButtonElement | undefined>(undefined);
   let channelNameInput = $state<HTMLInputElement | undefined>(undefined);
   let keepChannelButton = $state<HTMLButtonElement | undefined>(undefined);
+
+  afterNavigate(() => {
+    activeMutationToken += 1;
+    focusTransitionToken += 1;
+    pending = null;
+    localPanel = null;
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    activeMutationToken += 1;
+    focusTransitionToken += 1;
+    pending = null;
+    localPanel = null;
+  });
 
   const kindOptions: readonly { value: NotificationChannelKindView; label: string }[] = [
     { value: "telegram", label: "Telegram bot" },
@@ -129,10 +190,72 @@
 
   const panelKind = $derived(panel.mode === "create" ? panel.kind : "telegram");
 
-  function selectKind(kind: NotificationChannelKindView) {
-    if (panel.mode === "create") {
-      panel = { ...panel, kind };
+  function focusEnabledButton(button: HTMLButtonElement | undefined): boolean {
+    if (!button || button.disabled) {
+      return false;
     }
+    button.focus();
+    return true;
+  }
+
+  function focusEnabledTriggerById(elementId: string): boolean {
+    assertInvariant(elementId.trim().length > 0, "elementId must be non-empty");
+    if (typeof document === "undefined") {
+      return false;
+    }
+    const trigger = document.getElementById(elementId);
+    if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
+      trigger.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function focusFirstRowEditTrigger(): boolean {
+    const firstId = channels[0]?.id;
+    return firstId ? focusEnabledTriggerById(`edit-channel-${firstId}`) : false;
+  }
+
+  function restoreChannelActionFocus(
+    triggerPrefix: "test-channel" | "delete-channel-trigger",
+    neighbors: DeleteFocusNeighbors,
+    outcome: DeleteFocusOutcome,
+  ) {
+    const candidateIds = deleteFocusCandidateIds(neighbors, outcome, channels[0]?.id ?? null);
+    assertInvariant(
+      candidateIds.length <= FOCUS_CANDIDATE_IDS_MAX,
+      `candidateIds length ${candidateIds.length} exceeds ${FOCUS_CANDIDATE_IDS_MAX}`,
+    );
+    for (let index = 0; index < candidateIds.length; index += 1) {
+      if (focusEnabledTriggerById(`${triggerPrefix}-${candidateIds[index]}`)) {
+        return;
+      }
+    }
+    if (focusEnabledButton(addFirstChannelButton)) {
+      return;
+    }
+    if (focusEnabledButton(addChannelButton)) {
+      return;
+    }
+    focusFirstRowEditTrigger();
+  }
+
+  function isFocusInsideDeleteControls(channelId: string): boolean {
+    assertInvariant(channelId.trim().length > 0, "channelId must be non-empty");
+    if (typeof document === "undefined") {
+      return false;
+    }
+    const row = document.getElementById(`delete-channel-${channelId}`);
+    const trigger = document.getElementById(`delete-channel-trigger-${channelId}`);
+    const active = document.activeElement;
+    return Boolean(row?.contains(active) || trigger?.contains(active));
+  }
+
+  function selectKind(kind: NotificationChannelKindView) {
+    if (pending !== null || panel.mode !== "create") {
+      return;
+    }
+    setLocalPanel(data.project.id, { ...panel, kind });
   }
 
   function scrollEditorIntoView() {
@@ -147,8 +270,20 @@
     });
   }
 
+  function focusChannelEditor() {
+    scrollEditorIntoView();
+    if (channelNameInput && !channelNameInput.disabled) {
+      channelNameInput.focus({ preventScroll: true });
+    }
+  }
+
   async function openCreateForm(source: "header" | "empty") {
-    panel = {
+    if (pending !== null || channelCount === null || atLimit) {
+      return;
+    }
+    const token = activeMutationToken;
+    const projectId = data.project.id;
+    const focusToken = setLocalPanel(projectId, {
       mode: "create",
       source,
       kind: "telegram",
@@ -160,14 +295,22 @@
       notifyOnRecovery: true,
       notifyOnFuzzCrash: true,
       triggerEvents: [],
-    };
+    });
     await tick();
-    scrollEditorIntoView();
-    channelNameInput?.focus({ preventScroll: true });
+    if (!canRestoreFocus(focusToken, token, projectId) || currentPanel().mode !== "create") {
+      return;
+    }
+    focusChannelEditor();
   }
 
   async function openEditForm(channel: ProjectNotificationChannelView) {
-    panel = {
+    assertInvariant(channel.id.trim().length > 0, "channel.id must be non-empty");
+    if (pending !== null) {
+      return;
+    }
+    const token = activeMutationToken;
+    const projectId = data.project.id;
+    const focusToken = setLocalPanel(projectId, {
       mode: "edit",
       channelId: channel.id,
       kind: channel.kind,
@@ -181,51 +324,90 @@
       notifyOnRecovery: channel.notifyOnRecovery,
       notifyOnFuzzCrash: channel.notifyOnFuzzCrash,
       triggerEvents: [...channel.triggerEvents],
-    };
+    });
     await tick();
-    scrollEditorIntoView();
-    channelNameInput?.focus({ preventScroll: true });
+    const activePanel = currentPanel();
+    if (
+      !canRestoreFocus(focusToken, token, projectId) ||
+      activePanel.mode !== "edit" ||
+      activePanel.channelId !== channel.id
+    ) {
+      return;
+    }
+    focusChannelEditor();
   }
 
   async function closeForm() {
-    if (panel.mode === "closed") {
+    if (pending !== null || panel.mode === "closed") {
       return;
     }
     const previous = panel;
-    panel = { mode: "closed" };
+    const token = activeMutationToken;
+    const projectId = data.project.id;
+    const focusToken = setLocalPanel(projectId, { mode: "closed" });
     await tick();
-    if (previous.mode === "create" && previous.source === "empty" && addFirstChannelButton) {
-      addFirstChannelButton.focus();
+    if (!canRestoreFocus(focusToken, token, projectId) || currentPanel().mode !== "closed") {
+      return;
+    }
+    if (
+      previous.mode === "create" &&
+      previous.source === "empty" &&
+      focusEnabledButton(addFirstChannelButton)
+    ) {
       return;
     }
     if (previous.mode === "edit" || previous.mode === "delete") {
       const prefix = previous.mode === "edit" ? "edit-channel" : "delete-channel-trigger";
-      const trigger = document.getElementById(`${prefix}-${previous.channelId}`);
-      if (trigger) {
-        trigger.focus();
+      if (focusEnabledTriggerById(`${prefix}-${previous.channelId}`)) {
         return;
       }
     }
-    addChannelButton?.focus();
+    if (focusEnabledButton(addChannelButton)) {
+      return;
+    }
+    focusFirstRowEditTrigger();
   }
 
   async function toggleDelete(channelId: string) {
+    assertInvariant(channelId.trim().length > 0, "channelId must be non-empty");
+    if (pending !== null) {
+      return;
+    }
     if (panel.mode === "delete" && panel.channelId === channelId) {
       await closeForm();
       return;
     }
-    panel = { mode: "delete", channelId };
+    const token = activeMutationToken;
+    const projectId = data.project.id;
+    const focusToken = setLocalPanel(projectId, { mode: "delete", channelId });
     await tick();
-    keepChannelButton?.focus();
+    const activePanel = currentPanel();
+    if (
+      !canRestoreFocus(focusToken, token, projectId) ||
+      activePanel.mode !== "delete" ||
+      activePanel.channelId !== channelId
+    ) {
+      return;
+    }
+    focusEnabledButton(keepChannelButton);
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    const hasModalOpen = typeof document !== "undefined" && hasExternalOpenDialog(document, null);
+    if (typeof document === "undefined") {
+      return;
+    }
+    const panelContext =
+      panel.mode === "delete"
+        ? {
+            panelMode: "delete" as const,
+            focusInsideDeleteControls: isFocusInsideDeleteControls(panel.channelId),
+          }
+        : { panelMode: panel.mode };
     if (
       !shouldDismissNotificationPanelOnKeydown(event, {
-        panelOpen: panel.mode !== "closed",
+        ...panelContext,
         hasPendingAction: pending !== null,
-        hasExternalOpenDialog: hasModalOpen,
+        hasExternalOpenDialog: hasExternalOpenDialog(document, null),
       })
     ) {
       return;
@@ -393,16 +575,73 @@
               cancel();
               return;
             }
+            const token = ++activeMutationToken;
+            const submittedProjectId = data.project.id;
             const source = panel.mode === "create" ? panel.source : undefined;
+            const editedChannelId = panel.mode === "edit" ? panel.channelId : null;
             pending = { kind: panel.mode };
-            return async ({ update }) => {
+            return async ({ result, update }) => {
               try {
+                if (!isActiveMutation(token, submittedProjectId)) {
+                  return;
+                }
                 await update({ reset: false });
-                if (source && panel.mode === "create") {
-                  panel = { ...panel, source };
+                if (!isActiveMutation(token, submittedProjectId)) {
+                  return;
+                }
+                localPanel = null;
+                const syncedPanel = currentPanel();
+                if (source && syncedPanel.mode === "create") {
+                  localPanel = {
+                    projectId: submittedProjectId,
+                    panel: { ...syncedPanel, source },
+                  };
                 }
               } finally {
-                pending = null;
+                if (
+                  isActiveMutation(token, submittedProjectId) &&
+                  (pending?.kind === "create" || pending?.kind === "edit")
+                ) {
+                  pending = null;
+                }
+              }
+              if (result.type === "redirect" || !isActiveMutation(token, submittedProjectId)) {
+                return;
+              }
+              const focusToken = ++focusTransitionToken;
+              await tick();
+              if (!canRestoreFocus(focusToken, token, submittedProjectId)) {
+                return;
+              }
+              const activePanel = currentPanel();
+              if (activePanel.mode === "closed") {
+                const savedChannelId =
+                  (form?.intent === "create" || form?.intent === "update") &&
+                  "saved" in form &&
+                  form.saved
+                    ? form.channel.id
+                    : editedChannelId;
+                if (
+                  editedChannelId !== null &&
+                  focusEnabledTriggerById(`edit-channel-${editedChannelId}`)
+                ) {
+                  return;
+                }
+                if (source === "empty" && focusEnabledButton(addFirstChannelButton)) {
+                  return;
+                }
+                if (focusEnabledButton(addChannelButton)) {
+                  return;
+                }
+                if (
+                  savedChannelId !== null &&
+                  focusEnabledTriggerById(`edit-channel-${savedChannelId}`)
+                ) {
+                  return;
+                }
+                focusFirstRowEditTrigger();
+              } else if (activePanel.mode === "create" || activePanel.mode === "edit") {
+                focusChannelEditor();
               }
             };
           }}
@@ -419,6 +658,7 @@
                 bind:element={channelNameInput}
                 id="notify-name"
                 name="name"
+                disabled={pending !== null}
                 value={panel.name}
                 placeholder="release-alerts"
                 required
@@ -431,6 +671,7 @@
                 id="notify-kind"
                 name="kind"
                 label="Channel type"
+                disabled={pending !== null}
                 bind:value={() => panelKind, selectKind}
               >
                 {#each kindOptions as option (option.value)}
@@ -466,6 +707,7 @@
                   type="password"
                   autocomplete="off"
                   mono
+                  disabled={pending !== null}
                   required={panel.mode === "create"}
                   aria-describedby="notify-telegram-token-hint"
                   placeholder={panel.mode === "edit"
@@ -483,6 +725,7 @@
                   name="telegramChatId"
                   value={panel.telegramChatId}
                   mono
+                  disabled={pending !== null}
                   required={panel.mode === "create"}
                   aria-describedby="notify-telegram-chat-id-hint"
                   placeholder="-1001234567890"
@@ -504,6 +747,7 @@
                   type="url"
                   autocomplete="off"
                   mono
+                  disabled={pending !== null}
                   required={panel.mode === "create"}
                   aria-describedby="notify-webhook-url-hint"
                   placeholder={panel.mode === "edit"
@@ -527,6 +771,7 @@
                   type="password"
                   autocomplete="off"
                   mono
+                  disabled={pending !== null}
                   aria-describedby="notify-signing-secret-hint"
                   placeholder={panel.mode === "edit" && panel.hasSigningSecret
                     ? "Secret configured — enter new value to rotate"
@@ -541,6 +786,7 @@
             {#if panel.mode === "edit" && panel.hasSigningSecret}
               <CheckboxInput
                 name="clearSigningSecret"
+                disabled={pending !== null}
                 label="Clear existing signing secret"
                 description="Stop signing requests unless a replacement secret is entered above."
               />
@@ -555,18 +801,21 @@
               <CheckboxInput
                 name="notifyOnFailure"
                 checked={panel.notifyOnFailure}
+                disabled={pending !== null}
                 label="Run failed"
                 description="CI, scheduled, or mutation run finishes failed."
               />
               <CheckboxInput
                 name="notifyOnRecovery"
                 checked={panel.notifyOnRecovery}
+                disabled={pending !== null}
                 label="Run recovered"
                 description="Run succeeds after a prior failure on the same ref."
               />
               <CheckboxInput
                 name="notifyOnFuzzCrash"
                 checked={panel.notifyOnFuzzCrash}
+                disabled={pending !== null}
                 label="Fuzz crash"
                 description="A fuzzing job records a crash."
               />
@@ -580,6 +829,7 @@
                 name="branchPattern"
                 value={panel.branchPattern}
                 mono
+                disabled={pending !== null}
                 aria-describedby="notify-branch-pattern-hint"
                 placeholder="refs/heads/main"
               />
@@ -598,6 +848,7 @@
                     name="triggerEvents"
                     value={option.value}
                     checked={panel.triggerEvents.includes(option.value)}
+                    disabled={pending !== null}
                     label={option.label}
                   />
                 {/each}
@@ -611,6 +862,7 @@
           <CheckboxInput
             name="enabled"
             checked={panel.enabled}
+            disabled={pending !== null}
             label="Channel enabled"
             description="Disabled channels retain configuration and can still be tested manually."
           />
@@ -648,7 +900,7 @@
             type="button"
             variant="primary"
             size="sm"
-            disabled={pending !== null}
+            disabled={pending !== null || atLimit}
             onclick={() => openCreateForm("empty")}
           >
             Add channel
@@ -760,13 +1012,37 @@
                     cancel();
                     return;
                   }
-                  pending = { kind: "test", channelId: channel.id };
-                  return async ({ update }) => {
+                  const token = ++activeMutationToken;
+                  const submittedProjectId = data.project.id;
+                  const testedChannelId = channel.id;
+                  const neighbors = captureDeleteFocusNeighbors(channelIds, testedChannelId);
+                  if (panel.mode === "create" || panel.mode === "edit") {
+                    localPanel = { projectId: submittedProjectId, panel };
+                  }
+                  pending = { kind: "test", channelId: testedChannelId };
+                  return async ({ result, update }) => {
                     try {
+                      if (!isActiveMutation(token, submittedProjectId)) {
+                        return;
+                      }
                       await update({ reset: false });
                     } finally {
-                      pending = null;
+                      if (isActiveMutation(token, submittedProjectId) && pending?.kind === "test") {
+                        pending = null;
+                      }
                     }
+                    if (
+                      result.type === "redirect" ||
+                      !isActiveMutation(token, submittedProjectId)
+                    ) {
+                      return;
+                    }
+                    const focusToken = ++focusTransitionToken;
+                    await tick();
+                    if (!canRestoreFocus(focusToken, token, submittedProjectId)) {
+                      return;
+                    }
+                    restoreChannelActionFocus("test-channel", neighbors, "retained");
                   };
                 }}
               >
@@ -774,6 +1050,7 @@
                 <HiddenInput name="channelId" value={channel.id} />
                 <HiddenInput name="channelName" value={channel.name} />
                 <Button
+                  id={`test-channel-${channel.id}`}
                   type="submit"
                   variant="secondary"
                   size="sm"
@@ -831,13 +1108,48 @@
                     cancel();
                     return;
                   }
-                  pending = { kind: "delete", channelId: channel.id };
-                  return async ({ update }) => {
+                  const token = ++activeMutationToken;
+                  const submittedProjectId = data.project.id;
+                  const deletingId = channel.id;
+                  const neighbors = captureDeleteFocusNeighbors(channelIds, deletingId);
+                  pending = { kind: "delete", channelId: deletingId };
+                  return async ({ result, update }) => {
                     try {
+                      if (!isActiveMutation(token, submittedProjectId)) {
+                        return;
+                      }
                       await update({ reset: false });
+                      if (!isActiveMutation(token, submittedProjectId)) {
+                        return;
+                      }
+                      localPanel = null;
                     } finally {
-                      pending = null;
+                      if (
+                        isActiveMutation(token, submittedProjectId) &&
+                        pending?.kind === "delete"
+                      ) {
+                        pending = null;
+                      }
                     }
+                    if (
+                      result.type === "redirect" ||
+                      !isActiveMutation(token, submittedProjectId)
+                    ) {
+                      return;
+                    }
+                    const focusToken = ++focusTransitionToken;
+                    await tick();
+                    if (
+                      !canRestoreFocus(focusToken, token, submittedProjectId) ||
+                      currentPanel().mode !== "closed"
+                    ) {
+                      return;
+                    }
+                    restoreChannelActionFocus(
+                      "delete-channel-trigger",
+                      neighbors,
+                      result.type === "success" ? "deleted" : "retained",
+                    );
                   };
                 }}
               >

@@ -29,21 +29,6 @@ severity = "warning"
 title = "Errors"
 "#;
     const QUEUE: &str = "SELECT count(*) FROM shop.orders WHERE state = 'waiting'";
-    const INTEGRATIONS: &str = r#"
-project = "shop"
-reads = "How many orders wait."
-
-[postgres]
-host = "127.0.0.1"
-port = 5432
-database = "shop"
-user = "garimpo"
-password_file = "/run/secrets/shop"
-
-[[postgres.table]]
-name = "shop.orders"
-columns = ["state"]
-"#;
 
     #[derive(Clone)]
     struct Seen {
@@ -51,8 +36,6 @@ columns = ["state"]
         is_reporting: bool,
         restarts: f64,
         not_ready: f64,
-        queue: u32,
-        queue_takes: time::Duration,
         running: Vec<&'static str>,
         holds: Vec<&'static str>,
         is_open: bool,
@@ -143,78 +126,31 @@ columns = ["state"]
         }
     }
 
-    impl features::integrations::Reader for World {
-        fn database<'a>(
-            &'a self,
-            _: &'a integrations::config::Postgres,
-            ask: features::integrations::DatabaseAsk<'a>,
-        ) -> features::integrations::Reading<'a, features::integrations::DatabaseAnswer> {
-            let seen = self.now();
-            let asked_at = *self.clock.lock().unwrap();
-            self.looks.lock().unwrap().push((ask.sql.to_owned(), asked_at));
-            *self.clock.lock().unwrap() += seen.queue_takes;
-            let rows = integrations::answer::Rows {
-                columns: vec!["count".to_owned()],
-                masked: Vec::new(),
-                rows: vec![vec![Some(seen.queue.to_string())]],
-                redacted: 0,
-                bytes: 2,
-                cut: false,
-            };
-            let answer = features::integrations::DatabaseAnswer { rows, cost: 1.0 };
-            Box::pin(std::future::ready(Ok(answer)))
-        }
-
-        fn github<'a>(
-            &'a self,
-            _: &'a features::integrations::Repository,
-            ask: &'a features::integrations::GithubAsk,
-        ) -> features::integrations::Reading<'a, features::integrations::GithubAnswer> {
-            unreachable!("no check asks GitHub {ask:?}")
-        }
-
-        fn page<'a>(
-            &'a self,
-            _: &'a integrations::config::Site,
-            path: &'a str,
-        ) -> features::integrations::Reading<'a, features::integrations::PageAnswer> {
-            unreachable!("no check reads {path}")
-        }
-
-        fn audit<'a>(
-            &'a self,
-            _: &'a integrations::config::Site,
-            _: &'a integrations::config::Audit,
-            path: &'a str,
-            _: features::integrations::Device,
-        ) -> features::integrations::Reading<'a, integrations::audit::Report> {
-            unreachable!("no check audits {path}")
-        }
-    }
-
-    impl features::loops::IssueTracker for World {
+    impl features::fixes::tracking::IssueTracker for World {
         fn track_issue<'a>(
             &'a self,
             _: &'a database::types::GithubLogin,
             _: &'a database::types::GithubRepoName,
             _: Option<database::types::PositiveBigint>,
             issue_number: database::types::PositiveInteger,
-        ) -> features::loops::Tracking<'a> {
+        ) -> features::fixes::tracking::Tracking<'a> {
             assert_eq!(*issue_number, 7);
             let seen = self.now();
             let closed_by = seen
                 .merged_at
-                .map(|at| features::loops::ClosingPullRequest {
-                    number: 8.try_into().unwrap(),
-                    state: features::loops::PullRequestState::Merged,
-                    merge: Some(features::loops::Merge {
-                        at,
-                        commit: Some("a".repeat(40).parse().unwrap()),
-                    }),
+                .map(|at| {
+                    features::fixes::tracking::ClosingPullRequest::Merged(
+                        database::queries::fixes::Merge {
+                            pull_request: 8.try_into().unwrap(),
+                            at,
+                            commit: Some("a".repeat(40).parse().unwrap()),
+                        },
+                    )
                 })
                 .into_iter()
                 .collect();
-            let issue = features::loops::TrackedIssue { is_open: seen.is_open, closed_by };
+            let issue =
+                features::fixes::tracking::TrackedIssue { is_open: seen.is_open, closed_by };
             Box::pin(std::future::ready(Ok(issue)))
         }
     }
@@ -290,7 +226,6 @@ columns = ["state"]
         database: database_runtime::Database,
         closer: database_runtime::Closer,
         config: std::sync::Arc<sentinel::config::Config>,
-        integrations: features::integrations::Configs,
         world: World,
     }
 
@@ -324,8 +259,6 @@ columns = ["state"]
                 is_reporting: true,
                 restarts: 0.0,
                 not_ready: 0.0,
-                queue: 10,
-                queue_takes: time::Duration::ZERO,
                 running: vec![OLD],
                 holds: vec![FIX, LATER],
                 is_open: true,
@@ -333,18 +266,7 @@ columns = ["state"]
             };
             let world = World::new(&clock, seen);
             let config = std::sync::Arc::new(sentinel::config::parse(CONFIG).unwrap());
-            let integrations = integrations::config::parse(INTEGRATIONS).unwrap();
-            let integrations = features::integrations::Configs::new([integrations]).unwrap();
-            let bench = Self {
-                test_database,
-                client,
-                clock,
-                database,
-                closer,
-                config,
-                integrations,
-                world,
-            };
+            let bench = Self { test_database, client, clock, database, closer, config, world };
             let evidence = serde_json::json!({
                 "kind": "metric", "datasource_uid": "mimir", "query": QUERY, "value": 9.0,
                 "comparison": ">", "threshold": 5.0, "labels": [],
@@ -490,11 +412,6 @@ columns = ["state"]
                 eyes: Some(&self.world),
                 github: Some(&self.world),
                 signals: None,
-                integrations: Some(features::integrations::Integrations {
-                    pool: &pool,
-                    configs: &self.integrations,
-                    reader: &self.world,
-                }),
             };
             let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
             let looking = features::fixes::watch::look_at_due(sources, || false);
@@ -736,7 +653,7 @@ columns = ["state"]
         let prepared = bench.prepare().await;
         assert!(prepared.is_again);
         let pool = bench.pool();
-        let draft = features::loops::brief::Draft::parse("Errors", "Try the other way.").unwrap();
+        let draft = features::brief::Draft::parse("Errors", "Try the other way.").unwrap();
         let again = features::fixes::acts::again(
             &pool,
             Some(&bench.world),
@@ -1291,66 +1208,19 @@ columns = ["state"]
     }
 
     #[tokio::test]
-    async fn a_database_is_read_each_hour_between_the_merge_and_the_deploy() {
-        for (blind, after, expected) in [
-            (time::Duration::ZERO, 40, Verdict::NotFixed),
-            (time::Duration::ZERO, 90, Verdict::Worse),
-            (HOUR * 2, 90, Verdict::NotFixed),
-        ] {
-            let bench = Bench::start().await;
-            bench.file_with_a_queue().await;
-            let started_at = bench.now();
-            bench.look().await;
-            bench.merge().await;
-            let merged_at = bench.now();
-            bench.world.set(|seen| seen.queue = 40);
-            for _ in 0..13 {
-                bench.after(MINUTE * 5).await;
-            }
-            let read_at = [started_at, merged_at, merged_at + HOUR];
-            assert_eq!(bench.world.looks_for(QUEUE), read_at);
-            *bench.clock.lock().unwrap() += blind;
-            bench.deploy(&[FIX]).await;
-            let fix = bench.fix().await;
-            let expected_before = if blind.is_zero() {
-                sentinel::check::Reading::Found(40.0)
-            } else {
-                sentinel::check::Reading::Unreadable(
-                    "it wasn't read in the 2 hours before the deploy".to_owned(),
-                )
-            };
-            assert_eq!(*before_deploy(row(&fix, "Waiting orders")), expected_before);
-            assert!(bench.world.looks_for(QUEUE).is_empty(), "a database has no past");
-            bench.world.set(|seen| (seen.errors, seen.queue) = (Some(1.0), after));
-            let (verdict, reason) = bench.end_the_watch().await;
-            assert_eq!(verdict, expected, "{reason}");
-            assert!(reason.contains("Waiting orders"), "{reason}");
-            bench.end();
-        }
-    }
-
-    #[tokio::test]
-    async fn a_slow_database_is_not_skipped_when_garimpo_looks_only_each_hour() {
+    async fn a_stored_database_check_is_unreadable_without_failing_the_watch() {
         let bench = Bench::start().await;
         bench.file_with_a_queue().await;
         bench.look().await;
         bench.merge().await;
-        bench.after(DAY * 3).await;
-        bench.world.looks_for(QUEUE);
-        bench.world.set(|seen| seen.queue_takes = time::Duration::seconds(10));
-        for queue in [20, 30, 40] {
-            bench.world.set(|seen| seen.queue = queue);
-            *bench.clock.lock().unwrap() = bench.fix().await.next_look_at.unwrap();
-            let looked_at = bench.now();
-            bench.look().await;
-            assert_eq!(bench.world.looks_for(QUEUE), [looked_at]);
-        }
-        *bench.clock.lock().unwrap() = bench.fix().await.next_look_at.unwrap() - MINUTE * 5;
         bench.deploy(&[FIX]).await;
         let fix = bench.fix().await;
         let queue = row(&fix, "Waiting orders");
-        assert_eq!(*before_deploy(queue), sentinel::check::Reading::Found(40.0));
-        assert!(queue.before_deploy.as_ref().unwrap().at < fix.deployed_at.unwrap());
+        assert!(matches!(before_deploy(queue), sentinel::check::Reading::Unreadable(_)));
+        bench.world.set(|seen| seen.errors = Some(1.0));
+        let (verdict, reason) = bench.end_the_watch().await;
+        assert_eq!(verdict, Verdict::CantTell, "{reason}");
+        assert_eq!(bench.world.looks_for(QUEUE), Vec::<time::OffsetDateTime>::new());
         bench.end();
     }
 }

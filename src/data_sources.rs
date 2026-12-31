@@ -311,40 +311,6 @@ impl GrafanaConnector {
 }
 
 impl features::signals::SignalReader for GrafanaConnector {
-    fn metric_names<'a>(
-        &'a self,
-        place: features::signals::Place<'a>,
-        scoped: &'a sentinel::scope::ScopedPromql,
-    ) -> features::signals::Reading<'a, Vec<String>> {
-        Box::pin(async move {
-            let Feed { grafana, uid, range } = self.feed(place).await?;
-            grafana.metric_names(&uid, scoped, range).await.map_err(|error| unread(&error))
-        })
-    }
-
-    fn described_series<'a>(
-        &'a self,
-        place: features::signals::Place<'a>,
-        scoped: &'a sentinel::scope::ScopedPromql,
-        limit: u32,
-    ) -> features::signals::Reading<'a, features::signals::DescribedSeries> {
-        Box::pin(async move {
-            let Feed { grafana, uid, range } = self.feed(place).await?;
-            let series = grafana
-                .metric_series(&uid, scoped, range, limit)
-                .await
-                .map_err(|error| unread(&error))?;
-            let types = match grafana.metric_types(&uid).await {
-                Ok(types) => types,
-                Err(error) => {
-                    tracing::warn!(%error, "a feed doesn't tell the types of its metrics");
-                    features::signals::MetricTypes::new()
-                },
-            };
-            Ok(features::signals::DescribedSeries { series, types })
-        })
-    }
-
     fn metrics<'a>(
         &'a self,
         place: features::signals::Place<'a>,
@@ -358,17 +324,6 @@ impl features::signals::SignalReader for GrafanaConnector {
                 .metrics_range(&uid, scoped, range, step, limit)
                 .await
                 .map_err(|error| unread(&error))
-        })
-    }
-
-    fn log_streams<'a>(
-        &'a self,
-        place: features::signals::Place<'a>,
-        scoped: &'a sentinel::scope::ScopedLogql,
-    ) -> features::signals::Reading<'a, Vec<features::signals::Labels>> {
-        Box::pin(async move {
-            let Feed { grafana, uid, range } = self.feed(place).await?;
-            grafana.log_streams(&uid, scoped, range).await.map_err(|error| unread(&error))
         })
     }
 
@@ -395,22 +350,6 @@ impl features::signals::SignalReader for GrafanaConnector {
             let Feed { grafana, uid, range } = self.feed(place).await?;
             grafana
                 .log_counts(&uid, scoped, range, counted, step)
-                .await
-                .map_err(|error| unread(&error))
-        })
-    }
-
-    fn spans<'a>(
-        &'a self,
-        place: features::signals::Place<'a>,
-        scoped: &'a sentinel::scope::ScopedTraceql,
-        traces: u32,
-        spans_per_trace: u32,
-    ) -> features::signals::Reading<'a, sentinel::sources::FoundSpans> {
-        Box::pin(async move {
-            let Feed { grafana, uid, range } = self.feed(place).await?;
-            grafana
-                .spans(&uid, scoped, range, traces, spans_per_trace)
                 .await
                 .map_err(|error| unread(&error))
         })

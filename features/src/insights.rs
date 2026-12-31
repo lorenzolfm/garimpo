@@ -831,7 +831,7 @@ pub async fn handoff(
     issue_opener: Option<&dyn IssueOpener>,
     insight_id: database::types::InsightId,
     option_index: Option<usize>,
-    written: Option<&crate::loops::brief::Draft>,
+    written: Option<&crate::brief::Draft>,
     by: crate::inbox::deeds::By,
 ) -> Result<HandoffInsightOutcome, database::Error> {
     let Some(opener) = issue_opener else {

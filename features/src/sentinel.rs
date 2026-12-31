@@ -1,6 +1,5 @@
 pub mod filing;
 pub mod flaky;
-pub mod investigation;
 pub mod learning;
 pub mod observability;
 pub mod restarts;
@@ -139,7 +138,6 @@ pub struct ListedFindings {
 pub struct FindingDetail {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub suggestion: Option<suggestions::Suggestion>,
-    pub investigation: Option<investigation::Investigation>,
     pub sightings: Vec<database::queries::sentinel::SentinelSighting>,
     pub actions: Vec<database::queries::sentinel::SentinelAction>,
 }
@@ -738,11 +736,9 @@ pub async fn get_finding(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
-        let investigation = investigation::load(connection, &fingerprint).await?;
         Ok(GetFindingOutcome::Found(Box::new(FindingDetail {
             finding,
             suggestion,
-            investigation,
             sightings,
             actions,
         })))
@@ -761,7 +757,6 @@ pub struct FilingStatus {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub filing: Filing,
     pub suggestion: Option<suggestions::Suggestion>,
-    pub investigation: Option<investigation::Investigation>,
 }
 
 pub async fn filing_status(
@@ -806,8 +801,7 @@ pub async fn filing_status(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
-        let investigation = investigation::load(connection, &fingerprint).await?;
-        let status = FilingStatus { finding, filing, suggestion, investigation };
+        let status = FilingStatus { finding, filing, suggestion };
         Ok(GetFindingOutcome::Found(Box::new(status)))
     })
     .await
@@ -1065,7 +1059,27 @@ pub enum CommitPlanOutcome {
 
 enum ActionSlot {
     Ready(Box<database::queries::sentinel::SentinelAction>),
-    PendingInsert,
+    PendingInsert(database::types::sentinel::SentinelFingerprint),
+    PendingRefresh(database::types::SentinelActionId),
+}
+
+struct PendingRefresh {
+    id: database::types::SentinelActionId,
+    write: suggestions::SentinelWrite,
+    issue: Option<database::queries::sentinel::IssueRef>,
+}
+
+enum PendingAction {
+    Recorded(database::queries::sentinel::NewSentinelAction),
+    Suggested {
+        fingerprint: database::types::sentinel::SentinelFingerprint,
+        kind: database::types::sentinel::SentinelActionKind,
+        issue: Option<database::queries::sentinel::IssueRef>,
+        grade: Option<database::types::inbox::InboxGrade>,
+        explained: bool,
+        created_at: time::OffsetDateTime,
+        write: suggestions::SentinelWrite,
+    },
 }
 
 struct CommitState {
@@ -1082,7 +1096,10 @@ struct CommitState {
         database::queries::sentinel::SentinelAction,
     >,
     action_slots: Vec<ActionSlot>,
-    pending_recorded: Vec<database::queries::sentinel::NewSentinelAction>,
+    pending_withdrawals: Vec<database::types::SentinelActionId>,
+    pending_explanations: Vec<database::queries::sentinel::ReplaceExplanation>,
+    pending_refreshes: Vec<PendingRefresh>,
+    pending_actions: Vec<PendingAction>,
 }
 
 pub async fn commit_plan(
@@ -1136,6 +1153,7 @@ pub async fn commit_plan(
     );
 
     let mut superseded_ledger = std::collections::BTreeSet::new();
+    let mut pending_ledger_syncs = Vec::with_capacity(sorted_ledger.len());
     for entry in sorted_ledger {
         let fp = db_fingerprint(entry.fingerprint());
         let Some(existing) = findings.get(&fp).cloned() else {
@@ -1176,10 +1194,15 @@ pub async fn commit_plan(
             },
         };
         let sync = database::queries::sentinel::SyncGithubIssue { issue, state };
+        pending_ledger_syncs.push(database::queries::sentinel::GithubIssueSync { existing, sync });
+    }
+    if !pending_ledger_syncs.is_empty() {
         let synced =
-            database::queries::sentinel::sync_github_issue(connection, existing, &sync, now)
+            database::queries::sentinel::sync_github_issues(connection, &pending_ledger_syncs, now)
                 .await?;
-        findings.insert(fp, synced);
+        for row in synced {
+            findings.insert(row.fingerprint.clone(), row);
+        }
     }
 
     let (suggested, _) = suggestions::suggested_since_yesterday(connection, now).await?;
@@ -1187,6 +1210,7 @@ pub async fn commit_plan(
     let mut tally = sentinel::triage::Tally::default();
     let mut refusals = std::collections::BTreeMap::new();
     let mut seen_fingerprints = Vec::with_capacity(input.active_items.len());
+    let mut pending_findings = Vec::with_capacity(input.active_items.len());
     let mut pending_sightings = if matches!(input.coverage, Coverage::Sweep { .. }) {
         Vec::with_capacity(input.active_items.len())
     } else {
@@ -1206,7 +1230,10 @@ pub async fn commit_plan(
         pending,
         latest,
         action_slots: Vec::with_capacity(input.active_items.len() + input.quiet_items.len()),
-        pending_recorded: Vec::new(),
+        pending_withdrawals: Vec::new(),
+        pending_explanations: Vec::new(),
+        pending_refreshes: Vec::new(),
+        pending_actions: Vec::new(),
     };
 
     for item in &input.active_items {
@@ -1354,18 +1381,16 @@ pub async fn commit_plan(
             hold_reason,
             mute_reason.clone(),
         );
-        let upserted =
-            database::queries::sentinel::upsert_observed_finding(connection, &observed).await?;
-        findings.insert(fp.clone(), upserted);
         if matches!(input.coverage, Coverage::Sweep { .. }) {
             pending_sightings.push(database::queries::sentinel::NewSentinelSighting {
-                fingerprint: observed.fingerprint,
+                fingerprint: observed.fingerprint.clone(),
                 seen_at: observed.seen_at,
                 severity: observed.severity,
-                title: observed.title,
-                evidence_json: observed.evidence_json,
+                title: observed.title.clone(),
+                evidence_json: observed.evidence_json.clone(),
             });
         }
+        pending_findings.push(observed);
 
         let step = match finding_state {
             database::types::sentinel::SentinelFindingState::Muted => {
@@ -1382,7 +1407,14 @@ pub async fn commit_plan(
         };
         let issue = issue.map(|link| link.reference);
         count(&mut tally, &mut refusals, &step);
-        carry_out(connection, &fp, step, &mut state, issue, now).await?;
+        carry_out(&fp, step, &mut state, issue, now);
+    }
+
+    if !pending_findings.is_empty() {
+        let upserted =
+            database::queries::sentinel::upsert_observed_findings(connection, &pending_findings)
+                .await?;
+        assert_eq!(upserted.len(), pending_findings.len());
     }
 
     if !pending_sightings.is_empty() {
@@ -1444,27 +1476,103 @@ pub async fn commit_plan(
         };
         count(&mut tally, &mut refusals, &step);
         let issue = existing.issue_ref();
-        carry_out(connection, &fp, step, &mut state, issue, now).await?;
+        carry_out(&fp, step, &mut state, issue, now);
     }
 
-    let inserted_actions = if state.pending_recorded.is_empty() {
+    if !state.pending_withdrawals.is_empty() {
+        let reason = non_empty("Sentinel no longer suggests it")
+            .unwrap_or_else(|| unreachable!("each caller gives a reason"));
+        let withdrawn = database::queries::sentinel::withdraw_suggestions(
+            connection,
+            &state.pending_withdrawals,
+            &reason,
+        )
+        .await?;
+        assert_eq!(
+            withdrawn.len(),
+            state.pending_withdrawals.len(),
+            "a waiting suggestion is withdrawn once"
+        );
+    }
+
+    if !state.pending_explanations.is_empty() {
+        database::queries::sentinel::replace_explanations(connection, &state.pending_explanations)
+            .await?;
+    }
+
+    let mut refreshed_by_id = std::collections::BTreeMap::new();
+    if !state.pending_refreshes.is_empty() {
+        let updates: Vec<_> = state
+            .pending_refreshes
+            .into_iter()
+            .map(|item| database::queries::sentinel::RefreshSuggestion {
+                id: item.id,
+                payload_json: item.write.to_json(),
+                issue: item.issue,
+            })
+            .collect();
+        let refreshed =
+            database::queries::sentinel::refresh_suggestions(connection, &updates).await?;
+        assert_eq!(refreshed.len(), updates.len(), "the finding's lock holds its suggestion");
+        for action in refreshed {
+            let previous = refreshed_by_id.insert(action.id, action);
+            assert!(previous.is_none(), "each refreshed suggestion id appears once");
+        }
+    }
+
+    let pending_inserts: Vec<_> = state
+        .pending_actions
+        .into_iter()
+        .map(|pending| match pending {
+            PendingAction::Recorded(action) => action,
+            PendingAction::Suggested {
+                fingerprint,
+                kind,
+                issue,
+                grade,
+                explained,
+                created_at,
+                write,
+            } => database::queries::sentinel::NewSentinelAction {
+                fingerprint,
+                kind,
+                status: database::types::sentinel::SentinelActionStatus::Suggested,
+                reason: None,
+                issue,
+                payload_json: Some(write.to_json()),
+                grade,
+                explained,
+                created_at,
+                completed_at: None,
+            },
+        })
+        .collect();
+    let inserted_actions = if pending_inserts.is_empty() {
         Vec::new()
     } else {
-        database::queries::sentinel::insert_actions(connection, &state.pending_recorded).await?
+        database::queries::sentinel::insert_actions(connection, &pending_inserts).await?
     };
-    assert_eq!(inserted_actions.len(), state.pending_recorded.len());
+    assert_eq!(inserted_actions.len(), pending_inserts.len());
     let mut inserted_actions = inserted_actions.into_iter();
     let actions: Vec<_> = state
         .action_slots
         .into_iter()
         .map(|slot| match slot {
             ActionSlot::Ready(action) => *action,
-            ActionSlot::PendingInsert => inserted_actions
-                .next()
-                .unwrap_or_else(|| unreachable!("one inserted action per pending slot")),
+            ActionSlot::PendingInsert(expected_fingerprint) => {
+                let action = inserted_actions
+                    .next()
+                    .unwrap_or_else(|| unreachable!("one inserted action per pending slot"));
+                assert_eq!(action.fingerprint, expected_fingerprint);
+                action
+            },
+            ActionSlot::PendingRefresh(id) => refreshed_by_id
+                .remove(&id)
+                .unwrap_or_else(|| unreachable!("one refreshed action per refresh slot")),
         })
         .collect();
     assert!(inserted_actions.next().is_none());
+    assert!(refreshed_by_id.is_empty());
     assert!(actions.len() <= input.active_items.len() + input.quiet_items.len());
 
     if let Coverage::Sweep { started_at, slow, .. } = &input.coverage {
@@ -1585,36 +1693,47 @@ fn queue_recorded_if_changed(
         state.action_slots.push(ActionSlot::Ready(Box::new(latest)));
         return;
     }
-    state.pending_recorded.push(database::queries::sentinel::NewSentinelAction {
-        fingerprint: fingerprint.clone(),
-        kind,
-        status: database::types::sentinel::SentinelActionStatus::Recorded,
-        reason,
-        issue,
-        payload_json: None,
-        grade: None,
-        explained: false,
-        created_at: now,
-        completed_at: Some(now),
-    });
-    state.action_slots.push(ActionSlot::PendingInsert);
+    state.pending_actions.push(PendingAction::Recorded(
+        database::queries::sentinel::NewSentinelAction {
+            fingerprint: fingerprint.clone(),
+            kind,
+            status: database::types::sentinel::SentinelActionStatus::Recorded,
+            reason,
+            issue,
+            payload_json: None,
+            grade: None,
+            explained: false,
+            created_at: now,
+            completed_at: Some(now),
+        },
+    ));
+    state.action_slots.push(ActionSlot::PendingInsert(fingerprint.clone()));
 }
 
-async fn carry_out(
-    connection: &mut database::WriteConnection<'_>,
+fn carry_out(
     fingerprint: &database::types::sentinel::SentinelFingerprint,
     step: Step<'_>,
     state: &mut CommitState,
     issue: Option<database::queries::sentinel::IssueRef>,
     now: time::OffsetDateTime,
-) -> Result<(), database::Error> {
+) {
     if let Some(waiting) = state.waiting.remove(fingerprint) {
         if let Step::Waits(planned) = step {
-            let refreshed = refresh(connection, &waiting, planned).await?;
-            state.action_slots.push(ActionSlot::Ready(Box::new(refreshed)));
-            return Ok(());
+            let current = suggestions::Suggestion::from_action(waiting.clone())
+                .is_some_and(|stored| !planned.write.replaces(&stored.write));
+            if current {
+                state.action_slots.push(ActionSlot::Ready(Box::new(waiting)));
+            } else {
+                state.action_slots.push(ActionSlot::PendingRefresh(waiting.id));
+                state.pending_refreshes.push(PendingRefresh {
+                    id: waiting.id,
+                    write: planned.write.clone(),
+                    issue: planned.issue,
+                });
+            }
+            return;
         }
-        suggestions::withdraw(connection, waiting.id, "Sentinel no longer suggests it").await?;
+        state.pending_withdrawals.push(waiting.id);
     }
     let hold = database::types::sentinel::SentinelActionKind::Hold;
     match step {
@@ -1623,75 +1742,39 @@ async fn carry_out(
                 suggestions::Explained::new(planned.write.audience, explanation.clone()).to_json()
             });
             if planned.kind != database::types::sentinel::SentinelActionKind::Quiet {
-                database::queries::sentinel::replace_explanation(
-                    connection,
-                    fingerprint,
-                    explained.as_ref(),
-                )
-                .await?;
-            }
-            let write = investigation::enrich(connection, fingerprint, planned.write).await?;
-            let action = database::queries::sentinel::insert_action(
-                connection,
-                &database::queries::sentinel::NewSentinelAction {
+                state.pending_explanations.push(database::queries::sentinel::ReplaceExplanation {
                     fingerprint: fingerprint.clone(),
-                    kind: planned.kind,
-                    status: database::types::sentinel::SentinelActionStatus::Suggested,
-                    reason: None,
-                    issue: planned.issue,
-                    payload_json: Some(write.to_json()),
-                    grade: planned.grade.map(crate::inbox::item::to_db),
-                    explained: planned.explanation.is_some(),
-                    created_at: now,
-                    completed_at: None,
-                },
-            )
-            .await?;
-            state.action_slots.push(ActionSlot::Ready(Box::new(action)));
-            Ok(())
+                    explanation: explained,
+                });
+            }
+            state.pending_actions.push(PendingAction::Suggested {
+                fingerprint: fingerprint.clone(),
+                kind: planned.kind,
+                issue: planned.issue,
+                grade: planned.grade.map(crate::inbox::item::to_db),
+                explained: planned.explanation.is_some(),
+                created_at: now,
+                write: planned.write.clone(),
+            });
+            state.action_slots.push(ActionSlot::PendingInsert(fingerprint.clone()));
         },
         Step::Waits(_) => unreachable!("a waiting step has its suggestion"),
         Step::Started(action) => {
             state.action_slots.push(ActionSlot::Ready(action));
-            Ok(())
         },
         Step::Keep => {
             let kind = database::types::sentinel::SentinelActionKind::Keep;
             queue_recorded_if_changed(fingerprint, kind, None, issue, state, now);
-            Ok(())
         },
         Step::ClosedNotPlanned => {
             let reason = non_empty("issue already closed as not planned");
             queue_recorded_if_changed(fingerprint, hold, reason, issue, state, now);
-            Ok(())
         },
         Step::Hold(reason) => {
             let reason = non_empty(&reason.to_string());
             queue_recorded_if_changed(fingerprint, hold, reason, issue, state, now);
-            Ok(())
         },
     }
-}
-
-async fn refresh(
-    connection: &mut database::WriteConnection<'_>,
-    waiting: &database::queries::sentinel::SentinelAction,
-    planned: Planned<'_>,
-) -> Result<database::queries::sentinel::SentinelAction, database::Error> {
-    let current = suggestions::Suggestion::from_action(waiting.clone())
-        .is_some_and(|stored| !planned.write.replaces(&stored.write));
-    if current {
-        return Ok(waiting.clone());
-    }
-    let write = investigation::enrich(connection, &waiting.fingerprint, planned.write).await?;
-    let refreshed = database::queries::sentinel::refresh_suggestion(
-        connection,
-        waiting.id,
-        &write.to_json(),
-        planned.issue.as_ref(),
-    )
-    .await?;
-    Ok(refreshed.unwrap_or_else(|| unreachable!("the finding's lock holds its suggestion")))
 }
 
 pub async fn load_github_write_job(

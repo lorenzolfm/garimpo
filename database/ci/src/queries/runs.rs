@@ -986,14 +986,43 @@ pub struct BatchTickSummary {
     pub concluded_run_ids: Vec<crate::types::RunId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunConclusion {
+    Succeeded,
+    Failed,
+    Cancelled(crate::types::RunCancelReason),
+}
+
+impl RunConclusion {
+    const fn state(self) -> crate::types::RunState {
+        match self {
+            Self::Succeeded => crate::types::RunState::Succeeded,
+            Self::Failed => crate::types::RunState::Failed,
+            Self::Cancelled(_) => crate::types::RunState::Cancelled,
+        }
+    }
+
+    const fn cancel_reason(self) -> Option<crate::types::RunCancelReason> {
+        match self {
+            Self::Succeeded | Self::Failed => None,
+            Self::Cancelled(reason) => Some(reason),
+        }
+    }
+}
+
 pub(super) async fn transition_running_job_to_stopping(
     connection: &mut crate::WriteConnection<'_>,
-    job_id: crate::types::JobId,
-    lease_id: crate::types::LeaseId,
-    current_expiry: time::OffsetDateTime,
+    job: &JobRow,
     grace: time::Duration,
 ) -> Result<bool, crate::Error> {
     assert!(grace.is_positive(), "grace period must be positive");
+    assert_eq!(job.state, crate::types::JobState::Running);
+    assert!(job.stopping_at.is_none(), "jobs_state guarantees running jobs have no stopping_at");
+    let lease_id = crate::types::LeaseId::try_from(*job.lease_id)
+        .unwrap_or_else(|_| unreachable!("jobs_state guarantees running jobs have lease_id > 0"));
+    let Some(current_expiry) = job.lease_expires_at else {
+        unreachable!("jobs_state guarantees running jobs have lease_expires_at");
+    };
     let now = connection.now();
     let min_expiry = now
         .get()
@@ -1005,7 +1034,7 @@ pub(super) async fn transition_running_job_to_stopping(
     diesel::update(
         crate::schema::jobs::table.filter(
             crate::schema::jobs::id
-                .eq(job_id)
+                .eq(job.id)
                 .and(crate::schema::jobs::lease_id.eq(lease_id))
                 .and(crate::schema::jobs::state.eq(crate::types::JobState::Running)),
         ),
@@ -1015,6 +1044,84 @@ pub(super) async fn transition_running_job_to_stopping(
         crate::schema::jobs::stopping_at.eq(Some(now)),
         crate::schema::jobs::lease_expires_at.eq(Some(next_expiry)),
         crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_at_most_one(connection)
+    .await
+}
+
+pub(super) async fn preempt_batch_job(
+    connection: &mut crate::WriteConnection<'_>,
+    job: &JobRow,
+) -> Result<bool, crate::Error> {
+    assert!(job.kind.is_batch(), "only batch jobs can be preempted");
+    assert!(
+        matches!(
+            job.state,
+            crate::types::JobState::Leased
+                | crate::types::JobState::Running
+                | crate::types::JobState::Stopping
+        ),
+        "only leased, running, or stopping jobs can be preempted",
+    );
+    assert!(job.finished_at.is_none(), "jobs_state guarantees active jobs have no finished_at");
+    let lease_id = crate::types::LeaseId::try_from(*job.lease_id)
+        .unwrap_or_else(|_| unreachable!("jobs_state guarantees active jobs have lease_id > 0"));
+    let Some(worker_id) = job.worker_id else {
+        unreachable!("jobs_state guarantees active jobs have worker_id");
+    };
+    let now = connection.now();
+    let summary = crate::queries::ci_runs::lost_batch_summary(connection, Some(worker_id)).await?;
+    diesel::update(
+        crate::schema::jobs::table.filter(
+            crate::schema::jobs::id
+                .eq(job.id)
+                .and(crate::schema::jobs::lease_id.eq(lease_id))
+                .and(crate::schema::jobs::state.eq(job.state)),
+        ),
+    )
+    .set((
+        crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+        crate::schema::jobs::failure_cause.eq(Some(crate::types::FailureCause::Infrastructure)),
+        crate::schema::jobs::summary_markdown.eq(Some(summary)),
+        crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
+        crate::schema::jobs::finished_at.eq(Some(now)),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_at_most_one(connection)
+    .await
+}
+
+pub(super) async fn conclude_run_versioned(
+    connection: &mut crate::WriteConnection<'_>,
+    run: &RunRow,
+    conclusion: RunConclusion,
+) -> Result<bool, crate::Error> {
+    assert!(!run.state.is_terminal(), "only an unfinished run can conclude");
+    assert!(run.finished_at.is_none(), "runs_state guarantees unfinished runs have no finished_at");
+    if matches!(conclusion, RunConclusion::Succeeded | RunConclusion::Failed) {
+        assert!(run.state.is_started(), "only a started run can succeed or fail");
+        assert!(run.started_at.is_some(), "runs_state guarantees started runs have started_at");
+    }
+    let now = connection.now();
+    let next_raw = (*run.version)
+        .checked_add(1)
+        .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
+    let next_version = crate::types::PositiveBigint::try_from(next_raw)
+        .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
+    diesel::update(
+        crate::schema::runs::table.filter(
+            crate::schema::runs::id
+                .eq(run.id)
+                .and(crate::schema::runs::state.eq(run.state))
+                .and(crate::schema::runs::version.eq(run.version)),
+        ),
+    )
+    .set((
+        crate::schema::runs::state.eq(conclusion.state()),
+        crate::schema::runs::cancel_reason.eq(conclusion.cancel_reason()),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::finished_at.eq(Some(now)),
+        crate::schema::runs::updated_at.eq(now),
     ))
     .execute_at_most_one(connection)
     .await
@@ -1051,62 +1158,18 @@ pub async fn tick_expired_batch_jobs(
     for job in expired {
         match job.state {
             crate::types::JobState::Running => {
-                let lease_id =
-                    crate::types::LeaseId::try_from(*job.lease_id).unwrap_or_else(|_| {
-                        unreachable!("jobs_state guarantees running jobs have lease_id > 0")
-                    });
-                let Some(current_expiry) = job.lease_expires_at else {
-                    unreachable!("jobs_state guarantees running jobs have lease_expires_at");
-                };
-                assert!(current_expiry <= now.get());
-                if transition_running_job_to_stopping(
-                    connection,
-                    job.id,
-                    lease_id,
-                    current_expiry,
-                    grace,
-                )
-                .await?
-                {
+                assert!(job.lease_expires_at.is_some_and(|expiry| expiry <= now.get()));
+                if transition_running_job_to_stopping(connection, &job, grace).await? {
                     moved_to_stopping = moved_to_stopping.saturating_add(1);
                 }
             },
             crate::types::JobState::Stopping => {
-                let summary =
-                    crate::queries::ci_runs::lost_batch_summary(connection, job.worker_id).await?;
-                let updated = diesel::update(
-                    crate::schema::jobs::table.filter(
-                        crate::schema::jobs::id
-                            .eq(job.id)
-                            .and(crate::schema::jobs::lease_id.eq(job.lease_id))
-                            .and(crate::schema::jobs::state.eq(crate::types::JobState::Stopping)),
-                    ),
-                )
-                .set((
-                    crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
-                    crate::schema::jobs::failure_cause
-                        .eq(Some(crate::types::FailureCause::Infrastructure)),
-                    crate::schema::jobs::summary_markdown.eq(Some(summary)),
-                    crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
-                    crate::schema::jobs::finished_at.eq(Some(now)),
-                    crate::schema::jobs::updated_at.eq(now),
-                ))
-                .execute_at_most(connection, 1)
-                .await?;
-                if updated > 0 {
+                if preempt_batch_job(connection, &job).await? {
                     let Some(worker_id) = job.worker_id else {
-                        return Err(crate::Error::Query(
-                            diesel::result::Error::DeserializationError(
-                                format!("stopping job {} missing worker_id", *job.id).into(),
-                            ),
-                        ));
+                        unreachable!("jobs_state guarantees stopping jobs have worker_id");
                     };
                     let Some(started_at) = job.started_at else {
-                        return Err(crate::Error::Query(
-                            diesel::result::Error::DeserializationError(
-                                format!("stopping job {} missing started_at", *job.id).into(),
-                            ),
-                        ));
+                        unreachable!("jobs_state guarantees stopping jobs have started_at");
                     };
                     preempted_run_ids.insert(job.run_id);
                     preempted_jobs.push(PreemptedJob {
@@ -1116,8 +1179,8 @@ pub async fn tick_expired_batch_jobs(
                         started_at,
                         finished_at: now.get(),
                     });
+                    preempted = preempted.saturating_add(1);
                 }
-                preempted = preempted.saturating_add(updated);
             },
             crate::types::JobState::Queued
             | crate::types::JobState::Leased
@@ -1162,31 +1225,10 @@ pub async fn tick_expired_batch_jobs(
         else {
             continue;
         };
-        if run.state.is_started() {
-            let next_raw = (*run.version)
-                .checked_add(1)
-                .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
-            let next_version = crate::types::PositiveBigint::try_from(next_raw)
-                .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
-            let updated = diesel::update(
-                crate::schema::runs::table.filter(
-                    crate::schema::runs::id
-                        .eq(run.id)
-                        .and(crate::schema::runs::state.eq(run.state))
-                        .and(crate::schema::runs::version.eq(run.version)),
-                ),
-            )
-            .set((
-                crate::schema::runs::state.eq(crate::types::RunState::Failed),
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::finished_at.eq(Some(now)),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .execute_at_most(connection, 1)
-            .await?;
-            if updated > 0 {
-                concluded_run_ids.push(run.id);
-            }
+        if run.state.is_started()
+            && conclude_run_versioned(connection, &run, RunConclusion::Failed).await?
+        {
+            concluded_run_ids.push(run.id);
         }
     }
 
@@ -1380,17 +1422,38 @@ pub async fn recent_target_runs(
         .await
 }
 
-type MutationReportEligibleFilter = diesel::dsl::Or<
+type SummaryJsonField = database_schema::sql_functions::jsonb_extract_path_text<
+    crate::schema::jobs::summary_json,
+    &'static str,
+>;
+
+type PositiveTestedFilter = diesel::dsl::Eq<
+    database_schema::sql_functions::regexp_like_nullable<SummaryJsonField, &'static str>,
+    Option<bool>,
+>;
+
+type StoppedWithReportFilter = diesel::dsl::And<
     diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+    diesel::dsl::IsNotNull<SummaryJsonField>,
+>;
+
+type FailedWithTestedReportFilter = diesel::dsl::And<
     diesel::dsl::And<
-        diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
-        diesel::dsl::IsNotNull<
-            database_schema::sql_functions::jsonb_extract_path_text<
-                crate::schema::jobs::summary_json,
-                &'static str,
-            >,
+        diesel::dsl::And<
+            diesel::dsl::Eq<crate::schema::jobs::state, crate::types::JobState>,
+            diesel::dsl::IsNotNull<SummaryJsonField>,
         >,
+        diesel::dsl::NotEq<SummaryJsonField, &'static str>,
     >,
+    PositiveTestedFilter,
+>;
+
+type MutationReportEligibleFilter = diesel::dsl::Or<
+    diesel::dsl::Or<
+        diesel::dsl::EqAny<crate::schema::jobs::state, [crate::types::JobState; 2]>,
+        StoppedWithReportFilter,
+    >,
+    FailedWithTestedReportFilter,
 >;
 
 fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
@@ -1403,9 +1466,36 @@ fn mutation_report_eligible_filter() -> MutationReportEligibleFilter {
             )
             .is_not_null(),
         );
+    let failed_with_tested_report = crate::schema::jobs::state
+        .eq(crate::types::JobState::Failed)
+        .and(
+            database_schema::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .is_not_null(),
+        )
+        .and(
+            database_schema::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .ne(""),
+        )
+        .and(
+            database_schema::sql_functions::regexp_like_nullable(
+                database_schema::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::summary_json,
+                    "tested",
+                ),
+                "^[1-9][0-9]*$",
+            )
+            .eq(Some(true)),
+        );
     crate::schema::jobs::state
         .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
         .or(stopped_with_report)
+        .or(failed_with_tested_report)
 }
 
 pub async fn latest_mutation_jobs(
@@ -1437,7 +1527,29 @@ pub async fn latest_completed_mutation_jobs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<crate::Page<JobRow>, crate::Error> {
-    mutation_jobs_by_state(connection, project_id, &[crate::types::JobState::Succeeded]).await
+    latest_mutation_shards(connection, project_id, None).await
+}
+
+pub async fn latest_mutation_shards(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    target: Option<crate::types::TargetId>,
+) -> Result<crate::Page<JobRow>, crate::Error> {
+    let ids = diesel::select(database_schema::sql_functions::latest_mutation_shards(
+        project_id,
+        target,
+        i32::from(JOBS_PER_RUN_MAX) + 1,
+    ));
+    crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq_any(ids))
+        .order((
+            crate::schema::jobs::target_id.desc(),
+            crate::schema::jobs::run_id.asc(),
+            crate::schema::jobs::id.asc(),
+        ))
+        .select(JobRow::as_select())
+        .load_page(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .await
 }
 
 pub async fn completed_mutation_jobs_in_window(
@@ -1461,28 +1573,59 @@ pub async fn completed_mutation_jobs_in_window(
         .await
 }
 
-async fn mutation_jobs_by_state(
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::mutation_survivors)]
+pub struct SurvivorSnapshot {
+    #[diesel(select_expression = crate::schema::jobs::run_id)]
+    pub run_id: crate::types::RunId,
+    pub job_id: crate::types::JobId,
+    pub survivors: serde_json::Value,
+}
+
+pub async fn survivor_snapshot(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
-    states: &[crate::types::JobState],
-) -> Result<crate::Page<JobRow>, crate::Error> {
-    let fallback_name =
-        diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
-    crate::schema::jobs::table
-        .inner_join(crate::schema::runs::table)
-        .filter(crate::schema::runs::project_id.eq(project_id))
-        .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
-        .filter(crate::schema::jobs::state.eq_any(states))
-        .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
-        .distinct_on((crate::schema::jobs::target_id, fallback_name))
-        .order((
-            crate::schema::jobs::target_id.asc(),
-            fallback_name.asc(),
-            crate::schema::jobs::run_id.desc(),
-            crate::schema::jobs::id.desc(),
+    target: crate::types::TargetId,
+) -> Result<Option<SurvivorSnapshot>, crate::Error> {
+    crate::schema::mutation_survivors::table
+        .find(target)
+        .inner_join(crate::schema::jobs::table)
+        .select(SurvivorSnapshot::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn lock_mutation_target(
+    connection: &mut crate::WriteConnection<'_>,
+    target: crate::types::TargetId,
+) -> Result<(), crate::Error> {
+    crate::schema::targets::table
+        .find(target)
+        .select(crate::schema::targets::id)
+        .for_update()
+        .load_one::<crate::types::TargetId>(connection)
+        .await
+        .map(drop)
+}
+
+pub async fn save_survivors(
+    connection: &mut crate::WriteConnection<'_>,
+    target: crate::types::TargetId,
+    job: crate::types::JobId,
+    survivors: &serde_json::Value,
+) -> Result<(), crate::Error> {
+    diesel::insert_into(crate::schema::mutation_survivors::table)
+        .values((
+            crate::schema::mutation_survivors::target_id.eq(target),
+            crate::schema::mutation_survivors::job_id.eq(job),
+            crate::schema::mutation_survivors::survivors.eq(survivors),
         ))
-        .select(JobRow::as_select())
-        .load_page(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .on_conflict(crate::schema::mutation_survivors::target_id)
+        .do_update()
+        .set((
+            crate::schema::mutation_survivors::job_id.eq(job),
+            crate::schema::mutation_survivors::survivors.eq(survivors),
+        ))
+        .execute_one(connection)
         .await
 }
 
