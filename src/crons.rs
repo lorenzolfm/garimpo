@@ -44,6 +44,7 @@ pub const BATCH_SCHEDULER_TICK: crate::cron::Cron = crate::cron::Cron::new(
             tracing::info!(
                 materialized = summary.materialized,
                 slots_started = summary.slots_started,
+                idle_started = summary.idle_started,
                 slots_completed = summary.slots_completed,
                 slots_missed = summary.slots_missed,
                 moved_to_stopping = summary.moved_to_stopping,

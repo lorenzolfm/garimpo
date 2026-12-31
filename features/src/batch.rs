@@ -190,6 +190,7 @@ pub(crate) async fn check_config_targets_fit_batch_lanes(
 pub struct BatchTickSummary {
     pub materialized: usize,
     pub slots_started: usize,
+    pub idle_started: usize,
     pub slots_completed: usize,
     pub slots_missed: usize,
     pub moved_to_stopping: usize,
@@ -241,6 +242,7 @@ pub async fn tick_batch_scheduler(
             let summary = BatchTickSummary {
                 materialized: schedule_outcome.materialized,
                 slots_started: schedule_outcome.slots_started,
+                idle_started: schedule_outcome.idle_started,
                 slots_completed: schedule_outcome.slots_completed,
                 slots_missed: schedule_outcome.slots_missed,
                 moved_to_stopping: schedule_outcome
