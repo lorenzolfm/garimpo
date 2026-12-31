@@ -2147,7 +2147,8 @@ async fn a_message_handled_and_not_deleted_counts_once_a_later_delivery_deletes_
              BEGIN
                RAISE EXCEPTION 'refused';
              END $$;
-             CREATE TRIGGER refuse BEFORE DELETE ON outbox EXECUTE FUNCTION refuse();",
+             CREATE TRIGGER refuse BEFORE DELETE ON outbox
+               FOR EACH ROW EXECUTE FUNCTION refuse();",
         )
         .await
         .unwrap();

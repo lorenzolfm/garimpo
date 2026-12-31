@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("@grpc/grpc-js").Server} */
 let adminService;
@@ -87,11 +87,7 @@ before(async () => {
   );
   process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
 
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   permissions = /** @type {typeof permissions} */ (
     await vite.ssrLoadModule("/src/lib/permissions.ts")
@@ -750,6 +746,11 @@ describe("/admin/permissions page SSR", () => {
     assert.match(body, /Grant admin permissions/);
     assert.match(body, /ListCrons/);
     assert.match(body, />Revoke</);
+    const revokeButton = body.match(
+      /<button[^>]*aria-label="Revoke View background crons for 0195c4e2…92e601"[^>]*>/,
+    );
+    assert.ok(revokeButton, "expected active Revoke button to render");
+    assert.doesNotMatch(revokeButton[0], /\sdisabled(?:="")?[\s>]/);
     assert.match(body, /aria-label="Revoke View background crons for 0195c4e2…92e601"/);
     assert.match(
       body,
@@ -947,7 +948,18 @@ describe("/admin/permissions page SSR", () => {
           targetValid: true,
           isSelf: false,
           passkeyEnrollment: "registered",
-          permissions: { status: "ok", truncated: false, items: [] },
+          permissions: {
+            status: "ok",
+            truncated: false,
+            items: [
+              {
+                method: "/garimpo.admin.v1.AdminService/ListCrons",
+                grantedAt: "2026-12-10T14:22:00.000Z",
+                granter: { kind: "admin", by: SELF_ID, expiresAt: null },
+                status: { kind: "active" },
+              },
+            ],
+          },
         },
       },
     });
@@ -970,12 +982,17 @@ describe("/admin/permissions page SSR", () => {
     );
     assert.ok(passkeyOnlyGrant, "expected passkey-only grant button to render");
     assert.match(passkeyOnlyGrant[0], /\sdisabled(?:="")?[\s>]/);
+    const passkeyOnlyRevoke = passkeyOnlyNoTotp.body.match(
+      /<button[^>]*aria-label="Revoke View background crons for 0195c4e2…92e601"[^>]*>/,
+    );
+    assert.ok(passkeyOnlyRevoke, "expected passkey-only revoke button to render");
+    assert.match(passkeyOnlyRevoke[0], /\sdisabled(?:="")?[\s>]/);
   });
 });
 
 describe("step-up method availability", () => {
   it("resolves all 18 support, enrollment, and TOTP states to backend-legal methods", () => {
-    const { isMethodEnabled, resolveStepUp, stepUpOptions } = stepUp;
+    const { canTriggerStepUp, isMethodEnabled, resolveStepUp, stepUpOptions } = stepUp;
     /**
      * @type {[
      *   import("../src/lib/step-up").WebAuthnSupport,
@@ -1032,6 +1049,7 @@ describe("step-up method availability", () => {
         assert.equal(res.passkeyEnabled, expectedPasskey, label);
         assert.equal(res.passwordEnabled, expectedPassword, label);
         assert.equal(res.notice, expectedNotice, label);
+        assert.equal(canTriggerStepUp(res), expectedKind === "ready", label);
         assert.equal(isMethodEnabled(res, "passkey"), expectedPasskey, label);
         assert.equal(isMethodEnabled(res, "password"), expectedPassword, label);
 
@@ -1059,7 +1077,39 @@ describe("step-up method availability", () => {
   });
 
   it("throws invariant violations on invalid step-up inputs", () => {
-    const { resolveStepUp } = stepUp;
+    const { canTriggerStepUp, resolveStepUp } = stepUp;
+    assert.throws(
+      () => canTriggerStepUp(/** @type {any} */ ({ kind: "unknown" })),
+      /Invariant violation/,
+    );
+    assert.throws(() => canTriggerStepUp(/** @type {any} */ (null)), /Invariant violation/);
+    assert.throws(
+      () =>
+        canTriggerStepUp(
+          /** @type {any} */ ({
+            kind: "ready",
+            method: "passkey",
+            passkeyEnabled: false,
+            passwordEnabled: false,
+            totpEnabled: false,
+            notice: "none",
+          }),
+        ),
+      /ready StepUpResolution must enable at least one method/,
+    );
+    assert.throws(
+      () =>
+        canTriggerStepUp(
+          /** @type {any} */ ({
+            kind: "blocked",
+            passkeyEnabled: true,
+            passwordEnabled: false,
+            totpEnabled: false,
+            notice: "browser_unsupported_and_password_requires_totp",
+          }),
+        ),
+      /non-ready StepUpResolution must disable passkey/,
+    );
     assert.throws(
       () => resolveStepUp(/** @type {any} */ ("invalid"), "none", false, "passkey"),
       /Invariant violation/,

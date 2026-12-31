@@ -23,7 +23,10 @@ use diesel_async::SimpleAsyncConnection as _;
 pub use crate::budget::Budgeting;
 pub use crate::{
     budget::{Budget, within},
-    connection::{Page, ReadConnection, Run, TransactionAt, WriteConnection, sealed::Shape},
+    connection::{
+        CteWrite, Page, ReadConnection, Run, TransactionAt, WritableCte, WriteConnection,
+        sealed::Shape,
+    },
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
 };
@@ -32,7 +35,7 @@ type Connection = diesel_async::AsyncPgConnection;
 
 const SESSION: &str = "SET SESSION statement_timeout = '5s'; \
                        SET SESSION lock_timeout = '2s'; \
-                       SET SESSION idle_in_transaction_session_timeout = '1s'; \
+                       SET SESSION idle_in_transaction_session_timeout = '5s'; \
                        SET SESSION transaction_timeout = '10s'";
 
 pub const TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

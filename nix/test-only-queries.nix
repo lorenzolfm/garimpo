@@ -16,44 +16,187 @@ let
   errors = pkgs.writeText "test-only-queries-errors.jq" ''
     select(.reason == "compiler-message" and .message.level == "error") | .message.rendered
   '';
+  canaries = [
+    {
+      item = "struct TestOnlyQueriesCanaryRow";
+      state = "11";
+      eliminated = "1:2";
+    }
+    {
+      item = "fn test_only_queries_canary";
+      state = "11";
+      eliminated = "1:1";
+    }
+    {
+      item = "fn test_only_queries_impl_canary";
+      state = "11";
+      eliminated = "1:3";
+    }
+    {
+      item = "fn test_only_queries_gated_canary";
+      state = "00";
+      eliminated = "-";
+    }
+    {
+      item = "fn test_only_queries_used_canary";
+      state = "10";
+      eliminated = "-";
+    }
+  ];
+  canaryList = pkgs.writeText "test-only-queries-canaries.tsv" (
+    pkgs.lib.concatMapStrings (
+      canary: "${canary.item}\t${canary.state}\t${canary.eliminated}\n"
+    ) canaries
+  );
   unused = pkgs.writeText "test-only-queries-unused.awk" ''
-    FILENAME == ARGV[1] { file[$1] = $2; start[$1] = $3; end[$1] = $4; next }
-    FILENAME == ARGV[2] { impls++; at[impls] = $1; from[impls] = $2; head[impls] = $3
-      to[impls] = $4; next }
-    $1 == "exists" { exists[$2] = 1; next }
-    $1 == "use" { uses++; id[uses] = $2; in_file[uses] = $3; line[uses] = $4 }
+    function fail(message) {
+      printf "test-only-queries-unused: %s\n", message > "/dev/stderr"
+      failed = 1
+      exit 1
+    }
+    FILENAME == ARGV[1] {
+      item_id = $1
+      item_start = $3 + 0
+      item_end = $4 + 0
+      if (item_id in file) {
+        fail("duplicate item id " item_id)
+      }
+      if (item_start < 1 || item_end < item_start) {
+        fail("invalid item span for " item_id ": " item_start ".." item_end)
+      }
+      file[item_id] = $2
+      start[item_id] = item_start
+      end[item_id] = item_end
+      file_item_count[$2]++
+      file_items[$2, file_item_count[$2]] = item_id
+      next
+    }
+    FILENAME == ARGV[2] {
+      impl_from = $2 + 0
+      impl_head = $3 + 0
+      impl_to = $4 + 0
+      if (impl_from < 1 || impl_head < impl_from || impl_to < impl_head) {
+        fail("invalid impl span in " $1 ": " impl_from ".." impl_head ".." impl_to)
+      }
+      impls++
+      at[impls] = $1
+      from[impls] = impl_from
+      head[impls] = impl_head
+      to[impls] = impl_to
+      file_impl_count[$1]++
+      file_impls[$1, file_impl_count[$1]] = impls
+      next
+    }
+    $1 == "exists" {
+      if (!($2 in file)) {
+        fail("exists references unknown item id " $2)
+      }
+      if (!($2 in exists)) {
+        exists[$2] = 1
+        exists_count++
+      }
+      next
+    }
+    $1 == "use" {
+      use_line = $4 + 0
+      if (!($2 in file)) {
+        fail("use references unknown item id " $2)
+      }
+      if (use_line < 1) {
+        fail("invalid use line for " $2 ": " use_line)
+      }
+      uses++
+      id[uses] = $2
+      in_file[uses] = $3
+      line[uses] = use_line
+      next
+    }
+    {
+      fail("unexpected seen record kind: " $1)
+    }
     END {
+      if (failed) {
+        exit 1
+      }
       for (use = 1; use <= uses; use++) {
-        for (impl = 1; impl <= impls; impl++) {
-          if (in_file[use] == at[impl] && line[use] >= from[impl] && line[use] <= head[impl]) {
-            own[impl, id[use]] = 1
+        use_file = in_file[use]
+        use_line = line[use]
+        item_count = file_item_count[use_file] + 0
+        for (item_index = 1; item_index <= item_count; item_index++) {
+          candidate = file_items[use_file, item_index]
+          if (use_line >= start[candidate] && use_line <= end[candidate]) {
+            if (use in enclosing_item) {
+              fail("overlapping item spans at " use_file ":" use_line)
+            }
+            enclosing_item[use] = candidate
+          }
+        }
+        impl_count = file_impl_count[use_file] + 0
+        for (impl_index = 1; impl_index <= impl_count; impl_index++) {
+          impl = file_impls[use_file, impl_index]
+          if (use_line >= from[impl] && use_line <= to[impl]) {
+            if (use in enclosing_impl) {
+              fail("overlapping impl spans at " use_file ":" use_line)
+            }
+            if (use in enclosing_item) {
+              fail("overlapping item and impl spans at " use_file ":" use_line)
+            }
+            enclosing_impl[use] = impl
+            if (use_line <= head[impl]) {
+              own[impl, id[use]] = 1
+            }
           }
         }
       }
-      for (use = 1; use <= uses; use++) {
-        item = id[use]
-        if (in_file[use] == file[item] && line[use] >= start[item] && line[use] <= end[item]) {
-          continue
+      pass_max = exists_count + 1
+      pass = 0
+      do {
+        pass++
+        if (pass > pass_max) {
+          fail("fixed point exceeded " pass_max " passes for " exists_count " items")
         }
-        counts = 1
-        for (impl = 1; impl <= impls; impl++) {
-          if (in_file[use] == at[impl] && line[use] >= from[impl] && line[use] <= to[impl] \
-            && (impl, item) in own) {
-            counts = 0
+        delete used
+        for (use = 1; use <= uses; use++) {
+          item = id[use]
+          if (item in dead) {
+            continue
           }
-        }
-        if (counts) {
+          if (use in enclosing_item) {
+            holder = enclosing_item[use]
+            if (holder == item || (holder in dead)) {
+              continue
+            }
+          }
+          if (use in enclosing_impl) {
+            impl = enclosing_impl[use]
+            if ((impl, item) in own || (impl in dead_impl)) {
+              continue
+            }
+          }
           used[item] = 1
         }
-      }
-      for (item in exists) {
-        if (!(item in used)) {
-          print "item\t" item
-          for (impl = 1; impl <= impls; impl++) {
-            if ((impl, item) in own && !(impl in out)) {
-              out[impl] = 1
-              print "impl\t" at[impl] "\t" from[impl]
+        added = 0
+        for (item in exists) {
+          if (!(item in dead) && !(item in used)) {
+            dead[item] = pass
+            added = 1
+            for (impl = 1; impl <= impls; impl++) {
+              if ((impl, item) in own) {
+                dead_impl[impl] = 1
+              }
             }
+          }
+        }
+      } while (added)
+      for (item in dead) {
+        if (dead[item] < 1) {
+          fail("invalid dead pass for " item)
+        }
+        print "item\t" item "\t" dead[item]
+        for (impl = 1; impl <= impls; impl++) {
+          if ((impl, item) in own && !(impl in out)) {
+            out[impl] = 1
+            print "impl\t" at[impl] "\t" from[impl]
           }
         }
       }
@@ -74,7 +217,7 @@ pkgs.writeShellApplication {
       echo "usage: test-only-queries, from the root of a copy of the workspace" >&2
       exit 2
     fi
-    for file in database/src/queries.rs src/lib.rs; do
+    for file in database/src/queries.rs database/ci/src/queries.rs src/lib.rs; do
       if [ ! -f "$file" ]; then
         echo "test-only-queries: there is no $file here: run it from the root of the workspace" >&2
         exit 2
@@ -86,11 +229,14 @@ pkgs.writeShellApplication {
 
     cat >> database/src/queries.rs <<'EOF'
 
+    pub fn test_only_queries_impl_canary() {}
+
     #[derive(Debug)]
     pub struct TestOnlyQueriesCanaryRow;
 
     impl TestOnlyQueriesCanaryRow {
         fn new() -> Self {
+            test_only_queries_impl_canary();
             TestOnlyQueriesCanaryRow
         }
     }
@@ -110,8 +256,8 @@ pkgs.writeShellApplication {
     EOF
 
     mapfile -t files < <(
-      find database/src \
-        \( -path database/src/queries.rs -o -path 'database/src/queries/*.rs' \) -type f |
+      find database/src database/ci/src \
+        \( -path '*/src/queries.rs' -o -path '*/src/queries/*.rs' \) -type f |
         LC_ALL=C sort
     )
     wait "$!"
@@ -152,7 +298,51 @@ pkgs.writeShellApplication {
       if [ ! -s "$work/unused" ]; then
         break
       fi
-      gawk --field-separator '\t' '$1 == "item" { print $2 }' "$work/unused" >> "$work/found"
+      gawk --field-separator '\t' -v round="$round" '
+        $1 == "item" {
+          pass = $3 + 0
+          if (round < 1 || pass < 1) {
+            printf "test-only-queries: invalid elimination round %s pass %s for %s\n",
+              round, $3, $2 > "/dev/stderr"
+            failed = 1
+            exit 1
+          }
+          print $2 "\t" round "\t" pass
+        }
+        END {
+          if (failed) {
+            exit 1
+          }
+        }
+      ' "$work/unused" >> "$work/found"
+
+      status=0
+      gawk --field-separator '\t' '
+        BEGIN { has_real = 0 }
+        FILENAME == ARGV[1] { canary[$1] = 1; next }
+        FILENAME == ARGV[2] { name[$1] = $6; next }
+        $1 == "item" {
+          if (!($2 in name)) {
+            printf "test-only-queries: unknown unused item id %s\n", $2 > "/dev/stderr"
+            failed = 1
+            exit 2
+          }
+          if (!(name[$2] in canary)) {
+            has_real = 1
+          }
+        }
+        END {
+          if (failed) {
+            exit 2
+          }
+          exit has_real
+        }
+      ' ${canaryList} "$work/items" "$work/unused" || status=$?
+      case "$status" in
+        0) break ;;
+        1) ;;
+        *) exit "$status" ;;
+      esac
 
       while IFS=$'\t' read -r kind first second; do
         if [ "$kind" = item ]; then
@@ -174,41 +364,92 @@ pkgs.writeShellApplication {
     done
 
     gawk --field-separator '\t' '
-      FILENAME == ARGV[1] { found[$1] = 1; next }
+      FILENAME == ARGV[1] {
+        found_round = $2 + 0
+        found_pass = $3 + 0
+        if ($1 in found) {
+          printf "test-only-queries: duplicate found entry for item id %s\n", $1 > "/dev/stderr"
+          failed = 1
+          exit 1
+        }
+        if (found_round < 1 || found_pass < 1) {
+          printf "test-only-queries: invalid found entry %s %s for %s\n",
+            $2, $3, $1 > "/dev/stderr"
+          failed = 1
+          exit 1
+        }
+        found[$1] = found_round ":" found_pass
+        next
+      }
       FILENAME == ARGV[2] { if ($1 == "exists") { there[$2] = 1 }; next }
-      { printf "%s\t%s\t%d\t%s\t%s\n", $1, $2, $5, $6, ($1 in there) ($1 in found) }
+      {
+        printf "%s\t%s\t%d\t%s\t%s\t%s\n", $1, $2, $5, $6, ($1 in there) ($1 in found), \
+          ($1 in found ? found[$1] : "-")
+      }
+      END {
+        if (failed) {
+          exit 1
+        }
+      }
     ' "$work/found" "$work/first" "$work/items" > "$work/report"
 
-    canaries=(
-      "struct TestOnlyQueriesCanaryRow:11"
-      "fn test_only_queries_canary:11"
-      "fn test_only_queries_gated_canary:00"
-      "fn test_only_queries_used_canary:10"
-    )
-    status=0
-    for canary in "''${canaries[@]}"; do
-      item="''${canary%:*}"
-      want="''${canary##*:}"
-      got="$(gawk --field-separator '\t' -v item="$item" '$4 == item { print $5 }' "$work/report")"
-      if [ "$got" != "$want" ]; then
-        echo "test-only-queries: the canary $item is \"$got\" and not \"$want\" (there, found)," \
-          "so the compiler doesn't say what this reads" >&2
-        status=1
-      fi
-    done
-    if [ "$status" -ne 0 ]; then
-      exit 1
-    fi
-
     gawk --field-separator '\t' '
-      $5 == "11" && $4 !~ / (TestOnlyQueriesCanaryRow|test_only_queries_[a-z_]*canary)$/ {
+      FILENAME == ARGV[1] {
+        want_state[$1] = $2
+        want_eliminated[$1] = $3
+        canary_order[++canary_count] = $1
+        next
+      }
+      $4 in want_state {
+        seen_count[$4]++
+        got_state[$4] = $5
+        got_eliminated[$4] = $6
+      }
+      END {
+        status = 0
+        for (canary_index = 1; canary_index <= canary_count; canary_index++) {
+          item = canary_order[canary_index]
+          if (seen_count[item] + 0 != 1) {
+            printf "test-only-queries: expected 1 report entry for canary %s, got %d\n",
+              item, seen_count[item] + 0 > "/dev/stderr"
+            status = 1
+            continue
+          }
+          if (got_state[item] != want_state[item] \
+            || got_eliminated[item] != want_eliminated[item]) {
+            printf "test-only-queries: the canary %s is \"%s\" (%s) and not \"%s\" (%s) " \
+              "(there, found, round:pass), so the compiler does not say what this reads\n",
+              item, got_state[item], got_eliminated[item],
+              want_state[item], want_eliminated[item] > "/dev/stderr"
+            status = 1
+          }
+        }
+        exit status
+      }
+    ' ${canaryList} "$work/report"
+
+    status=0
+    gawk --field-separator '\t' '
+      BEGIN { found = 0 }
+      FILENAME == ARGV[1] { canary[$1] = 1; next }
+      $5 == "11" && !($4 in canary) {
         printf "%s:%d: %s\n", $2, $3, $4
         found = 1
       }
       END { exit found }
-    ' "$work/report" >&2 || {
-      echo "only the tests use each above: put it behind #[cfg(feature = \"testing\")]" >&2
+    ' ${canaryList} "$work/report" >&2 || status=$?
+    case "$status" in
+      0) ;;
+      1)
+        echo "only the tests use each above: put it behind #[cfg(feature = \"testing\")]" >&2
+        exit 1
+        ;;
+      *) exit "$status" ;;
+    esac
+
+    if [ "$round" -gt 1 ]; then
+      echo "test-only-queries: clean run took $round checks instead of 1" >&2
       exit 1
-    }
+    fi
   '';
 }

@@ -1,7 +1,8 @@
 <script lang="ts">
   import CiScheduleEntry from "$lib/components/schedule/CiScheduleEntry.svelte";
   import SlotOverflow from "$lib/components/schedule/SlotOverflow.svelte";
-  import { Button, StatusBadge } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     SLOT_STATE_VISUALS,
     batchKindLabel,
@@ -16,6 +17,7 @@
     nextGridCell,
     segmentSlotsForWeek,
     weekDateKeys,
+    type BatchLaneCheckResult,
     type CiCalendarRun,
     type CiScheduleRunsView,
     type CiScheduleView,
@@ -28,6 +30,7 @@
     bandRangeLabel,
     buildCalendarBands,
     groupHiddenSegments,
+    isSegmentExceedingBatchLane,
     resolveFocusedHour,
     segmentAriaLabel,
     visibleBandHours,
@@ -44,6 +47,7 @@
     browserTimeZone: string;
     now: Date;
     selectedSlotId: string | null;
+    batchLaneChecks?: ReadonlyMap<string, BatchLaneCheckResult>;
     slotHref: (slotPublicId: string) => string;
     onSelectOpenSlot: (dateKey: string, startMinute: number, trigger: HTMLElement) => void;
     onSelectSlot?: (trigger: HTMLElement) => void;
@@ -62,6 +66,7 @@
     browserTimeZone,
     now,
     selectedSlotId,
+    batchLaneChecks,
     slotHref,
     onSelectOpenSlot,
     onSelectSlot,
@@ -212,7 +217,7 @@
       <div
         class={[
           "relative border-l border-border-subtle",
-          isToday && "bg-accent/[0.03]",
+          isToday && "bg-fg-primary/[0.03]",
           isLastBand && dayIndex === days.length - 1 && "rounded-br-lg",
         ]}
         style={`height: ${bandHeightPx}px;`}
@@ -235,7 +240,7 @@
               onSelectOpenSlot(dateKey, startMinute, event.currentTarget)}
             class={[
               "absolute inset-x-0 z-10 cursor-pointer border-t text-left",
-              "hover:bg-accent/10 focus-visible:z-30 focus-visible:bg-accent/12",
+              "hover:bg-fg-primary/10 focus-visible:z-30 focus-visible:bg-fg-primary/12",
               hour % 2 === 0 ? "border-border-subtle/70" : "border-border-subtle/25",
             ]}
             style={`top: ${rowIndex * HOUR_HEIGHT_PX}px; height: ${HOUR_HEIGHT_PX}px;`}
@@ -245,12 +250,12 @@
         {#if showNowLine}
           <div
             aria-hidden="true"
-            class="pointer-events-none absolute inset-x-0 z-[15] border-t border-accent"
+            class="pointer-events-none absolute inset-x-0 z-[15] border-t border-fg-primary"
             style={`top: ${(((nowMinuteOfDay - bandStartMinute) / 60) * HOUR_HEIGHT_PX).toFixed(
               1,
             )}px;`}
           >
-            <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-accent"></span>
+            <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-fg-primary"></span>
           </div>
         {/if}
 
@@ -268,6 +273,14 @@
 
         {#each visibleSegments as segment (segment.slot.publicId)}
           {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+          {@const exceedsLane = isSegmentExceedingBatchLane(segment, batchLaneChecks)}
+          {@const blockClass = exceedsLane
+            ? SLOT_STATE_VISUALS.failed.blockClass
+            : visual.blockClass}
+          {@const statusDotClass = exceedsLane
+            ? SLOT_STATE_VISUALS.failed.dotClass
+            : visual.dotClass}
+          {@const statusLabel = exceedsLane ? "Exceeds lane" : visual.label}
           {@const selected = selectedSlotId === segment.slot.publicId}
           {@const durationMinutes = segment.endMinute - segment.startMinute}
           {@const shardLabel = formatShardLabel(segment.slot.shardIndex, segment.slot.shardCount)}
@@ -279,7 +292,9 @@
             href={slotHref(segment.slot.publicId)}
             data-sveltekit-reset="false"
             aria-current={selected ? "true" : undefined}
-            aria-label={segmentAriaLabel(segment, browserTimeZone)}
+            aria-label={segmentAriaLabel(segment, browserTimeZone, {
+              exceedsBatchLane: exceedsLane,
+            })}
             onclick={(event) => onSelectSlot?.(event.currentTarget)}
             style={segmentStyle(segment, band.startHour, bandHeightPx)}
             class={[
@@ -288,8 +303,8 @@
               !segment.continuesFromPreviousDay && "rounded-t-md",
               !segment.continuesToNextDay && "rounded-b-md",
               (segment.continuesFromPreviousDay || segment.continuesToNextDay) && "border-dashed",
-              visual.blockClass,
-              selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
+              blockClass,
+              selected && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
             ]}
           >
             <div class="min-w-0">
@@ -320,10 +335,10 @@
                 <p class="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px]">
                   <span
                     aria-hidden="true"
-                    class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                    class={["h-1.5 w-1.5 shrink-0 rounded-full", statusDotClass]}
                   ></span>
                   <span class="truncate">
-                    {shardLabel ? `${shardLabel} · ${visual.label}` : visual.label}
+                    {shardLabel ? `${shardLabel} · ${statusLabel}` : statusLabel}
                   </span>
                 </p>
               {:else if durationMinutes >= 75}
@@ -334,7 +349,7 @@
                   {/if}
                 </p>
                 {#if showBlockTz && segment.slot.scheduleTimeZone}
-                  <p class="truncate font-mono text-[10px] text-accent-hover">
+                  <p class="truncate font-mono text-[10px]">
                     {formatSlotTimeRange(
                       segment.slot.startsAt,
                       segment.slot.endsAt,
@@ -348,14 +363,18 @@
 
             {#if durationMinutes >= 45}
               <div class="flex items-center justify-between gap-1">
-                <span class="inline-flex items-center gap-1 font-mono text-[10px] font-medium">
+                <span
+                  class="inline-flex min-w-0 items-center gap-1 font-mono text-[10px] font-medium"
+                >
                   <span
                     aria-hidden="true"
-                    class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
+                    class={["h-1.5 w-1.5 shrink-0 rounded-full", statusDotClass]}
                   ></span>
-                  {durationMinutes < 75 && shardLabel
-                    ? `${shardLabel} · ${visual.label}`
-                    : visual.label}
+                  <span class="truncate">
+                    {durationMinutes < 75 && shardLabel
+                      ? `${shardLabel} · ${statusLabel}`
+                      : statusLabel}
+                  </span>
                 </span>
                 {#if durationMinutes >= 105}
                   <span class="truncate font-mono text-[10px] text-fg-muted">
@@ -374,6 +393,7 @@
             {dateKey}
             {browserTimeZone}
             {selectedSlotId}
+            {batchLaneChecks}
             {slotHref}
             {onSelectSlot}
             {topPx}
@@ -398,12 +418,12 @@
       {#each days as dateKey (dateKey)}
         {@const header = formatDayHeader(dateKey)}
         {@const isToday = dateKey === todayDateKey}
-        <div class={["border-l border-border-subtle px-2.5 py-2.5", isToday && "bg-accent/8"]}>
+        <div class={["border-l border-border-subtle px-2.5 py-2.5", isToday && "bg-fg-primary/8"]}>
           <div class="flex items-center justify-between gap-1">
             <span
               class={[
                 "font-mono text-xs font-semibold uppercase tracking-wider",
-                isToday ? "text-accent" : "text-fg-secondary",
+                isToday ? "text-fg-primary" : "text-fg-secondary",
               ]}
             >
               {header.weekdayShort}
@@ -431,7 +451,9 @@
         </div>
         {#each days as dateKey (dateKey)}
           {@const isToday = dateKey === todayDateKey}
-          <div class={["min-w-0 border-l border-border-subtle p-1", isToday && "bg-accent/[0.03]"]}>
+          <div
+            class={["min-w-0 border-l border-border-subtle p-1", isToday && "bg-fg-primary/[0.03]"]}
+          >
             {#if ciEntriesByDay[dateKey].length > 0}
               {@const dayLabel = formatDayHeader(dateKey).fullLabel}
               <ul class="space-y-1" aria-label={`CI schedules on ${dayLabel}`}>
@@ -490,7 +512,7 @@
         aria-label={header.fullLabel}
         class={[
           "rounded-lg border bg-surface p-3.5",
-          isToday ? "border-accent/45" : "border-border-default",
+          isToday ? "border-fg-secondary" : "border-border-default",
         ]}
       >
         <div class="flex items-center justify-between gap-2">
@@ -506,7 +528,7 @@
             aria-label={`Book slot on ${header.fullLabel}`}
             onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
               onSelectOpenSlot(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
-            class="min-h-9 bg-surface-elevated px-2.5 hover:border-accent/60 hover:text-accent"
+            class="min-h-9 bg-surface-elevated px-2.5 hover:border-fg-primary"
           >
             + Book
           </Button>
@@ -518,6 +540,10 @@
           <ul class="mt-2.5 space-y-2">
             {#each daySegments as segment (`mobile:${segment.slot.publicId}:${segment.dateKey}`)}
               {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+              {@const exceedsLane = isSegmentExceedingBatchLane(segment, batchLaneChecks)}
+              {@const mobileBlockClass = exceedsLane
+                ? SLOT_STATE_VISUALS.failed.blockClass
+                : visual.blockClass}
               {@const selected = selectedSlotId === segment.slot.publicId}
               {@const mobileShardLabel = formatShardLabel(
                 segment.slot.shardIndex,
@@ -532,12 +558,14 @@
                   href={slotHref(segment.slot.publicId)}
                   data-sveltekit-reset="false"
                   aria-current={selected ? "true" : undefined}
-                  aria-label={segmentAriaLabel(segment, browserTimeZone)}
+                  aria-label={segmentAriaLabel(segment, browserTimeZone, {
+                    exceedsBatchLane: exceedsLane,
+                  })}
                   onclick={(event) => onSelectSlot?.(event.currentTarget)}
                   class={[
                     "block min-h-11 rounded-md border px-3 py-2.5 transition-colors",
-                    visual.blockClass,
-                    selected && "ring-2 ring-accent ring-offset-1 ring-offset-surface",
+                    mobileBlockClass,
+                    selected && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
                   ]}
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
@@ -560,7 +588,12 @@
                         />
                       {/if}
                     </div>
-                    <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#if exceedsLane}
+                        <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                      {/if}
+                      <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                    </div>
                   </div>
 
                   <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs">

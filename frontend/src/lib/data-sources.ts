@@ -1,4 +1,5 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import { assertInvariant, assertNever } from "$lib/invariant";
 
 export const DATA_SOURCES_MAX = 16;
 export const DATA_SOURCE_TOKEN_BYTES_MAX = 1024;
@@ -31,6 +32,81 @@ export interface ConnectFormValues {
   name: string;
   baseUrl: string;
   transport: string;
+}
+
+export type DataSourcePanelKind = "edit" | "disconnect";
+export type DataSourcePanel = { kind: "none" } | { kind: DataSourcePanelKind; publicId: string };
+export type DataSourceProblemTarget = { kind: DataSourcePanelKind; publicId: string };
+
+function assertPanelTarget(kind: DataSourcePanelKind, publicId: string): void {
+  assertInvariant(
+    kind === "edit" || kind === "disconnect",
+    `unknown DataSourcePanelKind ${String(kind)}`,
+  );
+  assertInvariant(publicId.length > 0, "data source publicId must be non-empty");
+}
+
+export function panelContainerId(kind: DataSourcePanelKind, publicId: string): string {
+  assertPanelTarget(kind, publicId);
+  return `${kind}-${publicId}`;
+}
+
+export function panelTriggerId(kind: DataSourcePanelKind, publicId: string): string {
+  assertPanelTarget(kind, publicId);
+  return `${kind}-trigger-${publicId}`;
+}
+
+export function panelFocusTargetId(kind: DataSourcePanelKind, publicId: string): string {
+  assertPanelTarget(kind, publicId);
+  switch (kind) {
+    case "edit":
+      return `name-${publicId}`;
+    case "disconnect":
+      return `disconnect-confirm-${publicId}`;
+    default:
+      return assertNever(kind, "DataSourcePanelKind");
+  }
+}
+
+export function isProblemShownInline(params: {
+  problem: string | null;
+  target: DataSourceProblemTarget | null;
+  panel: DataSourcePanel;
+  sourcePublicIds: readonly string[];
+}): boolean {
+  const { problem, target, panel, sourcePublicIds } = params;
+  if (target !== null) {
+    assertPanelTarget(target.kind, target.publicId);
+  }
+  if (panel.kind !== "none") {
+    assertPanelTarget(panel.kind, panel.publicId);
+  }
+  if (problem === null || target === null || panel.kind === "none") {
+    return false;
+  }
+  if (panel.kind !== target.kind || panel.publicId !== target.publicId) {
+    return false;
+  }
+  return sourcePublicIds.includes(target.publicId);
+}
+
+export function shouldClosePanelOnEscape(params: {
+  panel: DataSourcePanel;
+  pending: string | null;
+  key: string;
+  isComposing: boolean;
+  defaultPrevented: boolean;
+  focusInsideCard: boolean;
+}): boolean {
+  const { panel, pending, key, isComposing, defaultPrevented, focusInsideCard } = params;
+  if (panel.kind === "none") {
+    return false;
+  }
+  assertPanelTarget(panel.kind, panel.publicId);
+  if (pending !== null || key !== "Escape" || isComposing || defaultPrevented) {
+    return false;
+  }
+  return focusInsideCard;
 }
 
 export const FEED_TYPE_LABELS: Readonly<Record<FeedTypeName, string>> = {

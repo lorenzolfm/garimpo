@@ -1,6 +1,6 @@
 <script lang="ts">
   import WebhookDeliveryTable from "$lib/components/WebhookDeliveryTable.svelte";
-  import { SectionHeading } from "$lib/components/ui";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();

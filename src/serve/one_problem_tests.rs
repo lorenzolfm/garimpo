@@ -4,7 +4,7 @@ type Shown = crate::proto::get_inbox_item_response::Start;
 const CONFIG: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
-garimpo_url = "https://garimpo.test"
+console_url = "https://garimpo.test"
 default_visibility = "private"
 max_suggestions_per_day = 1
 
@@ -41,24 +41,31 @@ impl Watched {
         Self { harness, token }
     }
 
+    async fn start_at(alerts: &[(&str, &str, &str)], now: time::OffsetDateTime) -> Self {
+        let alerts = crate::serve::sentinel_tests::alerts_json(alerts);
+        let harness = Harness::start_at(CONFIG, alerts, now).await;
+        let token = crate::serve::sentinel_tests::mint_full_admin_token(&harness.pool).await;
+        Self { harness, token }
+    }
+
     fn signed<T>(&self, message: T) -> tonic::Request<T> {
         crate::serve::sentinel_tests::with_admin_bearer(message, &self.token)
     }
 
     async fn get(&self, item: crate::proto::InboxRef) -> crate::proto::GetInboxItemResponse {
         let request = self.signed(crate::proto::GetInboxItemRequest { item: Some(item) });
-        self.harness.loops_client.clone().get_inbox_item(request).await.unwrap().into_inner()
+        self.harness.inbox_client.clone().get_inbox_item(request).await.unwrap().into_inner()
     }
 
     async fn list(&self, tray: crate::proto::InboxTray) -> crate::proto::ListInboxResponse {
         let request = crate::proto::ListInboxRequest { tray: tray.into(), ..Default::default() };
         let request = self.signed(request);
-        self.harness.loops_client.clone().list_inbox(request).await.unwrap().into_inner()
+        self.harness.inbox_client.clone().list_inbox(request).await.unwrap().into_inner()
     }
 
     async fn unmute(&self, item: crate::proto::InboxRef) -> Result<(), tonic::Status> {
         let request = self.signed(crate::proto::UnmuteInboxItemRequest { item: Some(item) });
-        self.harness.loops_client.clone().unmute_inbox_item(request).await.map(drop)
+        self.harness.inbox_client.clone().unmute_inbox_item(request).await.map(drop)
     }
 
     async fn mute(&self, item: crate::proto::InboxRef) {
@@ -67,7 +74,7 @@ impl Watched {
             reason: crate::proto::InboxArchiveReason::Expected.into(),
             note: String::new(),
         });
-        self.harness.loops_client.clone().archive_inbox_item(archive).await.unwrap();
+        self.harness.inbox_client.clone().archive_inbox_item(archive).await.unwrap();
     }
 
     async fn add_copy(&self, fingerprint: &str) -> crate::proto::InboxRef {
@@ -95,7 +102,7 @@ async fn nobody_starts_a_problem_again_that_an_old_copy_already_started() {
     let Some(Shown::BlockedReason(reason)) = shown.start else { panic!("{:?}", shown.start) };
     assert_eq!(reason, "The inbox shows its Sentinel finding instead. Start that one.");
     let id: database::types::InsightId = copy.id.parse::<i64>().unwrap().try_into().unwrap();
-    let opener = crate::serve::loops_tests::FakeOpener::default();
+    let opener = crate::serve::inbox_tests::FakeOpener::default();
     let handoff = features::insights::handoff_insight_to_github(
         &watched.harness.pool,
         Some(&opener),
@@ -125,7 +132,7 @@ async fn nobody_starts_a_problem_again_that_an_old_copy_already_started() {
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     let refused = watched
         .harness
-        .loops_client
+        .inbox_client
         .clone()
         .start_inbox_item(watched.signed(crate::proto::StartInboxItemRequest {
             item: Some(finding(&fingerprint)),
@@ -187,7 +194,7 @@ async fn a_failed_fix_takes_a_comment_but_no_reopening_while_its_finding_is_unde
         issue_updated_at = now()";
     sql.execute(file, &[]).await.unwrap();
     assert!(!watched.get(copy).await.fix.unwrap().can_reopen);
-    let opener = crate::serve::loops_tests::FakeOpener::default();
+    let opener = crate::serve::inbox_tests::FakeOpener::default();
     let answer = async |answer| {
         let around =
             features::inbox::detail::Around { config: None, base_url: None, can_file: true };
@@ -251,6 +258,7 @@ fn planned_while_muted(
             slow: false,
             unswept_probes: Vec::new(),
         },
+        over: Vec::new(),
         study: None,
     }
 }
@@ -284,7 +292,8 @@ async fn a_sweep_that_began_before_the_unmute_does_not_hold_the_finding_as_muted
 
 #[tokio::test]
 async fn an_unmuted_finding_waits_for_the_next_sweep_and_stops_counting_as_refused() {
-    let mut watched = Watched::start(&[("PoolEmpty", "payroll", "critical")]).await;
+    let mid_week = crate::serve::sentinel_tests::mid_week();
+    let mut watched = Watched::start_at(&[("PoolEmpty", "payroll", "critical")], mid_week).await;
     let fingerprint = watched.harness.sweep().await.actions[0].fingerprint.clone();
     let item = finding(&fingerprint);
     let refused = watched.unmute(item.clone()).await.unwrap_err();
@@ -322,7 +331,8 @@ async fn an_unmuted_finding_waits_for_the_next_sweep_and_stops_counting_as_refus
     let critical = "UPDATE sentinel_actions SET grade = NULL WHERE kind = 'open'";
     watched.harness.sql().await.execute(critical, &[]).await.unwrap();
     watched.harness.sql().await.execute(YESTERDAY, &[]).await.unwrap();
-    assert_eq!(watched.harness.sweep().await.tally.unwrap().opened, 1);
+    let swept = watched.harness.sweep().await.tally.unwrap();
+    assert_eq!((swept.opened, swept.held), (1, 0));
     watched.harness.stop().await;
 }
 
@@ -358,7 +368,7 @@ async fn the_last_sweep_keeps_its_plan_and_a_failing_one_is_named_with_its_reaso
     assert_eq!((report.steps_total, report.steps.len()), (2, 2));
     let suggested = &report.steps[0];
     assert_eq!(suggested.decided(), crate::proto::SentinelDecided::Suggested);
-    assert!(suggested.title.contains("PoolEmpty"), "{}", suggested.title);
+    assert_eq!(suggested.title, "payroll: Pool empty");
     let held = &report.steps[1];
     assert_eq!(held.decided(), crate::proto::SentinelDecided::Held);
     assert!(held.reason.as_ref().unwrap().contains("suggestions"), "{:?}", held.reason);

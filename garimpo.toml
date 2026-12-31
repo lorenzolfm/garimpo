@@ -281,6 +281,8 @@ scope = [
   "--package",
   "keytext",
   "--package",
+  "merge_queue",
+  "--package",
   "nix_cache_core",
   "--package",
   "password",

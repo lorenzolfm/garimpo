@@ -6,8 +6,6 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::job_log_chunks::table, crate::schema::jobs::table);
-
 const LEGACY_QUEUE: &str = "metrics:queue-wait:project";
 pub const FLEET_QUEUE: &str = "metrics:queue-wait:fleet";
 pub const LIST_LIMIT_MAX: u16 = 256;
@@ -128,17 +126,17 @@ pub struct JobLogChunkForScan {
 #[diesel(table_name = crate::schema::job_log_chunks)]
 struct JobLogScanWindowRow {
     job_id: crate::types::JobId,
-    #[diesel(select_expression = crate::queries::sql_functions::min_non_negative_bigint(
+    #[diesel(select_expression = database_schema::sql_functions::min_non_negative_bigint(
         crate::schema::job_log_chunks::seq
     ))]
-    #[diesel(select_expression_type = crate::queries::sql_functions::min_non_negative_bigint<
+    #[diesel(select_expression_type = database_schema::sql_functions::min_non_negative_bigint<
         crate::schema::job_log_chunks::seq
     >)]
     first_seq: Option<crate::types::NonNegativeBigint>,
-    #[diesel(select_expression = crate::queries::sql_functions::min_non_negative_integer(
+    #[diesel(select_expression = database_schema::sql_functions::min_non_negative_integer(
         crate::schema::job_log_chunks::byte_offset
     ))]
-    #[diesel(select_expression_type = crate::queries::sql_functions::min_non_negative_integer<
+    #[diesel(select_expression_type = database_schema::sql_functions::min_non_negative_integer<
         crate::schema::job_log_chunks::byte_offset
     >)]
     first_byte_offset: Option<crate::types::NonNegativeInteger>,
@@ -1307,31 +1305,54 @@ pub async fn list_insights_filtered(
     Ok(insights)
 }
 
-pub async fn list_for_inbox(
-    connection: &mut crate::ReadConnection<'_>,
-    part: crate::queries::inbox::Part,
-) -> Result<crate::Page<Insight>, crate::Error> {
+fn active_insights_filter() -> Box<
+    dyn diesel::BoxableExpression<
+            crate::schema::insights::table,
+            diesel::pg::Pg,
+            SqlType = diesel::sql_types::Bool,
+        >,
+> {
     let active = [
         crate::types::insights::InsightState::Open,
         crate::types::insights::InsightState::Tracking,
     ];
-    let is_active = crate::schema::insights::state
-        .eq_any(active)
-        .and(crate::schema::insights::resolved_at.is_null());
+    Box::new(
+        crate::schema::insights::state
+            .eq_any(active)
+            .and(crate::schema::insights::resolved_at.is_null()),
+    )
+}
+
+fn shown_insights_filter() -> Box<
+    dyn diesel::BoxableExpression<
+            crate::schema::insights::table,
+            diesel::pg::Pg,
+            SqlType = diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+        >,
+> {
     let [logs, metrics, traces] = crate::types::insights::FINDING_COPY_PREFIXES;
     let starts_with = |prefix| {
-        crate::queries::sql_functions::insight_fingerprint_starts_with(
+        database_schema::sql_functions::insight_fingerprint_starts_with(
             crate::schema::insights::fingerprint,
             prefix,
         )
     };
     let is_copy = starts_with(logs).or(starts_with(metrics)).or(starts_with(traces));
-    let is_shown = crate::schema::insights::fingerprint
-        .is_null()
-        .or(diesel::dsl::not(is_copy))
-        .or(is_answered());
+    Box::new(
+        crate::schema::insights::fingerprint
+            .is_null()
+            .or(diesel::dsl::not(is_copy))
+            .or(is_answered()),
+    )
+}
+
+pub async fn list_for_inbox(
+    connection: &mut crate::ReadConnection<'_>,
+    part: crate::queries::inbox::Part,
+) -> Result<crate::Page<Insight>, crate::Error> {
+    let is_active = active_insights_filter();
     let query = crate::schema::insights::table
-        .filter(is_shown)
+        .filter(shown_insights_filter())
         .select(InsightRow::as_select())
         .order((crate::schema::insights::updated_at.desc(), crate::schema::insights::id.desc()));
     let rows = match part {
@@ -1345,11 +1366,33 @@ pub async fn list_for_inbox(
     rows.try_map(Insight::from_row)
 }
 
+pub async fn list_for_act_now(
+    connection: &mut crate::ReadConnection<'_>,
+    watched: &[crate::types::InsightId],
+) -> Result<crate::Page<Insight>, crate::Error> {
+    assert!(watched.len() <= usize::from(crate::queries::inbox::TRACKED_MAX.get()));
+    let is_active = active_insights_filter();
+    let query = crate::schema::insights::table
+        .filter(shown_insights_filter())
+        .select(InsightRow::as_select())
+        .order((crate::schema::insights::updated_at.desc(), crate::schema::insights::id.desc()));
+    let rows = if watched.is_empty() {
+        query.filter(is_active).load_page(connection, crate::queries::inbox::ACTIVE_MAX).await?
+    } else {
+        query
+            .filter(is_active.or(crate::schema::insights::id.eq_any(watched)))
+            .load_page(connection, crate::queries::inbox::ITEMS_MAX)
+            .await?
+    };
+    rows.try_map(Insight::from_row)
+}
+
 pub async fn shown_copies_of(
     connection: &mut crate::ReadConnection<'_>,
-    finding: &crate::types::sentinel::SentinelFingerprint,
+    findings: &[crate::types::sentinel::SentinelFingerprint],
 ) -> Result<Vec<Insight>, crate::Error> {
-    let copies = crate::types::insights::InsightFingerprint::copies_of(finding);
+    let copies: Vec<_> =
+        findings.iter().flat_map(crate::types::insights::InsightFingerprint::copies_of).collect();
     crate::schema::insights::table
         .filter(crate::schema::insights::fingerprint.eq_any(copies))
         .filter(is_answered())

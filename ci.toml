@@ -3,8 +3,92 @@ systems = ["x86_64-linux"]
 eval_workers = 1
 max_memory_size_mib = 6144
 extra_outputs = [
-  "packages.{system}.axe-core",
   "packages.{system}.runnerEntrypoint",
+]
+
+[nix.when."checks.{system}.clippyFuzz"]
+paths = [
+  "**/Cargo.toml",
+  "**/clippy.toml",
+  "Cargo.lock",
+  "flake.lock",
+  "flake.nix",
+  "fuzz/fuzz_targets/**",
+  "fuzz/src/**",
+  "nix/crate-dirs.nix",
+  "nix/files.nix",
+  "rust-toolchain.toml",
+]
+
+[nix.when."checks.{system}.clippyIsolated"]
+paths = [
+  "**/Cargo.toml",
+  "**/clippy.toml",
+  "Cargo.lock",
+  "flake.lock",
+  "flake.nix",
+  "nix/crate-dirs.nix",
+  "nix/files.nix",
+  "nix/side-by-side.nix",
+  "rust-toolchain.toml",
+]
+
+[nix.when."checks.{system}.nixosWorkstationBatch"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "nix/runner-entrypoint.nix",
+  "proto/garimpo/v1/types.proto",
+  "proto/garimpo/v1/worker.proto",
+  "runner/**",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
+]
+
+[nix.when."checks.{system}.nixosWorkstationShare"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "proto/garimpo/v1/types.proto",
+  "proto/garimpo/v1/worker.proto",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
+]
+
+[nix.when."checks.{system}.nixosWorkstationSteps"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "proto/garimpo/v1/types.proto",
+  "proto/garimpo/v1/worker.proto",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
+]
+
+[nix.when."checks.{system}.nixosWorkstationStops"]
+paths = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/modules/**",
+  "proto/garimpo/v1/types.proto",
+  "proto/garimpo/v1/worker.proto",
+  "rust-toolchain.toml",
+  "scripts/fake-control-plane.py",
+  "worker/**",
 ]
 
 [inputs.proptest_cases]
@@ -28,11 +112,37 @@ command = [
 ]
 
 [[steps]]
-name = "rust-builds-ignore-commit"
+name = "jobs-ignore-commit"
 arch = "x86_64-linux"
 command = [
   "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
-  ".#lib.rustBuildsIgnoreCommit.x86_64-linux",
+  ".#lib.jobsIgnoreCommit.x86_64-linux",
+]
+
+[[steps]]
+name = "filters"
+when.event = ["pull_request", "schedule", "workflow_dispatch"]
+when.paths = [
+  ".cargo/config.toml",
+  ".config/nextest.toml",
+  "**/Cargo.toml",
+  "**/clippy.toml",
+  "ci.toml",
+  "diesel.toml",
+  "flake.lock",
+  "flake.nix",
+  "nix/**",
+  "rust-toolchain.toml",
+  "rustfmt.toml",
+  "scripts/filters.sh",
+]
+arch = "x86_64-linux"
+labels = ["big"]
+timeout_secs = 7200
+needs = ["clippy", "jobs-ignore-commit", "lint", "server", "test", "testOnlyQueries", "webCheck"]
+command = [
+  "nix", "develop", "--no-update-lock-file", ".", "--command",
+  "bash", "scripts/filters.sh",
 ]
 
 [[steps]]
@@ -61,7 +171,7 @@ command = [
 [[steps]]
 name = "deploy"
 env.GARIMPO_SKIP_IF_NEWER_READY = "true"
-env.GARIMPO_PREPARE = "nix build --no-update-lock-file --no-link --print-build-logs .#deploy"
+env.GARIMPO_PREPARE = "bash scripts/evaluate-first.sh build .#deploy"
 when.event = ["push"]
 when.branch = ["main"]
 arch = "x86_64-linux"
@@ -70,23 +180,13 @@ needs = [
   "deny",
   "npm-audit",
   "lint-base",
-  "rust-builds-ignore-commit",
-  "actionlint",
-  "analystImage",
+  "jobs-ignore-commit",
   "clippy",
   "clippyFuzz",
   "clippyIsolated",
   "darwinModule",
-  "deployScript",
   "devShell",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
-  "formatter",
-  "installGitHooks",
-  "lineWidth",
   "lint",
-  "lintFrontend",
   "migrations",
   "nixosModule",
   "nixosModuleBoot",
@@ -94,9 +194,7 @@ needs = [
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
-  "preCommitHook",
   "runnerEntrypoint",
-  "selectExpressionsAreOneValue",
   "sentinelProbes",
   "server",
   "shared-ci-actionlint",
@@ -105,16 +203,11 @@ needs = [
   "shared-ci-nix-ci-publish-cli",
   "shared-ci-nix-ci-run-cli",
   "shared-ci-vulnix-whitelist-valid",
-  "shellcheck",
   "test",
   "testOnlyQueries",
   "testPostgres",
-  "vulnixWhitelist",
   "webCheck",
-  "weeklyScript",
   "workerDeploy",
-  "workerImage",
-  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
 ]
 secrets = [
@@ -124,7 +217,7 @@ secrets = [
   "HOMELAB_REPO_TOKEN",
   "HOMELAB_DEPLOY_KEY",
 ]
-command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
+command = ["bash", "scripts/evaluate-first.sh", "run", ".#deploy"]
 
 [[steps]]
 name = "publish-batch-images"
@@ -136,23 +229,13 @@ needs = [
   "deny",
   "npm-audit",
   "lint-base",
-  "rust-builds-ignore-commit",
-  "actionlint",
-  "analystImage",
+  "jobs-ignore-commit",
   "clippy",
   "clippyFuzz",
   "clippyIsolated",
   "darwinModule",
-  "deployScript",
   "devShell",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
-  "formatter",
-  "installGitHooks",
-  "lineWidth",
   "lint",
-  "lintFrontend",
   "migrations",
   "nixosModule",
   "nixosModuleBoot",
@@ -160,9 +243,7 @@ needs = [
   "nixosWorkstationBatch",
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
-  "preCommitHook",
   "runnerEntrypoint",
-  "selectExpressionsAreOneValue",
   "sentinelProbes",
   "server",
   "shared-ci-actionlint",
@@ -171,17 +252,12 @@ needs = [
   "shared-ci-nix-ci-publish-cli",
   "shared-ci-nix-ci-run-cli",
   "shared-ci-vulnix-whitelist-valid",
-  "shellcheck",
   "test",
   "testOnlyQueries",
   "testPostgres",
-  "vulnixWhitelist",
   "webCheck",
-  "weeklyScript",
   "workerDeploy",
-  "workerImage",
-  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
-command = ["nix", "run", "--no-update-lock-file", ".#publishBatchImages"]
+command = ["bash", "scripts/evaluate-first.sh", "run", ".#publishBatchImages"]

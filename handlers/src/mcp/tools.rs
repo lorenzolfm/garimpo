@@ -15,69 +15,7 @@ pub(crate) enum ToolKind {
     ListInsights,
     Inbox(crate::mcp::inbox::InboxTool),
     GetProjectObservability,
-    Signal(crate::mcp::signals::SignalTool),
-    Integration(crate::mcp::integrations::IntegrationTool),
     Write(features::mcp::WriteTool),
-}
-
-impl ToolKind {
-    const fn read(self) -> Option<database::types::loops::LoopRead> {
-        match self {
-            Self::ListRuns | Self::GetRun => Some(database::types::loops::LoopRead::Runs),
-            Self::JobLog => Some(database::types::loops::LoopRead::JobLogs),
-            Self::ListCrashes
-            | Self::ListSchedules
-            | Self::ListFuzzTargetsAndRuns
-            | Self::ListMutationRuns => Some(database::types::loops::LoopRead::Tests),
-            Self::GetProjectObservability | Self::Signal(_) => {
-                Some(database::types::loops::LoopRead::Signals)
-            },
-            Self::ListInsights => Some(database::types::loops::LoopRead::Insights),
-            Self::ListProjects
-            | Self::ListWorkers
-            | Self::Inbox(_)
-            | Self::Integration(_)
-            | Self::Write(_) => None,
-        }
-    }
-
-    pub(crate) fn refusal(self, caller: Caller) -> Option<&'static str> {
-        if caller.loop_reads.is_some() && matches!(self, Self::Integration(_)) {
-            return Some("a loop may not read integrations");
-        }
-        if let (Some(reads), Some(read)) = (caller.loop_reads, self.read())
-            && !reads.allows(read)
-        {
-            return Some("this loop may not read that");
-        }
-        self.refusal_of_scope(caller.scope)
-    }
-
-    const fn refusal_of_scope(
-        self,
-        scope: database::types::mcp::McpTokenScope,
-    ) -> Option<&'static str> {
-        let analyst = matches!(scope, database::types::mcp::McpTokenScope::Analyst);
-        match self {
-            Self::Write(_) if !scope.writes() => Some("active write scope required"),
-            Self::Signal(_) | Self::Integration(_) if !analyst => Some("analyst scope required"),
-            Self::ListWorkers if analyst => Some("an analyst token reads only its own project"),
-            Self::Inbox(_) if analyst => Some("an analyst token may not read the inbox"),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Caller {
-    pub(crate) scope: database::types::mcp::McpTokenScope,
-    pub(crate) loop_reads: Option<database::queries::loops::LoopReads>,
-}
-
-impl Caller {
-    pub(crate) const fn of(token: &database::queries::mcp_tokens::AuthenticatedMcpToken) -> Self {
-        Self { scope: token.scope, loop_reads: token.loop_reads }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -93,18 +31,6 @@ const fn write_tool(tool: features::mcp::WriteTool, summary: &'static str) -> To
 
 const fn inbox_tool(tool: crate::mcp::inbox::InboxTool, name: &'static str) -> ToolSpec {
     ToolSpec { kind: ToolKind::Inbox(tool), name, summary: crate::mcp::inbox::summary(tool) }
-}
-
-const fn signal_tool(tool: crate::mcp::signals::SignalTool, name: &'static str) -> ToolSpec {
-    ToolSpec { kind: ToolKind::Signal(tool), name, summary: crate::mcp::signals::summary(tool) }
-}
-
-const fn integration_tool(
-    tool: crate::mcp::integrations::IntegrationTool,
-    name: &'static str,
-) -> ToolSpec {
-    let summary = crate::mcp::integrations::summary(tool);
-    ToolSpec { kind: ToolKind::Integration(tool), name, summary }
 }
 
 pub(crate) const TOOLS: &[ToolSpec] = &[
@@ -174,7 +100,8 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         name: "list_insights",
         summary: "List tracked CI performance insights with lifecycle status, baseline and \
                   current metric values, and linked GitHub issues, optionally filtered by \
-                  project (slug or public_id) and state. Bounded to 50 insights per page.",
+                  project (slug or public_id) and state. Bounded to 50 insights per page. \
+                  For what needs a person now, with grades and solutions, use list_inbox.",
     },
     inbox_tool(crate::mcp::inbox::InboxTool::List, "list_inbox"),
     inbox_tool(crate::mcp::inbox::InboxTool::Get, "get_inbox_item"),
@@ -185,16 +112,6 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                   service names, effective Loki selector, Tempo service) and configured \
                   LGTM probes by project slug or public_id (read-only).",
     },
-    signal_tool(crate::mcp::signals::SignalTool::ListSignals, "list_signals"),
-    signal_tool(crate::mcp::signals::SignalTool::QueryMetrics, "query_metrics"),
-    signal_tool(crate::mcp::signals::SignalTool::QueryLogs, "query_logs"),
-    signal_tool(crate::mcp::signals::SignalTool::QueryTraces, "query_traces"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::List, "list_integrations"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::RunSavedQuery, "run_saved_query"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::QueryDatabase, "query_database"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::ReadGithub, "read_github"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::ReadPage, "read_page"),
-    integration_tool(crate::mcp::integrations::IntegrationTool::AuditPage, "audit_page"),
     write_tool(
         features::mcp::WriteTool::TriggerRun,
         "Start CI for a trusted GitHub push using a project slug or UUIDv7 and branch or full SHA.",
@@ -226,6 +143,12 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         "Cancel a scheduled or active agenda slot by slot_id (UUIDv7) with audit attribution.",
     ),
     write_tool(
+        features::mcp::WriteTool::SetScheduleEnabled,
+        "Enable or disable a recurring fuzz or mutation schedule by public_id (UUIDv7); disabling \
+         removes untouched future scheduled slots while keeping active and past slots, and \
+         enabling materializes upcoming slots.",
+    ),
+    write_tool(
         features::mcp::WriteTool::SetProjectObservability,
         "Configure a project's runtime LGTM observability scope (namespace, service_names, \
          optional loki_selector override, optional tempo_service, enabled flag) in Postgres.",
@@ -242,18 +165,6 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
 
 pub(crate) fn find_tool(name: &str) -> Option<ToolSpec> {
     TOOLS.iter().copied().find(|spec| spec.name == name)
-}
-
-const INBOX_POINTER: &str = " For what needs a person now, with grades and solutions, use \
-                             list_inbox: it holds the insights too.";
-
-fn tool_description(spec: ToolSpec, caller: Caller) -> String {
-    let inbox = ToolKind::Inbox(crate::mcp::inbox::InboxTool::List);
-    let pointer = match spec.kind {
-        ToolKind::ListInsights if inbox.refusal(caller).is_none() => INBOX_POINTER,
-        _ => "",
-    };
-    format!("{}{pointer} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
 }
 
 fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
@@ -303,8 +214,6 @@ fn page_limit_schema(what: &'static str) -> serde_json::Value {
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
         ToolKind::Inbox(tool) => crate::mcp::inbox::tool_input_schema(tool),
-        ToolKind::Signal(tool) => crate::mcp::signals::tool_input_schema(tool),
-        ToolKind::Integration(tool) => crate::mcp::integrations::tool_input_schema(tool),
         ToolKind::Write(tool) => match tool {
             features::mcp::WriteTool::TriggerRun => serde_json::json!({
                 "type": "object",
@@ -414,6 +323,23 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "slot_id": {
                         "type": "string",
                         "description": "Slot public_id (UUIDv7)."
+                    }
+                }
+            }),
+            features::mcp::WriteTool::SetScheduleEnabled => serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["public_id", "enabled"],
+                "properties": {
+                    "public_id": {
+                        "type": "string",
+                        "description": "Schedule public_id (UUIDv7)."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "True to enable the schedule and materialize upcoming \
+                                        slots, or false to disable it and remove untouched future \
+                                        scheduled slots while keeping active and past slots."
                     }
                 }
             }),
@@ -711,16 +637,16 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     }
 }
 
-pub(crate) fn tools_list_json(caller: Caller) -> serde_json::Value {
+pub(crate) fn tools_list_json(scope: database::types::mcp::McpTokenScope) -> serde_json::Value {
     let tools: Vec<serde_json::Value> = TOOLS
         .iter()
         .copied()
-        .filter(|spec| spec.kind.refusal(caller).is_none())
+        .filter(|spec| scope.writes() || !matches!(spec.kind, ToolKind::Write(_)))
         .map(|spec| {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
                 "name": spec.name,
-                "description": tool_description(spec, caller),
+                "description": format!("{} {UNTRUSTED_TEXT_NOTICE}", spec.summary),
                 "inputSchema": tool_input_schema(spec.kind),
                 "annotations": {
                     "readOnlyHint": !write,
@@ -914,6 +840,13 @@ struct BookSlotArgs {
 #[serde(deny_unknown_fields)]
 struct CancelSlotArgs {
     slot_id: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetScheduleEnabledArgs {
+    public_id: String,
+    enabled: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1146,6 +1079,12 @@ pub(crate) struct McpWorkerBudgetLimitOutput {
     pub(crate) memory_mib: u32,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpNixDaemonMemoryOutput {
+    pub(crate) limit_mib: u32,
+    pub(crate) room_mib: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
@@ -1163,6 +1102,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) supports_budget_leasing: bool,
     pub(crate) owner_budget: Option<String>,
     pub(crate) budget_limit: Option<McpWorkerBudgetLimitOutput>,
+    pub(crate) nix_daemon_memory: Option<McpNixDaemonMemoryOutput>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -1357,6 +1297,7 @@ pub(crate) struct McpMutationRunOutput {
     pub(crate) project_public_id: String,
     pub(crate) project_slug: String,
     pub(crate) target_name: String,
+    pub(crate) tool: String,
     pub(crate) job_name: String,
     pub(crate) head_sha: String,
     pub(crate) state: String,
@@ -1439,6 +1380,14 @@ pub(crate) struct BookSlotOutput {
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct CancelSlotOutput {
     pub(crate) slot: McpSlotOutput,
+    pub(crate) actor: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SetScheduleEnabledOutput {
+    pub(crate) schedule: McpScheduleOutput,
+    pub(crate) removed_future_slots_count: u16,
+    pub(crate) materialized_slots_count: u16,
     pub(crate) actor: String,
 }
 
@@ -1668,7 +1617,7 @@ fn map_slot_view(view: &features::schedules::SlotView) -> McpSlotOutput {
         view.project_public_id,
         &view.project_slug,
         view.schedule_public_id,
-        view.run_public_id,
+        view.run.as_ref().map(|run| run.public_id),
     )
 }
 
@@ -1836,23 +1785,6 @@ pub(crate) fn parse_project_filter(
             ToolCallError::InvalidArguments(format!("project must be a slug or UUIDv7: {error}"))
         },
     )
-}
-
-async fn project_within_reach(
-    pool: &database::Pool,
-    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
-    asked: Option<&str>,
-) -> Result<Option<features::mcp::ProjectFilter>, ToolCallError> {
-    let asked = asked.map(parse_project_filter).transpose()?;
-    match features::mcp::within_reach(pool, token.reach(), asked)
-        .await
-        .map_err(ToolCallError::Database)?
-    {
-        features::mcp::WithinReachOutcome::Within(project) => Ok(project),
-        features::mcp::WithinReachOutcome::ProjectNotFound => {
-            Err(ToolCallError::NotFound("project not found".to_owned()))
-        },
-    }
 }
 
 fn parse_branch_ref(raw: &str) -> Result<database::types::GitRefName, ToolCallError> {
@@ -2068,20 +2000,11 @@ pub(crate) async fn execute(
     token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
     kind: ToolKind,
     raw_arguments: serde_json::Value,
-) -> Result<crate::mcp::integrations::Output, ToolCallError> {
-    if let ToolKind::Integration(_) | ToolKind::Inbox(_) = kind
-        && kind.refusal(Caller::of(token)).is_some()
-    {
-        return Err(ToolCallError::Forbidden);
-    }
-    if let ToolKind::Integration(tool) = kind {
-        let arguments = object_arguments(raw_arguments)?;
-        return crate::mcp::integrations::execute(state, token, tool, arguments).await;
-    }
+) -> Result<String, ToolCallError> {
     if let ToolKind::Inbox(tool) = kind {
         return crate::mcp::inbox::execute(state, tool, object_arguments(raw_arguments)?).await;
     }
-    execute_json(state, token, kind, raw_arguments).await.map(Into::into)
+    execute_json(state, token, kind, raw_arguments).await.map(|output| output.to_string())
 }
 
 fn object_arguments(raw: serde_json::Value) -> Result<serde_json::Value, ToolCallError> {
@@ -2102,29 +2025,16 @@ async fn execute_json(
     if let ToolKind::Write(tool) = kind {
         return execute_write(state, token, tool, raw_arguments).await;
     }
-    if kind.refusal(Caller::of(token)).is_some() {
-        return Err(ToolCallError::Forbidden);
-    }
     let arguments = object_arguments(raw_arguments)?;
     match kind {
-        ToolKind::Write(_) => unreachable!("write tools dispatched before reads"),
-        ToolKind::Integration(_) | ToolKind::Inbox(_) => {
-            unreachable!("integrations and the inbox are dispatched before reads")
-        },
-        ToolKind::Signal(tool) => crate::mcp::signals::execute(state, token, tool, arguments).await,
+        ToolKind::Write(_) | ToolKind::Inbox(_) => unreachable!("already dispatched"),
         ToolKind::ListProjects => {
             let args: ListProjectsArgs = parse_args(arguments)?;
             let after = parse_optional_positive_id(args.after, "after")?;
             let limit = parse_page_limit(args.limit)?;
-            let page = features::mcp::list_projects(
-                pool,
-                token.reach(),
-                args.include_disabled,
-                after,
-                limit,
-            )
-            .await
-            .map_err(ToolCallError::Database)?;
+            let page = features::mcp::list_projects(pool, args.include_disabled, after, limit)
+                .await
+                .map_err(ToolCallError::Database)?;
             let output = ListProjectsOutput {
                 projects: page
                     .projects
@@ -2159,7 +2069,7 @@ async fn execute_json(
         },
         ToolKind::ListRuns => {
             let args: ListRunsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let ref_name = args.branch.as_deref().map(parse_branch_ref).transpose()?;
             let state = args
                 .state
@@ -2196,10 +2106,7 @@ async fn execute_json(
         ToolKind::GetRun => {
             let args: GetRunArgs = parse_args(arguments)?;
             let lookup = parse_run_lookup(&args.run_id)?;
-            match features::mcp::get_run(pool, token.reach(), lookup)
-                .await
-                .map_err(ToolCallError::Database)?
-            {
+            match features::mcp::get_run(pool, lookup).await.map_err(ToolCallError::Database)? {
                 features::mcp::GetRunOutcome::NotFound => {
                     Err(ToolCallError::NotFound("run not found".to_owned()))
                 },
@@ -2346,7 +2253,7 @@ async fn execute_json(
             let args: JobLogArgs = parse_args(arguments)?;
             let lookup = parse_job_lookup(&args.job_id)?;
             let request = parse_job_log_request(&args)?;
-            match features::mcp::job_log(pool, token.reach(), lookup, request, args.timestamps)
+            match features::mcp::job_log(pool, lookup, request, args.timestamps)
                 .await
                 .map_err(ToolCallError::Database)?
             {
@@ -2354,14 +2261,6 @@ async fn execute_json(
                     Err(ToolCallError::NotFound("job not found".to_owned()))
                 },
                 features::mcp::JobLogOutcome::Found { job_id, job_public_id, page } => {
-                    let recorded = features::mcp::record_job_log_read(pool, token, job_id, &page);
-                    let recorded = recorded.await.map_err(ToolCallError::Database)?;
-                    if recorded == features::mcp::LogReadOutcome::TooMany {
-                        return Err(ToolCallError::InvalidArguments(format!(
-                            "an analysis reads at most {} pages of job logs",
-                            database::queries::job_log_reads::PER_TOKEN_MAX
-                        )));
-                    }
                     let output = map_job_log_output(*job_id, job_public_id.to_string(), page);
                     Ok(encode_output(output))
                 },
@@ -2457,6 +2356,13 @@ async fn execute_json(
                                 memory_mib: limit.memory_mib_u32(),
                             }
                         });
+                    let nix_daemon_memory =
+                        item.worker.nix_daemon_memory().map_err(ToolCallError::Database)?.map(
+                            |daemon| McpNixDaemonMemoryOutput {
+                                limit_mib: daemon.limit_mib(),
+                                room_mib: daemon.room_mib(),
+                            },
+                        );
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2472,6 +2378,7 @@ async fn execute_json(
                             .owner_budget
                             .map(|applies| applies.as_str().to_owned()),
                         budget_limit,
+                        nix_daemon_memory,
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker
@@ -2517,7 +2424,7 @@ async fn execute_json(
         },
         ToolKind::ListCrashes => {
             let args: ListCrashesArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_crashes(pool, project, before_id, limit)
@@ -2538,7 +2445,7 @@ async fn execute_json(
         },
         ToolKind::ListSchedules => {
             let args: ListSchedulesArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let capacity_unit = args
                 .capacity_unit
                 .as_deref()
@@ -2612,7 +2519,7 @@ async fn execute_json(
         },
         ToolKind::ListFuzzTargetsAndRuns => {
             let args: ListFuzzTargetsAndRunsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_job_id = parse_optional_positive_id(args.before_job_id, "before_job_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_fuzz_targets_and_runs(
@@ -2685,7 +2592,7 @@ async fn execute_json(
         },
         ToolKind::ListMutationRuns => {
             let args: ListMutationRunsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_job_id = parse_optional_positive_id(args.before_job_id, "before_job_id")?;
             let limit = parse_page_limit(args.limit)?;
             let survivors_per_run = parse_survivors_per_run(args.survivors_per_run)?;
@@ -2714,6 +2621,7 @@ async fn execute_json(
                                 project_public_id: row.project_public_id.to_string(),
                                 project_slug: row.project_slug.into_string(),
                                 target_name: row.target_name,
+                                tool: row.tool.as_str().to_owned(),
                                 job_name: row.job.name.into_string(),
                                 head_sha: row.head_sha.to_string(),
                                 state: row.job.state.as_str().to_owned(),
@@ -2755,7 +2663,7 @@ async fn execute_json(
         },
         ToolKind::ListInsights => {
             let args: ListInsightsArgs = parse_args(arguments)?;
-            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let state = args
                 .state
                 .as_deref()
@@ -2766,16 +2674,9 @@ async fn execute_json(
                 .transpose()?;
             let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
-            match features::mcp::list_insights(
-                pool,
-                token.reach(),
-                project,
-                state,
-                before_id,
-                limit,
-            )
-            .await
-            .map_err(ToolCallError::Database)?
+            match features::mcp::list_insights(pool, project, state, before_id, limit)
+                .await
+                .map_err(ToolCallError::Database)?
             {
                 features::mcp::ListInsightsOutcome::ProjectNotFound => {
                     Err(ToolCallError::NotFound("project not found".to_owned()))
@@ -2793,6 +2694,10 @@ async fn execute_json(
                                         row.github_repo.as_str()
                                     )
                                 });
+                                let title = features::insights::shown_title(
+                                    &row.project_slug,
+                                    row.title.as_str(),
+                                );
                                 McpInsightOutput {
                                     id: *row.id,
                                     public_id: row.public_id.to_string(),
@@ -2805,7 +2710,7 @@ async fn execute_json(
                                     scope_value: row
                                         .scope_value
                                         .map(database::types::NonEmptyText::into_string),
-                                    title: row.title.as_str().to_owned(),
+                                    title,
                                     action: row.action.as_str().to_owned(),
                                     status: row.state.as_str().to_owned(),
                                     baseline_value: row.baseline_value,
@@ -2846,10 +2751,7 @@ async fn execute_json(
         },
         ToolKind::GetProjectObservability => {
             let args: GetProjectObservabilityArgs = parse_args(arguments)?;
-            let Some(project) = project_within_reach(pool, token, Some(&args.project)).await?
-            else {
-                unreachable!("a named project stays named within reach");
-            };
+            let project = parse_project_filter(&args.project)?;
             match features::mcp::get_project_observability(pool, project)
                 .await
                 .map_err(ToolCallError::Database)?
@@ -2956,6 +2858,16 @@ fn parse_write(
             Ok(features::mcp::WriteRequest::CancelSlot(features::mcp::CancelSlotWrite {
                 slot_public_id,
             }))
+        },
+        features::mcp::WriteTool::SetScheduleEnabled => {
+            let args: SetScheduleEnabledArgs = parse_write_args(arguments)?;
+            let public_id = args
+                .public_id
+                .parse::<database::types::Uuidv7>()
+                .map_err(|error| Some(format!("public_id must be a UUIDv7: {error}")))?;
+            Ok(features::mcp::WriteRequest::SetScheduleEnabled(
+                features::mcp::SetScheduleEnabledWrite { public_id, enabled: args.enabled },
+            ))
         },
         features::mcp::WriteTool::SetProjectObservability => {
             let args: SetProjectObservabilityArgs = parse_write_args(arguments)?;
@@ -3237,6 +3149,30 @@ async fn execute_write(
         },
         Ok(features::mcp::WriteOutcome::SlotCancelled { slot, actor }) => {
             let output = CancelSlotOutput { slot: map_slot_view(&slot), actor };
+            Ok(encode_output(output))
+        },
+        Ok(features::mcp::WriteOutcome::ScheduleToggled { schedule, slots, actor }) => {
+            let (removed_future_slots_count, materialized_slots_count) = match slots {
+                features::schedules::ScheduleToggleSlots::Enabled { materialized_count } => {
+                    assert!(schedule.schedule.enabled);
+                    (0, materialized_count)
+                },
+                features::schedules::ScheduleToggleSlots::Disabled { removed_future_count } => {
+                    assert!(!schedule.schedule.enabled);
+                    (removed_future_count, 0)
+                },
+            };
+            let output = SetScheduleEnabledOutput {
+                schedule: map_schedule_row(
+                    &schedule.schedule,
+                    schedule.project_public_id,
+                    &schedule.project_slug,
+                    schedule.last_run.as_deref(),
+                ),
+                removed_future_slots_count,
+                materialized_slots_count,
+                actor,
+            };
             Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::ObservabilitySaved {
@@ -3598,5 +3534,41 @@ mod tests {
             .expect_err("invalid project should fail")
             .expect("invalid project should include detail");
         assert!(project_err.starts_with("project must be a slug or UUIDv7: "), "got {project_err}");
+    }
+
+    #[test]
+    fn set_schedule_enabled_parses_strict_uuidv7_and_boolean() {
+        let valid = serde_json::json!({
+            "public_id": "01900000-0000-7000-8000-000000000030",
+            "enabled": false
+        });
+        let parsed = super::parse_write(features::mcp::WriteTool::SetScheduleEnabled, &valid)
+            .expect("valid arguments should parse");
+        match parsed {
+            features::mcp::WriteRequest::SetScheduleEnabled(req) => {
+                assert_eq!(req.public_id.to_string(), "01900000-0000-7000-8000-000000000030");
+                assert!(!req.enabled);
+            },
+            _ => panic!("expected SetScheduleEnabled"),
+        }
+
+        for invalid in [
+            serde_json::json!({ "public_id": "not-a-uuid", "enabled": true }),
+            serde_json::json!({ "public_id": "01900000-0000-7000-8000-000000000030" }),
+            serde_json::json!({
+                "public_id": "01900000-0000-7000-8000-000000000030",
+                "enabled": "false"
+            }),
+            serde_json::json!({
+                "public_id": "01900000-0000-7000-8000-000000000030",
+                "enabled": true,
+                "extra": 1
+            }),
+        ] {
+            assert!(
+                super::parse_write(features::mcp::WriteTool::SetScheduleEnabled, &invalid).is_err(),
+                "expected error for {invalid}"
+            );
+        }
     }
 }

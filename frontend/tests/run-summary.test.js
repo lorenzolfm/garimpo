@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -22,11 +22,7 @@ let MarkdownSummary;
 let RunSummaryPanel;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   markdownLib = /** @type {typeof markdownLib} */ (
     await vite.ssrLoadModule("/src/lib/markdown.ts")
@@ -394,7 +390,7 @@ describe("run summary rollup and panel", () => {
       if (card.includes('data-annotation-context="coverage-report"')) {
         assert.match(jumpButtons[0], /aria-label="Jump to job test:unit"/);
         assert.match(collapseButtons[0], /aria-label="Collapse Coverage Report for test:unit"/);
-        assert.match(jumpButtons[0], /border-accent\/70!/);
+        assert.match(jumpButtons[0], /border-fg-primary!/);
         assert.match(jumpButtons[0], /aria-current="true"/);
         assert.match(
           card,
@@ -402,7 +398,7 @@ describe("run summary rollup and panel", () => {
         );
         assert.match(card, /<th[^>]*scope="col"/);
       } else {
-        assert.doesNotMatch(card, /border-accent\/70!/);
+        assert.doesNotMatch(card, /border-fg-primary!/);
         assert.doesNotMatch(card, /aria-current/);
       }
       if (card.includes('data-annotation-context="step-summary"')) {

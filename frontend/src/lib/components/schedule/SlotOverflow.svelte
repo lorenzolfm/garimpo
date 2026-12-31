@@ -1,19 +1,47 @@
+<script module lang="ts">
+  export interface FocusContainmentTarget<TNode> {
+    contains(node: TNode): boolean;
+  }
+
+  export function shouldCloseOverflowOnFocusOut<TNode>(
+    isOpen: boolean,
+    rootElement: FocusContainmentTarget<TNode> | undefined,
+    relatedTarget: TNode | null,
+  ): boolean {
+    if (!isOpen) {
+      return false;
+    }
+    if (rootElement === undefined || relatedTarget === null) {
+      return false;
+    }
+    return !rootElement.contains(relatedTarget);
+  }
+</script>
+
 <script lang="ts">
-  import { Button, StatusBadge } from "$lib/components/ui";
+  import { tick } from "svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     SLOT_STATE_VISUALS,
     batchKindLabel,
     formatDayHeader,
     formatShardLabel,
     formatSlotTimeRange,
+    type BatchLaneCheckResult,
   } from "$lib/schedule";
-  import { segmentAriaLabel, type OverflowGroup } from "$lib/week-calendar";
+  import {
+    isSegmentExceedingBatchLane,
+    segmentAriaLabel,
+    type OverflowGroup,
+  } from "$lib/week-calendar";
 
   interface Props {
     group: OverflowGroup;
     dateKey: string;
     browserTimeZone: string;
     selectedSlotId: string | null;
+    batchLaneChecks?: ReadonlyMap<string, BatchLaneCheckResult>;
     slotHref: (slotPublicId: string) => string;
     onSelectSlot?: (trigger: HTMLElement) => void;
     topPx: number;
@@ -26,6 +54,7 @@
     dateKey,
     browserTimeZone,
     selectedSlotId,
+    batchLaneChecks,
     slotHref,
     onSelectSlot,
     topPx,
@@ -36,14 +65,34 @@
   let open = $state(false);
   let root = $state<HTMLDivElement | undefined>(undefined);
   let trigger = $state<HTMLButtonElement | undefined>(undefined);
+  let closeButton = $state<HTMLButtonElement | undefined>(undefined);
 
   const header = $derived(formatDayHeader(dateKey));
   const popoverId = $derived(`${group.id}-popover`);
   const slotNoun = $derived(group.hiddenCount === 1 ? "slot" : "slots");
 
+  async function toggleOpen() {
+    if (open) {
+      closeAndRestoreFocus();
+      return;
+    }
+    open = true;
+    await tick();
+    if (open) {
+      closeButton?.focus();
+    }
+  }
+
   function closeAndRestoreFocus() {
     open = false;
     trigger?.focus();
+  }
+
+  function handleFocusOut(event: FocusEvent) {
+    const nextTarget = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (shouldCloseOverflowOnFocusOut(open, root, nextTarget)) {
+      open = false;
+    }
   }
 
   function selectSlot() {
@@ -72,6 +121,7 @@
 
 <div
   bind:this={root}
+  onfocusout={handleFocusOut}
   class={["absolute right-1", open ? "z-40" : "z-30"]}
   style={`top: ${topPx.toFixed(1)}px;`}
 >
@@ -82,9 +132,10 @@
     aria-controls={popoverId}
     aria-haspopup="dialog"
     aria-label={`+${group.hiddenCount} more overlapping ${slotNoun} on ${header.fullLabel}`}
-    onclick={() => (open = !open)}
-    class="rounded-control border border-border-default bg-surface-elevated px-2 py-0.5 font-mono
-           text-[11px] font-medium text-fg-primary shadow-sm hover:border-border-strong"
+    onclick={() => void toggleOpen()}
+    class="inline-flex min-h-7 items-center rounded-control border border-border-control
+           bg-surface-elevated px-2.5 py-1 font-mono text-[11px] font-medium text-fg-primary
+           shadow-sm hover:border-fg-secondary"
   >
     +{group.hiddenCount} more
   </Button>
@@ -93,6 +144,7 @@
     <div
       id={popoverId}
       role="dialog"
+      tabindex="-1"
       aria-label={`Overlapping slots on ${header.fullLabel}`}
       class={[
         "absolute w-72 rounded-lg border border-border-strong bg-surface-elevated p-2.5 shadow-lg",
@@ -108,10 +160,12 @@
           {header.monthDay}
         </span>
         <Button
+          bind:element={closeButton}
           variant="plain"
           aria-label="Close overlapping slots"
           onclick={closeAndRestoreFocus}
-          class="rounded px-1.5 py-0.5 text-xs text-fg-secondary hover:text-fg-primary"
+          class="inline-flex min-h-7 items-center rounded px-2 py-1 text-xs text-fg-secondary
+                 hover:text-fg-primary"
         >
           Close
         </Button>
@@ -120,6 +174,7 @@
         {#each group.segments as segment (segment.slot.publicId)}
           {@const slot = segment.slot}
           {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
+          {@const exceedsLane = isSegmentExceedingBatchLane(segment, batchLaneChecks)}
           {@const shardLabel = formatShardLabel(slot.shardIndex, slot.shardCount)}
           {@const selected = selectedSlotId === slot.publicId}
           <li>
@@ -127,19 +182,28 @@
               href={slotHref(slot.publicId)}
               data-sveltekit-reset="false"
               aria-current={selected ? "true" : undefined}
-              aria-label={segmentAriaLabel(segment, browserTimeZone)}
+              aria-label={segmentAriaLabel(segment, browserTimeZone, {
+                exceedsBatchLane: exceedsLane,
+              })}
               onclick={selectSlot}
               class={[
-                "block rounded-md border border-border-default bg-surface p-2",
-                "transition-colors hover:border-border-strong",
-                selected && "ring-2 ring-accent",
+                "block rounded-md border p-2 transition-colors",
+                exceedsLane
+                  ? "border-status-error-dot bg-status-error-bg hover:border-status-error-text"
+                  : "border-border-control bg-surface hover:border-fg-secondary",
+                selected && "ring-2 ring-fg-primary",
               ]}
             >
               <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <span class="truncate text-xs font-semibold text-fg-primary">
                   {slot.projectSlug}
                 </span>
-                <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                <div class="flex flex-wrap items-center gap-1">
+                  {#if exceedsLane}
+                    <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                  {/if}
+                  <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
+                </div>
               </div>
               <div
                 class="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11px]

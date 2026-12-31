@@ -2439,3 +2439,40 @@ async fn a_retrying_transaction_bounds_cumulative_checkout_wait_to_checkout_max(
     let ran = attempts.load(std::sync::atomic::Ordering::SeqCst);
     assert!((2..database::ATTEMPTS_MAX).contains(&ran), "ran {ran} attempts");
 }
+
+#[tokio::test]
+async fn an_idle_in_transaction_timeout_ends_the_transaction_and_replaces_the_connection() {
+    let (test_database, _client) = setup().await.unwrap();
+    let database = database_of(&test_database, ONE);
+    let first_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+
+    let failed = database
+        .read(async |connection| {
+            let applied: String =
+                diesel::select(set_config("idle_in_transaction_session_timeout", "50ms", true))
+                    .load_one(connection)
+                    .await?;
+            assert_eq!(applied, "50ms");
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+        })
+        .await;
+
+    let error = failed.unwrap_err();
+    assert!(matches!(error, database::Error::Query(_)), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message == "connection closed"
+            || message.contains("terminating connection due to idle-in-transaction timeout"),
+        "{error:?}"
+    );
+
+    let next_pid: i32 = database
+        .read(async |connection| diesel::select(pg_backend_pid()).load_one(connection).await)
+        .await
+        .unwrap();
+    assert_ne!(next_pid, first_pid);
+}

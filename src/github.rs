@@ -1,3 +1,4 @@
+mod before_merge;
 pub mod client;
 pub mod jwt;
 mod machine_minutes;
@@ -776,7 +777,14 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     None => SyncProjectConfigAction::NoOp,
                 }));
             },
-            Err(crate::github::client::GithubError::InvalidResponse(reason)) => {
+            Err(
+                error @ (crate::github::client::GithubError::InvalidResponse(_)
+                | crate::github::client::GithubError::ResponseTooLarge { .. }),
+            ) => {
+                let reason = match error {
+                    crate::github::client::GithubError::InvalidResponse(reason) => reason,
+                    other => other.to_string(),
+                };
                 tracing::warn!(
                     project_id = *project_id,
                     slug = &*project.slug,
@@ -1106,7 +1114,6 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                         project,
                         targets,
                     } => {
-                        assert_ne!(targets.len(), 0);
                         tracing::info!(
                             project_id = *project.id,
                             slug = &*project.slug,

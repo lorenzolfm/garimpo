@@ -7,6 +7,7 @@
   images,
   publicPackages,
   batchImages,
+  missingInputs,
 }:
 let
   inherit (pkgs) lib;
@@ -81,8 +82,11 @@ let
     for pin in pins.copy():
         manifest, image = pin.split("=", 1)
         assert manifest.startswith("apps/garimpo/")
-        if manifest == "apps/garimpo/worker.yaml" and not os.environ.get("LEGACY_HOMELAB"):
+        mirrored = "--keep-observer" not in arguments and not os.environ.get("LEGACY_HOMELAB")
+        if manifest == "apps/garimpo/worker.yaml" and mirrored:
             pins.append(f"{os.environ['OBSERVER']}={image}")
+    if "--keep-observer" in arguments:
+        assert any(pin.startswith("apps/garimpo/worker.yaml=") for pin in pins)
     if merge == "refused":
         sys.exit("the pull request was refused")
 
@@ -117,6 +121,21 @@ let
         os.killpg(0, signal.SIGKILL)
   '';
 
+  nix = pkgs.writeShellApplication {
+    name = "nix";
+    text = ''
+      printf '%s\n' "$*" >>"$CALLS"
+      if [ "$1" = "''${FAIL:-}" ]; then
+        echo "refused: $1" >&2
+        exit 1
+      fi
+      case "$1" in
+        path-info) echo /nix/store/fake.drv ;;
+        build) echo "$PACKAGE" ;;
+      esac
+    '';
+  };
+
   fakes = name: names: pkgs.linkFarm name (lib.genAttrs names (image: pkgs.writeText image image));
 
   secretsOf =
@@ -128,28 +147,35 @@ let
     in
     lib.concatStringsSep " " step.secrets;
 in
-pkgs.runCommand "garimpo-deploy-check"
-  (
-    inputs
-    // {
-      nativeBuildInputs = [
-        cachix
-        migrationsOnlyGrow
-        pkgs.git
-        pkgs.python3
-        pkgs.util-linux
-        skopeo
-      ];
-      DEPLOY = pkgs.writeText "deploy.sh" scripts.deploy;
-      DEPLOY_IMAGES = fakes "fake-images" images;
-      DEPLOY_PACKAGES = fakes "fake-public-packages" publicPackages;
-      DEPLOY_SECRETS = secretsOf "deploy";
-      PUBLISH = pkgs.writeText "publish-batch-images.sh" scripts.publish-batch-images;
-      PUBLISH_IMAGES = fakes "fake-batch-images" batchImages;
-      PUBLISH_SECRETS = secretsOf "publish-batch-images";
-    }
-  )
-  ''
+{
+  tools = [
+    cachix
+    migrationsOnlyGrow
+    pkgs.bash
+    pkgs.coreutils
+    pkgs.git
+    pkgs.gnugrep
+    pkgs.gnused
+    pkgs.python3
+    pkgs.util-linux
+    skopeo
+  ];
+  env = inputs // {
+    DEPLOY = pkgs.writeText "deploy.sh" scripts.deploy;
+    DEPLOY_IMAGES = fakes "fake-images" images;
+    DEPLOY_PACKAGES = fakes "fake-public-packages" publicPackages;
+    DEPLOY_SECRETS = secretsOf "deploy";
+    MISSING_INPUTS = lib.concatStringsSep " " missingInputs;
+    PUBLISH = pkgs.writeText "publish-batch-images.sh" scripts.publish-batch-images;
+    PUBLISH_IMAGES = fakes "fake-batch-images" batchImages;
+    PUBLISH_SECRETS = secretsOf "publish-batch-images";
+  };
+  text = ''
+    if [ -n "$MISSING_INPUTS" ]; then
+      echo "nix/deploy.nix: the observer has no source $MISSING_INPUTS" >&2
+      exit 1
+    fi
     bash ${./deploy-check.sh} ${imageDeploy}
-    touch "$out"
-  ''
+    PATH="${nix}/bin:$PATH" bash ${./evaluate-first-check.sh} ${../scripts/evaluate-first.sh}
+  '';
+}

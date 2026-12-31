@@ -8,7 +8,7 @@ export HOME="$work/home"
 export GIT_CONFIG_GLOBAL="$work/gitconfig"
 roots="$work/roots"
 mkdir "$HOME" "$roots"
-deployed=(garimpo garimpo-{analyst,web,worker})
+deployed=(garimpo garimpo-{web,worker})
 published=(garimpo-{fuzz,mutants})
 packages=(garimpo garimpo-{web,worker})
 declare -A fake_secrets=(
@@ -46,12 +46,12 @@ record() {
 git init --quiet "$work/garimpo"
 cd "$work/garimpo"
 record base README.md migrations/2026-01-01-000000-0000_one/up.sql
-record old worker/src/lib.rs analyst/src/lib.rs frontend/a.ts flake.nix
+record old worker/src/lib.rs frontend/a.ts flake.nix
 record server src/main.rs
 record frontend frontend/a.ts
 record migration migrations/2026-01-02-000000-0000_two/up.sql
 record runner runner/src/lib.rs
-record analyst analyst/src/lib.rs
+record observer worker/src/daemon_observer.rs
 record proto proto/worker.proto
 git mv worker/src/lib.rs docs.md
 record moved
@@ -77,7 +77,7 @@ homelab() {
   mkdir "$FAKES"
   git init --quiet "$work/homelab"
   cd "$work/homelab"
-  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site "$(dirname "$OBSERVER")"
+  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site
   cp "$image_deploy" .github/scripts/image_deploy.py
   {
     pin '          image' garimpo "$1"
@@ -89,8 +89,7 @@ homelab() {
     pin '            reference' garimpo-worker "$2"
     echo '# see ghcr.io/lorenzolfm/garimpo-worker:main'
   } >apps/garimpo/worker.yaml
-  pin '          image' garimpo-worker "$2" >"$OBSERVER"
-  pin '          image' garimpo-analyst "$3" >apps/garimpo/analyst.yaml
+  pin '          image' garimpo-worker "${3:-$2}" >"$OBSERVER"
   pin '          image' garimpo-site "$unknown" >apps/garimpo-site/app.yaml
   save
 }
@@ -123,8 +122,15 @@ run() {
   fi
 }
 
+worker_pins() {
+  git -C "$work/homelab.git" show main:apps/garimpo/worker.yaml
+}
+
 deploy() {
-  run "$DEPLOY" "$DEPLOY_IMAGES" "$DEPLOY_SECRETS" "$@" PACKAGES="$DEPLOY_PACKAGES"
+  worker_before="$(worker_pins)"
+  rm -f -- "$FAKES/replaces-worker"
+  run "$DEPLOY" "$DEPLOY_IMAGES" "$DEPLOY_SECRETS" "$1" PACKAGES="$DEPLOY_PACKAGES" \
+    GARIMPO_REPLACES_WORKER="$FAKES/replaces-worker" "${@:2}"
 }
 
 publish() {
@@ -142,18 +148,40 @@ fail() {
   exit 1
 }
 
+expect_wait_for_new_worker() {
+  local moved=no waits=no
+  if [ "$(worker_pins)" != "$worker_before" ]; then
+    moved=yes
+  fi
+  if [ -e "$FAKES/replaces-worker" ]; then
+    waits=yes
+  fi
+  if [ "$waits" != "$moved" ]; then
+    fail "the worker's pin moved: $moved, the worker waits for a new one: $waits"
+  fi
+}
+
 expect() {
   local found expected
   found="$(
     git -C "$work/homelab.git" grep -h --only-matching --extended-regexp \
-      'garimpo(-web|-worker|-analyst)?:[0-9a-f]{40}' main -- apps | sort --unique
+      'garimpo(-web|-worker)?:[0-9a-f]{40}' main -- apps ":!$OBSERVER" | sort --unique
   )"
   expected="$(
     printf '%s\n' "garimpo:${commits[$1]}" "garimpo-web:${commits[$1]}" \
-      "garimpo-worker:${commits[$2]}" "garimpo-analyst:${commits[$3]}" | sort
+      "garimpo-worker:${commits[$2]}" | sort
   )"
   if [ "$status" -ne 0 ] || [ "$found" != "$expected" ]; then
     fail "status $status, expected $expected and found $found"
+  fi
+  expect_wait_for_new_worker
+}
+
+expect_observer() {
+  local found
+  found="$(git -C "$work/homelab.git" show "main:$OBSERVER")"
+  if [[ "$found" != *"garimpo-worker:${commits[$1]}@"* ]]; then
+    fail "expected the observer at $1 and found $found"
   fi
 }
 
@@ -243,18 +271,18 @@ expect_nothing_pushed() {
 }
 
 current="only the server changed"
-homelab old old old
+homelab old old
 deploy server
-expect server old old
+expect server old
 expect_merges 1
 expect_tags deployed "${commits[server]}" "sha-${commits[server]}"
 expect_roots "${deployed[@]}" packages
 expect_published "${packages[@]}"
 
 current="Cachix refuses one package"
-homelab old old old
+homelab old old
 deploy server FAIL_CACHIX='^push .*garimpo-web$'
-expect server old old
+expect server old
 expect_merges 1
 expect_published garimpo garimpo-worker
 if ! grep --quiet --fixed-strings "can't publish garimpo-web" "$FAKES/log"; then
@@ -262,16 +290,16 @@ if ! grep --quiet --fixed-strings "can't publish garimpo-web" "$FAKES/log"; then
 fi
 
 current="Cachix is down"
-homelab old old old
+homelab old old
 deploy server FAIL_CACHIX=.
-expect server old old
+expect server old
 expect_merges 1
 expect_published
 
 current="only the frontend changed, on the tip of main"
-homelab edited edited edited
+homelab edited edited
 deploy tip
-expect tip edited edited
+expect tip edited
 expect_merges 1
 expect_tags deployed "${commits[tip]}" "sha-${commits[tip]}" main
 
@@ -288,9 +316,9 @@ publish server
 expect_tags published "${commits[server]}" "sha-${commits[server]}"
 
 current="a deploy after the batch images"
-homelab old old old
+homelab old old
 deploy server
-expect server old old
+expect server old
 expect_roots "${deployed[@]}" "${published[@]}" packages
 
 current="the batch images with nowhere to keep them"
@@ -327,107 +355,111 @@ publish server FAIL_PUSH="/garimpo-mutants:${commits[server]}$"
 expect_refusal refused
 
 current="a crate of the worker changed"
-homelab migration old old
+homelab migration old
 deploy runner
-expect runner runner old
+expect runner runner
 expect_merges 1
+expect_observer old
 
-expect_observer_moved() {
-  local worker_image observer_image
-  worker_image="$(git -C "$work/homelab.git" show main:apps/garimpo/worker.yaml | head -1)"
-  observer_image="$(git -C "$work/homelab.git" show "main:$OBSERVER")"
-  [ "$observer_image" = "$worker_image" ] || fail "the observer did not move with the worker"
-}
-expect_observer_moved
-
-current="the observer is still in homelab's apps/github-runner"
-OBSERVER=apps/github-runner/app.yaml
-homelab migration old old
-deploy runner
-expect runner runner old
+current="the worker changed again and the observer lags behind it"
+homelab proto proto observer
+deploy moved
+expect moved moved
 expect_merges 1
-expect_observer_moved
-OBSERVER=apps/garimpo/nix-daemon.yaml
+expect_observer observer
+
+current="only the server changed and the observer lags behind the worker"
+homelab old old base
+deploy server
+expect server old
+expect_merges 1
+expect_observer base
+
+current="the observer changed"
+homelab runner runner old
+deploy observer
+expect observer observer
+expect_merges 1
+expect_observer observer
+
+current="the observer changed before the commit that the worker is at"
+homelab observer observer old
+deploy proto
+expect proto proto
+expect_merges 1
+expect_observer proto
 
 current="the worker changed before homelab added the observer"
-homelab migration old old
+homelab migration old
 echo 'image: nix-daemon:latest' >"$work/homelab/$OBSERVER"
 save
 deploy runner LEGACY_HOMELAB=1
-expect runner runner old
+expect runner runner
 expect_merges 1
 
-current="the analyst changed"
-homelab runner runner old
-deploy analyst
-expect analyst runner analyst
-expect_merges 1
-
-current="the protocol changed"
-homelab analyst runner analyst
-deploy proto
-expect proto proto proto
-expect_merges 1
-
-current="a file left the worker"
-homelab proto proto proto
-deploy moved
-expect moved moved proto
-expect_merges 1
-
-current="the worker lags behind the server"
-homelab runner old old
-deploy runner
-expect runner runner old
-expect_merges 1
-
-current="homelab has no analyst"
-homelab old old old
-git -C "$work/homelab" rm --quiet apps/garimpo/analyst.yaml
-save
-deploy proto
+current="the worker is too old to wait for a new one"
+homelab migration old
+deploy runner GARIMPO_REPLACES_WORKER=
 if [ "$status" -ne 0 ]; then
   fail "it failed"
 fi
 expect_merges 1
 
+current="the protocol changed"
+homelab runner runner
+deploy proto
+expect proto proto
+expect_merges 1
+
+current="a file left the worker"
+homelab proto proto
+deploy moved
+expect moved moved
+expect_merges 1
+
+current="the worker lags behind the server"
+homelab runner old
+deploy runner
+expect runner runner
+expect_merges 1
+
 current="homelab runs a newer commit"
-homelab proto proto proto
+homelab proto proto
 deploy server
-expect proto proto proto
+expect proto proto
 expect_merges 0
 expect_nothing_pushed
 
 current="homelab runs this commit"
-homelab server old old
+homelab server old
 deploy server
-expect server old old
+expect server old
 expect_merges 0
 expect_nothing_pushed
 
 current="an older deploy lands first"
-homelab old old old
+homelab old old
 deploy proto MERGE=overtaken OLDER="${commits[frontend]}"
-expect proto proto proto
+expect proto proto
 expect_merges 2
 
 current="the step is killed right after the merge"
-homelab old old old
+homelab old old
 deploy proto MERGE=killed
 if [ "$status" -eq 0 ]; then
   fail "it wasn't killed"
 fi
 status=0
-expect proto proto proto
+expect proto proto
 expect_merges 1
 : >"$FAKES/registry"
 : >"$FAKES/cachix"
 deploy proto
-expect proto proto proto
+expect proto proto
 expect_merges 1
 expect_nothing_pushed
 deploy server
-expect proto proto proto
+expect proto proto
 expect_merges 1
 expect_nothing_pushed
 
@@ -441,19 +473,19 @@ refuse() {
 
 for bad in unrelated "$unknown"; do
   current="homelab pins the unrelated $bad"
-  homelab "$bad" old old
+  homelab "$bad" old
   refuse 'which is not in its history'
-  homelab old "$bad" old
+  homelab old "$bad"
   refuse 'which is not in its history'
 done
 
 current="the worker is newer than the server"
-homelab old proto old
+homelab old proto
 refuse 'which is not in its history'
 
 edit() {
   current="$1"
-  homelab old old old
+  homelab old old
   sed --in-place "$3" "$work/homelab/apps/garimpo/$2"
   save
 }
@@ -465,10 +497,12 @@ edit "the worker's digests disagree" worker.yaml "2s/$digest/$other_digest/"
 refuse "homelab's pins of garimpo-worker disagree"
 edit "only the observer pins the worker" worker.yaml '1,3d'
 refuse 'apps/garimpo/worker.yaml in homelab does not pin garimpo-worker'
-edit "the observer commit differs" nix-daemon.yaml "s/${commits[old]}/${commits[base]}/"
-refuse "homelab's pins of garimpo-worker disagree"
-edit "the observer digest differs" nix-daemon.yaml "s/$digest/$other_digest/"
-refuse "homelab's pins of garimpo-worker disagree"
+edit "the observer is unrelated" nix-daemon.yaml "s/${commits[old]}/${commits[unrelated]}/"
+refuse 'homelab pins observer at'
+edit "the observer has no digest" nix-daemon.yaml 's/@.*//'
+refuse 'a pin that is not <commit>@<digest>'
+edit "the observer's pins disagree" nix-daemon.yaml "\$a $(pin image garimpo-worker base)"
+refuse "homelab's pins of observer disagree"
 edit "the observer pins the server" nix-daemon.yaml "\$a $(pin image garimpo old)"
 refuse 'homelab pins garimpo outside'
 edit "another manifest pins the worker" ../garimpo-site/app.yaml \
@@ -480,47 +514,45 @@ edit "a pin is a moving tag" app.yaml "1s/${commits[old]}/main/"
 refuse 'a pin that is not <commit>@<digest>'
 edit "a pin is missing" app.yaml 2d
 refuse 'does not pin garimpo-web'
-edit "the analyst's pin is missing" analyst.yaml 1d
-refuse 'apps/garimpo/analyst.yaml in homelab does not pin garimpo-analyst'
 edit "a pin is in another manifest" app.yaml "\$a $(pin image garimpo-worker old)"
 refuse 'homelab pins garimpo-worker outside'
 
 current="a migration that homelab ran changed"
-homelab moved moved moved
+homelab moved moved
 deploy edited
 expect_stop "its migrations don't only grow"
 expect_nothing_pushed
 
 current="the commit is not on main"
-homelab base base base
+homelab base base
 deploy unrelated
 expect_stop 'it is not on main'
 expect_nothing_pushed
 
 current="the images are of another commit"
-homelab old old old
+homelab old old
 refuse 'the images are of' REVISION="${commits[old]}"
 
 for secret in $DEPLOY_SECRETS; do
   current="$secret is missing"
-  homelab old old old
+  homelab old old
   refuse "$secret" "$secret="
 done
 
 for image in "${deployed[@]}"; do
   current="only the upload of $image fails"
-  homelab old old old
+  homelab old old
   deploy server FAIL_PUSH="/$image:${commits[server]}$"
   expect_stop refused
   expect_stop "these images were not pushed: $image"
 done
 
 current="a main tag fails"
-homelab edited edited edited
+homelab edited edited
 deploy tip FAIL_PUSH='/garimpo-web:main$'
 expect_stop refused
 
 current="homelab refuses the pull request"
-homelab old old old
+homelab old old
 deploy server MERGE=refused
 expect_stop 'the pull request was refused'

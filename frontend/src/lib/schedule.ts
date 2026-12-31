@@ -1,7 +1,7 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
-import { runStateLabel, workerArchLabel } from "$lib/labels";
+import { runCancelReasonLabel, runStateLabel, workerArchLabel } from "$lib/labels";
 import {
   formatExactCores,
   workerStatusTone,
@@ -9,15 +9,28 @@ import {
   type WorkerStatusName,
 } from "$lib/machines";
 import { stateTone } from "$lib/runs";
+import {
+  MUTATION_SHARD_COUNT_MAX,
+  MUTATION_SHARD_COUNT_MIN,
+  formatShardLabel,
+  isValidMutationShardCount,
+} from "$lib/shard-label";
 import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
 
-export { isValidUuid };
+export {
+  MUTATION_SHARD_COUNT_MAX,
+  MUTATION_SHARD_COUNT_MIN,
+  formatShardLabel,
+  isValidMutationShardCount,
+  isValidUuid,
+};
 
 export type BatchKindName = "fuzz" | "mutation";
 export type CiScheduleReadiness =
   "ready" | "project_disabled" | "app_not_installed" | "missing_branch_head";
 export type SlotStatusName = "scheduled" | "active" | "completed" | "cancelled" | "missed";
-export type SlotDisplayState = "booked" | "running" | "done" | "crashed" | "missed" | "cancelled";
+export type SlotDisplayState =
+  "booked" | "running" | "done" | "crashed" | "failed" | "missed" | "cancelled";
 export type RepeatMode = "once" | "every_night" | "chosen_days";
 
 export const WEEKDAY_KEYS = [
@@ -46,8 +59,6 @@ export const WEEKDAY_LABELS: Record<WeekdayKey, { short: string; full: string }>
 export const MATERIALIZE_HORIZON_DAYS = 35;
 export const SCHEDULE_DURATION_SECONDS_MIN = 60;
 export const SCHEDULE_DURATION_SECONDS_MAX = 86_400;
-export const MUTATION_SHARD_COUNT_MIN = 1;
-export const MUTATION_SHARD_COUNT_MAX = 31;
 export const MUTATION_SHARD_COUNT_DEFAULT = 7;
 export const MUTATION_SHARD_PRESETS = [1, 4, 7, 14] as const;
 export const DURATION_PRESETS_MINUTES = [60, 120, 240, 480] as const;
@@ -238,6 +249,41 @@ export function filterCiSchedulesByProject<T extends { projectSlug: string }>(
   return schedules.filter((schedule) => schedule.projectSlug === projectSlug);
 }
 
+export interface IdleRunView {
+  id: string;
+  publicId: string | null;
+  projectId: string;
+  projectSlug: string | null;
+  trigger: "idle";
+  state: RunStateName;
+  createdAt: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export function isActiveIdleRun(run: Pick<IdleRunView, "state">): boolean {
+  return (
+    run.state === "held" ||
+    run.state === "pending" ||
+    run.state === "waiting" ||
+    run.state === "running"
+  );
+}
+
+export function filterIdleRuns(
+  runs: readonly IdleRunView[],
+  filters: Pick<ScheduleFilters, "project" | "kind">,
+): IdleRunView[] {
+  if (filters.kind === "mutation") {
+    return [];
+  }
+  const project = filters.project?.toLowerCase();
+  if (!project) {
+    return [...runs];
+  }
+  return runs.filter((run) => run.projectSlug?.toLowerCase() === project);
+}
+
 export type CiScheduleSkipReason = Exclude<CiScheduleReadiness, "ready">;
 
 export type CiScheduleOutcomeView =
@@ -362,6 +408,76 @@ export function groupCiScheduleRunsByDay(
   return byDay;
 }
 
+export function hasCiScheduleRunsInWeek(
+  schedules: readonly CiScheduleRunsView[],
+  weekStartDateKey: string,
+  timeZone: string,
+): boolean {
+  assertInvariant(
+    parseDateKey(weekStartDateKey) !== null,
+    "hasCiScheduleRunsInWeek requires a valid weekStartDateKey",
+  );
+  assertInvariant(
+    isValidIanaTimeZone(timeZone),
+    "hasCiScheduleRunsInWeek requires a valid IANA time zone",
+  );
+  const days = new Set(weekDateKeys(weekStartDateKey));
+  for (const schedule of schedules) {
+    switch (schedule.runs.kind) {
+      case "each":
+        for (const occurrence of schedule.runs.occurrences) {
+          const at = new Date(occurrence.scheduledAt);
+          assertInvariant(
+            !Number.isNaN(at.getTime()),
+            "CI schedule occurrence scheduledAt must be a valid date",
+          );
+          if (days.has(localDateKey(at, timeZone))) {
+            return true;
+          }
+        }
+        break;
+      case "hourly":
+        for (const hour of schedule.runs.hours) {
+          const at = new Date(hour.startsAt);
+          assertInvariant(
+            !Number.isNaN(at.getTime()),
+            "CI schedule hour startsAt must be a valid date",
+          );
+          if (days.has(localDateKey(at, timeZone))) {
+            return true;
+          }
+        }
+        break;
+      default:
+        return assertNever(schedule.runs);
+    }
+  }
+  return false;
+}
+
+export function shouldShowEmptySlotsBanner(
+  filters: ScheduleFilters,
+  filteredSlotsCount: number,
+  hasVisibleCiRuns: boolean,
+): boolean {
+  assertInvariant(Number.isInteger(filteredSlotsCount), "filteredSlotsCount must be an integer");
+  assertInvariant(filteredSlotsCount >= 0, "filteredSlotsCount must be non-negative");
+  if (!hasActiveScheduleFilters(filters)) {
+    return false;
+  }
+  if (filteredSlotsCount > 0) {
+    return false;
+  }
+  if (filters.machine || filters.kind) {
+    return true;
+  }
+  assertInvariant(
+    Boolean(filters.project),
+    "active filter without machine or kind must have a project",
+  );
+  return !hasVisibleCiRuns;
+}
+
 export interface CiCalendarStatus {
   label: string;
   tone: StatusTone | "missed";
@@ -434,8 +550,9 @@ export interface SlotView {
   status: SlotStatusName;
   runId: string | null;
   runPublicId: string | null;
-  runState: string | null;
+  runState: RunStateName | null;
   hasCrashedJob: boolean;
+  failureReason: string | null;
   createdAt: string | null;
   updatedAt: string | null;
   shardIndex: number | null;
@@ -590,35 +707,6 @@ export function buildProjectChoices(
   return [...seen.values()].sort((a, b) => a.localeCompare(b));
 }
 
-export function isValidMutationShardCount(value: number): boolean {
-  return (
-    Number.isInteger(value) &&
-    value >= MUTATION_SHARD_COUNT_MIN &&
-    value <= MUTATION_SHARD_COUNT_MAX
-  );
-}
-
-export function formatShardLabel(
-  shardIndex: number | null | undefined,
-  shardCount: number | null | undefined,
-): string | null {
-  if (
-    shardIndex === null ||
-    shardIndex === undefined ||
-    shardCount === null ||
-    shardCount === undefined
-  ) {
-    return null;
-  }
-  if (!isValidMutationShardCount(shardCount)) {
-    return null;
-  }
-  if (!Number.isInteger(shardIndex) || shardIndex < 0 || shardIndex >= shardCount) {
-    return null;
-  }
-  return `shard ${shardIndex}/${shardCount}`;
-}
-
 export function formatShardCoverageSummary(coverage: ShardCycleCoverageView): string {
   const covered = coverage.coveredShards.length;
   const total = coverage.shardCount;
@@ -657,7 +745,7 @@ export function hasAnyDaySelected(days: DaysOfWeekValue): boolean {
 }
 
 export function slotDisplayState(
-  slot: Pick<SlotView, "status" | "hasCrashedJob">,
+  slot: Pick<SlotView, "status" | "hasCrashedJob" | "runState">,
 ): SlotDisplayState {
   switch (slot.status) {
     case "scheduled":
@@ -665,13 +753,51 @@ export function slotDisplayState(
     case "active":
       return "running";
     case "completed":
-      return slot.hasCrashedJob ? "crashed" : "done";
+      if (slot.hasCrashedJob) {
+        return "crashed";
+      }
+      return slot.runState === "failed" || slot.runState === "cancelled" ? slot.runState : "done";
     case "missed":
       return "missed";
     case "cancelled":
       return "cancelled";
     default:
       return assertNever(slot.status);
+  }
+}
+
+export interface SlotRunProblem {
+  title: string;
+  reason: string | null;
+}
+
+export function slotRunProblem({
+  slot,
+  run,
+}: Pick<SlotDetailView, "slot" | "run">): SlotRunProblem | null {
+  switch (slot.runState) {
+    case "failed":
+      return {
+        title: slot.hasCrashedJob ? "Crash detected" : "Run failed",
+        reason: slot.failureReason,
+      };
+    case "cancelled": {
+      const cancelReason = run?.cancelReason ?? null;
+      return {
+        title: "Run cancelled",
+        reason:
+          slot.failureReason ?? (cancelReason === null ? null : runCancelReasonLabel(cancelReason)),
+      };
+    }
+    case "held":
+    case "pending":
+    case "waiting":
+    case "running":
+    case "succeeded":
+    case null:
+      return null;
+    default:
+      return assertNever(slot.runState);
   }
 }
 
@@ -715,12 +841,20 @@ export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
       "hover:border-status-error-dot/75",
     dotClass: "bg-status-error-dot",
   },
+  failed: {
+    label: "failed",
+    tone: "error",
+    blockClass:
+      "border-status-error-border bg-status-error-bg text-status-error-text " +
+      "hover:border-status-error-dot/75",
+    dotClass: "bg-status-error-dot",
+  },
   missed: {
     label: "missed",
     tone: "warning",
     blockClass:
       "border-status-missed-border bg-status-missed-bg text-status-missed-text " +
-      "hover:border-status-missed-dot/70",
+      "hover:border-status-missed-text",
     dotClass: "bg-status-missed-dot",
   },
   cancelled: {
@@ -1192,15 +1326,6 @@ export function formatDaysOfWeekSummary(days: DaysOfWeekValue): string {
   return selected.length > 0 ? selected.join(", ") : "No days";
 }
 
-export function formatTimeInZone(iso: string, timeZone: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return "—";
-  }
-  const parts = getTimeZoneDateParts(date, timeZone);
-  return formatMinuteOfDay(parts.minuteOfDay);
-}
-
 function dateKeyDayDelta(startDateKey: string, endDateKey: string): number {
   const start = parseDateKey(startDateKey);
   const end = parseDateKey(endDateKey);
@@ -1231,6 +1356,58 @@ export function formatSlotTimeRange(
     return `${startText}–${endText} (+${dayDelta}d)`;
   }
   return `${startText}–${endText}`;
+}
+
+export function formatScheduleWindowInTimeZone(
+  schedule: Pick<ScheduleView, "timeZone" | "startMinuteOfDay" | "durationSeconds">,
+  targetTimeZone: string,
+  referenceDate: Date = new Date(),
+): string | null {
+  assertInvariant(
+    referenceDate instanceof Date,
+    "formatScheduleWindowInTimeZone referenceDate must be a Date",
+  );
+  assertInvariant(
+    Number.isFinite(referenceDate.getTime()),
+    "formatScheduleWindowInTimeZone referenceDate must be a valid Date",
+  );
+  assertInvariant(
+    Number.isInteger(schedule.startMinuteOfDay),
+    "formatScheduleWindowInTimeZone startMinuteOfDay must be an integer",
+  );
+  assertInvariant(
+    schedule.startMinuteOfDay >= 0 && schedule.startMinuteOfDay < MINUTES_PER_DAY,
+    "formatScheduleWindowInTimeZone startMinuteOfDay must be within 0..1439",
+  );
+  assertInvariant(
+    Number.isInteger(schedule.durationSeconds),
+    "formatScheduleWindowInTimeZone durationSeconds must be an integer",
+  );
+  assertInvariant(
+    schedule.durationSeconds >= 1 && schedule.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
+    "formatScheduleWindowInTimeZone durationSeconds must be within 1..86400",
+  );
+  if (
+    !isValidIanaTimeZone(targetTimeZone) ||
+    !isValidIanaTimeZone(schedule.timeZone) ||
+    !isDifferentTimeZone(schedule.timeZone, targetTimeZone)
+  ) {
+    return null;
+  }
+  const todayInScheduleTz = localDateKey(referenceDate, schedule.timeZone);
+  const utcMs = localDateTimeToUtcMs(
+    todayInScheduleTz,
+    schedule.startMinuteOfDay,
+    schedule.timeZone,
+  );
+  if (utcMs === null) {
+    return null;
+  }
+  return formatSlotTimeRange(
+    new Date(utcMs).toISOString(),
+    new Date(utcMs + schedule.durationSeconds * MS_PER_SECOND).toISOString(),
+    targetTimeZone,
+  );
 }
 
 export function formatSlotDateTimeRange(
@@ -2021,6 +2198,72 @@ export function checkTargetsFitBatchLane(
     message:
       `${worker.name.trim()} batch lane (${laneLimit}) cannot run ` +
       `${exceeding.length} enabled ${noun}: ${requests}.`,
+  };
+}
+
+export function checkScheduleItemFitsBatchLane(
+  item: Pick<ScheduleView | SlotView, "capacityUnit" | "projectPublicId" | "kind">,
+  workers: readonly WorkerOption[],
+  projects: readonly ProjectScheduleOption[],
+): BatchLaneCheckResult {
+  assertInvariant(
+    item.kind === "fuzz" || item.kind === "mutation",
+    "checkScheduleItemFitsBatchLane requires a valid batch kind",
+  );
+  const worker = findWorkerByName(workers, item.capacityUnit);
+  const project = projects.find((candidate) => candidate.publicId === item.projectPublicId);
+  const result = checkTargetsFitBatchLane(worker, enabledTargetsForKind(project, item.kind));
+  if (!result.ok) {
+    assertInvariant(
+      result.exceedingTargetIds.size > 0,
+      "failed batch-lane check must name at least one exceeding target",
+    );
+    assertInvariant(
+      result.message.trim().length > 0,
+      "failed batch-lane check must include a non-empty message",
+    );
+  }
+  return result;
+}
+
+export interface ScheduleToggleControl {
+  readonly blocked: boolean;
+  readonly title: string | undefined;
+  readonly ariaLabel: string;
+}
+
+export function scheduleToggleControl(
+  schedule: Pick<ScheduleView, "enabled" | "projectSlug" | "kind">,
+  batchLaneCheck: BatchLaneCheckResult,
+): ScheduleToggleControl {
+  assertInvariant(
+    schedule.kind === "fuzz" || schedule.kind === "mutation",
+    "scheduleToggleControl requires a valid batch kind",
+  );
+  assertInvariant(
+    schedule.projectSlug.trim().length > 0,
+    "scheduleToggleControl requires a non-empty projectSlug",
+  );
+  const target = `${schedule.projectSlug} ${schedule.kind}`;
+  if (schedule.enabled) {
+    return {
+      blocked: false,
+      title: undefined,
+      ariaLabel: `Pause schedule for ${target}`,
+    };
+  }
+  if (batchLaneCheck.ok) {
+    return {
+      blocked: false,
+      title: undefined,
+      ariaLabel: `Resume schedule for ${target}`,
+    };
+  }
+  const reason = `${batchLaneCheck.message} Edit the schedule to pick a larger machine.`;
+  return {
+    blocked: true,
+    title: reason,
+    ariaLabel: `Resume schedule for ${target} unavailable: ${reason}`,
   };
 }
 

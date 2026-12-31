@@ -1,8 +1,36 @@
 # Quick start for AI agents
 
-This guide is for an AI agent that sets up garimpo for a person. It takes you from nothing to a
-passing `garimpo / all` check on a pull request. Do the steps in order. Each step ends with a
-**Check**. Don't go on until it passes.
+## Try locally in 60 seconds
+
+Run CI steps from a repository's `ci.toml` (or Nix flake `checks` from a `flake.nix`) locally
+without a server, database, or GitHub App. Create a minimal `ci.toml` at the repository root (or
+scaffold one with `nix run github:lorenzolfm/garimpo#garimpo-worker -- init`):
+
+```toml
+[[steps]]
+name = "check"
+command = ["/bin/sh", "-c", "test -s README.md"]
+```
+
+Validate the file and run `ci.toml` steps plus any Nix flake `checks` if a `flake.nix` is present:
+
+```sh
+nix run github:lorenzolfm/garimpo#garimpo-worker -- validate-config ci.toml
+nix shell nixpkgs#nix-eval-jobs github:lorenzolfm/garimpo#garimpo-worker \
+  -c garimpo-worker run-local .
+```
+
+To download a prebuilt `garimpo-worker` on `x86_64` Linux instead of compiling from source, pass
+the public binary cache options from step 3 (`garimpo.cachix.org`). If `garimpo-worker` is already
+installed on your `PATH`, run `garimpo-worker init`, `garimpo-worker validate-config ci.toml`, and
+`garimpo-worker run-local .` directly.
+
+---
+
+To deploy a full self-hosted instance, follow the numbered steps below in order. This guide is for
+an AI agent that sets up garimpo for a person. It takes you from nothing to a passing
+`garimpo / all` check on a pull request. Each step ends with a **Check**. Don't go on until it
+passes.
 
 Some steps need the person: they own the GitHub account, the DNS or Tailscale account and the
 passkey. Those steps start with **Ask the person**.
@@ -22,14 +50,16 @@ Copy it as it is, then replace the example values.
 
 ## 1. What garimpo is and what it needs
 
-garimpo is a self-hosted CI for repositories with a Nix flake. It has three parts:
+garimpo is self-hosted CI for any repository with a `ci.toml` file, a Nix flake, or both. It has
+three parts:
 
 - The **server** receives GitHub webhooks, stores runs in Postgres and reports to GitHub.
 - The **web app** shows runs and holds the settings of each project, such as secrets.
 - A **worker** runs on each machine that builds. It connects to the server, never the other way.
 
-For each trusted push or pull request, a worker evaluates the flake and builds each of its
-`checks`. It then runs the extra steps in the repository's `ci.toml`. The GitHub check
+For each trusted push or pull request, a worker runs the steps in `ci.toml` and, if the repository
+has a `flake.nix`, discovers and builds its `checks` (with `flake.nix` alone, `ci.toml` is optional;
+with both, set `enabled = false` under `[nix]` to skip flake checks). The GitHub check
 `garimpo / all` passes when all of them pass.
 
 You need:
@@ -484,7 +514,8 @@ A worker needs a pairing token. It works once, for one machine name, and lasts 1
 give `--ttl`, up to `24h`. A new worker accepts no code unless you also say whose code it may run:
 
 - `--accept any-run`: every run. Use it for a machine that only builds.
-- `--accept person-pushed`: only commits that a person pushed, not a bot. Use it for a workstation.
+- `--accept person-pushed`: only commits that a person pushed, not a bot, and a bot's held runs that
+  a person started. Use it for a workstation.
 - `--accept-project demo`: every run of one project. Repeat it for more projects.
 
 ### NixOS
@@ -634,8 +665,8 @@ journalctl -u garimpo --since -5min | grep resolved
 
 ### Checks and steps
 
-The repository needs a `flake.nix` with `checks`, and a committed `flake.lock`. This is the smallest
-one:
+A repository needs a `ci.toml`, a `flake.nix` with `checks` and a committed `flake.lock`, or both.
+This walkthrough uses both. This is the smallest `flake.nix`:
 
 ```nix title="demo/flake.nix"
 {
@@ -655,8 +686,9 @@ one:
 If the worker is an `aarch64` Linux machine, write `aarch64-linux` in place of `x86_64-linux` in this
 file and in `ci.toml`. Otherwise the jobs wait for a worker that doesn't exist.
 
-garimpo builds every check. Put tests, linters and builds there, because Nix caches them. `ci.toml` is
-optional. It chooses the systems and adds steps for work that Nix can't do in its sandbox:
+garimpo builds every check. Put tests, linters and builds there, because Nix caches them. With a
+`flake.nix`, `ci.toml` is optional; it chooses the systems and adds steps for work that Nix can't
+do in its sandbox:
 
 ```toml title="demo/ci.toml"
 [nix]
@@ -867,7 +899,8 @@ of `garimpo / all` says why a job failed. Only `get_run` says why a queued job f
 - **You see:** the run's state is `held`. The check says
   `garimpo / all: held, waits for a person`.
 - **Why:** a bot pushed to a pull request, and `hold_bot_pull_requests` is on.
-- **Fix:** read the change first. Then a trusted person presses **Run now** on the run's page or
+- **Fix:** read the change first, because starting the run also lets workers with
+  `--accept person-pushed` build it. Then a trusted person presses **Run now** on the run's page or
   comments `/garimpo run` on the pull request. An agent can call `trigger_run` with the branch.
 
 ### A missing secret
@@ -895,11 +928,12 @@ of `garimpo / all` says why a job failed. Only `get_run` says why a queued job f
 
 - **You see:** a job waits, and `wait_reason` or `list_workers` says
   `root disk at 83%, lease limit 80% (stop limit 85%)`. With `ownerBudgets`, it says
-  `disk 83% full, limit 80%`. Without a gate, builds fail with `No space left on device`.
+  `disk 83% full, limit 80% (/nix/store)`. Without a gate, builds fail with
+  `No space left on device`.
 - **Why:** old builds fill `/nix/store`. The presets start to collect garbage at 75%.
 - **Fix:** on the worker machine, run `nix-collect-garbage --delete-older-than 7d` as root. If it frees
   too little, look for other large files with `du -xh --max-depth=2 / | sort -h | tail`. The worker
-  takes jobs again without a restart.
+  takes jobs again without a restart. With `ownerBudgets`, it does so within 5 seconds.
 
 ### A check that hangs
 

@@ -35,7 +35,10 @@ const ENV_KEY_DATA_DIR: &str = "GARIMPO_DATA_DIR";
 const ENV_KEY_TMPDIR: &str = "TMPDIR";
 const ENV_KEY_HOME: &str = "HOME";
 
-const RESERVED_ENV_KEYS: [&str; 11] = [
+pub(crate) const ENV_KEY_WORKER_UID: &str = "GARIMPO_WORKER_UID";
+
+const RESERVED_ENV_KEYS: [&str; 12] = [
+    ENV_KEY_WORKER_UID,
     ENV_KEY_RUN_ID,
     ENV_KEY_PROJECT,
     ENV_KEY_TARGET,
@@ -708,6 +711,7 @@ pub struct LogChunk {
     pub complete: bool,
 }
 
+#[cfg(feature = "testing")]
 impl LogChunk {
     #[must_use]
     pub fn text_lossy(&self) -> std::borrow::Cow<'_, str> {

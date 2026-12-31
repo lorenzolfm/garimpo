@@ -422,7 +422,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
 
     *clock.lock().unwrap() = issue_closed_at + time::Duration::days(8);
     let first_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -466,7 +466,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
     .unwrap();
 
     let second_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -536,7 +536,7 @@ async fn hand_made_insights_reach_improved_no_change_worse_and_weekly_regression
 
     *clock.lock().unwrap() = week_later;
     let third_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -668,7 +668,7 @@ async fn reflect_does_not_mark_zero_sample_tracking_insight_as_improved() {
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(8);
     let summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -694,21 +694,22 @@ async fn reflect_does_not_mark_zero_sample_tracking_insight_as_improved() {
 
 struct MergedAt(time::OffsetDateTime);
 
-impl features::loops::IssueTracker for MergedAt {
+impl features::fixes::tracking::IssueTracker for MergedAt {
     fn track_issue<'a>(
         &'a self,
         _: &'a database::types::GithubLogin,
         _: &'a database::types::GithubRepoName,
         _: Option<database::types::PositiveBigint>,
         _: database::types::PositiveInteger,
-    ) -> features::loops::Tracking<'a> {
-        let merge = features::loops::Merge { at: self.0, commit: Some(fixed_sha(8)) };
-        let pull = features::loops::ClosingPullRequest {
-            number: 8.try_into().unwrap(),
-            state: features::loops::PullRequestState::Merged,
-            merge: Some(merge),
+    ) -> features::fixes::tracking::Tracking<'a> {
+        let merge = database::queries::fixes::Merge {
+            pull_request: 8.try_into().unwrap(),
+            at: self.0,
+            commit: Some(fixed_sha(8)),
         };
-        let issue = features::loops::TrackedIssue { is_open: false, closed_by: vec![pull] };
+        let pull = features::fixes::tracking::ClosingPullRequest::Merged(merge);
+        let issue =
+            features::fixes::tracking::TrackedIssue { is_open: false, closed_by: vec![pull] };
         Box::pin(std::future::ready(Ok(issue)))
     }
 }
@@ -813,7 +814,6 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
                 eyes: None,
                 github: Some(&merged),
                 signals: None,
-                integrations: None,
             };
             let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
             let looking = features::fixes::watch::look_at_due(sources, || false);
@@ -832,7 +832,8 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
         let closed = features::insights::IssueState::Closed { closed_at: day(6) };
         let fetcher = FakeIssueFetcher { states: [(201, closed)].into() };
         let reflecting = features::insights::reflect_once(&pool, Some(&fetcher));
-        let summary = database::within(database::Budget::of(3), reflecting).await.unwrap();
+        let budget = database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX);
+        let summary = database::within(budget, reflecting).await.unwrap();
         assert_eq!((summary.started_tracking, summary.evaluated), (1, 1));
         let mut judged = 0;
         for _ in 0..3 {
@@ -1188,7 +1189,7 @@ async fn reflect_once_bounds_issue_fetch_concurrency_to_eight_and_handles_errors
 
     *clock.lock().unwrap() = base_now + time::Duration::hours(2);
     let summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -1274,7 +1275,7 @@ async fn reflect_once_overlaps_issue_reads_and_reuses_one_token_across_batches()
 
     *clock.lock().unwrap() = base_now + time::Duration::hours(2);
     let summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&github_client)),
     )
     .await
@@ -1287,7 +1288,7 @@ async fn reflect_once_overlaps_issue_reads_and_reuses_one_token_across_batches()
 
     seed_open_insights(&pool, 33..=40).await;
     let second_summary = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&github_client)),
     )
     .await
@@ -1796,11 +1797,12 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     assert_eq!(unverified[0].target.scope().to_string(), "check:rare");
     assert!(unverified[0].recheck_note.as_deref().unwrap().contains("3 of the 5 needed"));
     assert_eq!(cards.iter().map(|c| c.rank_score.get()).collect::<Vec<_>>(), [75., 50., 50.]);
-    let fleet = cards.iter().find(|c| c.title.as_str() == "Fleet CI queue wait").unwrap();
+    let fleet =
+        cards.iter().find(|c| c.title.as_str().starts_with("CI jobs of the fleet")).unwrap();
     for name in ["garimpo", "app-2", "app-3", "app-4", "app-5"] {
         assert!(fleet.evidence.affected_projects().iter().any(|(_, slug)| slug.as_str() == name));
     }
-    assert!(fleet.summary.as_ref().unwrap().as_str().contains("4 slots"));
+    assert!(fleet.summary.as_ref().unwrap().as_str().contains("4 job slots"));
     assert!(original.contains(&*fleet.previous_insight_id.unwrap()));
     let filtered = database::within(
         database::Budget::of(1),
@@ -1844,13 +1846,14 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
         assert!(!body.contains(private_detail));
     }
     assert!(cards.iter().any(|c| c.action.as_str().contains("workspace-tests")));
-    assert!(cards.iter().any(|c| c.action.as_str().contains("timings are missing")));
+    assert!(cards.iter().any(|c| c.action.as_str().contains("don't show which step")));
     for card in &cards {
         assert!(card.evidence.sample_count() >= 5);
-        assert!(card.expected_impact.as_ref().unwrap().as_str().contains("min lost/week"));
+        assert!(card.expected_impact.as_ref().unwrap().as_str().ends_with("lost a week"));
         if card.id != fleet.id {
             assert!(original.contains(&*card.id));
-            assert!(card.summary.as_ref().unwrap().as_str().contains("Daily p95"));
+            let details = card.evidence.details();
+            assert!(details.iter().any(|line| line.starts_with("The slowest runs of a day went")));
         }
     }
     let history = list(true).await.unwrap();
@@ -2093,7 +2096,7 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
         time::Duration::WEEK
     );
     assert!(regressed.evidence.summary().contains("from 2026-12-07 to 2026-12-14"));
-    assert!(regressed.summary.as_ref().unwrap().as_str().contains("2026-11-28"));
+    assert!(regressed.evidence.details().iter().any(|line| line.contains("2026-11-28")));
 
     let history = list(true).await.unwrap();
     let reason = |key: &str| {
@@ -2247,7 +2250,7 @@ async fn sweep_follows_a_check_that_became_slow_and_expires_it_once_it_is_fast_a
     assert_eq!(slow[0].baseline_window_start, slow_since);
     assert_eq!(slow[0].baseline_window_end, now);
     let details = slow[0].evidence.details();
-    assert!(details[0].contains("from a median of 1.5m to 10.0m on 2026-12-13"), "{details:?}");
+    assert!(details[0].contains("from 1.5 min to 10 min on 2026-12-13"), "{details:?}");
 
     record(now, 10, 90).await;
     *clock.lock().unwrap() = now + time::Duration::hours(10);
@@ -2586,11 +2589,14 @@ async fn sweep_ranks_queues_checks_and_shared_builds_by_how_much_later_runs_fini
         ]
     );
     let shared = &cards[1];
-    assert_eq!(shared.title.as_str(), "Building app-tested-0.1.0 holds up image and package");
+    assert_eq!(
+        shared.title.as_str(),
+        "Building app-tested-0.1.0 holds up image and package of checks"
+    );
     let details = shared.evidence.details();
     assert!(
         details.iter().any(|line| {
-            line.contains("11.7m over 5 uncached runs. 5 of 10 runs (50%) were cached")
+            line.contains("measured over 5 runs. Another 5 runs (50%) had nothing to build.")
         }),
         "{details:?}"
     );
@@ -2689,10 +2695,10 @@ async fn sweep_counts_every_cargo_command_that_rebuilt_dependencies() {
     assert_eq!(card.fingerprint.as_ref().unwrap().as_str(), "metrics:cargo-cache-miss:clippy");
     assert!((card.rank_score.get() - 18.0).abs() < 1e-6);
     let summary = card.summary.as_ref().unwrap().as_str();
-    assert!(summary.contains("2 of 3 Cargo commands"), "{summary}");
-    assert!(summary.contains("rebuilt 6 external crates"), "{summary}");
+    assert!(summary.contains("2 of its 3 Cargo commands"), "{summary}");
+    assert!(summary.contains("built 6 dependencies again"), "{summary}");
     let option = card.options.as_slice().iter().find(|option| option.recommended()).unwrap();
-    assert!(option.title().contains("package selections"));
+    assert!(option.title().ends_with("for these packages too"));
     assert!(option.tradeoffs().contains("`-p seal --lib`, `-p totp --lib`"));
     close.close();
 }
@@ -3235,7 +3241,7 @@ async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding()
     let fetcher = FakeIssueFetcher { states };
     *clock.lock().unwrap() = closed_at + time::Duration::days(1);
     let reflect_track = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3561,7 +3567,9 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
     assert_eq!(insights.len(), 2);
 
     let seal_insight = &insights[0];
-    assert!(seal_insight.title.as_str().contains("seal/src/lib.rs::verify_tag"));
+    assert!(
+        seal_insight.title.as_str().ends_with("miss 5 changes in verify_tag of seal/src/lib.rs")
+    );
     assert_eq!(
         seal_insight.target.metric(),
         database::types::insights::InsightMetric::MutationClusterSurvivors
@@ -3569,12 +3577,12 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
     assert!((seal_insight.baseline_value.get() - 5.0).abs() < 1e-6);
     assert_eq!(seal_insight.options.as_slice().len(), 3);
     assert!(seal_insight.options.as_slice()[0].recommended());
-    assert!(seal_insight.options.as_slice()[0].title().contains("behavioral or invariant test"));
-    assert!(seal_insight.options.as_slice()[1].title().contains("Delete dead or unreachable"));
-    assert!(seal_insight.options.as_slice()[2].title().contains(".cargo/mutants.toml"));
+    assert!(seal_insight.options.as_slice()[0].title().starts_with("Add a test"));
+    assert!(seal_insight.options.as_slice()[1].title().starts_with("Remove the code"));
+    assert!(seal_insight.options.as_slice()[2].title().starts_with("Exclude"));
 
     let db_insight = &insights[1];
-    assert!(db_insight.title.as_str().contains("database/src/queries/insights.rs::check_bounds"));
+    assert!(db_insight.title.as_str().ends_with("miss 3 changes in check_bounds of insights.rs"));
     assert!((db_insight.baseline_value.get() - 3.0).abs() < 1e-6);
 
     let opener = RecordingIssueOpener {
@@ -3625,7 +3633,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2);
     let before_followup = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3669,7 +3677,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2) + time::Duration::minutes(5);
     let after_followup = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3966,7 +3974,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2);
     let partial_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -3992,7 +4000,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
 
     *clock.lock().unwrap() = closed_at + time::Duration::days(2) + time::Duration::hours(3);
     let full_reflect = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -4063,7 +4071,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
 
     *clock.lock().unwrap() = recheck_base;
     let recheck = database::within(
-        database::Budget::of(3),
+        database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
         features::insights::reflect_once(&pool, Some(&fetcher)),
     )
     .await
@@ -4335,12 +4343,14 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     assert!(open["fuzz:crash-rate:unknown"].recheck_note.is_some());
     let crasher = &open["fuzz:crash-rate:crasher"];
     assert!((crasher.baseline_value.get() - 0.4).abs() < 1e-9);
-    assert!(crasher.evidence.summary().contains("crashed in 2/5 recent runs"));
+    assert!(
+        crasher.evidence.summary().starts_with("2 of the 5 latest runs of fuzz target crasher")
+    );
     let no_work = &open["fuzz:no-work"];
-    assert_eq!(no_work.title.as_str(), "Fuzz target idle does no work");
+    assert_eq!(no_work.title.as_str(), "Fuzz target idle of garimpo ends before fuzzing starts");
     assert_eq!(
         no_work.evidence.summary(),
-        "Fuzz target idle recorded no executions in the latest 3 runs: 2 timed out, 1 failed."
+        "Fuzz target idle did not try a single input in the latest 3 runs: 2 timed out, 1 failed."
     );
     assert!((no_work.baseline_value.get() - 3.0 / 11.0).abs() < 1e-9);
     let history = list(true).await;
@@ -4356,7 +4366,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     assert_eq!(keys(&shared), keys(&open));
     let no_work = &shared["fuzz:no-work"];
     assert_eq!(no_work.id, open["fuzz:no-work"].id);
-    assert_eq!(no_work.title.as_str(), "2 fuzz targets do no work");
+    assert_eq!(no_work.title.as_str(), "2 fuzz targets of garimpo end before fuzzing starts");
     assert!(no_work.evidence.summary().contains("(idle, second)"));
     assert!(no_work.evidence.details().contains(&"second: latest 3 runs: 3 timed out".to_owned()));
 
@@ -4394,7 +4404,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     }
     *clock.lock().unwrap() = now + time::Duration::days(8);
     let reflected =
-        database::within(database::Budget::of(3), features::insights::reflect_once(&pool, None))
+        database::within(database::Budget::of(2), features::insights::reflect_once(&pool, None))
             .await
             .unwrap();
     assert_eq!(reflected.evaluated, 2);
@@ -4478,7 +4488,7 @@ async fn stuck_and_slower_fuzz_targets_share_a_card_until_none_is_left() {
         ["fuzz:slower", "fuzz:stagnant-corpus:frame", "fuzz:stuck"]
     );
     assert_eq!(targets_of(&open["fuzz:slower"]), ["rpc"]);
-    assert_eq!(open["fuzz:slower"].title.as_str(), "Fuzz target rpc got 50% slower");
+    assert_eq!(open["fuzz:slower"].title.as_str(), "Fuzz target rpc of garimpo got 50% slower");
     assert_eq!(targets_of(&open["fuzz:stuck"]), ["frame", "parser", "rpc"]);
     let started = &open["fuzz:stagnant-corpus:frame"];
     assert!(started.resolution.is_none());
@@ -4517,7 +4527,7 @@ async fn stuck_and_slower_fuzz_targets_share_a_card_until_none_is_left() {
     }
     *clock.lock().unwrap() = now + time::Duration::days(8);
     let reflected =
-        database::within(database::Budget::of(3), features::insights::reflect_once(&pool, None))
+        database::within(database::Budget::of(2), features::insights::reflect_once(&pool, None))
             .await
             .unwrap();
     assert_eq!(reflected.evaluated, 2);
@@ -4872,7 +4882,7 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
                     .collect::<std::collections::BTreeSet<_>>()
             };
             let log_sites = sites("database/src/queries/insights.rs");
-            let mutation_sites = sites("database/src/queries/runs.rs");
+            let mutation_sites = sites("database/ci/src/queries/runs.rs");
             assert_eq!(log_sites.len(), 3);
             assert_eq!(mutation_sites.len(), 1);
             exporter.reset();
@@ -4977,6 +4987,299 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
                 "multi-project sweep took {sweep_elapsed:?}"
             );
 
+            close.close();
+        });
+    });
+}
+
+#[test]
+fn reflect_once_idle_tick_completes_read_only_within_budget_of_one() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let test_db = database::testing::test_database().await;
+            let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+            let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+            let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+            let pool = db.pool();
+            let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
+            let (client, conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
+
+            let tracked_at = unix_seconds(now - time::Duration::days(2));
+            client
+                .execute(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', \
+                     'Faster build', 'Cache deps', '{}', '[]', 0.8, 10, 200, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 42, \
+                     'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2))",
+                    &[&*project_id, &tracked_at],
+                )
+                .await
+                .unwrap();
+
+            let evaluated_tracked_at = unix_seconds(now - time::Duration::days(10));
+            let evaluated_at = unix_seconds(now - time::Duration::days(2));
+            client
+                .execute(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     result_value, result_window_start, result_window_end, result_sample_count, \
+                     evaluated_at, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'clippy', \
+                     'Faster clippy', 'Cache target', '{}', '[]', 0.8, 10, 200, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 44, \
+                     'improved', to_timestamp($2), 100, to_timestamp($2), to_timestamp($3), 10, \
+                     to_timestamp($3), to_timestamp($2), to_timestamp($3))",
+                    &[&*project_id, &evaluated_tracked_at, &evaluated_at],
+                )
+                .await
+                .unwrap();
+
+            tracing::callsite::rebuild_interest_cache();
+            exporter.reset();
+
+            let summary = database::within(
+                database::Budget::of(1),
+                features::insights::reflect_once(&pool, None),
+            )
+            .await
+            .unwrap();
+            assert_eq!(summary, features::insights::ReflectSummary::default());
+
+            let spans = exporter.get_finished_spans().unwrap();
+            let read_txs = spans.iter().filter(|span| span.name == "read transaction").count();
+            let write_txs = spans.iter().filter(|span| span.name == "write transaction").count();
+            assert_eq!(read_txs, 1);
+            assert_eq!(write_txs, 0);
+            close.close();
+        });
+    });
+}
+
+#[test]
+fn reflect_once_skips_state_changed_insight_between_read_and_write() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let test_db = database::testing::test_database().await;
+            let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+            let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+            let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+            let pool = db.pool();
+            let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
+            let (locker, locker_conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(locker_conn);
+            let (observer, observer_conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(observer_conn);
+
+            let tracked_at = unix_seconds(now - time::Duration::days(10));
+            let tracking_id: i64 = locker
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', \
+                     'Faster build', 'Cache deps', '{}', '[]', 0.8, 10, 600, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 43, \
+                     'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2)) \
+                     RETURNING id",
+                    &[&*project_id, &tracked_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let recheck_tracked_at = unix_seconds(now - time::Duration::days(20));
+            let recheck_evaluated_at = unix_seconds(now - time::Duration::days(10));
+            let recheck_id: i64 = locker
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+                     scope_value, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     result_value, result_window_start, result_window_end, result_sample_count, \
+                     evaluated_at, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'build', \
+                     'Keep build fast', 'Keep cache', '{}', '[]', 0.8, 10, 600, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 5, 45, \
+                     'improved', to_timestamp($2), 60, to_timestamp($2), to_timestamp($3), 10, \
+                     to_timestamp($3), to_timestamp($2), to_timestamp($3)) \
+                     RETURNING id",
+                    &[&*project_id, &recheck_tracked_at, &recheck_evaluated_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let jobs = [("build", "not_built", 0, 60)];
+            for hour in 0..8 {
+                let at = now - time::Duration::days(2) + time::Duration::hours(hour);
+                seed_run_with_jobs(&locker, project_id, at, &jobs).await;
+            }
+
+            locker.batch_execute("BEGIN").await.unwrap();
+            let locked_ids: Vec<i64> = locker
+                .query(
+                    "SELECT id FROM insights WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                    &[&vec![tracking_id, recheck_id]],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect();
+            assert_eq!(locked_ids, vec![tracking_id, recheck_id]);
+
+            tracing::callsite::rebuild_interest_cache();
+            exporter.reset();
+
+            let reflect_pool = pool.clone();
+            let reflect_task = tokio::spawn(async move {
+                database::within(
+                    database::Budget::of(2),
+                    features::insights::reflect_once(&reflect_pool, None),
+                )
+                .await
+            });
+
+            let mut blocked_on_update = false;
+            for _ in 0..500 {
+                let waiting: i64 = observer
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() \
+                           AND wait_event_type = 'Lock' \
+                           AND query LIKE 'UPDATE \"insights\"%'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting > 0 {
+                    blocked_on_update = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(blocked_on_update, "reflect_once write transaction did not wait on row lock");
+
+            let now_secs = unix_seconds(now);
+            let tracking_changed = locker
+                .execute(
+                    "UPDATE insights \
+                     SET state = 'no_change', \
+                         result_value = 999.0, \
+                         result_window_start = tracking_started_at, \
+                         result_window_end = to_timestamp($2), \
+                         result_sample_count = 1, \
+                         evaluated_at = to_timestamp($2), \
+                         updated_at = to_timestamp($2) \
+                     WHERE id = $1",
+                    &[&tracking_id, &now_secs],
+                )
+                .await
+                .unwrap();
+            assert_eq!(tracking_changed, 1);
+
+            let recheck_changed = locker
+                .execute(
+                    "UPDATE insights \
+                     SET state = 'worse', \
+                         result_value = 777.0, \
+                         result_window_start = tracking_started_at, \
+                         result_window_end = to_timestamp($2), \
+                         result_sample_count = 2, \
+                         evaluated_at = to_timestamp($2), \
+                         updated_at = to_timestamp($2) \
+                     WHERE id = $1",
+                    &[&recheck_id, &now_secs],
+                )
+                .await
+                .unwrap();
+            assert_eq!(recheck_changed, 1);
+            locker.batch_execute("COMMIT").await.unwrap();
+
+            let summary = reflect_task.await.unwrap().unwrap();
+            assert_eq!(summary, features::insights::ReflectSummary::default());
+
+            let tracking_row = observer
+                .query_one(
+                    "SELECT state::text, result_value, result_sample_count \
+                     FROM insights WHERE id = $1",
+                    &[&tracking_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(tracking_row.get::<_, String>(0), "no_change");
+            assert_eq!(tracking_row.get::<_, Option<f64>>(1), Some(999.0));
+            assert_eq!(tracking_row.get::<_, Option<i32>>(2), Some(1));
+
+            let recheck_row = observer
+                .query_one(
+                    "SELECT state::text, result_value, result_sample_count \
+                     FROM insights WHERE id = $1",
+                    &[&recheck_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(recheck_row.get::<_, String>(0), "worse");
+            assert_eq!(recheck_row.get::<_, Option<f64>>(1), Some(777.0));
+            assert_eq!(recheck_row.get::<_, Option<i32>>(2), Some(2));
+
+            let spans = exporter.get_finished_spans().unwrap();
+            let read_txs = spans.iter().filter(|span| span.name == "read transaction").count();
+            let write_txs = spans.iter().filter(|span| span.name == "write transaction").count();
+            let write_performance_queries = spans
+                .iter()
+                .filter(|span| span.name == "write transaction")
+                .flat_map(|span| &span.events.events)
+                .filter(|event| {
+                    event.attributes.iter().any(|kv| {
+                        kv.key.as_str() == "code.file.path"
+                            && kv.value.to_string().ends_with("database/src/queries/performance.rs")
+                    })
+                })
+                .count();
+            assert_eq!(read_txs, 1);
+            assert!(write_txs >= 1);
+            assert_eq!(write_performance_queries, 0);
             close.close();
         });
     });

@@ -1,4 +1,5 @@
 import {
+  PERFORMANCE_DEPENDENCY,
   parseCheckName,
   parseWindowDays,
   resolveServerSelectedCheck,
@@ -39,7 +40,7 @@ async function loadFailureTrend(
 }
 
 export const load: PageServerLoad = async ({ url, depends }) => {
-  depends("garimpo:performance");
+  depends(PERFORMANCE_DEPENDENCY);
   const windowDays = parseWindowDays(url.searchParams.get("days"));
   const requestedSlug = url.searchParams.get("project")?.trim() || null;
   const requestedCheck = parseCheckName(url.searchParams.get("check"));

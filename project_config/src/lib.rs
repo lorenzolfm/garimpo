@@ -81,6 +81,7 @@ pub use crate::validate::TRIGGER_SCHEDULE_NAME_MAX_LEN;
 pub use crate::validate::TRIGGER_SCHEDULE_TIME_ZONE_DEFAULT;
 pub use crate::validate::TRIGGER_SCHEDULE_TIME_ZONE_MAX_LEN;
 pub use crate::validate::TRIGGER_SCHEDULES_MAX;
+pub use crate::validate::is_forbidden_mutation_scope_arg;
 pub use crate::validate::normalize_priority_path_prefix;
 pub use crate::webhook::CheckRerunEvent;
 pub use crate::webhook::CheckRerunTarget;
@@ -140,7 +141,11 @@ pub fn parse(input: &str) -> Result<crate::schema::ProjectConfig, crate::error::
     let result = crate::validate::validate(raw);
     match &result {
         Ok(config) => {
-            assert!(!config.fuzz_targets().is_empty() || !config.mutation_targets().is_empty());
+            assert!(
+                !config.fuzz_targets().is_empty()
+                    || !config.mutation_targets().is_empty()
+                    || !config.triggers().schedules().is_empty()
+            );
         },
         Err(errors) => {
             assert_ne!(errors.len(), 0);

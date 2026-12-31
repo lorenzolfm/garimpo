@@ -4,22 +4,6 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
-pair_not_equal!(crate::schema::project_probes::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::project_observability::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::project_probes::table, crate::schema::project_observability::table);
-pair_not_equal!(crate::schema::project_probes::table, crate::schema::data_source_feeds::table);
-pair_not_equal!(crate::schema::project_probes::table, crate::schema::data_sources::table);
-pair_not_equal!(crate::schema::projects::table, crate::schema::data_source_feeds::table);
-pair_not_equal!(crate::schema::projects::table, crate::schema::data_sources::table);
-pair_not_equal!(
-    crate::schema::project_observability::table,
-    crate::schema::data_source_feeds::table
-);
-pair_not_equal!(crate::schema::project_observability::table, crate::schema::data_sources::table);
-pair_not_equal!(crate::schema::data_source_feeds::table, crate::schema::data_sources::table);
-
-diesel::joinable!(crate::schema::project_probes -> crate::schema::data_source_feeds (feed_id));
-
 pub const PROBES_PER_PROJECT_LIMIT: u16 = 64;
 pub const ACTIVE_PROBES_SCAN_MAX: u16 = 512;
 
@@ -268,7 +252,7 @@ pub async fn upsert_project_observability(
             crate::schema::project_observability::tempo_service.eq(params.tempo_service.as_ref()),
             crate::schema::project_observability::enabled.eq(params.enabled),
             crate::schema::project_observability::updated_at.eq(
-                crate::queries::sql_functions::greatest_timestamptz(
+                database_schema::sql_functions::greatest_timestamptz(
                     crate::schema::project_observability::updated_at,
                     now,
                 ),
@@ -387,7 +371,7 @@ pub async fn update_project_probe(
             crate::schema::project_probes::severity.eq(params.spec.severity()),
             crate::schema::project_probes::enabled.eq(params.enabled),
             crate::schema::project_probes::updated_at.eq(
-                crate::queries::sql_functions::greatest_timestamptz(
+                database_schema::sql_functions::greatest_timestamptz(
                     crate::schema::project_probes::updated_at,
                     now,
                 ),
@@ -411,7 +395,7 @@ pub async fn set_project_probe_enabled(
     .set((
         crate::schema::project_probes::enabled.eq(enabled),
         crate::schema::project_probes::updated_at.eq(
-            crate::queries::sql_functions::greatest_timestamptz(
+            database_schema::sql_functions::greatest_timestamptz(
                 crate::schema::project_probes::updated_at,
                 now,
             ),

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { failureCauseDescription } from "$lib/failures";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { viewerZone } from "$lib/viewer-zone";
+  import { viewerZone } from "$lib/viewer-zone.svelte";
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
@@ -13,40 +13,32 @@
     summarizeRunCargoCache,
     type CargoTiming,
   } from "$lib/cargo-log";
-  import CargoTimings from "$lib/components/CargoTimings.svelte";
-  import DispatchRunModal, {
-    type DispatchRunProject,
-  } from "$lib/components/DispatchRunModal.svelte";
+  import type { DispatchRunProject } from "$lib/components/DispatchRunModal.svelte";
   import JobRerunActions from "$lib/components/JobRerunActions.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
   import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
   import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
-  import TestReport from "$lib/components/TestReport.svelte";
-  import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
   import { reportHasContent } from "$lib/junit-report";
-  import MutationReport from "$lib/components/MutationReport.svelte";
-  import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
-  import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
+  import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
-  import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
+  import { ssrOptionalViewers } from "$lib/runs-ssr-viewers";
   import {
     buildClusterInsightDraft,
     type MutantClusterView,
     type MutationClusterInsightDraft,
   } from "$lib/mutants";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    LiveRefreshControl,
-    PageHeader,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { itemHref } from "$lib/inbox";
   import {
     jobStateLabel,
@@ -69,6 +61,7 @@
     formatWorkerLabel,
     groupWaitReasons,
     hasCodeRuleWaitReason,
+    isNetworkOnlyFailure,
     isRecovering,
     isRerunnableJob,
     isTerminalRun,
@@ -77,11 +70,13 @@
     jobWait,
     jobWaitLabel,
     lostLeaseRequeues,
+    networkFailureBannerGuidance,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
     shortSha,
     stateTone,
+    summarizeNetworkFailures,
     deployWaitText,
     waitBannerTitle,
     type JobView,
@@ -92,6 +87,8 @@
   } from "$lib/runs";
   import { buildRunSummaryItems } from "$lib/run-summary";
   import { stripAnsi } from "$lib/ansi";
+  import { assertNever } from "$lib/invariant";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
     appendSegment,
@@ -173,6 +170,8 @@
     focusSearch(): void;
     nextMatch(): void;
     prevMatch(): void;
+    nextError(): void;
+    prevError(): void;
     jumpToFirstError(): void;
   };
   type ArtifactsSectionHandle = {
@@ -243,6 +242,10 @@
   const hasRecoveryWaiting = $derived(waitingJobs.some((job) => isRecovering(job, now)));
   const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
+  const failingNetworkSummary = $derived(summarizeNetworkFailures(failingJobs));
+  const failingNetworkGuidance = $derived(
+    networkFailureBannerGuidance(failingNetworkSummary, run.state),
+  );
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
   );
@@ -295,6 +298,187 @@
 
   const cargoCacheSummary = $derived(summarizeRunCargoCache(jobs, cargoTimingsByJob));
 
+  function createReactiveLazyComponent<T>(
+    label: string,
+    load: () => Promise<{ readonly default: T }>,
+    initial: T | null = null,
+  ) {
+    let state = $state.raw<LazyComponentState<T>>(
+      initial !== null ? { kind: "loaded", component: initial } : { kind: "idle" },
+    );
+    const controller = createLazyComponentController<T>({
+      label,
+      load,
+      initial,
+      onStateChange: (next) => {
+        state = next;
+      },
+    });
+
+    return {
+      get state() {
+        return state;
+      },
+      ensure: controller.ensure,
+      retry: controller.retry,
+      resetFailed: controller.resetFailed,
+      seed: controller.seed,
+      dispose: controller.dispose,
+    };
+  }
+
+  const initialOptionalViewers = untrack(() => data.preloadedViewers ?? ssrOptionalViewers);
+  const markdownSummaryLoader = createReactiveLazyComponent(
+    "job summary",
+    () => import("$lib/components/MarkdownSummary.svelte"),
+    initialOptionalViewers.markdownSummary,
+  );
+  const mutationReportLoader = createReactiveLazyComponent(
+    "mutation report",
+    () => import("$lib/components/MutationReport.svelte"),
+    initialOptionalViewers.mutationReport,
+  );
+  const fuzzJobSummaryLoader = createReactiveLazyComponent(
+    "fuzz summary",
+    () => import("$lib/components/FuzzJobSummaryCard.svelte"),
+    initialOptionalViewers.fuzzJobSummary,
+  );
+  const testReportLoader = createReactiveLazyComponent(
+    "test report",
+    () => import("$lib/components/TestReport.svelte"),
+  );
+  const testTimingsLoader = createReactiveLazyComponent(
+    "test timings",
+    () => import("$lib/components/TestTimings.svelte"),
+  );
+  const cargoTimingsLoader = createReactiveLazyComponent(
+    "cargo timings",
+    () => import("$lib/components/CargoTimings.svelte"),
+  );
+  const createInsightDrawerLoader = createReactiveLazyComponent(
+    "insight drawer",
+    () => import("$lib/components/performance/CreateInsightDrawer.svelte"),
+  );
+  const dispatchRunModalLoader = createReactiveLazyComponent(
+    "dispatch modal",
+    () => import("$lib/components/DispatchRunModal.svelte"),
+  );
+
+  const allLazyLoaders = [
+    markdownSummaryLoader,
+    mutationReportLoader,
+    fuzzJobSummaryLoader,
+    testReportLoader,
+    testTimingsLoader,
+    cargoTimingsLoader,
+    createInsightDrawerLoader,
+    dispatchRunModalLoader,
+  ] as const;
+
+  const activeSelectedJob = $derived(selectedJobEntry?.job ?? null);
+  const selectedJobReport = $derived(activeSelectedJob ? timings[activeSelectedJob.id] : undefined);
+  const selectedJobMutation = $derived(
+    activeSelectedJob
+      ? data.mutations?.find((item) => item.jobId === activeSelectedJob.id)
+      : undefined,
+  );
+  const selectedJobFuzzSummary = $derived(
+    activeSelectedJob ? data.fuzzSummaries?.[activeSelectedJob.id] : undefined,
+  );
+  const selectedJobCargoTimings = $derived(
+    activeSelectedJob ? (cargoTimingsByJob[activeSelectedJob.id] ?? []) : [],
+  );
+  const showSelectedJobSummary = $derived(
+    Boolean(
+      activeSelectedJob &&
+      !activeSelectedJob.replacedByRunId &&
+      !activeSelectedJob.reusedFromRunId &&
+      activeSelectedJob.summary,
+    ),
+  );
+  const showSelectedJobTimingsSection = $derived(
+    Boolean(
+      activeSelectedJob?.finishedAt && selectedJobReport?.attempt === activeSelectedJob.attempt,
+    ),
+  );
+  const selectedJobJunit = $derived(
+    showSelectedJobTimingsSection && selectedJobReport && reportHasContent(selectedJobReport.junit)
+      ? selectedJobReport.junit
+      : null,
+  );
+  const showSelectedJobTestTimings = $derived(
+    Boolean(
+      showSelectedJobTimingsSection && selectedJobReport && selectedJobReport.suites.length > 0,
+    ),
+  );
+
+  function closeInsightDrawer(): void {
+    insightDraft = null;
+    createInsightDrawerLoader.resetFailed();
+  }
+
+  function closeDispatchModal(): void {
+    dispatchModalOpen = false;
+    dispatchRunModalLoader.resetFailed();
+  }
+
+  $effect(() => {
+    const preloaded = data.preloadedViewers;
+    if (preloaded === undefined) {
+      return;
+    }
+    markdownSummaryLoader.seed(preloaded.markdownSummary);
+    mutationReportLoader.seed(preloaded.mutationReport);
+    fuzzJobSummaryLoader.seed(preloaded.fuzzJobSummary);
+  });
+
+  $effect(() => {
+    void runId;
+    if (showSelectedJobSummary) {
+      markdownSummaryLoader.ensure();
+    }
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobMutation !== undefined) {
+      mutationReportLoader.ensure();
+    }
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobFuzzSummary !== undefined) {
+      fuzzJobSummaryLoader.ensure();
+    }
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobJunit !== null) {
+      testReportLoader.ensure();
+    }
+  });
+  $effect(() => {
+    void runId;
+    if (showSelectedJobTestTimings) {
+      testTimingsLoader.ensure();
+    }
+  });
+  $effect(() => {
+    void runId;
+    if (selectedJobCargoTimings.length > 0) {
+      cargoTimingsLoader.ensure();
+    }
+  });
+  $effect(() => {
+    if (insightDraft !== null && data.project !== null) {
+      createInsightDrawerLoader.ensure();
+    }
+  });
+  $effect(() => {
+    if (dispatchModalOpen && dispatchProject !== null && dispatchBranch !== null) {
+      dispatchRunModalLoader.ensure();
+    }
+  });
+
   const decoder = new LogChunkDecoder();
   const lastSeq = new Map<string, bigint>();
   const stepJobTerminalTracker = createStepJobTerminalTracker();
@@ -311,6 +495,9 @@
   onDestroy(() => {
     destroyed = true;
     artifactRefreshThrottle.cancel();
+    for (const loader of allLazyLoaders) {
+      loader.dispose();
+    }
   });
 
   $effect(() => {
@@ -396,9 +583,12 @@
       jobSearchQuery = "";
       sidebarGroupOverrides = {};
       mobileJobsOpen = false;
-      insightDraft = null;
-      dispatchModalOpen = false;
+      closeInsightDrawer();
+      closeDispatchModal();
       dispatchSubmitting = false;
+      for (const loader of allLazyLoaders) {
+        loader.resetFailed();
+      }
     };
   });
 
@@ -888,11 +1078,11 @@
   afterNavigate(({ from, to, type, shallow }) => {
     if (type === "enter" || (type === "goto" && shallow)) {
       if (from?.params?.id !== to?.params?.id) {
-        insightDraft = null;
+        closeInsightDrawer();
       }
       return;
     }
-    insightDraft = null;
+    closeInsightDrawer();
     if (to === null || from?.params?.id !== to?.params?.id) {
       return;
     }
@@ -940,7 +1130,10 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || insightDraft !== null || dispatchModalOpen) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    if (insightDraft !== null || dispatchModalOpen) {
       return;
     }
     if (event.key === "Escape") {
@@ -957,35 +1150,61 @@
     if (cancelState !== "idle") {
       return;
     }
-    const shortcut = matchRunDetailShortcut(event);
-    if (shortcut === "first_failure") {
-      if (failedJob !== null) {
-        event.preventDefault();
-        void jumpToJob(failedJob, "failure");
-      }
+    if (typeof document !== "undefined" && hasExternalOpenDialog(document, null)) {
       return;
     }
+    const shortcut = matchRunDetailShortcut(event);
     if (shortcut === null) {
       return;
     }
-    if (shortcut === "next_job" || shortcut === "prev_job") {
-      const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
-      if (next !== null) {
-        event.preventDefault();
-        selectJob(next);
+    switch (shortcut) {
+      case "first_failure":
+        if (failedJob !== null) {
+          event.preventDefault();
+          void jumpToJob(failedJob, "failure");
+        }
+        return;
+      case "next_job":
+      case "prev_job": {
+        const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
+        if (next !== null) {
+          event.preventDefault();
+          selectJob(next);
+        }
+        return;
       }
-      return;
-    }
-    if (selectedJobEntry === null) {
-      return;
-    }
-    event.preventDefault();
-    if (shortcut === "focus_search") {
-      logViewer?.focusSearch();
-    } else if (shortcut === "next_match") {
-      logViewer?.nextMatch();
-    } else {
-      logViewer?.prevMatch();
+      case "focus_search":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.focusSearch();
+        }
+        return;
+      case "next_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextMatch();
+        }
+        return;
+      case "prev_match":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevMatch();
+        }
+        return;
+      case "next_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.nextError();
+        }
+        return;
+      case "prev_error":
+        if (selectedJobEntry !== null) {
+          event.preventDefault();
+          logViewer?.prevError();
+        }
+        return;
+      default:
+        return assertNever(shortcut, "run detail shortcut");
     }
   }
 </script>
@@ -1028,7 +1247,7 @@
       {#if data.project}
         <a
           href={`https://github.com/${data.project.repository}/commit/${run.headSha}`}
-          class="rounded-sm text-accent transition-colors hover:text-accent-hover"
+          class="rounded-sm text-fg-primary underline underline-offset-2 hover:decoration-2"
           rel="noreferrer"
           target="_blank">{shortSha(run.headSha)}</a
         >
@@ -1056,7 +1275,7 @@
         {/each}
       </span>
     {/if}
-    <span class="mt-1 block font-mono text-xs text-fg-muted">
+    <span class="mt-1 block font-mono text-xs text-fg-muted tabular-nums">
       created <Timestamp iso={run.createdAt} />
       {#if times !== null && times.held > 0}
         · held {formatRunSeconds(times.held)}
@@ -1069,8 +1288,8 @@
           {#if run.supersededByRunId}
             <a
               href={`/runs/${run.supersededByRunId}`}
-              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
-                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium
+                     text-fg-primary underline underline-offset-2 hover:decoration-2"
             >
               Superseded by #{run.supersededByRunId} →
             </a>
@@ -1078,8 +1297,8 @@
             {@const branch = run.refName.replace(/^refs\/heads\//, "")}
             <a
               href={buildRunsUrl({ projectId: run.projectId, branch })}
-              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
-                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium
+                     text-fg-primary underline underline-offset-2 hover:decoration-2"
             >
               View newer runs on {branch} →
             </a>
@@ -1239,7 +1458,7 @@
               variant="secondary"
               size="sm"
               onclick={() => void openCancelConfirmation()}
-              class="min-h-9 hover:border-status-error-border hover:text-status-error-text"
+              class="min-h-9 hover:border-status-error-dot hover:text-status-error-text"
             >
               Cancel run
             </Button>
@@ -1426,6 +1645,9 @@
       {runId}
       items={runSummaryItems}
       selectedJobId={selectedJobEntry?.job.id ?? null}
+      initialMarkdownSummary={data.preloadedViewers !== undefined
+        ? data.preloadedViewers.markdownSummary
+        : ssrOptionalViewers.markdownSummary}
       onSelectJob={(job) => void jumpToJob(job, "summary")}
     />
   {/if}
@@ -1443,6 +1665,16 @@
     />
   {/if}
 
+  {#snippet networkFailureTag()}
+    <span
+      class="shrink-0 rounded border border-status-warning-border bg-status-warning-bg
+             px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium
+             text-status-warning-text"
+    >
+      network
+    </span>
+  {/snippet}
+
   {#if failingJobs.length > 0}
     <section
       aria-label="Failing jobs summary"
@@ -1451,11 +1683,20 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <span aria-hidden="true" class="h-2 w-2 shrink-0 rounded-full bg-status-error-dot"></span>
-          <p class="font-mono text-xs font-semibold text-status-error-text">
-            {failingJobs.length} failing {failingJobs.length === 1 ? "job" : "jobs"}
+          <p class="font-mono text-xs font-semibold text-status-error-text tabular-nums">
+            <span>{failingJobs.length} failing {failingJobs.length === 1 ? "job" : "jobs"}</span>
+            {#if failingNetworkSummary.kind !== "none"}
+              <span>· {failingNetworkSummary.networkOnlyCount} network only</span>
+            {/if}
           </p>
         </div>
-        <span class="font-mono text-xs text-fg-secondary">Select a job to inspect its logs</span>
+        {#if failingNetworkGuidance !== null}
+          <span class="font-mono text-xs font-medium text-status-warning-text">
+            {failingNetworkGuidance}
+          </span>
+        {:else}
+          <span class="font-mono text-xs text-fg-secondary">Select a job to inspect its logs</span>
+        {/if}
       </div>
       {#if hasGroupedFailingBanner}
         <div class="mt-2.5 space-y-2.5" data-failing-groups>
@@ -1488,9 +1729,9 @@
                         "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control " +
                           "border px-2.5 font-mono text-xs font-medium",
                         active
-                          ? "border-accent bg-surface-elevated text-fg-primary"
-                          : "border-status-error-border bg-surface/80 text-status-error-text " +
-                            "hover:border-accent/60 hover:bg-surface-elevated " +
+                          ? "border-fg-primary bg-surface-elevated text-fg-primary"
+                          : "border-status-error-dot bg-surface/80 text-status-error-text " +
+                            "hover:border-fg-primary hover:bg-surface-elevated " +
                             "hover:text-fg-primary",
                       ]}
                     >
@@ -1502,6 +1743,9 @@
                         <span class="shrink-0 text-[11px] text-fg-muted">
                           exit {item.job.exitCode}
                         </span>
+                      {/if}
+                      {#if isNetworkOnlyFailure(item.job)}
+                        {@render networkFailureTag()}
                       {/if}
                     </Button>
                   {/each}
@@ -1518,9 +1762,9 @@
                   "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
                     "font-mono text-xs font-medium",
                   active
-                    ? "border-accent bg-surface-elevated text-fg-primary"
-                    : "border-status-error-border bg-surface/80 text-status-error-text " +
-                      "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
+                    ? "border-fg-primary bg-surface-elevated text-fg-primary"
+                    : "border-status-error-dot bg-surface/80 text-status-error-text " +
+                      "hover:border-fg-primary hover:bg-surface-elevated hover:text-fg-primary",
                 ]}
               >
                 <span class="truncate">{entry.job.name}</span>
@@ -1529,6 +1773,9 @@
                 </span>
                 {#if entry.job.exitCode !== null}
                   <span class="shrink-0 text-[11px] text-fg-muted">exit {entry.job.exitCode}</span>
+                {/if}
+                {#if isNetworkOnlyFailure(entry.job)}
+                  {@render networkFailureTag()}
                 {/if}
               </Button>
             {/if}
@@ -1547,15 +1794,18 @@
                 "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
                   "font-mono text-xs font-medium",
                 active
-                  ? "border-accent bg-surface-elevated text-fg-primary"
-                  : "border-status-error-border bg-surface/80 text-status-error-text " +
-                    "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
+                  ? "border-fg-primary bg-surface-elevated text-fg-primary"
+                  : "border-status-error-dot bg-surface/80 text-status-error-text " +
+                    "hover:border-fg-primary hover:bg-surface-elevated hover:text-fg-primary",
               ]}
             >
               <span class="truncate">{job.name}</span>
               <span class="shrink-0 text-[11px] text-fg-secondary">{jobStateLabel(job.state)}</span>
               {#if job.exitCode !== null}
                 <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
+              {/if}
+              {#if isNetworkOnlyFailure(job)}
+                {@render networkFailureTag()}
               {/if}
             </Button>
           {/each}
@@ -1610,7 +1860,7 @@
       <div
         role="group"
         aria-label="Filter jobs"
-        class="grid w-full grid-cols-2 rounded-control border border-border-default bg-surface
+        class="grid w-full grid-cols-2 rounded-control border border-border-control bg-surface
                p-0.5"
       >
         <Button
@@ -1622,7 +1872,7 @@
             "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
               "text-xs font-medium",
             jobFilter === "all"
-              ? "border-accent/60 bg-surface-elevated text-fg-primary"
+              ? "border-fg-primary bg-surface-elevated text-fg-primary"
               : "border-transparent text-fg-secondary hover:text-fg-primary",
           ]}
         >
@@ -1637,7 +1887,7 @@
             "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
               "text-xs font-medium",
             jobFilter === "failed"
-              ? "border-accent/60 bg-surface-elevated text-fg-primary"
+              ? "border-fg-primary bg-surface-elevated text-fg-primary"
               : "border-transparent text-fg-secondary hover:text-fg-primary",
           ]}
         >
@@ -1671,7 +1921,7 @@
         "flex min-h-11 flex-col gap-1.5 border-l-2 py-2.5 pr-3.5 text-left",
         indented ? "pl-7" : "pl-3.5",
         active
-          ? "border-l-accent bg-surface-elevated text-fg-primary"
+          ? "border-l-fg-primary bg-surface-elevated text-fg-primary"
           : "border-l-transparent text-fg-secondary hover:bg-surface-subtle " +
             "hover:text-fg-primary",
       ]}
@@ -1699,6 +1949,9 @@
             />
           {:else}
             <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
+          {/if}
+          {#if isNetworkOnlyFailure(job)}
+            {@render networkFailureTag()}
           {/if}
         </div>
       </div>
@@ -1847,10 +2100,10 @@
   {#if selectedJobEntry !== null}
     {@const selectedJob = selectedJobEntry.job}
     {@const log = logs[selectedJob.id]}
-    {@const jobCargoTimings = cargoTimingsByJob[selectedJob.id] ?? []}
-    {@const report = timings[selectedJob.id]}
-    {@const mutation = data.mutations?.find((item) => item.jobId === selectedJob.id)}
-    {@const fuzzSummary = data.fuzzSummaries?.[selectedJob.id]}
+    {@const jobCargoTimings = selectedJobCargoTimings}
+    {@const report = selectedJobReport}
+    {@const mutation = selectedJobMutation}
+    {@const fuzzSummary = selectedJobFuzzSummary}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(selectedJob.workerId, data.workerNames)}
     {@const selectedJobArtifactCount = countStepArtifactsForJob(
@@ -1859,6 +2112,8 @@
     )}
     {@const row = waterfallOverlay.rowByJobId.get(selectedJob.id)}
     {@const selectedJobBadge = jobStatusBadge(selectedJob)}
+    {@const selectedNetworkOnly = isNetworkOnlyFailure(selectedJob)}
+    {@const selectedCanRerun = run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -1952,6 +2207,9 @@
                 size="sm"
                 live={false}
               />
+              {#if selectedNetworkOnly}
+                <StatusBadge tone="warning" label="network fetch" size="sm" live={false} />
+              {/if}
               {#if selectedRetryCountdown !== null}
                 <StatusBadge tone="warning" label="retry backoff" size="sm" live={false} />
               {:else if selectedJob.lostLeaseTerminal}
@@ -1972,7 +2230,7 @@
               {/if}
             </div>
             <div class="flex flex-wrap items-center gap-3">
-              <div class="font-mono text-xs text-fg-muted">
+              <div class="font-mono text-xs text-fg-muted tabular-nums">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
                 · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
@@ -1998,7 +2256,9 @@
                 value={() =>
                   joinJobLogText(
                     logs[selectedJob.id],
-                    showTimes ? { startedAt: selectedJob.startedAt, zone: $viewerZone } : null,
+                    showTimes
+                      ? { startedAt: selectedJob.startedAt, zone: viewerZone.current }
+                      : null,
                   )}
                 resetKey={`${runId}:${selectedJob.id}`}
                 disabled={!hasOutput}
@@ -2013,7 +2273,7 @@
                 variant="secondary"
                 size="sm"
               />
-              {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
+              {#if selectedCanRerun}
                 <JobRerunActions
                   job={selectedJob}
                   hasDownstream={jobs.some((job) => job.dependsOn?.includes(selectedJob.name))}
@@ -2023,6 +2283,22 @@
               {/if}
             </div>
           </header>
+          {#if selectedNetworkOnly}
+            <div
+              data-network-failure-callout
+              class="flex items-center gap-2.5 border-b border-status-warning-border
+                     bg-status-warning-bg px-5 py-2.5 text-xs text-status-warning-text"
+            >
+              <span aria-hidden="true" class="h-2 w-2 shrink-0 rounded-full bg-status-warning-dot"
+              ></span>
+              <p>
+                <span class="font-semibold">Network-only failure:</span>
+                This job failed only on a network fetch.{selectedCanRerun
+                  ? " Safe to retry without code changes."
+                  : ""}
+              </p>
+            </div>
+          {/if}
           {#if selectedJob.failureCause}
             <div
               class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
@@ -2033,9 +2309,7 @@
                 <span class="font-medium text-fg-primary">
                   Cause: {failureCauseLabel(selectedJob.failureCause)}.
                 </span>
-                {selectedJob.networkFailure
-                  ? "This job failed only on a network fetch."
-                  : failureCauseDescription(selectedJob.failureCause)}
+                {failureCauseDescription(selectedJob.failureCause)}
               </p>
               {#if selectedJob.failureLine}
                 <p class="mt-1 font-mono wrap-anywhere">{selectedJob.failureLine}</p>
@@ -2200,42 +2474,88 @@
           {/if}
           {#if selectedJob.replacedByRunId}
             <a
-              class="block px-4 py-3 text-xs text-accent hover:underline"
+              class="block px-4 py-3 text-xs text-fg-primary underline underline-offset-2
+                     hover:decoration-2"
               href={`/runs/${selectedJob.replacedByRunId}`}
             >
               Replaced by run #{selectedJob.replacedByRunId} →
             </a>
           {:else if selectedJob.reusedFromRunId}
             <a
-              class="block px-4 py-3 text-xs text-accent hover:underline"
+              class="block px-4 py-3 text-xs text-fg-primary underline underline-offset-2
+                     hover:decoration-2"
               href={`/runs/${selectedJob.reusedFromRunId}`}
             >
               Reused from run #{selectedJob.reusedFromRunId}, which passed on the same tree →
             </a>
-          {:else if selectedJob.summary}
-            <MarkdownSummary content={selectedJob.summary} />
+          {:else if showSelectedJobSummary && selectedJob.summary}
+            {#if markdownSummaryLoader.state.kind === "loaded"}
+              {@const MarkdownSummaryView = markdownSummaryLoader.state.component}
+              <MarkdownSummaryView content={selectedJob.summary} />
+            {:else if markdownSummaryLoader.state.kind === "failed"}
+              {@render lazyViewerError("job summary", markdownSummaryLoader.retry)}
+            {:else}
+              {@render lazyViewerPlaceholder("Loading job summary…")}
+            {/if}
           {/if}
           {#if mutation}
-            <MutationReport
-              report={mutation}
-              onCreateInsight={data.project ? openInsightDrawer : undefined}
-            />
+            {#if mutationReportLoader.state.kind === "loaded"}
+              {@const MutationReportView = mutationReportLoader.state.component}
+              <MutationReportView
+                report={mutation}
+                onCreateInsight={data.project ? openInsightDrawer : undefined}
+              />
+            {:else if mutationReportLoader.state.kind === "failed"}
+              {@render lazyViewerError("mutation report", mutationReportLoader.retry)}
+            {:else}
+              {@render lazyViewerPlaceholder("Loading mutation report…")}
+            {/if}
           {/if}
           {#if fuzzSummary}
-            <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
-          {/if}
-          {#if selectedJob.finishedAt && report?.attempt === selectedJob.attempt}
-            {#if reportHasContent(report.junit)}
-              {#key `${selectedJob.id}:${report.attempt}`}
-                <TestReport report={report.junit} />
-              {/key}
+            {#if fuzzJobSummaryLoader.state.kind === "loaded"}
+              {@const FuzzJobSummaryView = fuzzJobSummaryLoader.state.component}
+              <FuzzJobSummaryView summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
+            {:else if fuzzJobSummaryLoader.state.kind === "failed"}
+              {@render lazyViewerError("fuzz summary", fuzzJobSummaryLoader.retry)}
+            {:else}
+              {@render lazyViewerPlaceholder("Loading fuzz summary…")}
             {/if}
-            {#if report.suites.length > 0}
-              <TestTimings suites={report.suites} />
+          {/if}
+          {#if showSelectedJobTimingsSection && report}
+            {#if selectedJobJunit !== null}
+              {#if testReportLoader.state.kind === "loaded"}
+                {@const TestReportView = testReportLoader.state.component}
+                {#key `${selectedJob.id}:${report.attempt}`}
+                  <TestReportView report={selectedJobJunit} />
+                {/key}
+              {:else if testReportLoader.state.kind === "failed"}
+                {@render lazyViewerError("test report", testReportLoader.retry)}
+              {:else}
+                {@render lazyViewerPlaceholder("Loading test report…")}
+              {/if}
+            {/if}
+            {#if showSelectedJobTestTimings}
+              {#if testTimingsLoader.state.kind === "loaded"}
+                {@const TestTimingsView = testTimingsLoader.state.component}
+                <TestTimingsView suites={report.suites} />
+              {:else if testTimingsLoader.state.kind === "failed"}
+                {@render lazyViewerError("test timings", testTimingsLoader.retry)}
+              {:else}
+                {@render lazyViewerPlaceholder("Loading test timings…")}
+              {/if}
             {/if}
           {/if}
           {#if jobCargoTimings.length > 0}
-            <CargoTimings timings={jobCargoTimings} />
+            {#if cargoTimingsLoader.state.kind === "loaded"}
+              {@const CargoTimingsView = cargoTimingsLoader.state.component}
+              {#key `${selectedJob.id}:${selectedJob.attempt}`}
+                <CargoTimingsView timings={jobCargoTimings} />
+              {/key}
+            {:else if cargoTimingsLoader.state.kind === "failed"}
+              {@render lazyViewerError("cargo timings", cargoTimingsLoader.retry)}
+            {:else}
+              {@render lazyViewerPlaceholder("Loading cargo timings…")}
+            {/if}
           {/if}
           {#key selectedJob.id}
             <JobLogViewer
@@ -2260,6 +2580,9 @@
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
               onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
+              onAnnounce={(message) => {
+                statusAnnouncement = message;
+              }}
             />
           {/key}
         </SurfaceCard>
@@ -2267,40 +2590,134 @@
     </div>
   {/if}
 
+  {#snippet lazyViewerPlaceholder(label: string)}
+    <div role="status" class="border-b border-border-default px-4 py-3 text-xs text-fg-muted">
+      {label}
+    </div>
+  {/snippet}
+
+  {#snippet lazyViewerError(label: string, onRetry: () => void)}
+    <div class="border-b border-border-default px-4 py-3">
+      <AlertBanner tone="error" title={`Could not load ${label}`}>
+        {#snippet action()}
+          <Button type="button" size="sm" variant="secondary" onclick={onRetry}>Retry</Button>
+        {/snippet}
+        <p>The viewer failed to load. Check your connection and try again.</p>
+      </AlertBanner>
+    </div>
+  {/snippet}
+
+  {#snippet lazyOverlayModal(options: {
+    titleId: string;
+    label: string;
+    noun: string;
+    failed: boolean;
+    onRetry: () => void;
+    onClose: () => void;
+  })}
+    <OverlaySurface
+      open={true}
+      variant="modal"
+      size="md"
+      title={options.failed ? `Could not load ${options.label}` : `Loading ${options.label}…`}
+      titleId={options.titleId}
+      closeLabel={`Close ${options.label}`}
+      bodyClass="overflow-y-auto px-6 py-4"
+      onClose={options.onClose}
+    >
+      {#if options.failed}
+        <AlertBanner tone="error">
+          <p>The {options.noun} failed to load. Check your connection and try again.</p>
+        </AlertBanner>
+      {:else}
+        <p role="status" class="text-xs text-fg-secondary">
+          Loading {options.label}…
+        </p>
+      {/if}
+
+      {#snippet footer()}
+        <Button
+          type="button"
+          size="md"
+          variant="secondary"
+          class="min-h-11"
+          onclick={options.onClose}
+        >
+          {options.failed ? "Close" : "Cancel"}
+        </Button>
+        {#if options.failed}
+          <Button
+            type="button"
+            size="md"
+            variant="primary"
+            class="min-h-11"
+            onclick={options.onRetry}
+          >
+            Retry
+          </Button>
+        {/if}
+      {/snippet}
+    </OverlaySurface>
+  {/snippet}
+
   {#if insightDraft && data.project}
-    <CreateInsightDrawer
-      projectSlug={data.project.slug}
-      checkNames={[]}
-      machineNames={[]}
-      allowedMetrics={["mutation_cluster_survivors"]}
-      initialMetric={insightDraft.metric}
-      initialScope={insightDraft.scope}
-      initialTitle={insightDraft.title}
-      initialAction={insightDraft.action}
-      formAction="?/createInsight"
-      onclose={() => (insightDraft = null)}
-    />
+    {#if createInsightDrawerLoader.state.kind === "loaded"}
+      {@const CreateInsightDrawerView = createInsightDrawerLoader.state.component}
+      <CreateInsightDrawerView
+        projectSlug={data.project.slug}
+        checkNames={[]}
+        machineNames={[]}
+        allowedMetrics={["mutation_cluster_survivors"]}
+        initialMetric={insightDraft.metric}
+        initialScope={insightDraft.scope}
+        initialTitle={insightDraft.title}
+        initialAction={insightDraft.action}
+        formAction="?/createInsight"
+        onclose={closeInsightDrawer}
+      />
+    {:else}
+      {@render lazyOverlayModal({
+        titleId: "lazy-insight-drawer-title",
+        label: "insight drawer",
+        noun: "drawer",
+        failed: createInsightDrawerLoader.state.kind === "failed",
+        onRetry: createInsightDrawerLoader.retry,
+        onClose: closeInsightDrawer,
+      })}
+    {/if}
   {/if}
 
   {#if dispatchProject && dispatchBranch !== null}
-    <DispatchRunModal
-      open={dispatchModalOpen}
-      project={dispatchProject}
-      initialBranch={dispatchBranch}
-      initialSha={run.headSha}
-      initialInputs={run.inputs ?? null}
-      submitting={dispatchSubmitting}
-      onSubmitStart={() => {
-        if (dispatchSubmitting) {
-          return false;
-        }
-        dispatchSubmitting = true;
-        return true;
-      }}
-      onSubmitEnd={() => {
-        dispatchSubmitting = false;
-      }}
-      onClose={() => (dispatchModalOpen = false)}
-    />
+    {#if dispatchRunModalLoader.state.kind === "loaded"}
+      {@const DispatchRunModalView = dispatchRunModalLoader.state.component}
+      <DispatchRunModalView
+        open={dispatchModalOpen}
+        project={dispatchProject}
+        initialBranch={dispatchBranch}
+        initialSha={run.headSha}
+        initialInputs={run.inputs ?? null}
+        submitting={dispatchSubmitting}
+        onSubmitStart={() => {
+          if (dispatchSubmitting) {
+            return false;
+          }
+          dispatchSubmitting = true;
+          return true;
+        }}
+        onSubmitEnd={() => {
+          dispatchSubmitting = false;
+        }}
+        onClose={closeDispatchModal}
+      />
+    {:else if dispatchModalOpen}
+      {@render lazyOverlayModal({
+        titleId: "lazy-dispatch-modal-title",
+        label: "dispatch modal",
+        noun: "dispatch modal",
+        failed: dispatchRunModalLoader.state.kind === "failed",
+        onRetry: dispatchRunModalLoader.retry,
+        onClose: closeDispatchModal,
+      })}
+    {/if}
   {/if}
 </div>

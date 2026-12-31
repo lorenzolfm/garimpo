@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const token = "test-admin-token";
 const slug = "fuzzdemo";
@@ -148,10 +148,7 @@ before(async () => {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   fuzzLib = await vite.ssrLoadModule("/src/lib/fuzz.ts");
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
@@ -785,6 +782,138 @@ describe("fuzzing pure helpers", () => {
     );
     assert.deepEqual(fuzzLib.filterCrashGroups(sampleCrashes, "decode_wire_frame", ""), []);
   });
+
+  it("formats target resources and parses/builds fuzzing filter URLs", () => {
+    assert.equal(fuzzLib.formatTargetCpu(1500), "1.5 CPU");
+    assert.equal(fuzzLib.formatTargetCpu(1000), "1 CPU");
+    assert.equal(fuzzLib.formatTargetCpu(250), "0.25 CPU");
+    assert.equal(fuzzLib.formatTargetCpu(-0), "0 CPU");
+    assert.equal(fuzzLib.formatTargetCpu(null), "—");
+    assert.equal(fuzzLib.formatTargetCpu(-1), "—");
+
+    assert.equal(fuzzLib.formatTargetMemory(2048), "2 GiB");
+    assert.equal(fuzzLib.formatTargetMemory(1536), "1.5 GiB");
+    assert.equal(fuzzLib.formatTargetMemory(1025), "1 GiB");
+    assert.equal(fuzzLib.formatTargetMemory(1023.6), "1 GiB");
+    assert.equal(fuzzLib.formatTargetMemory(512), "512 MiB");
+    assert.equal(fuzzLib.formatTargetMemory(-0), "0 MiB");
+    assert.equal(fuzzLib.formatTargetMemory(null), "—");
+    assert.equal(fuzzLib.formatTargetMemory(-1), "—");
+
+    assert.equal(
+      fuzzLib.formatTargetResources({
+        cpuMillicores: 1500,
+        memoryMib: 2048,
+        defaultDurationSeconds: 1800,
+      }),
+      "1.5 CPU · 2 GiB · 30m",
+    );
+
+    assert.deepEqual(
+      fuzzLib.parseCrashListFilters(new URLSearchParams("target=%20cbor_reader%20&kind=PANIC")),
+      { target: "cbor_reader", kind: "panic" },
+    );
+    assert.deepEqual(fuzzLib.parseCrashListFilters(new URLSearchParams("")), {
+      target: "",
+      kind: "",
+    });
+
+    assert.equal(
+      fuzzLib.buildFuzzingHref("fuzzdemo", {
+        crashes: "acknowledged",
+        target: "cbor_reader",
+        kind: "PANIC",
+      }),
+      "/projects/fuzzdemo/fuzzing?crashes=acknowledged&target=cbor_reader&kind=panic",
+    );
+    assert.equal(
+      fuzzLib.buildFuzzingHref("fuzzdemo", { crashes: "unacknowledged", target: " ", kind: "" }),
+      "/projects/fuzzdemo/fuzzing?crashes=unacknowledged",
+    );
+    assert.throws(() => fuzzLib.buildFuzzingHref("../admin"), /invalid project slug/);
+    assert.throws(() => fuzzLib.buildFuzzingHref("bad/slug"), /invalid project slug/);
+    assert.throws(() => fuzzLib.buildFuzzingHref(""), /invalid project slug/);
+
+    const updatedUrl = fuzzLib.buildFuzzingFilterUrl(
+      new URL("https://ci.example/projects/fuzzdemo/fuzzing?crashes=acknowledged&kind=oom"),
+      { target: "cbor_reader", kind: "" },
+    );
+    assert.equal(
+      updatedUrl.href,
+      "https://ci.example/projects/fuzzdemo/fuzzing?crashes=acknowledged&target=cbor_reader",
+    );
+
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      true,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "submitting",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "idle",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: true,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: true,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Escape",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: true,
+      }),
+      false,
+    );
+    assert.equal(
+      fuzzLib.shouldDismissAcknowledgeConfirmOnEscape({
+        ackState: "confirming",
+        key: "Enter",
+        isComposing: false,
+        defaultPrevented: false,
+        externalDialogOpen: false,
+      }),
+      false,
+    );
+  });
 });
 
 describe("mutation results UI", () => {
@@ -907,8 +1036,12 @@ describe("fuzzing results UI", () => {
     assert.match(initialHtml, /Fuzz targets/);
     assert.match(initialHtml, /Book fuzz slot/);
     assert.match(initialHtml, new RegExp(`/schedule\\?project=${slug}&amp;kind=fuzz`));
+    assert.match(initialHtml, /1\.5 CPU · 2 GiB · 30m/);
+    assert.doesNotMatch(initialHtml, /1500m CPU/);
     assert.match(initialHtml, /aria-label="Filter by target"/);
     assert.match(initialHtml, /aria-label="Filter by kind"/);
+    assert.match(initialHtml, /aria-label="Inspect and reproduce cbor_reader panic crash"/);
+    assert.match(initialHtml, /aria-label="Acknowledge cbor_reader panic crash"/);
     assert.match(initialHtml, /cbor_reader/);
     assert.match(initialHtml, /Run #42/);
     assert.match(initialHtml, /Seen 2×/);
@@ -939,6 +1072,45 @@ describe("fuzzing results UI", () => {
     assert.equal(afterAcked.status, 200);
     assert.match(afterAckedHtml, new RegExp(crashSignature));
     assert.match(afterAckedHtml, /Seen 2×/);
+  });
+
+  it("reads URL filters, carries them on tab links, and handles stale values", async () => {
+    const filtered = await visit(`/projects/${slug}/fuzzing?target=cbor_reader&kind=panic`);
+    const filteredHtml = await filtered.text();
+    assert.equal(filtered.status, 200);
+    assert.match(filteredHtml, new RegExp(crashSignature));
+    const filterSuffix = "&amp;target=cbor_reader&amp;kind=panic";
+    assert.match(
+      filteredHtml,
+      new RegExp(`href="/projects/${slug}/fuzzing\\?crashes=acknowledged${filterSuffix}"`),
+    );
+    assert.match(
+      filteredHtml,
+      new RegExp(`href="/projects/${slug}/fuzzing\\?crashes=unacknowledged${filterSuffix}"`),
+    );
+
+    const stale = await visit(`/projects/${slug}/fuzzing?target=missing_target&kind=missing_kind`);
+    const staleHtml = await stale.text();
+    assert.equal(stale.status, 200);
+    assert.match(
+      staleHtml,
+      /<option[^>]*value="missing_target"[^>]*>Target: missing_target \(no matches\)<\/option>/,
+    );
+    assert.match(
+      staleHtml,
+      /<option[^>]*value="missing_kind"[^>]*>Kind: missing_kind \(no matches\)<\/option>/,
+    );
+    assert.match(staleHtml, /No crashes match the active filters\./);
+    assert.match(staleHtml, /Reset filters/);
+  });
+
+  it("shows capped totalOccurrenceCount and run-specific inspect labels", async () => {
+    mockTotalOccurrenceCount = 120;
+    const response = await visit(`/projects/${slug}/crashes/${artifactId}`);
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /Showing 2 of 120\s+occurrences with this signature/);
+    assert.match(html, /aria-label="Inspect crash occurrence from run #41"/);
   });
 
   it("renders crash detail with stack, reproducer, Rust test, download, and ack", async () => {

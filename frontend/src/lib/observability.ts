@@ -1,4 +1,6 @@
 import { FEED_TYPE_LABELS, type DataSourceView, type FeedTypeName } from "$lib/data-sources";
+import { severityLabel } from "$lib/inbox";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { isTrimmedUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
@@ -319,15 +321,26 @@ export function formatWindowSeconds(seconds: number): string {
   return `${seconds}s`;
 }
 
-export function severityTone(severity: ProjectProbeSeverityName): "info" | "warning" | "error" {
-  switch (severity) {
-    case "info":
-      return "info";
-    case "warning":
-      return "warning";
-    case "high":
-    case "critical":
-      return "error";
+export type ObservabilityInPlaceMutation = "suggestScope" | "saveScope" | "saveProbe";
+
+export function canSubmitObservabilityMutation(
+  action: ObservabilityInPlaceMutation,
+  pendingMutation: string | null,
+  probeValid: boolean,
+): boolean {
+  assertInvariant(typeof probeValid === "boolean", "probeValid must be a boolean");
+  if (pendingMutation !== null) {
+    assertInvariant(pendingMutation.trim().length > 0, "pendingMutation must be non-empty");
+    return false;
+  }
+  switch (action) {
+    case "suggestScope":
+    case "saveScope":
+      return true;
+    case "saveProbe":
+      return probeValid;
+    default:
+      return assertNever(action, "ObservabilityInPlaceMutation");
   }
 }
 
@@ -354,7 +367,7 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
       .join(" or ");
     errors.push(`${kind} probes require a ${allowed} feed.`);
   }
-  const query = draft.query.trim();
+  const query = normalizeProbeQueryInput(draft.query);
   if (!isValidProbeQuery(query)) {
     errors.push("Query must be 1..=4096 bytes with no invalid control characters.");
   }
@@ -375,7 +388,7 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
     ? (draft.severity as ProjectProbeSeverityName)
     : null;
   if (!severity) {
-    errors.push("Severity must be info, warning, high, or critical.");
+    errors.push("Priority must be Low, Medium, High, or Critical.");
   }
 
   const hasComp = draft.thresholdComparator.trim().length > 0;
@@ -407,9 +420,10 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
       ? formatWindowSeconds(parsedWindow)
       : `${rawWindow || "?"}s`;
   const statusWord = draft.enabled ? "enabled" : "paused";
+  const priority = severity ? severityLabel(severity) : "?";
   const summary =
     `${name || "unnamed-probe"} · ${kind ?? "?"} via ${draft.feed?.name ?? "?"} · ` +
-    `trigger ${thresholdSummary} over ${windowLabel} · ${severity ?? "?"} (${statusWord})`;
+    `trigger ${thresholdSummary} over ${windowLabel} · ${priority} (${statusWord})`;
 
   return {
     valid: errors.length === 0,

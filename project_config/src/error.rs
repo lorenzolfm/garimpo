@@ -70,7 +70,7 @@ pub enum ValidationError {
     InvalidTriggerScheduleBranch { path: String, value: String },
     InvalidTriggerScheduleTimeZone { path: String, value: String },
     DuplicateTriggerSchedule { path: String },
-    NoTargets,
+    NoTargetsOrSchedules,
     TooManyTargets { count: usize, max: usize },
     DuplicateTargetName { path: String, name: String },
     InvalidTargetName { path: String, value: String },
@@ -79,6 +79,8 @@ pub enum ValidationError {
     InvalidSeedCorpusDir { path: String, value: String },
     InvalidNixFlakeAttr { path: String, value: String },
     InvalidPackageName { path: String, value: String },
+    InvalidMutationDirectory { path: String, value: String },
+    MutationFieldNotAllowed { path: String, field: &'static str, tool: &'static str },
     InvalidScopeArg { path: String, value: String },
     TooManyScopeArgs { path: String, count: usize, max: usize },
     OutOfBounds { path: String, value: u32, min: u32, max: u32 },
@@ -190,8 +192,9 @@ impl std::fmt::Display for ValidationError {
                 formatter,
                 "{path} duplicates an earlier schedule with the same cron, branch, and time_zone",
             ),
-            Self::NoTargets => formatter.write_str(
-                "config must declare at least one fuzz_targets or mutation_targets entry",
+            Self::NoTargetsOrSchedules => formatter.write_str(
+                "config must declare at least one fuzz_targets, mutation_targets or \
+                 triggers.schedules entry",
             ),
             Self::TooManyTargets { count, max } => {
                 write!(formatter, "config declares {count} targets, exceeding maximum {max}")
@@ -230,6 +233,15 @@ impl std::fmt::Display for ValidationError {
                 "{path} {:?} must be a valid Cargo package name",
                 preview_value(value),
             ),
+            Self::InvalidMutationDirectory { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid relative directory path of at most {} bytes",
+                preview_value(value),
+                crate::validate::PRIORITY_PATH_PREFIX_MAX_LEN,
+            ),
+            Self::MutationFieldNotAllowed { path, field, tool } => {
+                write!(formatter, "{path} ({field}) is not allowed when tool is {tool:?}")
+            },
             Self::InvalidScopeArg { path, value } => write!(
                 formatter,
                 "{path} {:?} must be a non-blank allowed scope argument",

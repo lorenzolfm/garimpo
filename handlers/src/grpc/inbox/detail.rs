@@ -3,7 +3,7 @@ pub(in crate::grpc) fn parse_reason(
 ) -> Result<database::types::inbox::ArchiveReason, tonic::Status> {
     match raw {
         crate::proto::InboxArchiveReason::Unspecified => {
-            Err(crate::grpc::analyses::invalid("reason", "must be given"))
+            Err(crate::grpc::inbox::invalid("reason", "must be given"))
         },
         crate::proto::InboxArchiveReason::NotWorthIt => {
             Ok(database::types::inbox::ArchiveReason::NotWorthIt)
@@ -23,23 +23,22 @@ pub(in crate::grpc) fn parse_note(
         return Ok(None);
     }
     if note.chars().count() > features::inbox::deeds::NOTE_CHARS_MAX {
-        return Err(crate::grpc::analyses::invalid("note", "must be at most 1000 characters"));
+        return Err(crate::grpc::inbox::invalid("note", "must be at most 1000 characters"));
     }
     if note.chars().any(char::is_control) {
-        return Err(crate::grpc::analyses::invalid("note", "must be one line"));
+        return Err(crate::grpc::inbox::invalid("note", "must be one line"));
     }
     database::types::NonEmptyText::try_from(note.to_owned())
         .map(Some)
-        .map_err(|error| crate::grpc::analyses::invalid("note", error))
+        .map_err(|error| crate::grpc::inbox::invalid("note", error))
 }
 
 const fn proto_origin(origin: features::inbox::detail::Origin) -> crate::proto::InboxOrigin {
     match origin {
-        features::inbox::detail::Origin::Investigation => crate::proto::InboxOrigin::Investigation,
         features::inbox::detail::Origin::Model => crate::proto::InboxOrigin::Model,
         features::inbox::detail::Origin::Runbook => crate::proto::InboxOrigin::Runbook,
         features::inbox::detail::Origin::Rules => crate::proto::InboxOrigin::Rules,
-        features::inbox::detail::Origin::Loop => crate::proto::InboxOrigin::Loop,
+        features::inbox::detail::Origin::Evidence => crate::proto::InboxOrigin::Evidence,
     }
 }
 
@@ -57,10 +56,10 @@ const fn proto_verb(verb: features::sentinel::filing::Verb) -> crate::proto::Inb
 
 fn proto_rating(rating: features::inbox::detail::Rating) -> crate::proto::InboxRating {
     let level = match rating.level {
-        None => crate::proto::SuggestionLevel::Unspecified,
-        Some(sentinel::solution::Level::Low) => crate::proto::SuggestionLevel::Low,
-        Some(sentinel::solution::Level::Medium) => crate::proto::SuggestionLevel::Medium,
-        Some(sentinel::solution::Level::High) => crate::proto::SuggestionLevel::High,
+        None => crate::proto::SolutionLevel::Unspecified,
+        Some(sentinel::solution::Level::Low) => crate::proto::SolutionLevel::Low,
+        Some(sentinel::solution::Level::Medium) => crate::proto::SolutionLevel::Medium,
+        Some(sentinel::solution::Level::High) => crate::proto::SolutionLevel::High,
     };
     crate::proto::InboxRating { level: level.into(), note: rating.note.unwrap_or_default() }
 }
@@ -79,6 +78,7 @@ fn proto_solution(offer: features::inbox::detail::Offer) -> crate::proto::InboxS
         risk: Some(proto_rating(offer.risk)),
         text: Some(crate::proto::InboxText { title: offer.draft.title, body: offer.draft.body }),
         checks: offer.checks.into_iter().map(crate::grpc::inbox::fix::proto_proposal).collect(),
+        is_runbook: offer.is_runbook,
     }
 }
 
@@ -119,6 +119,7 @@ fn proto_source(source: features::inbox::detail::Source) -> crate::proto::InboxS
         text: source.text,
         url: source.url,
         at: source.at.map(crate::grpc::timestamp),
+        technical_detail: source.detail.unwrap_or_default(),
     }
 }
 
@@ -195,5 +196,8 @@ pub(in crate::grpc) fn proto_detail(
         covering_fingerprint: detail
             .covered_by
             .map(database::types::sentinel::SentinelFingerprint::into_string),
+        what_is_wrong: detail.wrong,
+        why_it_matters: detail.matters.unwrap_or_default(),
+        no_recommendation: detail.no_recommendation.unwrap_or_default(),
     }
 }

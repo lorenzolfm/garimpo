@@ -1,16 +1,16 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
-  import {
-    AlertBanner,
-    Button,
-    FormField,
-    PageHeader,
-    SectionHeading,
-    SelectInput,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import { resolveLoginError, resolveLoginPasskeyCard, type PendingLoginAuth } from "$lib/auth-ui";
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import type { WebAuthnSupport } from "$lib/step-up";
   import {
     getPasskeyAssertion,
     isWebAuthnSupported,
@@ -23,10 +23,13 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let secondFactorKind = $state<"none" | "totp" | "recovery">("none");
-  let submitting = $state(false);
-  let passkeySupported = $state(false);
-  let passkeyBusy = $state(false);
+  let pendingAuth = $state<PendingLoginAuth>("idle");
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
+  let dismissedForm = $state.raw<ActionData>(null);
   let passkeyError = $state<string | null>(null);
+
+  const loginError = $derived(resolveLoginError(form, dismissedForm, passkeyError));
+  const passkeyCard = $derived(resolveLoginPasskeyCard(webauthnSupport, pendingAuth));
 
   $effect(() => {
     if (form?.secondFactorKind) {
@@ -35,12 +38,16 @@
   });
 
   onMount(() => {
-    passkeySupported = isWebAuthnSupported();
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function handlePasskeySignIn() {
+    if (webauthnSupport !== "supported" || pendingAuth !== "idle") {
+      return;
+    }
+    dismissedForm = form;
     passkeyError = null;
-    passkeyBusy = true;
+    pendingAuth = "passkey";
     try {
       const beginRes = await fetch("/login/passkey/begin", {
         method: "POST",
@@ -72,9 +79,10 @@
           : "/";
       await goto(redirectTo, { invalidateAll: true });
     } catch (caught) {
-      passkeyError = caught instanceof Error ? caught.message : String(caught);
+      const message = caught instanceof Error ? caught.message : String(caught);
+      passkeyError = message || "Passkey sign-in failed.";
     } finally {
-      passkeyBusy = false;
+      pendingAuth = "idle";
     }
   }
 </script>
@@ -90,22 +98,27 @@
     </code>.
   </PageHeader>
 
-  {#if form?.error}
-    <AlertBanner tone="error">{form.error}</AlertBanner>
-  {/if}
-
-  {#if passkeyError}
-    <AlertBanner tone="error">{passkeyError}</AlertBanner>
+  {#if loginError.kind !== "none"}
+    <AlertBanner tone="error">{loginError.message}</AlertBanner>
   {/if}
 
   <SurfaceCard as="section" padding="md">
     <form
       method="POST"
-      use:enhance={() => {
-        submitting = true;
+      use:enhance={({ cancel }) => {
+        if (pendingAuth !== "idle") {
+          cancel();
+          return;
+        }
+        dismissedForm = form;
+        passkeyError = null;
+        pendingAuth = "password";
         return async ({ update }) => {
-          submitting = false;
-          await update();
+          try {
+            await update();
+          } finally {
+            pendingAuth = "idle";
+          }
         };
       }}
       class="space-y-4"
@@ -134,59 +147,39 @@
         />
       </FormField>
 
-      <div class="space-y-2 border-t border-border-subtle pt-4">
-        <FormField for="secondFactorKind" label="Second Factor (if TOTP is enabled)">
-          <SelectInput id="secondFactorKind" name="secondFactorKind" bind:value={secondFactorKind}>
-            <option value="none">None</option>
-            <option value="totp">Authenticator code (TOTP)</option>
-            <option value="recovery">One-time recovery code</option>
-          </SelectInput>
-        </FormField>
+      <SecondFactorFields
+        kindId="secondFactorKind"
+        codeId="secondFactorCode"
+        kindName="secondFactorKind"
+        codeName="secondFactorCode"
+        allowNone
+        layout="stacked"
+        kindLabel="Second Factor (if TOTP is enabled)"
+        bind:kind={secondFactorKind}
+      />
 
-        {#if secondFactorKind !== "none"}
-          <FormField
-            for="secondFactorCode"
-            label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-            class="pt-1"
-          >
-            <TextInput
-              id="secondFactorCode"
-              name="secondFactorCode"
-              type="text"
-              required
-              mono
-              autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
-              inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
-              placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-            />
-          </FormField>
-        {/if}
-      </div>
-
-      <Button type="submit" variant="primary" fullWidth disabled={submitting || passkeyBusy}>
-        {submitting ? "Signing in..." : "Sign in"}
+      <Button type="submit" variant="primary" fullWidth disabled={pendingAuth !== "idle"}>
+        {pendingAuth === "password" ? "Signing in..." : "Sign in"}
       </Button>
     </form>
   </SurfaceCard>
 
-  {#if passkeySupported}
+  {#if passkeyCard.visible}
     <SurfaceCard as="section" padding="sm">
-      <div class="flex items-center justify-between gap-4">
+      <div class="flex flex-wrap items-center justify-between gap-4">
         <div class="space-y-1">
           <SectionHeading title="Passkey" level="h2" />
-          <p class="text-xs text-fg-secondary">
-            Authenticate directly with a registered security key.
-          </p>
+          <p class="text-xs text-fg-secondary">{passkeyCard.description}</p>
         </div>
         <Button
           type="button"
           variant="secondary"
           size="sm"
           onclick={handlePasskeySignIn}
-          disabled={passkeyBusy || submitting}
+          disabled={passkeyCard.buttonDisabled}
           class="shrink-0"
         >
-          {passkeyBusy ? "Waiting..." : "Sign in with passkey"}
+          {passkeyCard.buttonLabel}
         </Button>
       </div>
     </SurfaceCard>

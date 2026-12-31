@@ -2,7 +2,7 @@
 
 [![Build status](https://garimpo-hooks.lorenzo.sh/badges/garimpo.svg)](https://github.com/lorenzolfm/garimpo/commits/main)
 
-Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzolfm`'s repositories: `garimpo` (server), `garimpo-worker` and `garimpo-web`. This repo was called `ci`; it takes over the earlier standalone `garimpo` project (#29).
+Self-hosted CI, continuous fuzzing and mutation testing for `lorenzolfm`'s repositories: `garimpo` (server), `garimpo-worker` and `garimpo-web`. This repo was called `ci`; it takes over the earlier standalone `garimpo` project (#29).
 
 ## Quick start
 
@@ -81,7 +81,12 @@ time_zone = "America/New_York"
 
 Only `cron` is required. It takes five fields and must leave at least 5 minutes between runs.
 `branch` defaults to the project's default branch and `time_zone` to `UTC`. A local time that a
-clock change skips does not run, and one that it repeats runs twice.
+clock change skips does not run, and one that it repeats runs twice. A `garimpo.toml` with a schedule
+needs no `[[fuzz_targets]]` or `[[mutation_targets]]`.
+
+**Upgrade the server and every worker, including the MacBook, before a repository adds a
+`garimpo.toml` that has schedules but no targets.** An older server doesn't store its schedules, and
+an older worker fails every run of a commit with that file, also on a push or pull request.
 
 The run uses the branch's last commit that garimpo accepted from a push or a same-repository PR.
 Until there is one, the schedule is skipped with a warning in the server log, so a branch other
@@ -144,6 +149,25 @@ many minutes the PR adds, and lists them per job:
 
 **Upgrade the server and every worker, including the MacBook, before adding `[machine_minutes]`.**
 Older ones reject unknown keys in `garimpo.toml`.
+
+For manual steps, put a checklist in the pull request description:
+
+```markdown
+## Before merge
+
+- [ ] Create the directory on the host
+- [x] Add the deploy secret
+```
+
+**Upgrade the server to this version first**, then set `before_merge_check = true` in the project's
+`[[projects]]` entry in `projects.toml`. It defaults to off. Workers need no upgrade.
+The server posts `garimpo / before merge` on open PRs, including drafts and held bot PRs.
+It lists unchecked tasks under `Before merge` or `Before merging` and passes when there are none,
+even without a section. Editing the description updates the check without starting a run.
+If PRs share a head commit, all of their checklists must pass.
+
+The check is separate from `garimpo / all`. Make it a required check on GitHub to block merges.
+Anyone who can edit the description can tick a box. Use it as a reminder, never as a security control.
 
 Each step runs once by default. Set `retries` from 0 to 3 for extra attempts after a failure or
 timeout. With `retries = 2`, garimpo waits one minute before the second attempt and five minutes
@@ -386,10 +410,10 @@ requests](docs/gitops-runbook.md#raise-the-priority-of-pull-requests) to high pr
 The first delivery that creates a shared run sets its priority. Later deliveries leave it
 unchanged.
 
-Within a priority, the job with the [shortest expected
-duration](docs/design/002-slots-and-runs.md#expected-duration) goes first. After an hour in the
-queue, a job goes ahead of the shorter ones, and can move ahead of higher-priority work. Priority
-never interrupts a running job.
+Within a priority, the run with the [least expected work
+left](docs/design/002-slots-and-runs.md#expected-work-left) goes first. After 45 minutes in the
+queue, a job goes ahead of those runs, and can move ahead of higher-priority work. Priority never
+interrupts a running job.
 
 A newer commit on the same ref cancels pending webhook runs. On the default branch, a run
 that has already started finishes. On other refs, workers stop superseded jobs when they renew
@@ -457,9 +481,7 @@ Keep private snippets private. Leave this variable unset to hide private badges.
 ## MCP access
 
 Connect to `/mcp` on `MCP_SOCKET` with a bearer token. Mint a separate token for each agent.
-Use `--scope read` for inspection or `--scope write` to include the four actions below.
-Use `--scope analyst --project <slug> --ttl 4h` for an agent that studies one project: it reads
-that project's CI and its metrics, logs, and traces. See [docs/mcp.md](docs/mcp.md).
+See [MCP access and scopes](docs/mcp.md) for the read and write tools.
 
 ```sh
 garimpo admin mcp-token create --name ci-repair --scope write --ttl 7d
@@ -494,13 +516,9 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Product rename checklist](docs/rename-checklist.md)
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
-- [Loops](docs/design/009-loops.md) — standing questions about a project: an agent suggests changes with evidence and options, and a person starts each one from the inbox.
-- [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
-- [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
+- [Inbox](docs/inbox.md) covers findings, CI insights, grades and checks after a deploy.
 - [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
-- [Merge queue](docs/design/013-merge-queue.md) — a proposal, not built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
-- [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
-- [Integrations](docs/integrations.md) — what an agent may read about a project: its database, GitHub repository and website, with saved queries, budgets, masking and a log, and what you must provide for each.
+- [Merge queue](docs/design/013-merge-queue.md) — a proposal, of which only the rules are built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
 - [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
 

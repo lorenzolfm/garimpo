@@ -1,16 +1,403 @@
+<script module lang="ts">
+  import { assertInvariant, assertNever } from "$lib/invariant";
+
+  export const INSPECT_SUBMISSIONS_MAX = 200;
+
+  export type ReplayState =
+    | { readonly phase: "idle" }
+    | { readonly phase: "confirming"; readonly deliveryId: string }
+    | { readonly phase: "submitting"; readonly deliveryId: string };
+
+  export const IDLE_REPLAY_STATE: ReplayState = Object.freeze({ phase: "idle" });
+
+  export type EscapeAction =
+    | { readonly kind: "cancel-replay"; readonly deliveryId: string }
+    | { readonly kind: "hide-payload"; readonly deliveryId: string }
+    | null;
+
+  export interface WebhookEscapeKeyEvent {
+    readonly key: string;
+    readonly altKey: boolean;
+    readonly ctrlKey: boolean;
+    readonly metaKey: boolean;
+    readonly shiftKey: boolean;
+    readonly isComposing: boolean;
+    readonly defaultPrevented: boolean;
+  }
+
+  export interface ActiveInspectTarget {
+    readonly deliveryId: string;
+    readonly token: number;
+  }
+
+  export interface InspectSubmissionState {
+    readonly pendingTokens: ReadonlyMap<string, number>;
+    readonly nextToken: number;
+    readonly active: ActiveInspectTarget | null;
+  }
+
+  export interface FocusableElementLike {
+    focus(): void;
+  }
+
+  export interface ElementLookupLike {
+    getElementById(id: string): FocusableElementLike | null;
+  }
+
+  function assertValidDeliveryId(deliveryId: string): void {
+    assertInvariant(
+      typeof deliveryId === "string" && deliveryId.length > 0,
+      "webhook deliveryId must be a non-empty string",
+    );
+    assertInvariant(
+      !/\s/.test(deliveryId),
+      `webhook deliveryId must not contain whitespace: ${JSON.stringify(deliveryId)}`,
+    );
+  }
+
+  function assertPositiveToken(token: number, label: string): void {
+    assertInvariant(
+      Number.isSafeInteger(token) && token >= 1,
+      `${label} must be a positive safe integer, got ${String(token)}`,
+    );
+  }
+
+  function assertValidReplayState(state: ReplayState): void {
+    assertInvariant(state !== null && typeof state === "object", "replayState must be an object");
+    switch (state.phase) {
+      case "idle":
+        return;
+      case "confirming":
+      case "submitting":
+        assertValidDeliveryId(state.deliveryId);
+        return;
+      default:
+        assertNever(state, "replayState");
+    }
+  }
+
+  function assertValidInspectSubmissionState(state: InspectSubmissionState): void {
+    assertInvariant(
+      state !== null && typeof state === "object",
+      "inspectSubmissionState must be an object",
+    );
+    assertInvariant(
+      state.pendingTokens instanceof Map,
+      "inspectSubmissionState.pendingTokens must be a Map",
+    );
+    assertInvariant(
+      state.pendingTokens.size <= INSPECT_SUBMISSIONS_MAX,
+      `inspectSubmissionState pending count ${state.pendingTokens.size} ` +
+        `exceeds ${INSPECT_SUBMISSIONS_MAX}`,
+    );
+    assertPositiveToken(state.nextToken, "inspectSubmissionState.nextToken");
+    if (state.active !== null) {
+      assertValidDeliveryId(state.active.deliveryId);
+      assertPositiveToken(state.active.token, "inspectSubmissionState.active.token");
+      assertInvariant(
+        state.active.token < state.nextToken,
+        `active inspect token ${state.active.token} must precede nextToken ${state.nextToken}`,
+      );
+    }
+  }
+
+  function deliveryElementId(prefix: string, deliveryId: string): string {
+    assertInvariant(
+      prefix.length > 0 && !/\s/.test(prefix),
+      `element id prefix must be non-empty without whitespace: ${JSON.stringify(prefix)}`,
+    );
+    assertValidDeliveryId(deliveryId);
+    const id = `${prefix}-${deliveryId}`;
+    assertInvariant(id.startsWith(`${prefix}-`), "element id must start with prefix");
+    return id;
+  }
+
+  export function inspectTriggerId(deliveryId: string): string {
+    return deliveryElementId("inspect-webhook", deliveryId);
+  }
+
+  export function payloadPanelId(deliveryId: string): string {
+    return deliveryElementId("payload-webhook", deliveryId);
+  }
+
+  export function payloadViewerId(deliveryId: string): string {
+    return deliveryElementId("payload-viewer-webhook", deliveryId);
+  }
+
+  export function hidePayloadId(deliveryId: string): string {
+    return deliveryElementId("hide-payload-webhook", deliveryId);
+  }
+
+  export function replayTriggerId(deliveryId: string): string {
+    return deliveryElementId("replay-webhook", deliveryId);
+  }
+
+  export function replayCancelId(deliveryId: string): string {
+    return deliveryElementId("cancel-replay-webhook", deliveryId);
+  }
+
+  export function createInspectSubmissionState(): InspectSubmissionState {
+    const state: InspectSubmissionState = {
+      pendingTokens: new Map(),
+      nextToken: 1,
+      active: null,
+    };
+    assertValidInspectSubmissionState(state);
+    return state;
+  }
+
+  export function beginInspectSubmission(
+    state: InspectSubmissionState,
+    deliveryId: string,
+  ): { readonly state: InspectSubmissionState; readonly token: number } {
+    assertValidInspectSubmissionState(state);
+    assertValidDeliveryId(deliveryId);
+    assertInvariant(
+      !state.pendingTokens.has(deliveryId),
+      `inspect submission already pending for delivery ${deliveryId}`,
+    );
+    assertInvariant(
+      state.pendingTokens.size < INSPECT_SUBMISSIONS_MAX,
+      `inspect submission limit ${INSPECT_SUBMISSIONS_MAX} reached`,
+    );
+    const token = state.nextToken;
+    const nextToken = token + 1;
+    assertPositiveToken(nextToken, "next inspect token");
+    const nextPending = new Map(state.pendingTokens);
+    nextPending.set(deliveryId, token);
+    const nextState: InspectSubmissionState = {
+      pendingTokens: nextPending,
+      nextToken,
+      active: { deliveryId, token },
+    };
+    assertValidInspectSubmissionState(nextState);
+    return { state: nextState, token };
+  }
+
+  export function finishInspectSubmission(
+    state: InspectSubmissionState,
+    deliveryId: string,
+    token: number,
+  ): InspectSubmissionState {
+    assertValidInspectSubmissionState(state);
+    assertValidDeliveryId(deliveryId);
+    assertPositiveToken(token, "finishInspectSubmission token");
+    const pendingToken = state.pendingTokens.get(deliveryId);
+    assertInvariant(
+      pendingToken === token,
+      `expected pending inspect token ${token} for ${deliveryId}, found ${String(pendingToken)}`,
+    );
+    const nextPending = new Map(state.pendingTokens);
+    nextPending.delete(deliveryId);
+    const nextState: InspectSubmissionState = {
+      pendingTokens: nextPending,
+      nextToken: state.nextToken,
+      active: state.active,
+    };
+    assertValidInspectSubmissionState(nextState);
+    return nextState;
+  }
+
+  export function cancelActiveInspectForDelivery(
+    state: InspectSubmissionState,
+    deliveryId: string,
+  ): InspectSubmissionState {
+    assertValidInspectSubmissionState(state);
+    assertValidDeliveryId(deliveryId);
+    if (state.active === null || state.active.deliveryId !== deliveryId) {
+      return state;
+    }
+    const nextState: InspectSubmissionState = {
+      pendingTokens: state.pendingTokens,
+      nextToken: state.nextToken,
+      active: null,
+    };
+    assertValidInspectSubmissionState(nextState);
+    return nextState;
+  }
+
+  export function clearActiveInspectSubmission(
+    state: InspectSubmissionState,
+  ): InspectSubmissionState {
+    assertValidInspectSubmissionState(state);
+    if (state.active === null) {
+      return state;
+    }
+    const nextState: InspectSubmissionState = {
+      pendingTokens: state.pendingTokens,
+      nextToken: state.nextToken,
+      active: null,
+    };
+    assertValidInspectSubmissionState(nextState);
+    return nextState;
+  }
+
+  export function isDeliveryInspecting(state: InspectSubmissionState, deliveryId: string): boolean {
+    assertValidInspectSubmissionState(state);
+    assertValidDeliveryId(deliveryId);
+    return state.pendingTokens.has(deliveryId);
+  }
+
+  export function isLatestInspectSubmission(state: InspectSubmissionState, token: number): boolean {
+    assertValidInspectSubmissionState(state);
+    assertPositiveToken(token, "isLatestInspectSubmission token");
+    return state.active !== null && state.active.token === token;
+  }
+
+  export function openReplayConfirmation(state: ReplayState, deliveryId: string): ReplayState {
+    assertValidReplayState(state);
+    assertValidDeliveryId(deliveryId);
+    if (state.phase === "submitting") {
+      return state;
+    }
+    return { phase: "confirming", deliveryId };
+  }
+
+  export function cancelReplayConfirmation(state: ReplayState, deliveryId: string): ReplayState {
+    assertValidReplayState(state);
+    assertValidDeliveryId(deliveryId);
+    if (state.phase === "confirming" && state.deliveryId === deliveryId) {
+      return IDLE_REPLAY_STATE;
+    }
+    return state;
+  }
+
+  export function beginReplaySubmission(
+    state: ReplayState,
+    deliveryId: string,
+  ): ReplayState | null {
+    assertValidReplayState(state);
+    assertValidDeliveryId(deliveryId);
+    if (state.phase !== "confirming" || state.deliveryId !== deliveryId) {
+      return null;
+    }
+    return { phase: "submitting", deliveryId };
+  }
+
+  export function finishReplaySubmission(state: ReplayState, deliveryId: string): ReplayState {
+    assertValidReplayState(state);
+    assertValidDeliveryId(deliveryId);
+    assertInvariant(
+      state.phase === "submitting" && state.deliveryId === deliveryId,
+      `cannot finish replay for ${deliveryId} while replayState is ${state.phase}`,
+    );
+    return IDLE_REPLAY_STATE;
+  }
+
+  export function shouldHandleWebhookEscapeKeydown(
+    event: WebhookEscapeKeyEvent,
+    hasExternalDialog: boolean,
+  ): boolean {
+    assertInvariant(typeof event.key === "string", "keydown event.key must be a string");
+    assertInvariant(typeof hasExternalDialog === "boolean", "hasExternalDialog must be a boolean");
+    if (hasExternalDialog) {
+      return false;
+    }
+    if (event.key !== "Escape") {
+      return false;
+    }
+    if (event.defaultPrevented || event.isComposing) {
+      return false;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return false;
+    }
+    return true;
+  }
+
+  export function resolveEscapeAction(
+    replayState: ReplayState,
+    visibleInspectedDeliveryId: string | null,
+  ): EscapeAction {
+    assertValidReplayState(replayState);
+    if (visibleInspectedDeliveryId !== null) {
+      assertValidDeliveryId(visibleInspectedDeliveryId);
+    }
+    if (replayState.phase === "confirming") {
+      return { kind: "cancel-replay", deliveryId: replayState.deliveryId };
+    }
+    if (visibleInspectedDeliveryId !== null) {
+      return { kind: "hide-payload", deliveryId: visibleInspectedDeliveryId };
+    }
+    return null;
+  }
+
+  function defaultElementLookup(): ElementLookupLike | null {
+    return typeof document === "undefined" ? null : document;
+  }
+
+  function focusElementById(
+    elementId: string,
+    root: ElementLookupLike | null = defaultElementLookup(),
+  ): string | null {
+    assertInvariant(
+      elementId.length > 0 && !/\s/.test(elementId),
+      `focus element id must be non-empty without whitespace: ${JSON.stringify(elementId)}`,
+    );
+    if (root === null) {
+      return null;
+    }
+    assertInvariant(
+      typeof root.getElementById === "function",
+      "focus root must implement getElementById",
+    );
+    const target = root.getElementById(elementId);
+    if (target) {
+      target.focus();
+      return elementId;
+    }
+    return null;
+  }
+
+  export function focusPayloadPanel(
+    deliveryId: string,
+    root: ElementLookupLike | null = defaultElementLookup(),
+  ): string | null {
+    assertValidDeliveryId(deliveryId);
+    const focusedViewer = focusElementById(payloadViewerId(deliveryId), root);
+    if (focusedViewer !== null) {
+      return focusedViewer;
+    }
+    return focusElementById(hidePayloadId(deliveryId), root);
+  }
+
+  export function focusInspectTrigger(
+    deliveryId: string,
+    root: ElementLookupLike | null = defaultElementLookup(),
+  ): string | null {
+    assertValidDeliveryId(deliveryId);
+    return focusElementById(inspectTriggerId(deliveryId), root);
+  }
+
+  export function focusReplayCancel(
+    deliveryId: string,
+    root: ElementLookupLike | null = defaultElementLookup(),
+  ): string | null {
+    assertValidDeliveryId(deliveryId);
+    return focusElementById(replayCancelId(deliveryId), root);
+  }
+
+  export function focusReplayTrigger(
+    deliveryId: string,
+    root: ElementLookupLike | null = defaultElementLookup(),
+  ): string | null {
+    assertValidDeliveryId(deliveryId);
+    return focusElementById(replayTriggerId(deliveryId), root);
+  }
+</script>
+
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { tick, untrack } from "svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    HiddenInput,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
     WEBHOOK_EVENT_OPTIONS,
     WEBHOOK_STATUS_OPTIONS,
@@ -44,11 +431,6 @@
     form: WebhookActionForm | null;
   }
 
-  type ReplayState =
-    | { phase: "idle" }
-    | { phase: "confirming"; deliveryId: string }
-    | { phase: "submitting"; deliveryId: string };
-
   let {
     mode,
     basePath,
@@ -66,6 +448,15 @@
   let visibleInspectedDelivery = $derived(
     inspectedDelivery === dismissedInspection ? null : inspectedDelivery,
   );
+  let renderedInspectedDeliveryId = $derived(
+    visibleInspectedDelivery !== null &&
+      deliveriesState.kind === "loaded" &&
+      deliveriesState.deliveries.some(
+        (delivery) => delivery.deliveryId === visibleInspectedDelivery.delivery.deliveryId,
+      )
+      ? visibleInspectedDelivery.delivery.deliveryId
+      : null,
+  );
   let inspectedPrettyJson = $derived(
     visibleInspectedDelivery ? formatWebhookPayload(visibleInspectedDelivery.payloadJson) : null,
   );
@@ -73,55 +464,128 @@
     deliveriesState.kind === "loaded" ? deliveriesState.nextBeforeDeliveryId : null,
   );
   let listHref = $derived(pageHref(beforeDeliveryId));
-  let inspectingDeliveryId = $state<string | null>(null);
-  let replayState = $state.raw<ReplayState>({ phase: "idle" });
+  let inspectSubmissions = $state.raw<InspectSubmissionState>(createInspectSubmissionState());
+  let replayState = $state.raw<ReplayState>(IDLE_REPLAY_STATE);
+  let previousListHref: string | null = null;
+  let destroyed = false;
+  let focusEpoch = 0;
+
+  $effect(() => () => {
+    destroyed = true;
+    focusEpoch += 1;
+  });
 
   $effect(() => {
-    void listHref;
+    const currentHref = listHref;
+    const currentDeliveries = deliveriesState;
     untrack(() => {
+      const hrefChanged = previousListHref !== null && previousListHref !== currentHref;
+      previousListHref = currentHref;
+      if (hrefChanged) {
+        inspectSubmissions = clearActiveInspectSubmission(inspectSubmissions);
+      }
       if (replayState.phase === "confirming") {
-        replayState = { phase: "idle" };
+        const confirmingId = replayState.deliveryId;
+        const stillReplayable =
+          !hrefChanged &&
+          currentDeliveries.kind === "loaded" &&
+          currentDeliveries.deliveries.some(
+            (delivery) =>
+              delivery.deliveryId === confirmingId && replayDisabledReason(delivery) === null,
+          );
+        if (!stillReplayable) {
+          replayState = IDLE_REPLAY_STATE;
+        }
       }
     });
   });
 
-  function inspectTriggerId(deliveryId: string): string {
-    return `inspect-webhook-${deliveryId}`;
-  }
-
-  function replayTriggerId(deliveryId: string): string {
-    return `replay-webhook-${deliveryId}`;
-  }
-
-  function replayCancelId(deliveryId: string): string {
-    return `cancel-replay-webhook-${deliveryId}`;
+  function hasExternalDialogOpen(): boolean {
+    return typeof document !== "undefined" && hasExternalOpenDialog(document, null);
   }
 
   async function hidePayload(deliveryId: string) {
+    assertValidDeliveryId(deliveryId);
+    if (destroyed) {
+      return;
+    }
     dismissedInspection = inspectedDelivery;
+    inspectSubmissions = cancelActiveInspectForDelivery(inspectSubmissions, deliveryId);
+    const epoch = ++focusEpoch;
     await tick();
-    document.getElementById(inspectTriggerId(deliveryId))?.focus();
+    if (
+      !destroyed &&
+      epoch === focusEpoch &&
+      renderedInspectedDeliveryId === null &&
+      !hasExternalDialogOpen()
+    ) {
+      focusInspectTrigger(deliveryId);
+    }
   }
 
   async function openReplayConfirm(deliveryId: string) {
-    replayState = { phase: "confirming", deliveryId };
+    assertValidDeliveryId(deliveryId);
+    if (destroyed) {
+      return;
+    }
+    const next = openReplayConfirmation(replayState, deliveryId);
+    if (next === replayState) {
+      return;
+    }
+    replayState = next;
+    const epoch = ++focusEpoch;
     await tick();
-    document.getElementById(replayCancelId(deliveryId))?.focus();
+    if (
+      !destroyed &&
+      epoch === focusEpoch &&
+      replayState.phase === "confirming" &&
+      replayState.deliveryId === deliveryId &&
+      !hasExternalDialogOpen()
+    ) {
+      focusReplayCancel(deliveryId);
+    }
   }
 
   async function cancelReplayConfirm(deliveryId: string) {
-    replayState = { phase: "idle" };
+    assertValidDeliveryId(deliveryId);
+    if (destroyed) {
+      return;
+    }
+    const next = cancelReplayConfirmation(replayState, deliveryId);
+    if (next === replayState) {
+      return;
+    }
+    replayState = next;
+    const epoch = ++focusEpoch;
     await tick();
-    document.getElementById(replayTriggerId(deliveryId))?.focus();
+    if (
+      !destroyed &&
+      epoch === focusEpoch &&
+      replayState.phase === "idle" &&
+      !hasExternalDialogOpen()
+    ) {
+      focusReplayTrigger(deliveryId);
+    }
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.key !== "Escape") {
+    if (!shouldHandleWebhookEscapeKeydown(event, hasExternalDialogOpen())) {
       return;
     }
-    if (replayState.phase === "confirming") {
-      event.preventDefault();
-      void cancelReplayConfirm(replayState.deliveryId);
+    const action = resolveEscapeAction(replayState, renderedInspectedDeliveryId);
+    if (action === null) {
+      return;
+    }
+    event.preventDefault();
+    switch (action.kind) {
+      case "cancel-replay":
+        void cancelReplayConfirm(action.deliveryId);
+        break;
+      case "hide-payload":
+        void hidePayload(action.deliveryId);
+        break;
+      default:
+        assertNever(action, "webhook escape action");
     }
   }
 
@@ -162,7 +626,7 @@
           <span class="text-fg-secondary">{replayed.reason}</span>
         {/if}
         {#if replayRunId}
-          <a href={`/runs/${replayRunId}`} class="font-mono text-accent underline">
+          <a href={`/runs/${replayRunId}`} class="font-mono text-fg-primary underline">
             View run #{replayRunId}
           </a>
         {/if}
@@ -233,7 +697,7 @@
         {@const disabledReason = replayDisabledReason(delivery)}
         {@const sha = shortSha(delivery.headSha)}
         {@const isInspected = visibleInspectedDelivery?.delivery.deliveryId === delivery.deliveryId}
-        {@const isInspecting = inspectingDeliveryId === delivery.deliveryId}
+        {@const isInspecting = isDeliveryInspecting(inspectSubmissions, delivery.deliveryId)}
         {@const rowReplayPhase =
           replayState.phase !== "idle" && replayState.deliveryId === delivery.deliveryId
             ? replayState.phase
@@ -259,8 +723,8 @@
                   {/if}
                   {#if delivery.replayedFromDeliveryId}
                     <span
-                      class="rounded border border-accent/35 bg-accent/10 px-2 py-0.5 font-mono
-                             text-xs text-accent"
+                      class="rounded border border-border-strong bg-surface-elevated px-2 py-0.5
+                             font-mono text-xs text-fg-primary"
                     >
                       replayed from {delivery.replayedFromDeliveryId}
                     </span>
@@ -310,15 +774,52 @@
                 <form
                   method="POST"
                   action="?/inspect"
-                  use:enhance={() => {
-                    inspectingDeliveryId = delivery.deliveryId;
+                  use:enhance={({ cancel }) => {
+                    const deliveryId = delivery.deliveryId;
+                    if (
+                      destroyed ||
+                      isDeliveryInspecting(inspectSubmissions, deliveryId) ||
+                      inspectSubmissions.pendingTokens.size >= INSPECT_SUBMISSIONS_MAX
+                    ) {
+                      cancel();
+                      return;
+                    }
+                    const started = beginInspectSubmission(inspectSubmissions, deliveryId);
+                    inspectSubmissions = started.state;
+                    const epoch = ++focusEpoch;
                     return async ({ update }) => {
                       try {
-                        await update({ reset: false });
-                      } finally {
-                        if (inspectingDeliveryId === delivery.deliveryId) {
-                          inspectingDeliveryId = null;
+                        if (
+                          destroyed ||
+                          !isLatestInspectSubmission(inspectSubmissions, started.token)
+                        ) {
+                          return;
                         }
+                        await update({ reset: false });
+                        if (
+                          destroyed ||
+                          !isLatestInspectSubmission(inspectSubmissions, started.token)
+                        ) {
+                          return;
+                        }
+                        dismissedInspection = null;
+                        await tick();
+                        if (
+                          !destroyed &&
+                          epoch === focusEpoch &&
+                          isLatestInspectSubmission(inspectSubmissions, started.token) &&
+                          renderedInspectedDeliveryId === deliveryId &&
+                          replayState.phase === "idle" &&
+                          !hasExternalDialogOpen()
+                        ) {
+                          focusPayloadPanel(deliveryId);
+                        }
+                      } finally {
+                        inspectSubmissions = finishInspectSubmission(
+                          inspectSubmissions,
+                          deliveryId,
+                          started.token,
+                        );
                       }
                     };
                   }}
@@ -330,6 +831,13 @@
                     variant="secondary"
                     size="sm"
                     disabled={isInspecting}
+                    aria-expanded={isInspected}
+                    aria-controls={isInspected ? payloadPanelId(delivery.deliveryId) : undefined}
+                    aria-label={isInspecting
+                      ? `Loading payload for delivery ${delivery.deliveryId}`
+                      : isInspected
+                        ? `Refresh payload for delivery ${delivery.deliveryId}`
+                        : `Inspect payload for delivery ${delivery.deliveryId}`}
                   >
                     {isInspecting
                       ? "Loading…"
@@ -343,13 +851,34 @@
                   <form
                     method="POST"
                     action="?/replay"
-                    use:enhance={() => {
-                      replayState = { phase: "submitting", deliveryId: delivery.deliveryId };
+                    use:enhance={({ cancel }) => {
+                      const deliveryId = delivery.deliveryId;
+                      if (destroyed || disabledReason !== null) {
+                        cancel();
+                        return;
+                      }
+                      const nextReplayState = beginReplaySubmission(replayState, deliveryId);
+                      if (nextReplayState === null) {
+                        cancel();
+                        return;
+                      }
+                      replayState = nextReplayState;
+                      inspectSubmissions = clearActiveInspectSubmission(inspectSubmissions);
+                      const epoch = ++focusEpoch;
                       return async ({ update }) => {
                         try {
                           await update({ reset: false });
                         } finally {
-                          replayState = { phase: "idle" };
+                          replayState = finishReplaySubmission(replayState, deliveryId);
+                        }
+                        await tick();
+                        if (
+                          !destroyed &&
+                          epoch === focusEpoch &&
+                          replayState.phase === "idle" &&
+                          !hasExternalDialogOpen()
+                        ) {
+                          focusReplayTrigger(deliveryId);
                         }
                       };
                     }}
@@ -360,6 +889,9 @@
                       variant="primary"
                       size="sm"
                       disabled={disabledReason !== null || replayState.phase === "submitting"}
+                      aria-label={rowReplayPhase === "submitting"
+                        ? `Replaying delivery ${delivery.deliveryId}`
+                        : `Confirm replay for delivery ${delivery.deliveryId}`}
                     >
                       {rowReplayPhase === "submitting" ? "Replaying…" : "Confirm replay"}
                     </Button>
@@ -370,6 +902,7 @@
                     variant="secondary"
                     size="sm"
                     disabled={replayState.phase === "submitting"}
+                    aria-label={`Cancel replay for delivery ${delivery.deliveryId}`}
                     onclick={() => cancelReplayConfirm(delivery.deliveryId)}
                   >
                     Cancel
@@ -382,6 +915,7 @@
                     size="sm"
                     disabled={disabledReason !== null || replayState.phase === "submitting"}
                     title={disabledReason ?? "Replay this webhook delivery"}
+                    aria-label={`Replay delivery ${delivery.deliveryId}`}
                     onclick={() => openReplayConfirm(delivery.deliveryId)}
                   >
                     Replay
@@ -408,19 +942,32 @@
             </div>
 
             {#if isInspected}
-              <div class="space-y-2 rounded-control border border-border-default bg-canvas p-3">
+              <div
+                id={payloadPanelId(delivery.deliveryId)}
+                class="space-y-2 rounded-control border border-border-default bg-canvas p-3"
+              >
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <span class="font-mono text-xs font-medium text-fg-primary">
                     Raw webhook payload
                   </span>
                   <div class="flex flex-wrap items-center gap-2">
                     {#if inspectedPrettyJson}
-                      <CopyButton value={inspectedPrettyJson} label="Copy JSON" />
+                      <CopyButton
+                        value={inspectedPrettyJson}
+                        label="Copy JSON"
+                        ariaLabels={{
+                          idle: `Copy JSON payload for delivery ${delivery.deliveryId}`,
+                          copied: `Copied JSON payload for delivery ${delivery.deliveryId}`,
+                          failed: `Copy failed for JSON payload of delivery ${delivery.deliveryId}`,
+                        }}
+                      />
                     {/if}
                     <Button
+                      id={hidePayloadId(delivery.deliveryId)}
                       type="button"
                       variant="secondary"
                       size="sm"
+                      aria-label={`Hide payload for delivery ${delivery.deliveryId}`}
                       onclick={() => hidePayload(delivery.deliveryId)}
                     >
                       Hide payload
@@ -428,7 +975,12 @@
                   </div>
                 </div>
                 {#if inspectedPrettyJson}
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
                   <pre
+                    id={payloadViewerId(delivery.deliveryId)}
+                    tabindex="0"
+                    role="region"
+                    aria-label={`Raw webhook payload for delivery ${delivery.deliveryId}`}
                     class="max-h-96 overflow-auto rounded border border-border-subtle
                            bg-surface-elevated p-3 font-mono text-xs leading-relaxed
                            text-fg-primary">{inspectedPrettyJson}</pre>

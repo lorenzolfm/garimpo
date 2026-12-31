@@ -665,6 +665,7 @@ pub enum GithubError {
     Timeout,
     HttpStatus { status: u16, body: String },
     InvalidResponse(String),
+    ResponseTooLarge { bytes: Option<usize>, max_bytes: usize },
     AppNotInstalled { owner: String, repo: String },
 }
 
@@ -677,7 +678,9 @@ impl GithubError {
             Self::Transport(_) => "GitHub API transport error".to_owned(),
             Self::Timeout => "GitHub API request timed out".to_owned(),
             Self::HttpStatus { status, .. } => format!("GitHub API returned HTTP {status}"),
-            Self::InvalidResponse(_) => "GitHub API returned an invalid response".to_owned(),
+            Self::InvalidResponse(_) | Self::ResponseTooLarge { .. } => {
+                "GitHub API returned an invalid response".to_owned()
+            },
             Self::AppNotInstalled { owner, repo } => {
                 format!("GitHub App is not installed on {owner}/{repo}")
             },
@@ -698,6 +701,15 @@ impl std::fmt::Display for GithubError {
             Self::InvalidResponse(message) => {
                 write!(formatter, "invalid GitHub API response: {message}")
             },
+            Self::ResponseTooLarge { bytes: Some(bytes), max_bytes } => write!(
+                formatter,
+                "invalid GitHub API response: repository file is {bytes} bytes, \
+                 exceeding maximum {max_bytes}"
+            ),
+            Self::ResponseTooLarge { bytes: None, max_bytes } => write!(
+                formatter,
+                "invalid GitHub API response: response body exceeded {max_bytes} bytes"
+            ),
             Self::AppNotInstalled { owner, repo } => {
                 write!(formatter, "GitHub App is not installed on {owner}/{repo}")
             },
@@ -721,7 +733,7 @@ impl From<TransportError> for GithubError {
             TransportError::Timeout { .. } => Self::Timeout,
             TransportError::InvalidResponse(message) => Self::InvalidResponse(message),
             TransportError::TooLarge { bytes_max } => {
-                Self::InvalidResponse(format!("response body exceeded {bytes_max} bytes"))
+                Self::ResponseTooLarge { bytes: None, max_bytes: bytes_max }
             },
             TransportError::NotPrivate => Self::Transport(error.to_string()),
         }
@@ -869,8 +881,6 @@ struct ClosingPullRequests {
 struct ClosingPullRequestNode {
     number: i32,
     state: String,
-    is_draft: bool,
-    #[serde(default)]
     merged_at: Option<String>,
     #[serde(default)]
     merge_commit: Option<MergeCommit>,
@@ -891,7 +901,7 @@ struct RepositoryName {
 const TRACKED_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { \
      repository(owner: $owner, name: $repo) { issue(number: $number) { state \
      closedByPullRequestsReferences(first: 50, includeClosedPrs: true) { \
-     nodes { number state isDraft mergedAt mergeCommit { oid } \
+     nodes { number state mergedAt mergeCommit { oid } \
      repository { nameWithOwner } } } } } }";
 
 #[derive(serde::Deserialize)]
@@ -907,6 +917,7 @@ struct CreatedIssueResponse {
 
 #[derive(serde::Deserialize)]
 struct HookDeliveryResponse {
+    repository_id: Option<i64>,
     id: u64,
     guid: String,
     delivered_at: String,
@@ -1796,7 +1807,7 @@ impl Client {
         repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
-    ) -> Result<features::loops::TrackedIssue, GithubError> {
+    ) -> Result<features::fixes::tracking::TrackedIssue, GithubError> {
         let payload = serde_json::json!({
             "query": TRACKED_ISSUE_QUERY,
             "variables": {
@@ -2499,10 +2510,7 @@ impl Client {
         }
 
         if body.len() > max_bytes {
-            return Err(GithubError::InvalidResponse(format!(
-                "repository file is {} bytes, exceeding maximum {max_bytes}",
-                body.len()
-            )));
+            return Err(GithubError::ResponseTooLarge { bytes: Some(body.len()), max_bytes });
         }
 
         assert!(body.len() <= max_bytes);
@@ -2933,6 +2941,7 @@ fn parse_hook_delivery(
         guid,
         event,
         action: raw.action,
+        repository_id: raw.repository_id,
         delivered_at,
         status_code: raw.status_code.filter(|code| *code != 0),
     })
@@ -3143,14 +3152,14 @@ impl features::insights::IssueStatusFetcher for Client {
     }
 }
 
-impl features::loops::IssueTracker for Client {
+impl features::fixes::tracking::IssueTracker for Client {
     fn track_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,
         repo: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
-    ) -> features::loops::Tracking<'a> {
+    ) -> features::fixes::tracking::Tracking<'a> {
         Box::pin(async move {
             self.track_issue(owner, repo, installation_id, issue_number)
                 .await
@@ -3242,7 +3251,8 @@ fn issue_open_error(error: &GithubError) -> features::insights::IssueOpenError {
         GithubError::Transport(_)
         | GithubError::Timeout
         | GithubError::HttpStatus { .. }
-        | GithubError::InvalidResponse(_) => {
+        | GithubError::InvalidResponse(_)
+        | GithubError::ResponseTooLarge { .. } => {
             features::insights::IssueOpenError::Unconfirmed(message)
         },
     }
@@ -3251,7 +3261,9 @@ fn issue_open_error(error: &GithubError) -> features::insights::IssueOpenError {
 fn hook_delivery_error(error: &GithubError) -> features::webhook_recovery::HookDeliveryError {
     let message = error.to_string();
     match error {
-        GithubError::InvalidResponse(_) | GithubError::HttpStatus { status: 404 | 410, .. } => {
+        GithubError::InvalidResponse(_)
+        | GithubError::ResponseTooLarge { .. }
+        | GithubError::HttpStatus { status: 404 | 410, .. } => {
             features::webhook_recovery::HookDeliveryError::Unusable(message)
         },
         GithubError::Jwt(_)
@@ -3368,11 +3380,40 @@ impl features::github::RepoFileFetcher for Client {
     }
 }
 
+fn parse_closing_pull_request(
+    pull: ClosingPullRequestNode,
+) -> Result<features::fixes::tracking::ClosingPullRequest, GithubError> {
+    let number = pull.number.try_into().map_err(|_| {
+        GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
+    })?;
+    match (pull.state.as_str(), pull.merged_at) {
+        ("OPEN", None) => Ok(features::fixes::tracking::ClosingPullRequest::Open(number)),
+        ("CLOSED", None) => Ok(features::fixes::tracking::ClosingPullRequest::Closed(number)),
+        ("MERGED", Some(at)) => {
+            let at =
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .map_err(|error| {
+                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
+                    })?;
+            let commit = pull.merge_commit.map(|merged| merged.oid.parse()).transpose().map_err(
+                |error| GithubError::InvalidResponse(format!("invalid pull mergeCommit: {error}")),
+            )?;
+            Ok(features::fixes::tracking::ClosingPullRequest::Merged(
+                database::queries::fixes::Merge { pull_request: number, at, commit },
+            ))
+        },
+        (state, _) => Err(GithubError::InvalidResponse(format!(
+            "pull request #{} has invalid state {state:?} or inconsistent mergedAt",
+            *number
+        ))),
+    }
+}
+
 fn parse_tracked_issue(
     response: TrackedIssueResponse,
     owner: &database::types::GithubLogin,
     repo: &database::types::GithubRepoName,
-) -> Result<features::loops::TrackedIssue, GithubError> {
+) -> Result<features::fixes::tracking::TrackedIssue, GithubError> {
     if let Some(error) = response.errors.first() {
         let mut message = error.message.clone();
         message.truncate(message.floor_char_boundary(ERROR_BODY_SNIPPET_MAX_BYTES));
@@ -3397,36 +3438,9 @@ fn parse_tracked_issue(
         if !pull.repository.name_with_owner.eq_ignore_ascii_case(&own) {
             continue;
         }
-        let state = match (pull.state.as_str(), pull.is_draft) {
-            ("OPEN", true) => features::loops::PullRequestState::Draft,
-            ("OPEN", false) => features::loops::PullRequestState::Open,
-            ("MERGED", _) => features::loops::PullRequestState::Merged,
-            ("CLOSED", _) => features::loops::PullRequestState::Closed,
-            (other, _) => {
-                return Err(GithubError::InvalidResponse(format!(
-                    "unexpected GitHub pull request state {other:?}"
-                )));
-            },
-        };
-        let number = pull.number.try_into().map_err(|_| {
-            GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
-        })?;
-        let merge = pull
-            .merged_at
-            .map(|at| {
-                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
-                    .map(|at| features::loops::Merge {
-                        at,
-                        commit: pull.merge_commit.and_then(|merged| merged.oid.parse().ok()),
-                    })
-                    .map_err(|error| {
-                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
-                    })
-            })
-            .transpose()?;
-        closed_by.push(features::loops::ClosingPullRequest { number, state, merge });
+        closed_by.push(parse_closing_pull_request(pull)?);
     }
-    Ok(features::loops::TrackedIssue { is_open, closed_by })
+    Ok(features::fixes::tracking::TrackedIssue { is_open, closed_by })
 }
 
 fn parse_issue_status_response(
@@ -3854,9 +3868,9 @@ mod tests {
                         )
                     }
                 } else if method == http::Method::POST && path == "/graphql" {
-                    let pull = |number: i32, state: &str, draft: bool, repo: &str| {
+                    let pull = |number: i32, state: &str, repo: &str| {
                         serde_json::json!({
-                            "number": number, "state": state, "isDraft": draft,
+                            "number": number, "state": state,
                             "repository": { "nameWithOwner": repo }
                         })
                     };
@@ -3870,8 +3884,8 @@ mod tests {
                         serde_json::json!({ "data": { "repository": { "issue": {
                             "state": "OPEN",
                             "closedByPullRequestsReferences": { "nodes": [
-                                pull(7, "OPEN", true, "lorenzolfm/garimpo"),
-                                pull(8, "OPEN", false, "someone/fork"),
+                                pull(7, "OPEN", "lorenzolfm/garimpo"),
+                                pull(8, "OPEN", "someone/fork"),
                                 null
                             ] }
                         } } } })
@@ -3980,6 +3994,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_closing_pull_request_has_a_merge_time_exactly_when_merged() {
+        let parse = |state: &str, at: Option<&str>, oid: Option<&str>| {
+            let pull = serde_json::json!({
+                "number": 8, "state": state, "mergedAt": at,
+                "mergeCommit": oid.map(|oid| serde_json::json!({ "oid": oid })),
+                "repository": { "nameWithOwner": "acme/shop" }
+            });
+            super::parse_closing_pull_request(serde_json::from_value(pull).unwrap())
+        };
+        let at = Some("1970-01-01T00:00:00Z");
+        let sha = "a".repeat(40);
+        let number = 8.try_into().unwrap();
+        for state in ["OPEN", "CLOSED"] {
+            assert!(parse(state, at, None).is_err());
+        }
+        assert!(parse("MERGED", None, Some(&sha)).is_err());
+        assert!(parse("MERGED", Some("invalid"), None).is_err());
+        assert!(parse("MERGED", at, Some("invalid")).is_err());
+        assert!(parse("UNKNOWN", None, None).is_err());
+        assert_eq!(
+            parse("CLOSED", None, None).unwrap(),
+            features::fixes::tracking::ClosingPullRequest::Closed(number)
+        );
+        for oid in [None, Some(sha.as_str())] {
+            let merge = database::queries::fixes::Merge {
+                pull_request: number,
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                commit: oid.map(|raw| raw.parse().unwrap()),
+            };
+            assert_eq!(
+                parse("MERGED", at, oid).unwrap(),
+                features::fixes::tracking::ClosingPullRequest::Merged(merge)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_tracked_issue_names_the_pull_requests_of_its_repository_that_close_it() {
         let state = MockIssueGithubState::new();
@@ -3992,12 +4043,11 @@ mod tests {
         };
 
         let issue = track(3).await.unwrap();
-        let draft = features::loops::ClosingPullRequest {
-            merge: None,
-            number: 7.try_into().unwrap(),
-            state: features::loops::PullRequestState::Draft,
-        };
-        assert_eq!(issue, features::loops::TrackedIssue { is_open: true, closed_by: vec![draft] });
+        let open = features::fixes::tracking::ClosingPullRequest::Open(7.try_into().unwrap());
+        assert_eq!(
+            issue,
+            features::fixes::tracking::TrackedIssue { is_open: true, closed_by: vec![open] }
+        );
         let error = track(404).await.unwrap_err();
         assert!(error.to_string().contains("Could not resolve"), "{error}");
 
@@ -4597,7 +4647,13 @@ fkNCo6xzgu++DC8bJw==
         let oversized = client
             .fetch_repo_file(&owner, &repo, Some(inst), "garimpo.toml", "oversized", 32)
             .await;
-        assert!(matches!(oversized, Err(crate::github::client::GithubError::InvalidResponse(_))));
+        assert!(matches!(
+            oversized,
+            Err(crate::github::client::GithubError::ResponseTooLarge {
+                bytes: Some(64),
+                max_bytes: 32,
+            })
+        ));
 
         let partial =
             client.fetch_repo_file(&owner, &repo, Some(inst), "garimpo.toml", "partial", 32).await;

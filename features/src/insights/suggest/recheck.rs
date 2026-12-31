@@ -2,8 +2,8 @@ const REMOVED: &str = "The project's latest complete runs no longer include this
 const UNCONFIRMED: &str = "Recent runs no longer confirm this suggestion.";
 const FASTER: &str =
     "The check got clearly faster, and its recent runs no longer confirm this suggestion.";
-const SHARED_REPLACED: &str = "The insight about a shared derivation now covers this check.";
-const FLEET_REPLACED: &str = "The fleet queue insight now covers shared worker capacity.";
+const SHARED_REPLACED: &str = "The insight about the build that this check shares now covers it.";
+const FLEET_REPLACED: &str = "The insight about the wait for workers now covers this.";
 const COPIED: &str = "The inbox shows its Sentinel finding instead of this copy.";
 
 pub(super) type Confirmed =
@@ -100,11 +100,13 @@ pub(super) fn judge_check(
         },
         crate::insights::suggest::CheckCard::FlakyCheck => {
             let commits = inputs.flaky_checks.iter().find(|flaky| flaky.check_name == check);
-            (commits.map(|flaky| flaky.evaluated_commits), "runs on distinct commits", false)
+            (commits.map(|flaky| flaky.evaluated_commits), "runs on different commits", false)
         },
-        crate::insights::suggest::CheckCard::CargoCacheMiss => {
-            (inputs.successful_runs.get(check).copied(), "uncached successful runs", true)
-        },
+        crate::insights::suggest::CheckCard::CargoCacheMiss => (
+            inputs.successful_runs.get(check).copied(),
+            "successful runs that built something",
+            true,
+        ),
     };
     let settled =
         inputs.flaky_checks.iter().find(|flaky| flaky.check_name == check && flaky.has_settled());
@@ -113,7 +115,7 @@ pub(super) fn judge_check(
     {
         return database::queries::insights::RecheckVerdict::Expire(
             format!(
-                "The check passed on {} commits since it last flaked, too many for luck.",
+                "The check passed on {} commits since it last failed at random, too many for luck.",
                 flaky.passes_since_flake
             )
             .into(),
@@ -123,8 +125,8 @@ pub(super) fn judge_check(
     let expires = matches!(verdict, database::queries::insights::RecheckVerdict::Expire(_));
     if from_logs && expires && !inputs.scanned_checks.contains(check) {
         return database::queries::insights::RecheckVerdict::Unverified(format!(
-            "The latest sweep did not read the logs of this check. It skips cached runs and \
-             reads up to {} checks per project.",
+            "garimpo did not read the logs of this check this time. It skips runs that had \
+             nothing to build, and reads up to {} checks per project.",
             crate::insights::suggest::CARGO_SCAN_CHECKS_MAX
         ));
     }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 import { assertInvariant, assertNever } from "../src/lib/invariant.ts";
 import {
   UUID_PATTERN,
@@ -84,11 +84,7 @@ describe("shared server proto helpers and preserved module exports", () => {
   let protoTypes;
 
   before(async () => {
-    vite = await createServer({
-      server: { middlewareMode: true },
-      appType: "custom",
-      logLevel: "error",
-    });
+    vite = await createTestViteServer({ appType: "custom" });
     proto = /** @type {typeof import("../src/lib/server/proto")} */ (
       await vite.ssrLoadModule("/src/lib/server/proto.ts")
     );

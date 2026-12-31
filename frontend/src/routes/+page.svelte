@@ -1,18 +1,18 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { invalidate } from "$app/navigation";
   import {
     type BackendStatus,
     deriveOverviewState,
     makeBackendErrorStatus,
+    overviewBadgeState,
   } from "$lib/backend-status";
-  import {
-    AlertBanner,
-    LiveRefreshControl,
-    PageHeader,
-    StatusBadge,
-    type LiveRefreshStatus,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import {
     deriveBriefingViewState,
     makeBriefingErrorState,
@@ -29,9 +29,6 @@
   let settledBriefing: { load: PageData["briefing"]; value: MorningBriefing } | undefined =
     $state.raw();
   let retrying = $state(false);
-  let paused = $state(false);
-  let refreshing = $state(false);
-  let refreshFailed = $state(false);
 
   const checking = $derived(
     retrying || (settled?.status.state !== "connected" && settled?.check !== data.backend),
@@ -68,13 +65,13 @@
       (value) => {
         if (current) {
           settledBriefing = { load, value };
-          refreshFailed = false;
+          poll.setRefreshFailed(false);
         }
       },
       (caught) => {
         console.error("Morning briefing stream failed:", caught);
         if (current) {
-          refreshFailed = true;
+          poll.setRefreshFailed(true);
           settledBriefing = {
             load,
             value: makeBriefingErrorState(
@@ -92,51 +89,25 @@
 
   const overview = $derived(deriveOverviewState(settled?.status, checking));
   const briefingState = $derived(deriveBriefingViewState(overview.kind, settledBriefing?.value));
-  const refreshStatus = $derived<LiveRefreshStatus>(
-    refreshFailed ? "retrying" : briefingState.kind === "ready" ? "live" : "connecting",
-  );
-
-  async function refreshBriefing() {
-    if (refreshing || retrying) {
-      return;
-    }
-    refreshing = true;
-    try {
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
       await invalidate("garimpo:briefing");
-      refreshFailed = false;
-    } catch (caught) {
-      console.error("Refreshing morning briefing failed:", caught);
-      refreshFailed = true;
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function togglePause() {
-    paused = !paused;
-    if (!paused) {
-      void refreshBriefing();
-    }
-  }
-
-  $effect(() => {
-    if (paused || overview.kind !== "connected") {
-      return;
-    }
-    const timer = setInterval(() => {
-      void refreshBriefing();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    },
+    errorMessage: "Refreshing morning briefing failed:",
+    enabled: () => overview.kind === "connected",
+    canRefresh: () => !retrying,
+    baseStatus: () => (briefingState.kind === "ready" ? "live" : "connecting"),
   });
 
   async function retry() {
-    if (checking || refreshing) {
+    if (checking || poll.refreshing) {
       return;
     }
     retrying = true;
     try {
       await invalidate("ci:backend-status");
-      refreshFailed = false;
+      poll.setRefreshFailed(false);
     } catch (caught) {
       console.error("Control plane status retry failed:", caught);
       settled = { check: data.backend, status: makeBackendErrorStatus("unreachable") };
@@ -147,30 +118,28 @@
 </script>
 
 <PageHeader title="Morning Briefing">
-  Live fleet capacity, active runs, default-branch health, insights, sentinel alerts, and upcoming
-  scheduled windows.
   {#snippet status()}
-    <div class="flex flex-wrap items-center gap-3">
-      <StatusBadge {...overview.badge} />
+    <div class="flex flex-wrap items-center gap-2.5">
+      <StatusBadge {...overview.badge} state={overviewBadgeState(overview)} />
       {#if overview.kind === "connected"}
         <LiveRefreshControl
-          {paused}
-          status={refreshStatus}
-          onToggle={togglePause}
-          onRefresh={() => void refreshBriefing()}
+          paused={poll.paused}
+          status={poll.status}
+          refreshing={poll.refreshing}
+          onToggle={poll.togglePause}
+          onRefresh={() => void poll.refresh()}
         />
       {:else if overview.kind === "error"}
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={retry}
           aria-disabled={overview.checking}
-          class="shrink-0 rounded-control border border-border-default bg-surface-elevated
-                 px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-border-strong hover:bg-surface aria-disabled:cursor-wait
-                 aria-disabled:opacity-70"
+          class="shrink-0 aria-disabled:cursor-wait aria-disabled:opacity-70"
         >
           {overview.checking ? "Checking…" : "Retry connection"}
-        </button>
+        </Button>
       {/if}
     </div>
   {/snippet}
@@ -189,13 +158,13 @@
     </div>
     <p class="shrink-0 font-mono text-xs text-fg-secondary">
       Last checked
-      <Timestamp iso={overview.status.checkedAt} />
+      <RelativeTime iso={overview.status.checkedAt} />
     </p>
   </AlertBanner>
 {/if}
 
 <MorningBriefingCards
   state={briefingState}
-  retrying={refreshing}
-  onRetry={() => void refreshBriefing()}
+  retrying={poll.refreshing}
+  onRetry={() => void poll.refresh()}
 />

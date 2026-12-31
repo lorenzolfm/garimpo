@@ -1,14 +1,11 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CopyButton,
-    DataTable,
-    StatusBadge,
-    SurfaceCard,
-  } from "$lib/components/ui";
-  import type { DataTableColumns } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
   import { ciScheduleReadinessLabel, ciScheduleReadinessTone } from "$lib/schedule";
@@ -97,7 +94,12 @@
           {/if}
         </p>
       </div>
-      <Button href={`/projects/${slug}/fuzzing`} variant="warning" size="sm" class="min-h-9">
+      <Button
+        href={`/projects/${slug}/fuzzing`}
+        variant={unackedCount > 0 ? "warning" : "secondary"}
+        size="sm"
+        class="min-h-9"
+      >
         Open Fuzzing tab
       </Button>
     </div>
@@ -124,22 +126,22 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <a
+        <Button
           href={`/runs?project=${encodeURIComponent(slug)}&trigger=schedule`}
-          class="inline-flex min-h-9 items-center rounded-control border border-border-default
-                 bg-surface-subtle px-3 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-border-strong hover:bg-surface-elevated"
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
         >
           Scheduled runs
-        </a>
-        <a
-          href={`/schedule?project=${encodeURIComponent(slug)}`}
-          class="inline-flex min-h-9 items-center rounded-control border border-accent/50
-                 bg-accent/10 px-3.5 text-xs font-semibold text-accent transition-colors
-                 hover:bg-accent/20"
+        </Button>
+        <Button
+          href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
         >
           View schedule
-        </a>
+        </Button>
       </div>
     </div>
 
@@ -177,7 +179,7 @@
               {#if schedule.lastRun}
                 <a
                   href={`/runs/${schedule.lastRun.runId}`}
-                  class="text-accent underline underline-offset-4 hover:text-accent-hover"
+                  class="text-fg-primary underline underline-offset-4 hover:decoration-2"
                 >
                   <Timestamp iso={schedule.lastRun.scheduledAt} />
                 </a>
@@ -259,7 +261,8 @@
             <td class="px-4 py-2.5 font-mono text-xs">
               <a
                 href={`/runs/${run.id}`}
-                class="font-semibold text-accent hover:text-accent-hover hover:underline"
+                class="font-semibold text-fg-primary underline underline-offset-2
+                       hover:decoration-2"
               >
                 #{run.id}
               </a>

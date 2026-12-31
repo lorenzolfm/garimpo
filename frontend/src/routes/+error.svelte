@@ -1,6 +1,7 @@
 <script lang="ts">
   import { page } from "$app/state";
-  import { SurfaceCard } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { parseErrorId } from "$lib/error-id";
 
   const copy = $derived(
@@ -27,7 +28,9 @@
 
 <div class="flex justify-center pt-16 pb-8">
   <SurfaceCard as="section" ariaLabelledby="error-heading" class="w-full max-w-lg">
-    <p class="font-mono text-xs font-medium tracking-wider text-accent">Error {page.status}</p>
+    <p class="font-mono text-xs font-medium tracking-wider text-fg-secondary">
+      Error {page.status}
+    </p>
     <h1 id="error-heading" class="mt-2 text-2xl font-semibold tracking-tight text-fg-primary">
       {copy.heading}
     </h1>
@@ -40,22 +43,10 @@
       </p>
     {/if}
     <div class="mt-6 flex flex-wrap items-center gap-3">
-      <a
-        href="/"
-        class="inline-flex min-h-11 items-center rounded-control bg-accent px-4 text-sm
-               font-medium text-canvas transition-colors hover:bg-accent-hover"
-      >
-        Back to Overview
-      </a>
-      <button
-        type="button"
-        onclick={tryAgain}
-        class="inline-flex min-h-11 cursor-pointer items-center rounded-control border
-               border-border-default bg-surface-elevated px-4 text-sm font-medium text-fg-primary
-               transition-colors hover:border-border-strong hover:bg-surface"
-      >
+      <Button href="/" variant="primary" class="min-h-11">Back to Overview</Button>
+      <Button type="button" variant="secondary" onclick={tryAgain} class="min-h-11">
         Try again
-      </button>
+      </Button>
     </div>
   </SurfaceCard>
 </div>

@@ -195,7 +195,7 @@ fn proto_finding(
         kind: proto_probe_kind(finding.kind),
         subject: finding.subject.as_str().to_owned(),
         severity: proto_severity(finding.severity),
-        title: finding.title.as_str().to_owned(),
+        title: features::sentinel::title_of(finding),
         state: proto_finding_state(finding.state),
         issue_repo: finding.issue_repo.as_ref().map(|repo| repo.as_str().to_owned()),
         issue_number,
@@ -212,6 +212,7 @@ fn proto_finding(
         updated_at: Some(proto_timestamp(finding.updated_at)),
         snoozed_until: finding.snoozed_until.map(proto_timestamp),
         suggested: None,
+        grade: None,
     }
 }
 
@@ -396,27 +397,6 @@ pub(super) fn parse_snooze(hours: u32) -> Result<time::Duration, tonic::Status> 
     Ok(length)
 }
 
-fn proto_investigation(
-    found: features::sentinel::investigation::Investigation,
-) -> crate::proto::SentinelInvestigation {
-    let sentinel::render::Investigation { summary, causes, fix } = found.text;
-    crate::proto::SentinelInvestigation {
-        analysis_id: found.analysis.to_string(),
-        finished_at: Some(proto_timestamp(found.finished_at)),
-        summary,
-        causes: causes
-            .into_iter()
-            .map(|cause| crate::proto::SentinelCause {
-                title: cause.title,
-                summary: cause.summary,
-                action: cause.action,
-                evidence: [cause.evidence, cause.database_evidence].concat(),
-            })
-            .collect(),
-        fix: fix.map(|fix| crate::proto::SentinelFix { title: fix.title, brief: fix.brief }),
-    }
-}
-
 fn proto_tallies(
     tallies: sentinel::learn::Tallies,
     minutes_to_action: Option<u32>,
@@ -549,7 +529,7 @@ fn proto_change(
     };
     crate::proto::SentinelChange {
         id: *row.id,
-        title: proposal.change.to_string(),
+        title: proposal.title(),
         status: proto_change_status(row.status),
         evidence: proposal.evidence,
         affected: proposal.affected,
@@ -586,7 +566,7 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
     const LIST_FINDINGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_FINDING_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_FILING_STATUS_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(7);
+    const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(8);
     const FILE_ISSUE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const MUTE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SNOOZE_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -622,6 +602,10 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
                         .waiting
                         .get(&row.fingerprint)
                         .map(|action| proto_action_kind(action.kind)),
+                    grade: listed
+                        .grades
+                        .get(&row.fingerprint)
+                        .map(|grade| crate::grpc::inbox::proto_grade(*grade).into()),
                     ..proto_finding(row, grafana_url)
                 })
                 .collect(),
@@ -647,13 +631,7 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
         };
         let grafana_url =
             self.state.sentinel_config.as_deref().and_then(|config| config.policy().grafana_url());
-        let features::sentinel::FindingDetail {
-            finding,
-            suggestion,
-            investigation,
-            sightings,
-            actions,
-        } = *detail;
+        let features::sentinel::FindingDetail { finding, suggestion, sightings, actions } = *detail;
         let suggestion = suggestion.map(proto_suggestion);
         Ok(tonic::Response::new(crate::proto::GetFindingResponse {
             finding: Some(crate::proto::SentinelFinding {
@@ -663,7 +641,6 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
             sightings: sightings.iter().map(proto_sighting).collect(),
             actions: actions.iter().map(proto_action).collect(),
             suggestion,
-            investigation: investigation.map(proto_investigation),
         }))
     }
 
@@ -713,7 +690,6 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
             finding: Some(proto_finding(&status.finding, grafana_url)),
             filing: Some(filing),
             suggestion: status.suggestion.map(proto_suggestion),
-            investigation: status.investigation.map(proto_investigation),
         }))
     }
 

@@ -24,6 +24,7 @@ import {
   JobState,
   RunCancelReason,
   RunState,
+  RunTriggerEvent,
   WorkerArch,
   WorkerStatus,
   type Worker,
@@ -48,6 +49,7 @@ import {
   type CiScheduleSkipReason as CiScheduleSkipReasonName,
   type CiScheduleView,
   type DaysOfWeekValue,
+  type IdleRunView,
   type ProjectConfigState,
   type ProjectScheduleOption,
   type RunStateName,
@@ -62,6 +64,7 @@ import {
   type TargetView,
   type WorkerOption,
 } from "$lib/schedule";
+import { listProjects } from "$lib/server/ci";
 import {
   InvalidResponseError,
   authMetadata,
@@ -86,6 +89,7 @@ const PROJECTS_MAX_PAGES = 20;
 const WORKERS_LIMIT = 200;
 const SCHEDULES_LIMIT = 256;
 const SLOTS_LIMIT = 500;
+const IDLE_RUNS_LIMIT = 20;
 const MAX_SINGLE_RANGE_MS = 88 * 24 * 60 * 60 * 1000;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const MINUTES_PER_DAY = 1440;
@@ -95,6 +99,7 @@ invariant(PROJECTS_MAX_PAGES >= 1, "PROJECTS_MAX_PAGES must be positive");
 invariant(WORKERS_LIMIT >= 1 && WORKERS_LIMIT <= 500, "WORKERS_LIMIT <= 500");
 invariant(SCHEDULES_LIMIT >= 1 && SCHEDULES_LIMIT <= 256, "SCHEDULES_LIMIT <= 256");
 invariant(SLOTS_LIMIT >= 1 && SLOTS_LIMIT <= 500, "SLOTS_LIMIT <= 500");
+invariant(IDLE_RUNS_LIMIT >= 1 && IDLE_RUNS_LIMIT <= 100, "IDLE_RUNS_LIMIT <= 100");
 
 function missingScheduleTimestamp(field: string): InvalidResponseError {
   return new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
@@ -423,6 +428,18 @@ function runStateName(state: RunState, context: string): RunStateName {
   }
 }
 
+function runFailureReason(
+  raw: string | undefined,
+  state: RunStateName | null,
+  context: string,
+): string | null {
+  const failureReason = raw?.trim() || null;
+  if (failureReason !== null && state !== "failed" && state !== "cancelled") {
+    throw new InvalidResponseError(`${context} has failure_reason on state '${state}'`);
+  }
+  return failureReason;
+}
+
 function scheduleLastRunView(
   lastRun: ScheduleLastRun | undefined,
   schedulePublicId: string,
@@ -436,20 +453,13 @@ function scheduleLastRunView(
     throw new InvalidResponseError(`${context} has invalid run_public_id`);
   }
   const state = runStateName(lastRun.state, context);
-  const failureReason =
-    lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
-      ? lastRun.failureReason.trim()
-      : null;
-  if (failureReason !== null && state !== "failed" && state !== "cancelled") {
-    throw new InvalidResponseError(`${context} has failure_reason on state '${state}'`);
-  }
   return {
     runId,
     runPublicId: lastRun.runPublicId,
     state,
     startedAt: iso(lastRun.startedAt),
     finishedAt: iso(lastRun.finishedAt),
-    failureReason,
+    failureReason: runFailureReason(lastRun.failureReason, state, context),
   };
 }
 
@@ -550,6 +560,11 @@ export function slotView(slot: Slot): SlotView {
   if ((status === "scheduled" || status === "missed") && runId !== null) {
     throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} cannot have run_id`);
   }
+  const context = `Slot ${slot.publicId}`;
+  const runState = slot.runState === undefined ? null : runStateName(slot.runState, context);
+  if ((runId === null) !== (runState === null)) {
+    throw new InvalidResponseError(`${context} run_id and run_state disagree`);
+  }
   const kind = batchKindName(slot.kind);
   const shardIndex = slot.shardIndex ?? null;
   const shardCount = slot.shardCount ?? null;
@@ -589,8 +604,9 @@ export function slotView(slot: Slot): SlotView {
     status,
     runId,
     runPublicId: slot.runPublicId ?? null,
-    runState: slot.runState === undefined ? null : enumName(RunState, slot.runState),
+    runState,
     hasCrashedJob: slot.hasCrashedJob,
+    failureReason: runFailureReason(slot.failureReason, runState, context),
     createdAt: iso(slot.createdAt),
     updatedAt: iso(slot.updatedAt),
     shardIndex,
@@ -1116,6 +1132,45 @@ export async function startSlotNow(
     run: slotRunView(response.run),
     jobs: response.jobs.map(slotJobView),
   };
+}
+
+export async function listRecentIdleRuns(limit = IDLE_RUNS_LIMIT): Promise<IdleRunView[]> {
+  invariant(
+    Number.isInteger(limit) && limit >= 1 && limit <= 100,
+    "listRecentIdleRuns limit must be in 1..=100",
+  );
+  const client = control();
+  const [response, listedProjects] = await Promise.all([
+    unary(client, client.listRuns, {
+      limit,
+      triggerEvent: RunTriggerEvent.IDLE,
+    }),
+    listProjects(),
+  ]);
+  const slugById = new Map<string, string>(
+    listedProjects.map((project) => [project.id.toString(), project.slug]),
+  );
+  return response.runs.map((raw) => {
+    const id = requirePositiveId(raw.id, "Idle run");
+    const projectId = requirePositiveId(raw.projectId, `Idle run ${id} project`);
+    if (raw.triggerEvent !== RunTriggerEvent.IDLE) {
+      throw new InvalidResponseError(
+        `ListRuns(idle) returned run ${id} with non-idle trigger ${String(raw.triggerEvent)}`,
+      );
+    }
+    const state = runStateName(raw.state, `idle run ${id}`);
+    return {
+      id,
+      publicId: raw.publicId ?? null,
+      projectId,
+      projectSlug: slugById.get(projectId) ?? null,
+      trigger: "idle",
+      state,
+      createdAt: iso(raw.createdAt),
+      startedAt: iso(raw.startedAt),
+      finishedAt: iso(raw.finishedAt),
+    };
+  });
 }
 
 export function scheduleProblem(caught: unknown): { status: number; message: string } {

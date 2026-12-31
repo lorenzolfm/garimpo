@@ -63,10 +63,13 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds | **Implemented** |
 | 5 | #533 | Mutation runs on the desktop batch lane | **Implemented** |
 | 6 | #609 | Budgets on shared nodes: memory, pressure and a limit per node | **Implemented** |
+| 7 | #723 | The memory of the Nix daemon: no plan exceeds it, on fixed slots too | **Implemented** |
+| 8 | #740 | Cores reserved from measured use on workers with fixed slots | **Implemented** |
 
 After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
-workers with stale or unknown headroom remain on fixed slots.
+workers with stale or unknown headroom remain on fixed slots. Since Step 8 (#740), fixed slots also
+[reserve cores](#step-8-740--implemented-cores-reserved-on-fixed-slots), except on deploy workers.
 
 ---
 
@@ -97,7 +100,8 @@ An older worker that omits `headroom` continues to work; its headroom reads as u
      non-Garimpo builds such as GitHub runner jobs, with `VmRSS` fallback or cgroup v2 when
      `--daemon-cgroup` is set). The daemon container's memory limit is supplied via the
      Kubernetes Downward API (`resourceFieldRef` targeting `nix-daemon`), requiring no host
-     `/sys` or cgroup mounts.
+     `/sys` or cgroup mounts. The worker also reports that pod's CPU limit as its number of cores
+     ([Step 8](#2-how-many-cores-a-worker-has)).
   Reporting against the tightest limit ensures containerized workers such as `homelab-2`
   (Kubernetes pod `resources.limits.memory` for both the worker and the Nix daemon pod) and
   cgroup-limited Nix daemons never report the host node's unreserved total as free.
@@ -287,8 +291,8 @@ timestamps, resource numbers, and validated `/nix/store/<hash>-<name>.drv` deriv
 paths, and closes the connection. No command lines, environment variables, PIDs, or build
 logs leave the daemon pod. Because pull-request builds run as the same user under
 `sandbox = false`, the worker validates and bounds every field from the observer, rejects
-forged builder-prefixed stderr lines, and keeps Step 1's rule that only default-branch
-attempts set expected sizes.
+forged builder-prefixed stderr lines, and keeps Step 1's rule that a pull request can't lower an
+expected size.
 
 ### 3. Expected Job Size Rule and Anti-Gaming
 
@@ -310,10 +314,14 @@ Every job has a computed expected size for its `(project_id, job_name, required_
   **`2,000 millicores` (2.0 cores)** (`DEFAULT_EXPECTED_MEMORY_MIB`,
   `DEFAULT_EXPECTED_CORES_MILLICORES`), matching one current CI slot share
   (`CI_SLOT_MEMORY_MIB_DEFAULT`).
+- **Floors:** the expected size is never below the newest default-branch attempt, nor below the p90
+  of the *full builds* of the key, on the default branch and in pull requests. Without this, a
+  build that compiled nothing would make a job look small
+  ([Step 7](#3-a-build-that-compiled-nothing)).
 - **Anti-gaming:** Sizes come strictly from OS/kernel measurement on the worker—never from
-  `ci.toml`, flake outputs, or job logs—and pull-request runs (`is_default_branch = false`)
-  never enter the expected-size baseline. Nothing a pull request controls can lower a job's
-  expected size.
+  `ci.toml`, flake outputs, or job logs. Pull-request runs (`is_default_branch = false`) only count
+  for that floor, so they can raise an expected size but never lower it. Nothing a pull request
+  controls can lower a job's expected size.
 
 ### 4. Measurement Overhead
 
@@ -375,7 +383,8 @@ Budget leasing activates on the `build` lane only when **all** of the following 
    omit this field and continue using fixed slots unchanged).
 3. The worker's live headroom is **fresh** (`<= 30s` old) and includes both
    `cores_free_millicores` and `memory_available_mib`. If headroom is unknown or stale, leasing
-   falls back to fixed slots (`max_concurrency`, reduced by `blocked_ci_slots`).
+   falls back to fixed slots (`max_concurrency`, reduced by `blocked_ci_slots`), which still can't
+   reserve more cores than the budget has (Step 8).
 
 When a job is leased under budget mode, its resolved `(leased_expected_memory_mib,
 leased_expected_cores_millicores)` is snapshotted on the `jobs` row (and cleared on requeue/rerun).
@@ -505,7 +514,7 @@ The operator sets one rule per worker, on `/machines` or with `garimpo admin wor
 | Rule | CLI | Accepts |
 | --- | --- | --- |
 | `any_run` | `--accept any-run` | Every run that garimpo runs at all |
-| `person_pushed` | `--accept person-pushed` | Commits that a person pushed |
+| `person_pushed` | `--accept person-pushed` | Human pushes and explicitly approved held runs |
 | `named_projects` | `--accept-project <slug>` (repeatable) | Every run of the named projects |
 
 `named_projects` with an empty list (`--accept nothing`) accepts nothing. It is the most
@@ -520,9 +529,19 @@ priority, and it is still the bot's code.
   `User` is a person, `Bot` is a bot, anything else is unknown.
 - The **first** push of a commit in a project counts, and the row is immutable. A person who
   reopens a bot's pull request, reruns it, or fast-forwards a branch to it does not make it theirs.
-- `person_pushed` refuses a commit whose pusher is unknown.
+- `person_pushed` refuses a commit whose pusher is unknown unless a person starts the held run.
 - A push by a `User` that the project does not trust is not recorded, so it cannot claim a commit.
 - The commit author and message, which the pushed code controls, are never read.
+- **A person who starts a [held run](../gitops-runbook.md#hold-bot-pull-requests) vouches for its
+  commit** (#779): with **Run now**, `/garimpo run` or `trigger_run`. `person_pushed` then accepts
+  that run (`runs.vouched_by_person`), also when it runs again. Otherwise a job that only a
+  `person_pushed` worker can run would wait until somebody pushes. The commit stays the bot's in
+  every other run, such as a push to the default branch. A held run can also start because GitHub
+  sends another event for its commit: a person reopened the pull request, or the project no longer
+  holds bot runs. Nobody vouched for that run.
+- An agent with a `write` token or a person's GitHub account counts as that person. It can thus
+  bring a bot's code to a `person_pushed` worker before anybody has read it. To rule that out, let
+  the worker accept only projects without bots.
 - "A person" is any `User` that the project trusts, so it includes a trusted collaborator.
 
 **The default branch follows the same rule.** A merge made by a person on GitHub creates a new
@@ -532,9 +551,9 @@ own merge or push to the default branch stays the bot's, and so does a bot's com
 the default branch by fast-forward.
 
 A refused job is never handed out, even when every other worker is down. The filter is in the
-query that finds jobs for a worker (`worker_accepts_commit`), so it covers every lane and batch
-jobs. The job waits and says why. A code rule doesn't change what a worker may publish to a
-cache, or how its paths are trusted.
+query that finds jobs for a worker. It checks `worker_accepts_commit` and the run's approval in
+every lane, including batch jobs. The job waits and says why. A code rule doesn't change what a
+worker may publish to a cache, or how its paths are trusted.
 
 ### 3. The Score
 
@@ -579,7 +598,7 @@ worker does not get it and is given the next job in lease order that is its own.
 - **Several jobs at once:** each offer uses up room on the better worker for the rest of that
   request, so a long queue is shared out and does not all wait for one machine.
 - **No room elsewhere:** a better worker without room makes nobody wait.
-- **Aged jobs** (ready for more than one hour) are never offered. The first able worker gets them.
+- **Aged jobs** (ready for more than 45 minutes) are never offered. The first able worker gets them.
 - **Unknown or stale headroom** (older than 30 seconds, Step 1) never makes another worker wait.
   A worker whose own headroom is unknown yields to any able worker with known headroom and room,
   for the same 15 seconds. If nobody's headroom is known, the first worker that asks gets the job.
@@ -596,6 +615,7 @@ lease order, aging, and budget reservations.
   take it within 15 s`.
 - Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
   `paused below memory floor on homelab-2`, `draining for job #412 on homelab-2`,
+  `no able worker has 6.0 cores that no other job has reserved`,
   `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or
   `offered to desktop for up to 15 s`.
 - Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as
@@ -691,17 +711,28 @@ The worker reads these signals every 5 seconds:
 | `diskUsedPercent` | 80 | 85 | 78 | The fuller disk of the store and the state directory |
 | `cpuStallPercent` | 50 | 80 | 40 | `some avg10` of the slices that hold no CI (Linux) |
 | `memoryStallPercent` | 5 | 10 | 4 | `full avg10` of `/proc/pressure/memory`; the kernel's level on macOS |
-| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of `/proc/pressure/io` (Linux) |
+| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of CI cgroups, else `/proc/pressure/io` (Linux) |
 | `loadPercent` | 150 | 250 | 120 | Load of 1 minute as a percent of the cores (macOS) |
 
-1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. It takes jobs
-   again once every signal has stayed clear for 1 minute.
+1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. Each signal has a
+   hold of its own, which ends when that signal is clear: for the disk at the first check, for the
+   others after 1 minute, because they go up and down. A signal that only comes near its limit
+   prolongs no other hold. The worker takes jobs again when no hold is left.
 2. **Shed:** after two checks in a row at the second limit, it gives back the job that is cheapest to
    redo, then looks again after 20 seconds. Builds go first, then batch jobs, downloads and
    evaluations, and among builds the one that started last goes first, because it loses the least work.
 3. **Stop everything:** only for the owner's hard vetoes, which are the availability gate's checks (a
    game, a recording, a backup, `systemd-inhibit`, the GPU, battery power) and a pause. The gate is
    checked every 5 seconds, 15 with the GPU check and on macOS.
+
+The gate's reason shows the worst hold with its value at the last check, for example
+`disk 79% full, limit 80%, jobs again below 78% (/nix/store)`. The path is the fuller of the two disks
+that the worker measures, `/nix/store` and its state directory. The heartbeat measures the same two in
+the same way, as `nix_store_disk_free_mib` and `disk_free_mib`. It also reports `/` as
+`root_disk_free_mib`, which starts no hold. On Linux the percentage is the one of `df`. On macOS it
+counts the whole APFS container, because its volumes share the free space. The worker's log has a line
+when a hold opens and one when it ends, with the value that opened it (`opened_with`) and the value now
+(`now`). A hold whose signal can't be read any more ends after 1 minute, and that line has no `now`.
 
 With budgets, the gate no longer checks the disk or the owner's idle time by default. Each check is
 still there for a host that sets it, and then stops everything as before.
@@ -723,18 +754,20 @@ alone don't reach it. With budgets, the NixOS module runs a **second Nix daemon*
 - It runs in `garimpo-worker.slice`, so its builds count against the slice's `MemoryHigh` (the away
   budget) and `MemoryMax` (5/4 of it). A build that outgrows the limit is killed without touching the
   owner's programs, the other builds or the daemon.
-- `garimpo.slice` and `garimpo-worker.slice` have `CPUWeight=idle`, a weight of 3 against 100, and
-  the daemon runs with `SCHED_IDLE`, `Nice=19` and the idle IO class. The weight has to be on
-  `garimpo.slice` too, because it is that slice which competes with `user.slice`.
+- `garimpo.slice` and `garimpo-worker.slice` have `CPUWeight=10` and `IOWeight=10` (against `100`
+  for `user.slice`), and the daemon runs with `SCHED_OTHER`, `Nice=10` and the `best-effort` IO
+  class so builds yield to the owner without starving behind background daemons. The weight has to
+  be on `garimpo.slice` too, because it is that slice which competes with `user.slice`.
 - The host's own daemon keeps its priority, and the worker can't reach its socket. Both daemons use
   the same store and database, which Nix supports: each connection already has its own process.
 
-**The owner's share is at least 90% of the CPU** when CI and the owner both want every core. The
-check `nixosWorkstationShare` measures it: the owner got 98.7% and their program ran at 97% of its
-speed alone, with three builds on three cores. The share covers CPU time. Builds also compete for
-CPU caches, memory bandwidth and boost clocks, which no priority controls. The IO class counts only
-with the `bfq` and `mq-deadline` schedulers, and `IOWeight` only with `bfq` or `io.cost`; on an NVMe
-disk with the scheduler `none`, `ioStallPercent` is the protection.
+**The owner's share is ~91% of the CPU** (`100 / (100 + 10)`) when CI and the owner both want every
+core. The check `nixosWorkstationShare` asserts at least 85% CPU share and 80% speed (measuring
+~91% CPU share and ~93% of its speed alone, with three builds on three cores). The share covers CPU
+time. Builds also compete for CPU caches, memory bandwidth and boost clocks, which no priority
+controls. The IO class counts only with the `bfq` and `mq-deadline` schedulers, and `IOWeight` only
+with `bfq` or `io.cost`; on an NVMe disk with the scheduler `none`, `ioStallPercent` is the
+protection.
 
 **macOS** has no cgroups. The module runs the second daemon with launchd at `Nice=19`, with
 `ProcessType=Background` and low-priority IO, which its builds inherit. Nothing caps their memory:
@@ -843,8 +876,8 @@ no new job, then gives back one job at a time.
 - **The floor moves the limits:** a hold starts at least 2048 MiB above `budget_memory_floor_mib`, so
   the worker stops on its own before the server's floor does. The heartbeat's answer carries the
   floor.
-- **Only by budget:** with fixed slots the worker ignores these signals, so `--fixed-slots` is still a
-  full way back. The worker learns it from the next heartbeat, within 10 seconds.
+- **Only by budget:** with fixed slots the worker ignores these signals, so `--fixed-slots` still turns
+  all of this off. The worker learns it from the next heartbeat, within 10 seconds.
 - **Unreadable signals count as pressure.** A kernel without PSI can't lease by budget at all: the
   worker reports `supports_budget_leasing = false`.
 
@@ -868,3 +901,178 @@ how to work it out.
 more, and a disk that gets busy. New leases stop above the floor, and start again after a minute without
 pressure. An end-to-end test runs the real worker against the real server with a memory limit that no
 machine meets.
+
+## Step 7 (#723 — Implemented): The Memory of the Nix Daemon
+
+All Nix builds of `homelab-2` run inside one Nix daemon, in a pod with a limit of 10 GiB. Between 09:00
+and 14:05 UTC on 2026-12-26, that daemon restarted about 12 times. Kubernetes only keeps the reason of
+the last restart, and that one was an out-of-memory kill. Each time, every build in the daemon died, and
+the jobs ended with "maybe it crashed?". Two things were wrong. Fixed slots never compared the size of a
+job with the memory of the worker, so `test` (10,292 MiB) went to a daemon that can't hold it. And the
+expected size of `server` was 262 MiB, although it compiles the whole server.
+
+### 1. What the Worker Reports
+
+A worker that has a Nix daemon observer sends the daemon's memory limit in each heartbeat. The
+observer gets it from `--daemon-memory-limit-bytes`, or from the daemon's cgroup with
+`--daemon-cgroup`. On `homelab-2` the Kubernetes Downward API fills in the option from the pod's own
+limit, so the number is only in one place. The server needs no setting, and a changed limit counts
+from the first heartbeat after the pod restarts with it.
+
+- The server stores the limit (`workers.nix_daemon_memory_limit_mib`) and works out the **room** for
+  builds: the limit minus 1 GiB, or minus a quarter of a limit below 4 GiB. That part is for the
+  daemon itself, the evaluator's requests to it and measurements that are a little low. `homelab-2` has
+  a room of 9,216 MiB.
+- While the observer doesn't answer, for example because the daemon restarts, the last limit stays.
+- A worker without an observer, or whose daemon has no limit, sends nothing and has no such bound.
+
+### 2. The Rule
+
+The bound applies to the build lane of each worker with a limit, on fixed slots and by budget. Free
+memory is the room minus the expected memory of the build jobs that the worker holds. Each lease
+records that size (`jobs.leased_expected_memory_mib`), so the sum of the leases never exceeds the room.
+
+- **A job larger than the room** never goes to this worker, and the worker doesn't see it: it takes the
+  next job, and its batch runs don't wait for the large one. If no other worker can run the job now, it
+  waits. A fallback worker that can't hold a lost job doesn't keep it from the others either.
+- **A job that fits the room but not what is free** waits. On fixed slots, no job behind it passes it, so
+  it can't starve. By budget, the [bounded skips](#3-hard-bounds) apply.
+- **A job without a measured size** counts as 2,048 MiB, or as one slot's share of the room if that is
+  less.
+- **By budget**, the budget's memory is at most the room. A job larger than the budget still runs alone,
+  but only up to the room.
+- **Not counted:** evaluations run in the worker's pod, which has its own limit. Cached builds only
+  download.
+
+The rule uses the leases and not the daemon's available memory. The page cache of a build counts as used
+memory there, so a daemon that is nearly idle can look full, and a large job would never start.
+
+If a build uses more than its expected size, the sum of the real use can still pass the limit. The next
+lease then knows the larger size: a measured attempt on the default branch counts at once, also one
+that failed, and so does an earlier attempt of the same job.
+
+### 3. A Build That Compiled Nothing
+
+`server` is a set of small builds. On `main`, most of them come from the store, because the pull request
+has just built them. The job then uses 10 to 15 seconds of CPU and 130 MiB. A pull request that changes
+the server compiles for 24 minutes of CPU time and used 8,973 MiB. Only samples of the default branch
+counted, and all of them were small.
+
+So the expected size now has a floor: the p90 of the last 20 **full builds**. A full build used at least a
+quarter of the CPU time of the busiest of the last 40 samples of that key. The floor is computed for the
+default branch and for pull requests separately, and the larger one counts.
+
+A pull request can raise a size this way. At worst, a job then waits for a larger worker until newer
+samples replace that one, or for 30 days.
+
+### 4. When It Still Runs Out of Memory
+
+The worker counts the kernel's kills (`oom_kill` in `/proc/vmstat`) from the start of the job. If the
+connection to the daemon breaks and the count went up, the job's summary says "out of memory on homelab-2
+(limit 10 GiB)" and not "Nix daemon disconnected". The count is the node's, so a kill in another pod
+during the same job can be the wrong reason when the daemon restarts for another one.
+
+The attempt runs again like after any [infrastructure failure](../worker.md#automatic-retries).
+`garimpo.jobs.out_of_memory` counts it for the worker and the check, and the Sentinel probe
+`garimpo-out-of-memory` opens one inbox item per worker.
+
+For a build on a limited daemon, the server saves the limit and worker name at lease time.
+If the worker reports a memory kill, the limit becomes a floor on the job's expected memory
+for 30 days. Even after the retry avoidance expires, a daemon with the same or a smaller limit
+has too little room. A step measures its command and descendants. A separate Nix daemon builds
+outside that process tree, so a small peak on a successful retry cannot rule out a large build.
+
+If the lease overlapped another build lease, either build might have caused the kill. The floor
+then applies only to retries and reruns of that job. The server marks both leases when they
+overlap, since the other build may finish before the kill report arrives. For a solo build the
+floor also applies to later runs of the same project, job name and architecture on any branch.
+
+### 5. What You Can See
+
+- `/machines`, `garimpo admin worker list` and `nix_daemon_memory` in MCP `list_workers` show the limit
+  and the room.
+- A waiting job says `homelab-2 can't run it: it needs 10.1 GiB, and the Nix daemon there has 9.0 GiB
+  for builds` or `waiting for 6.5 GiB of the Nix daemon's memory on homelab-2`.
+
+### 6. Tests
+
+`database/tests/placement.rs` leases six jobs to `homelab-2` in six orders, on fixed slots and by budget.
+The four large sizes were measured on 2026-12-26: `test`, `server`, `clippy` and `quickstartFlags`. No
+plan leases more than the room, and `test` never starts there. Another test gives `homelab-2` and the
+desktop one run, and `test` goes to the desktop.
+
+---
+
+## Step 8 (#740 — Implemented): Cores Reserved on Fixed Slots
+
+Step 2 reserves CPU and memory for each build, but only on a worker with a budget. A worker with fixed
+slots counted jobs and, since Step 7, the memory of its Nix daemon, but not cores. So four builds that
+each use 6 cores could start on 8 cores. Now such a worker reserves the measured cores of each job too.
+
+### 1. What a Job Reserves
+
+The server writes `jobs.reserved_cores_millicores` when it leases a job, and clears it when the job
+goes back to the queue. The column is set only for jobs that count against the cores of their worker:
+
+| Lane | Fixed slots | Budget |
+| --- | --- | --- |
+| Build | Expected cores | Expected cores, as `leased_expected_cores_millicores` |
+| Evaluation | Expected cores | Nothing: live free cores show it |
+| Cached build | Nothing | Nothing |
+| Batch | The target's `cpu_millicores` | The same with the owner's budget, else nothing |
+
+- **Expected cores** come from [Step 1](#3-expected-job-size-rule-and-anti-gaming): the p90 of up to 20
+  attempts on the default branch, raised by the latest one, by
+  [full builds](#3-a-build-that-compiled-nothing) and by earlier attempts of the same job.
+- **A job without measurements** counts as 2.0 cores, or as one slot's share of the cores if that is
+  less. So builds that nobody has measured still fill every slot of a small worker.
+- A deploy worker reserves nothing. A worker so old that it asks for any kind of job in one request
+  reserves only the cores of its batch jobs.
+
+### 2. How Many Cores a Worker Has
+
+It is the `cpu_cores` of its heartbeat, or the budget's cores while a worker with a budget is on fixed
+slots because its headroom is unknown.
+
+With `--nix-daemon-observer`, the builds run in the Nix daemon's pod and not in the worker's. So the
+worker reports the CPU limit of that pod, but never more CPUs than the node has. Before, `homelab-2`
+reported the 8 cores of its own pod, which run no build. The worker keeps the last limit when the
+observer doesn't answer.
+
+### 3. When a Build Waits
+
+A build starts on a free slot when its expected cores fit into what is left, or when no other build
+runs on the worker. The second rule lets a build that is larger than the worker run, and it means that
+evaluations and batch jobs can never keep every build out. In both cases, the build also has to fit in
+[the memory of the Nix daemon](#2-the-rule).
+
+- **No build passes another.** If the first build in line doesn't fit, the worker starts none until
+  one ends. A large build can't starve behind small ones, and the
+  [aging bounds](002-slots-and-runs.md#budget-based-build-leasing-and-skipping) for fixed slots stay
+  as they were.
+- **Evaluations and cached builds never wait** for cores. An evaluation reserves its own, so fewer
+  builds start beside it.
+- **Batch jobs** don't take the cores that a waiting build needs: while one waits for cores, no batch
+  job starts. A build that waits only for the Nix daemon's memory doesn't stop them.
+- **Offers:** a better worker without enough unreserved cores has no room, so nobody waits for it.
+- **`--cores` stays unset.** The reservation decides when a build starts, and `/etc/nix/nix.conf` still
+  decides how many threads it gets.
+- **Memory** is reserved only out of the Nix daemon's limit (Step 7). The rest still takes a budget.
+
+### 4. Seeing It
+
+A waiting build says `no able worker has 6.0 cores that no other job has reserved`. If it lacks both the
+Nix daemon's memory and cores on a worker, it names the memory.
+[worker.md](../worker.md#cores-reserved-on-each-worker) has a query for the reserved and the available
+cores of each worker.
+
+### 5. Going Back
+
+There is no switch. A worker that should start more builds needs more cores: a higher CPU limit on its
+Nix daemon, or a budget. A server from before this step ignores the column, so rolling back is safe.
+
+### 6. Tests
+
+`database/tests/placement.rs` covers builds that wait for cores, a build larger than the worker,
+evaluations, batch jobs, unmeasured builds, a budget without headroom, offers, and a worker that also
+has a limit on its Nix daemon's memory.

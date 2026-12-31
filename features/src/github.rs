@@ -842,10 +842,14 @@ async fn release_run_for_comment(
     let Some(held) = held else {
         return Ok(ignored("the pull request has no held run"));
     };
-    if original.is_some_and(|original| held.created_at > original.at) {
+    if held.created_at > comment.created_at
+        || original.is_some_and(|original| held.created_at > original.at)
+    {
         return Ok(ignored("the held run is newer than the comment"));
     }
-    let Some(released) = crate::ci_runs::release_run_in_tx(connection, held.id).await? else {
+    let start = database::queries::ci_runs::HeldRunStart::ByPerson;
+    let Some(released) = crate::ci_runs::release_run_in_tx(connection, held.id, start).await?
+    else {
         unreachable!("run {} was held in this serializable transaction", *held.id);
     };
     let Some(job) = released.jobs.first() else {
@@ -1292,8 +1296,10 @@ pub fn run_check_run_output(
 
 #[must_use]
 pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    format!("{trimmed}/runs/{}", *run_id)
+    sentinel::config::ConsoleUrl::parse(base_url).map_or_else(
+        |_| format!("{}/runs/{}", base_url.trim_end_matches('/'), *run_id),
+        |console| console.run(*run_id),
+    )
 }
 
 fn format_terminal_summary(
@@ -2443,7 +2449,14 @@ where
 }
 
 #[derive(serde::Deserialize)]
+struct WebhookPullRequestHead {
+    sha: String,
+}
+
+#[derive(serde::Deserialize)]
 struct WebhookPullRequestBody {
+    body: Option<String>,
+    head: Option<WebhookPullRequestHead>,
     number: Option<i64>,
     state: Option<String>,
     merged: Option<bool>,
@@ -2461,7 +2474,7 @@ struct WebhookPullRequestPayload {
 
 fn extract_pull_request_webhook_record(
     payload: &[u8],
-) -> Result<database::queries::pull_requests::PullRequestRecord, String> {
+) -> Result<(database::queries::pull_requests::PullRequestRecord, WebhookPullRequestBody), String> {
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: WebhookPullRequestPayload =
         serde_json::from_slice(payload).map_err(|error| format!("invalid JSON: {error}"))?;
@@ -2519,12 +2532,15 @@ fn extract_pull_request_webhook_record(
             .map_err(|error| {
                 format!("invalid pull_request.updated_at '{raw_updated_at}': {error}")
             })?;
-    Ok(database::queries::pull_requests::PullRequestRecord {
-        number,
-        author,
-        state,
-        github_updated_at,
-    })
+    Ok((
+        database::queries::pull_requests::PullRequestRecord {
+            number,
+            author,
+            state,
+            github_updated_at,
+        },
+        pr,
+    ))
 }
 
 async fn observe_pull_request_webhook_in_tx(
@@ -2540,7 +2556,7 @@ async fn observe_pull_request_webhook_in_tx(
     let Some(project_id) = project_id else {
         return Ok(());
     };
-    let record = match extract_pull_request_webhook_record(payload) {
+    let (record, pr) = match extract_pull_request_webhook_record(payload) {
         Ok(record) => record,
         Err(reason) => {
             tracing::warn!(
@@ -2552,6 +2568,30 @@ async fn observe_pull_request_webhook_in_tx(
         },
     };
     database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await?;
+    if matches!(action, Some("opened" | "reopened" | "synchronize" | "edited" | "closed"))
+        && database::queries::before_merge::lock_enabled(connection, project_id).await?
+    {
+        let snapshot = if record.state == database::types::PullRequestState::Open {
+            let Some(head) =
+                pr.head.and_then(|head| database::types::Commit::try_from(head.sha.as_str()).ok())
+            else {
+                tracing::warn!(project_id = *project_id, "missing or invalid checklist head");
+                return Ok(());
+            };
+            database::queries::before_merge::Snapshot::open(
+                record.number,
+                record.github_updated_at,
+                head,
+                pr.body.as_deref().and_then(crate::before_merge::unchecked),
+            )
+        } else {
+            database::queries::before_merge::Snapshot::closed(
+                record.number,
+                record.github_updated_at,
+            )
+        };
+        crate::before_merge::observe_locked(connection, project_id, &snapshot).await?;
+    }
     if crate::machine_minutes::is_label_change(event_name.as_str(), action) {
         crate::machine_minutes::enqueue_for_label_change(connection, project_id, record.number)
             .await?;
@@ -3568,7 +3608,13 @@ async fn evaluate_parsed_webhook_in_tx(
         );
         if !(project.hold_bot_pull_requests
             && create_input.trigger.pr_sender_is_bot() == Some(true))
-            && crate::ci_runs::release_run_in_tx(connection, existing_run_id).await?.is_some()
+            && crate::ci_runs::release_run_in_tx(
+                connection,
+                existing_run_id,
+                database::queries::ci_runs::HeldRunStart::ByWebhook,
+            )
+            .await?
+            .is_some()
         {
             tracing::info!(
                 run_id = *existing_run_id,
@@ -4255,6 +4301,7 @@ mod tests {
                     enabled: true,
                     managed_in_git: true,
                     hold_bot_pull_requests: false,
+                    before_merge_check: false,
                     created_at: now,
                     updated_at: now,
                 };
@@ -4661,6 +4708,7 @@ mod tests {
             enabled: true,
             managed_in_git: false,
             hold_bot_pull_requests: false,
+            before_merge_check: false,
             created_at: now,
             updated_at: now,
         };

@@ -197,17 +197,33 @@ fn rejects_config_exceeding_byte_limit_and_accepts_exact_limit() {
 }
 
 #[test]
-fn rejects_empty_target_list_and_too_many_targets() {
-    let empty_input = r#"
+fn accepts_schedules_without_targets_and_rejects_a_config_with_neither() {
+    let neither = r#"
 [project]
-slug = "empty"
-repo_url = "https://github.com/lorenzolfm/empty"
+slug = "nightly"
+repo_url = "https://github.com/lorenzolfm/nightly"
 default_branch = "main"
 "#;
+    let error = project_config::parse(neither).unwrap_err();
+    assert_eq!(error.as_ref(), [project_config::ValidationError::NoTargetsOrSchedules]);
+    assert!(error.to_string().contains("triggers.schedules"), "{error}");
 
-    let error = project_config::parse(empty_input).unwrap_err();
-    assert_eq!(error.as_ref(), [project_config::ValidationError::NoTargets]);
+    let scheduled = format!("{neither}\n[[triggers.schedules]]\ncron = \"0 1 * * *\"\n");
+    let config = project_config::parse(&scheduled).unwrap();
+    assert_eq!(config.fuzz_targets(), []);
+    assert_eq!(config.mutation_targets(), []);
+    assert_eq!(config.triggers().schedules().len(), 1);
 
+    let bad_schedule = scheduled.replace("0 1 * * *", "* * * * *");
+    let error = project_config::parse(&bad_schedule).unwrap_err();
+    assert!(
+        !error.as_ref().contains(&project_config::ValidationError::NoTargetsOrSchedules),
+        "{error}"
+    );
+}
+
+#[test]
+fn rejects_too_many_targets() {
     let mut parts = vec![String::from(
         "[project]\nslug = \"many\"\nrepo_url = \"https://github.com/org/many\"\n\
          default_branch = \"main\"\n",
@@ -1423,4 +1439,170 @@ fn validates_trigger_schedules_defaults_limits_and_errors() {
         project_config::parse(&too_many).unwrap_err().into_vec(),
         vec![project_config::ValidationError::TooManyTriggerSchedules { count: max + 1, max }],
     );
+}
+
+#[test]
+fn validates_stryker_mutation_target_directory_package_and_scope() {
+    let valid = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "frontend-stryker"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+directory = "frontend/"
+scope = ["--concurrency", "2", "--mutate", "src/lib/**/*.ts"]
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+
+[[mutation_targets]]
+name = "root-stryker"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+default_duration_seconds = 1800
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 2000
+memory_mib = 2048
+"#;
+    let parsed = project_config::parse(valid).unwrap();
+    assert_eq!(parsed.mutation_targets().len(), 2);
+    assert_eq!(parsed.mutation_targets()[0].tool(), project_config::MutationTool::Stryker);
+    assert_eq!(parsed.mutation_targets()[0].directory(), Some("frontend"));
+    assert_eq!(parsed.mutation_targets()[0].package(), None);
+    assert_eq!(parsed.mutation_targets()[1].tool(), project_config::MutationTool::Stryker);
+    assert_eq!(parsed.mutation_targets()[1].directory(), None);
+
+    let invalid = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "stryker-bad"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+package = "web"
+directory = "../frontend"
+scope = [
+  "--reporters",
+  "html",
+  "--jsonReporter.fileName=/tmp/out.json",
+  "--inPlace",
+  "--tempDirName=tmp",
+  "--buildCommand=id",
+  "-bid",
+  "--commandRunner.command=id",
+  "--testRunner=command",
+  "--plugins=evil",
+  "--configFile=evil.mjs",
+  "--",
+]
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+
+[[mutation_targets]]
+name = "cargo-with-dir"
+image = "ghcr.io/lorenzolfm/web-app-mutants:main"
+tool = "cargo_mutants"
+directory = "crates/core"
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+
+[mutation_diff]
+enabled = true
+target = "stryker-bad"
+timeout_seconds = 600
+"#;
+    let errors = project_config::parse(invalid).unwrap_err().into_vec();
+    assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
+        path: String::from("mutation_targets[0].package"),
+        field: "package",
+        tool: "stryker",
+    }));
+    assert!(errors.contains(&project_config::ValidationError::InvalidMutationDirectory {
+        path: String::from("mutation_targets[0].directory"),
+        value: String::from("../frontend"),
+    }));
+    for (idx, value) in [
+        (0, "--reporters"),
+        (2, "--jsonReporter.fileName=/tmp/out.json"),
+        (3, "--inPlace"),
+        (4, "--tempDirName=tmp"),
+        (5, "--buildCommand=id"),
+        (6, "-bid"),
+        (7, "--commandRunner.command=id"),
+        (8, "--testRunner=command"),
+        (9, "--plugins=evil"),
+        (10, "--configFile=evil.mjs"),
+        (11, "--"),
+    ] {
+        assert!(errors.contains(&project_config::ValidationError::InvalidScopeArg {
+            path: format!("mutation_targets[0].scope[{idx}]"),
+            value: String::from(value),
+        }));
+    }
+    assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
+        path: String::from("mutation_targets[1].directory"),
+        field: "directory",
+        tool: "cargo_mutants",
+    }));
+    assert!(errors.contains(&project_config::ValidationError::MutationFieldNotAllowed {
+        path: String::from("mutation_diff.target"),
+        field: "mutation_diff",
+        tool: "stryker",
+    }));
+
+    let positional_config = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "frontend"
+image = "ghcr.io/lorenzolfm/web-app-stryker:main"
+tool = "stryker"
+scope = ["evil.config.mjs"]
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+"#;
+    assert_eq!(
+        project_config::parse(positional_config).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::InvalidScopeArg {
+            path: String::from("mutation_targets[0].scope[0]"),
+            value: String::from("evil.config.mjs"),
+        }]
+    );
+
+    let unknown_tool = r#"
+[project]
+slug = "web-app"
+repo_url = "https://github.com/lorenzolfm/web-app"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "other"
+image = "ghcr.io/lorenzolfm/web-app-other:main"
+tool = "mutmut"
+default_duration_seconds = 1800
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048
+"#;
+    assert!(matches!(
+        project_config::parse(unknown_tool).unwrap_err().into_vec().as_slice(),
+        [project_config::ValidationError::Syntax { .. }]
+    ));
 }

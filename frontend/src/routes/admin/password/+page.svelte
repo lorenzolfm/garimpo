@@ -1,13 +1,13 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import {
-    AlertBanner,
-    Button,
-    FormField,
-    SelectInput,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { createGuardedEnhance } from "$lib/form-submit";
+  import { assertInvariant } from "$lib/invariant";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -17,6 +17,18 @@
     form?.secondFactorKind === "recovery" ? "recovery" : "totp",
   );
   let submitting = $state(false);
+
+  const passwordEnhance = createGuardedEnhance({
+    isPending: () => submitting,
+    onStart: () => {
+      submitting = true;
+    },
+    onFinish: () => {
+      assertInvariant(submitting, "passwordEnhance must own submitting state");
+      submitting = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
 </script>
 
 <div class="mx-auto max-w-xl space-y-6">
@@ -41,17 +53,7 @@
   {/if}
 
   <SurfaceCard as="section" padding="md">
-    <form
-      method="POST"
-      use:enhance={() => {
-        submitting = true;
-        return async ({ update }) => {
-          submitting = false;
-          await update({ refreshAll: true });
-        };
-      }}
-      class="space-y-4"
-    >
+    <form method="POST" use:enhance={passwordEnhance} class="space-y-4">
       <FormField for="currentPassword" label="Current Password">
         <TextInput
           id="currentPassword"
@@ -84,39 +86,16 @@
         />
       </FormField>
 
-      {#if totpEnabled}
-        <div class="space-y-2 border-t border-border-subtle pt-4">
-          <FormField for="secondFactorKind" label="Second Factor">
-            <SelectInput
-              id="secondFactorKind"
-              name="secondFactorKind"
-              bind:value={secondFactorKind}
-            >
-              <option value="totp">Authenticator code (TOTP)</option>
-              <option value="recovery">One-time recovery code</option>
-            </SelectInput>
-          </FormField>
-
-          <FormField
-            for="secondFactorCode"
-            label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-            class="pt-1"
-          >
-            <TextInput
-              id="secondFactorCode"
-              name="secondFactorCode"
-              type="text"
-              required
-              mono
-              autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
-              inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
-              placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-            />
-          </FormField>
-        </div>
-      {:else}
-        <input type="hidden" name="secondFactorKind" value="none" />
-      {/if}
+      <SecondFactorFields
+        enabled={totpEnabled}
+        hiddenFallback
+        kindId="secondFactorKind"
+        codeId="secondFactorCode"
+        kindName="secondFactorKind"
+        codeName="secondFactorCode"
+        layout="stacked"
+        bind:kind={secondFactorKind}
+      />
 
       <Button type="submit" variant="primary" fullWidth disabled={submitting}>
         {submitting ? "Updating password..." : "Update password"}

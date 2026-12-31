@@ -39,11 +39,6 @@ pub(crate) async fn stored(
                 .await?
                 .map(|found| database::queries::inbox::Item::Insight(found.insight.id))
         },
-        crate::inbox::item::ItemId::Suggestion(public_id) => {
-            database::queries::suggestions::get(connection, *public_id).await?.map(|detail| {
-                database::queries::inbox::Item::Suggestion(detail.listed.suggestion.id)
-            })
-        },
     })
 }
 
@@ -147,25 +142,6 @@ pub async fn archive(
                     database::queries::insights::DismissInsightOutcome::NotOpen if is_checked => {},
                     database::queries::insights::DismissInsightOutcome::NotOpen => {
                         return Ok(DeedOutcome::NotNow("this insight isn't open"));
-                    },
-                }
-            },
-            crate::inbox::item::ItemId::Suggestion(public_id) => {
-                let text = crate::analyses::verify::prose(&text)
-                    .unwrap_or_else(|| unreachable!("each reason has a name"));
-                match database::queries::suggestions::dismiss(connection, *public_id, &text).await?
-                {
-                    database::queries::suggestions::AnswerOutcome::Answered => {},
-                    database::queries::suggestions::AnswerOutcome::NotFound => {
-                        return Ok(DeedOutcome::NotFound);
-                    },
-                    database::queries::suggestions::AnswerOutcome::WrongState(_) if is_checked => {
-                    },
-                    database::queries::suggestions::AnswerOutcome::WrongState(_) => {
-                        return Ok(DeedOutcome::NotNow("this suggestion isn't new"));
-                    },
-                    database::queries::suggestions::AnswerOutcome::BeingStarted => {
-                        return Ok(DeedOutcome::NotNow("someone is starting it now"));
                     },
                 }
             },

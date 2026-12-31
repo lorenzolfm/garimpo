@@ -1,4 +1,6 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import { assertNever } from "$lib/invariant";
+import type { LifecycleState } from "$lib/visual-system";
 
 export type BackendErrorReason = "unreachable" | "timeout" | "configuration" | "invalid_response";
 
@@ -115,4 +117,17 @@ export function deriveOverviewState(
       ? { tone: "neutral", label: "Checking control plane…" }
       : { tone: "error", label: status.label },
   };
+}
+
+export function overviewBadgeState(overview: OverviewState): LifecycleState {
+  switch (overview.kind) {
+    case "checking":
+      return "in-progress";
+    case "connected":
+      return overview.checking ? "in-progress" : "online";
+    case "error":
+      return overview.checking ? "in-progress" : "failed";
+    default:
+      return assertNever(overview);
+  }
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const NOW_ISO = "2026-12-17T08:00:00.000Z";
 const VALID_FINGERPRINT_A = "aaaa1111bbbb2222";
@@ -13,6 +13,8 @@ const VALID_FINGERPRINT_D = "dddd7777eeee8888";
 let vite;
 /** @type {typeof import("../src/lib/morning-briefing")} */
 let briefing;
+/** @type {typeof import("../src/lib/machines")} */
+let machines;
 /** @type {typeof import("../src/routes/+page.server")} */
 let pageServer;
 /** @type {typeof import("svelte/server").render} */
@@ -21,15 +23,12 @@ let render;
 let cardsComponent;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   briefing = /** @type {typeof briefing} */ (
     await vite.ssrLoadModule("/src/lib/morning-briefing.ts")
   );
+  machines = /** @type {typeof machines} */ (await vite.ssrLoadModule("/src/lib/machines.ts"));
   pageServer = /** @type {typeof pageServer} */ (
     await vite.ssrLoadModule("/src/routes/+page.server.ts")
   );
@@ -127,6 +126,7 @@ function makeSlot(overrides = {}) {
     runPublicId: null,
     runState: null,
     hasCrashedJob: false,
+    failureReason: null,
     createdAt: NOW_ISO,
     updatedAt: NOW_ISO,
     shardIndex: null,
@@ -163,13 +163,7 @@ describe("morning briefing branch matching and parsers", () => {
     assert.equal(briefing.matchesDefaultBranch("refs/heads/main", ""), false);
   });
 
-  it("parses finding severities, states, and validated detail links", () => {
-    assert.equal(briefing.parseFindingSeverity("critical"), "critical");
-    assert.equal(briefing.parseFindingSeverity(" WARNING "), "warning");
-    assert.equal(briefing.parseFindingSeverity("info"), "info");
-    assert.equal(briefing.parseFindingSeverity(""), "unknown");
-    assert.equal(briefing.parseFindingSeverity("   "), "unknown");
-
+  it("parses finding states and validated detail links", () => {
     assert.equal(briefing.parseFindingState("open"), "open");
     assert.equal(briefing.parseFindingState("closed completed"), "closed completed");
     assert.equal(briefing.parseFindingState(""), "unknown");
@@ -195,7 +189,7 @@ describe("morning briefing branch matching and parsers", () => {
 });
 
 describe("deriveMorningBriefing", () => {
-  it("computes worker capacity totals, handles unknown workers, and skips revoked", () => {
+  it("computes worker capacity totals, excludes unknown and revoked, and counts paused", () => {
     const derived = briefing.deriveMorningBriefing(
       makeSources({
         workers: {
@@ -211,8 +205,8 @@ describe("deriveMorningBriefing", () => {
             }),
             makeWorker({ id: "3", status: "draining", maxConcurrency: 2 }),
             makeWorker({ id: "4", status: "offline", maxConcurrency: 8 }),
-            makeWorker({ id: "5", status: "revoked", maxConcurrency: 16 }),
-            makeWorker({ id: "6", status: "unknown", maxConcurrency: 3 }),
+            makeWorker({ id: "5", status: "revoked", maxConcurrency: 16, paused: true }),
+            makeWorker({ id: "6", status: "unknown", maxConcurrency: 3, paused: true }),
             makeWorker({ id: "7", status: "online", maxConcurrency: Number.NaN }),
             makeWorker({ id: "8", status: "gated", maxConcurrency: 1, acceptingWork: false }),
           ],
@@ -225,12 +219,174 @@ describe("deriveMorningBriefing", () => {
     assert.deepEqual(derived.capacity.data, {
       online: 3,
       gated: 1,
-      offline: 2,
+      offline: 1,
       draining: 1,
-      totalWorkers: 7,
-      totalSlots: 24,
+      paused: 1,
+      totalWorkers: 6,
+      totalSlots: 21,
       onlineSlots: 6,
+      heldSlots: 0,
     });
+  });
+
+  it("subtracts blockedCiSlots, counts paused across states, and matches summarizeFleet", () => {
+    const workers = [
+      makeWorker({ id: "1", status: "online", maxConcurrency: 4, blockedCiSlots: 2 }),
+      makeWorker({
+        id: "2",
+        status: "online",
+        maxConcurrency: 4,
+        paused: true,
+        acceptingWork: false,
+      }),
+      makeWorker({
+        id: "3",
+        status: "online",
+        maxConcurrency: 3,
+        blockedCiSlots: 5,
+      }),
+      makeWorker({ id: "4", status: "gated", maxConcurrency: 2, paused: true }),
+      makeWorker({ id: "5", status: "draining", maxConcurrency: 2, paused: true }),
+      makeWorker({ id: "6", status: "offline", maxConcurrency: 4, paused: true }),
+      makeWorker({ id: "7", status: "unknown", maxConcurrency: 8, paused: true }),
+      makeWorker({ id: "8", status: "revoked", maxConcurrency: 6, paused: true }),
+    ];
+
+    const derived = briefing.deriveMorningBriefing(
+      makeSources({ workers: { status: "ok", data: workers } }),
+      NOW_ISO,
+    );
+    const fleet = machines.summarizeFleet(workers);
+
+    assert.equal(derived.capacity.status, "ok");
+    assert.deepEqual(derived.capacity.data, {
+      online: fleet.online,
+      gated: fleet.gated,
+      offline: fleet.offline,
+      draining: fleet.draining,
+      paused: fleet.paused,
+      totalWorkers: fleet.online + fleet.gated + fleet.draining + fleet.offline,
+      totalSlots: fleet.totalSlots,
+      onlineSlots: fleet.readySlots,
+      heldSlots: 4,
+    });
+    assert.equal(derived.capacity.data.onlineSlots, 3);
+    assert.equal(derived.capacity.data.paused, 4);
+  });
+
+  it("subtracts blockedCiSlots on a single online worker and tracks heldSlots", () => {
+    const derived = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [makeWorker({ id: "1", status: "online", maxConcurrency: 4, blockedCiSlots: 2 })],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(derived.capacity.status, "ok");
+    assert.equal(derived.capacity.data.onlineSlots, 2);
+    assert.equal(derived.capacity.data.heldSlots, 2);
+    assert.equal(derived.capacity.data.totalSlots, 4);
+  });
+
+  it("ignores blockedCiSlots on paused, non-accepting, and draining workers", () => {
+    const derived = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [
+            makeWorker({
+              id: "1",
+              status: "online",
+              maxConcurrency: 4,
+              paused: true,
+              acceptingWork: true,
+              blockedCiSlots: 2,
+            }),
+            makeWorker({
+              id: "2",
+              status: "online",
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: false,
+              blockedCiSlots: 2,
+            }),
+            makeWorker({
+              id: "3",
+              status: "draining",
+              maxConcurrency: 4,
+              acceptingWork: false,
+              blockedCiSlots: 2,
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(derived.capacity.status, "ok");
+    assert.deepEqual(derived.capacity.data, {
+      online: 2,
+      gated: 0,
+      offline: 0,
+      draining: 1,
+      paused: 1,
+      totalWorkers: 3,
+      totalSlots: 12,
+      onlineSlots: 0,
+      heldSlots: 0,
+    });
+  });
+
+  it("derives capacity status badges and constraint summaries and rejects illegal states", () => {
+    const base = {
+      online: 2,
+      gated: 0,
+      offline: 0,
+      draining: 0,
+      paused: 0,
+      totalWorkers: 2,
+      totalSlots: 8,
+      onlineSlots: 4,
+      heldSlots: 0,
+    };
+
+    assert.deepEqual(briefing.capacityStatusBadge(base), { tone: "ok", label: "4 ready" });
+    assert.deepEqual(briefing.capacityStatusBadge({ ...base, onlineSlots: 0, paused: 2 }), {
+      tone: "warning",
+      label: "0 ready",
+    });
+    assert.deepEqual(
+      briefing.capacityStatusBadge({ ...base, online: 0, offline: 2, onlineSlots: 0 }),
+      { tone: "warning", label: "0 online" },
+    );
+
+    assert.equal(briefing.capacityConstraintSummary(base), null);
+    assert.equal(
+      briefing.capacityConstraintSummary({ ...base, heldSlots: 1 }),
+      "1 slot held by batch",
+    );
+    assert.equal(briefing.capacityConstraintSummary({ ...base, paused: 1 }), "1 worker paused");
+    assert.equal(
+      briefing.capacityConstraintSummary({ ...base, heldSlots: 2, paused: 2 }),
+      "2 slots held by batch · 2 workers paused",
+    );
+
+    const invalidCases = [
+      { ...base, online: 0, offline: 2, onlineSlots: 2 },
+      { ...base, onlineSlots: 0, heldSlots: 2 },
+      { ...base, paused: 3 },
+      { ...base, onlineSlots: 6, heldSlots: 3 },
+      { ...base, totalWorkers: 1 },
+      { ...base, onlineSlots: -1 },
+      { ...base, heldSlots: Number.NaN },
+    ];
+    for (const invalid of invalidCases) {
+      assert.throws(() => briefing.capacityStatusBadge(invalid), /Invariant violation/);
+      assert.throws(() => briefing.capacityConstraintSummary(invalid), /Invariant violation/);
+    }
   });
 
   it("prioritizes running runs ahead of pending runs and falls back when projects fail", () => {
@@ -401,7 +557,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_A,
                 title: "Info drift",
                 subject: "worker-1",
-                severity: "info",
+                grade: "low",
                 state: "open",
                 lastSeen: "2026-12-17T07:50:00.000Z",
               },
@@ -409,7 +565,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_B,
                 title: "Disk critical",
                 subject: "homelab-1",
-                severity: "critical",
+                grade: "critical",
                 state: "open",
                 lastSeen: "2026-12-17T07:40:00.000Z",
               },
@@ -417,7 +573,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_C,
                 title: "Muted alert",
                 subject: "homelab-2",
-                severity: "critical",
+                grade: "critical",
                 state: "muted",
                 lastSeen: "2026-12-17T07:59:00.000Z",
               },
@@ -425,7 +581,7 @@ describe("deriveMorningBriefing", () => {
                 fingerprint: VALID_FINGERPRINT_D,
                 title: "Queue warning",
                 subject: "control",
-                severity: "warning",
+                grade: "medium",
                 state: "open",
                 lastSeen: "2026-12-17T07:55:00.000Z",
               },
@@ -448,15 +604,11 @@ describe("deriveMorningBriefing", () => {
     assert.equal(derived.alerts.findings.data.openCount, 3);
     assert.equal(derived.alerts.findings.data.hasMore, true);
     assert.deepEqual(
-      derived.alerts.findings.data.items.map((item) => [
-        item.fingerprint,
-        item.severity,
-        item.href,
-      ]),
+      derived.alerts.findings.data.items.map((item) => [item.fingerprint, item.grade, item.href]),
       [
         [VALID_FINGERPRINT_B, "critical", `/inbox/finding/${VALID_FINGERPRINT_B}`],
-        [VALID_FINGERPRINT_D, "warning", `/inbox/finding/${VALID_FINGERPRINT_D}`],
-        [VALID_FINGERPRINT_A, "info", `/inbox/finding/${VALID_FINGERPRINT_A}`],
+        [VALID_FINGERPRINT_D, "medium", `/inbox/finding/${VALID_FINGERPRINT_D}`],
+        [VALID_FINGERPRINT_A, "low", `/inbox/finding/${VALID_FINGERPRINT_A}`],
       ],
     );
   });
@@ -668,7 +820,7 @@ describe("MorningBriefingCards SSR", () => {
                 fingerprint: VALID_FINGERPRINT_A,
                 title: "High disk usage",
                 subject: "homelab-1",
-                severity: "warning",
+                grade: "medium",
                 state: "open",
                 lastSeen: NOW_ISO,
               },
@@ -698,7 +850,11 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /12/);
     assert.match(body, /Fuzz crash/);
     assert.match(body, /High disk usage/);
-    assert.doesNotMatch(body, /role="status"/);
+    assert.match(body, /<\/svg>(?:<!--[^>]*-->|\s)*Medium/);
+    assert.doesNotMatch(body, />warning</);
+    const statusRegions = body.match(/role="status"/g) ?? [];
+    assert.equal(statusRegions.length, 1);
+    assert.match(body, /<span role="status" class="sr-only">\s*<\/span>/);
 
     const targetSizePattern =
       '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
@@ -755,17 +911,24 @@ describe("MorningBriefingCards SSR", () => {
     const checking = render(cardsComponent, {
       props: { state: { kind: "checking" } },
     });
-    assert.match(checking.body, /Checking control plane status…/);
+    assert.match(
+      checking.body,
+      /<span role="status" class="sr-only">Checking control plane status…<\/span>/,
+    );
 
     const loading = render(cardsComponent, {
       props: { state: { kind: "loading" } },
     });
-    assert.match(loading.body, /Loading morning briefing…/);
+    assert.match(
+      loading.body,
+      /<span role="status" class="sr-only">Loading morning briefing…<\/span>/,
+    );
     assert.doesNotMatch(loading.body, /Checking control plane status…/);
 
     const disconnected = render(cardsComponent, {
       props: { state: { kind: "disconnected" } },
     });
+    assert.match(disconnected.body, /<span role="status" class="sr-only">\s*<\/span>/);
     assert.match(disconnected.body, /Status unavailable while disconnected\./);
     assert.match(disconnected.body, /opacity-75/);
   });
@@ -918,8 +1081,36 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /0 running/);
     assert.match(body, /0 waiting/);
     assert.match(body, /0 pending/);
-    assert.match(body, /href="\/runs\?state=held"[^>]*>[\s\S]*?1 held/);
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/runs\\?state=held"[^>]*' +
+          'class="[^"]*\\bmin-h-6\\b[^"]*\\bunderline\\b[^"]*"[^>]*>[\\s\\S]*?1 held',
+      ),
+    );
     assert.match(body, /#801/);
+  });
+
+  it("renders inline prose inbox link without negative margins or block height", () => {
+    const base = briefing.deriveMorningBriefing(makeSources(), NOW_ISO);
+    const data = {
+      ...base,
+      alerts: {
+        ...base.alerts,
+        findings: {
+          status: /** @type {const} */ ("ok"),
+          data: { openCount: 2, hasMore: false, items: [] },
+        },
+      },
+    };
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+    const [proseLink] = body.match(/<a[^>]*href="\/inbox\?kind=finding"[^>]*>inbox<\/a>/) ?? [];
+    assert.ok(proseLink, "expected inline inbox link inside findings prose");
+    assert.match(proseLink, /\bunderline\b/);
+    assert.doesNotMatch(proseLink, /-mx-2/);
+    assert.doesNotMatch(proseLink, /\bmin-h-9\b/);
   });
 
   it("renders priority badges and tooltips on Active & Queued Runs rows", () => {
@@ -968,5 +1159,118 @@ describe("MorningBriefingCards SSR", () => {
       body.indexOf("/runs/702") < body.indexOf("/runs/701"),
       "expected high-priority pending run #702 to render before low-priority #701",
     );
+  });
+
+  it("renders warning badge and paused count when online workers have zero ready slots", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [
+            makeWorker({
+              id: "1",
+              status: "online",
+              maxConcurrency: 4,
+              paused: true,
+              acceptingWork: false,
+            }),
+            makeWorker({
+              id: "2",
+              status: "online",
+              maxConcurrency: 4,
+              paused: true,
+              acceptingWork: false,
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.match(body, /0[\s\S]*?\/[\s\S]*?8/);
+    assert.match(body, /Ready concurrency slots/);
+    assert.match(body, /border-status-warning-border[\s\S]*?0 ready/);
+    assert.doesNotMatch(body, /border-status-ok-border[\s\S]*?ready/);
+    assert.match(body, /2 workers paused/);
+    assert.match(body, /Paused/);
+  });
+
+  it("renders held slot constraints and five-column fleet strip on capacity card", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [
+            makeWorker({ id: "1", status: "online", maxConcurrency: 6, blockedCiSlots: 2 }),
+            makeWorker({ id: "2", status: "online", maxConcurrency: 4, paused: true }),
+            makeWorker({ id: "3", status: "draining", maxConcurrency: 2 }),
+            makeWorker({ id: "4", status: "offline", maxConcurrency: 2 }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.match(body, /4[\s\S]*?\/[\s\S]*?14/);
+    assert.match(body, /border-status-ok-border[\s\S]*?4 ready/);
+    assert.match(body, /2 slots held by batch · 1 worker paused/);
+    for (const heading of ["Online", "Gated", "Draining", "Paused", "Offline"]) {
+      assert.match(body, new RegExp(heading));
+    }
+  });
+
+  it("distinguishes zero online workers from zero ready slots in status badge", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [makeWorker({ id: "1", status: "offline", maxConcurrency: 4 })],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.match(body, /border-status-warning-border[\s\S]*?0 online/);
+  });
+
+  it("renders 0 ready warning without constraint when online worker stops accepting", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        workers: {
+          status: "ok",
+          data: [
+            makeWorker({
+              id: "1",
+              status: "online",
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: false,
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.match(body, /0[\s\S]*?\/[\s\S]*?4/);
+    assert.match(body, /border-status-warning-border[\s\S]*?0 ready/);
+    assert.doesNotMatch(body, /held by batch/);
+    assert.doesNotMatch(body, /worker paused|workers paused/);
   });
 });

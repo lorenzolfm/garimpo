@@ -212,7 +212,8 @@ impl EvalLimits {
         Self::new(workers, max_memory_size_mib, ceiling_mib)
     }
 
-    pub fn for_homelab_2(cpu_cores: std::num::NonZeroU32) -> Result<Self, NixError> {
+    #[cfg(test)]
+    pub(crate) fn for_homelab_2(cpu_cores: std::num::NonZeroU32) -> Result<Self, NixError> {
         Self::for_memory_ceiling(HOMELAB_2_NIX_DAEMON_CEILING, cpu_cores)
     }
 

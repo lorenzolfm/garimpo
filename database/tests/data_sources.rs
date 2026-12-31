@@ -1,6 +1,10 @@
 const UP: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/up.sql");
 const DOWN: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/down.sql");
 
+const RETIRE_LOOPS_DOWN: &str =
+    include_str!("../../migrations/2026-12-30-194113-0000_retire_loops/down.sql");
+const LOOP_CONTEXT_FILES_DOWN: &str =
+    include_str!("../../migrations/2026-12-29-131500-0000_loop_context_files/down.sql");
 const ONE_INBOX_DOWN: &str =
     include_str!("../../migrations/2026-12-24-150000-0000_one_inbox/down.sql");
 const FIX_CHECKS_DOWN: &str =
@@ -41,6 +45,8 @@ async fn the_migration_refuses_probes_that_name_no_data_source_and_keeps_them() 
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
+    client.batch_execute(RETIRE_LOOPS_DOWN).await.unwrap();
+    client.batch_execute(LOOP_CONTEXT_FILES_DOWN).await.unwrap();
     client.batch_execute(ONE_INBOX_DOWN).await.unwrap();
     client.batch_execute(FIX_CHECKS_DOWN).await.unwrap();
     client.batch_execute(REVIEW_DOWN).await.unwrap();

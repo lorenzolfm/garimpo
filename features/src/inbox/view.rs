@@ -16,6 +16,9 @@ pub struct Row {
     pub reason: String,
     pub started_at: time::OffsetDateTime,
     pub members: Vec<crate::inbox::item::Item>,
+    pub fix: Option<String>,
+    pub note: Option<String>,
+    pub is_event: bool,
 }
 
 impl Row {
@@ -30,6 +33,10 @@ impl Row {
             grade: head.grade,
             reason: head.reason.clone(),
             started_at: cluster.map_or(head.started_at, |cluster| cluster.started_at),
+            fix: cluster.map_or_else(|| first.fix(), |cluster| cluster.fix.clone()),
+            note: cluster.and_then(|cluster| cluster.note.clone()),
+            is_event: cluster
+                .is_some_and(|cluster| cluster.cause == sentinel::cause::Cause::Restarts),
             members: problems.into_iter().flat_map(|problem| problem.0).collect(),
         }
     }
@@ -61,7 +68,8 @@ impl Row {
         self.members
             .iter()
             .filter(|item| item.state == crate::inbox::item::State::Stopped)
-            .find_map(|item| item.stopped_at)
+            .filter_map(|item| item.stopped_at)
+            .max()
     }
 
     fn matches(&self, filter: &Filter) -> bool {
@@ -69,19 +77,11 @@ impl Row {
         let text = || {
             let mut text = self.title.to_lowercase();
             for item in &self.members {
-                let loop_name = match &item.goal {
-                    crate::inbox::item::Goal::Loop { name, .. } => Some(name.as_str()),
-                    crate::inbox::item::Goal::Reliability
-                    | crate::inbox::item::Goal::Delivery
-                    | crate::inbox::item::Goal::Tests
-                    | crate::inbox::item::Goal::Performance => None,
-                };
                 let parts = [
                     Some(item.title.as_str()),
                     item.subject.as_deref(),
                     item.probe.as_deref(),
                     item.project.as_deref(),
-                    loop_name,
                 ];
                 for part in parts.into_iter().flatten() {
                     text.push('\n');
@@ -99,6 +99,20 @@ impl Row {
                 let text = text();
                 words.iter().all(|word| text.contains(word.as_str()))
             })
+    }
+
+    pub(super) fn recommend(
+        &mut self,
+        fixes: &std::collections::BTreeMap<crate::inbox::item::ItemId, String>,
+    ) {
+        for member in &mut self.members {
+            if let Some(fix) = fixes.get(&member.id) {
+                member.fix = Some(fix.clone());
+            }
+        }
+        if !self.shares_cause {
+            self.fix = fix_of(&self.members);
+        }
     }
 
     pub(super) fn has(&self, wanted: impl Fn(&crate::inbox::item::Item) -> bool) -> bool {
@@ -141,6 +155,11 @@ fn compare_rows(left: &Row, right: &Row) -> std::cmp::Ordering {
         .then_with(|| first.id.cmp(&second.id))
 }
 
+fn fix_of(members: &[crate::inbox::item::Item]) -> Option<String> {
+    let finding = members.iter().find(|item| item.signal.is_some());
+    finding.or_else(|| members.first()).and_then(|item| item.fix.clone())
+}
+
 #[derive(Debug)]
 struct Problem(Vec<crate::inbox::item::Item>);
 
@@ -153,6 +172,10 @@ impl Problem {
         let is_finding =
             |item: &&crate::inbox::item::Item| item.id.kind() == crate::inbox::item::Kind::Finding;
         &self.0.iter().find(is_finding).unwrap_or_else(|| self.head()).title
+    }
+
+    fn fix(&self) -> Option<String> {
+        fix_of(&self.0)
     }
 
     fn signal(&self) -> Option<&crate::inbox::item::Signal> {
@@ -250,6 +273,44 @@ fn problems(items: Vec<crate::inbox::item::Item>) -> Vec<Problem> {
     found.into_values().flat_map(|(original, copies)| split_by_tray(original, copies)).collect()
 }
 
+fn cluster_tray(tray: crate::inbox::item::Tray, problems: Vec<Problem>) -> Vec<Row> {
+    assert!(problems.iter().all(|problem| problem.head().state.tray() == tray));
+    let mut signals = Vec::new();
+    for (index, problem) in problems.iter().enumerate() {
+        let can_join = tray != crate::inbox::item::Tray::Done
+            || problem.head().state == crate::inbox::item::State::Stopped;
+        if let Some(signal) = problem.signal().filter(|_| can_join) {
+            signals.push((index, signal));
+        }
+    }
+    let clusters = if signals.is_empty() {
+        Vec::new()
+    } else {
+        let candidates: Vec<_> = signals
+            .iter()
+            .map(|(_, signal)| sentinel::cause::Candidate {
+                finding: &signal.finding,
+                started_at: signal.started_at,
+                is_now: signal.is_now,
+            })
+            .collect();
+        sentinel::cause::clusters(&candidates)
+    };
+    let positions: Vec<usize> = signals.iter().map(|(index, _)| *index).collect();
+    let mut problems: Vec<Option<Problem>> = problems.into_iter().map(Some).collect();
+    let mut rows = Vec::new();
+    for cluster in &clusters {
+        let members: Vec<_> = cluster
+            .members
+            .iter()
+            .filter_map(|member| problems[positions[*member]].take())
+            .collect();
+        rows.push(Row::of(Some(cluster), members));
+    }
+    rows.extend(problems.into_iter().flatten().map(|problem| Row::of(None, vec![problem])));
+    rows
+}
+
 #[must_use]
 pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
     let mut trays: [Vec<Problem>; 4] = Default::default();
@@ -263,36 +324,45 @@ pub fn rows(items: Vec<crate::inbox::item::Item>) -> Vec<Row> {
     }
     let mut rows = Vec::new();
     for (tray, problems) in crate::inbox::item::Tray::ALL.into_iter().zip(trays) {
-        let mut signals = Vec::new();
-        for (index, problem) in problems.iter().enumerate() {
-            if let Some(signal) = problem.signal()
-                && tray != crate::inbox::item::Tray::Done
-            {
-                signals.push((index, signal));
-            }
-        }
-        let candidates: Vec<_> = signals
-            .iter()
-            .map(|(_, signal)| sentinel::cause::Candidate {
-                finding: &signal.finding,
-                started_at: signal.started_at,
-            })
-            .collect();
-        let clusters = sentinel::cause::clusters(&candidates);
-        let positions: Vec<usize> = signals.iter().map(|(index, _)| *index).collect();
-        let mut problems: Vec<Option<Problem>> = problems.into_iter().map(Some).collect();
-        for cluster in &clusters {
-            let members: Vec<_> = cluster
-                .members
-                .iter()
-                .filter_map(|member| problems[positions[*member]].take())
-                .collect();
-            rows.push(Row::of(Some(cluster), members));
-        }
-        rows.extend(problems.into_iter().flatten().map(|problem| Row::of(None, vec![problem])));
+        rows.extend(cluster_tray(tray, problems));
     }
     rows.sort_by(compare_rows);
     rows
+}
+
+#[must_use]
+pub fn count_act_now(items: Vec<crate::inbox::item::Item>) -> u32 {
+    let referenced: std::collections::BTreeSet<_> = items
+        .iter()
+        .filter(|item| item.state.tray() != crate::inbox::item::Tray::Done)
+        .filter_map(|item| item.repeats.as_ref())
+        .cloned()
+        .collect();
+    let candidates: Vec<_> = items
+        .into_iter()
+        .filter(|item| {
+            item.state.tray() != crate::inbox::item::Tray::Done
+                || matches!(
+                    &item.id,
+                    crate::inbox::item::ItemId::Finding(fingerprint)
+                        if referenced.contains(fingerprint)
+                )
+        })
+        .collect();
+    let mut trays: [Vec<Problem>; 2] = Default::default();
+    for problem in problems(candidates) {
+        match problem.head().state.tray() {
+            crate::inbox::item::Tray::NeedsYou => trays[0].push(problem),
+            crate::inbox::item::Tray::InFlight => trays[1].push(problem),
+            crate::inbox::item::Tray::Snoozed | crate::inbox::item::Tray::Done => {},
+        }
+    }
+    let active_trays = [crate::inbox::item::Tray::NeedsYou, crate::inbox::item::Tray::InFlight];
+    let mut rows = Vec::new();
+    for (tray, problems) in active_trays.into_iter().zip(trays) {
+        rows.extend(cluster_tray(tray, problems));
+    }
+    count_problems(rows.iter().filter(|row| row.is_act_now()))
 }
 
 #[must_use]
@@ -370,9 +440,6 @@ impl Group {
             Self::Goal(crate::inbox::item::Goal::Delivery) => "delivery".to_owned(),
             Self::Goal(crate::inbox::item::Goal::Tests) => "tests".to_owned(),
             Self::Goal(crate::inbox::item::Goal::Performance) => "performance".to_owned(),
-            Self::Goal(crate::inbox::item::Goal::Loop { public_id, .. }) => {
-                format!("loop:{}", **public_id)
-            },
             Self::Project(slug) => format!("project:{slug}"),
             Self::SeveralProjects => SEVERAL_PROJECTS.to_owned(),
             Self::NoProject => NO_PROJECT.to_owned(),
@@ -386,7 +453,6 @@ impl Group {
             Self::Goal(crate::inbox::item::Goal::Delivery) => "CI and delivery",
             Self::Goal(crate::inbox::item::Goal::Tests) => "Tests",
             Self::Goal(crate::inbox::item::Goal::Performance) => "Performance",
-            Self::Goal(crate::inbox::item::Goal::Loop { name, .. }) => name,
             Self::Project(slug) => slug,
             Self::SeveralProjects => "Several projects",
             Self::NoProject => "Not tied to a project",
@@ -398,11 +464,44 @@ impl Group {
 pub struct Card {
     pub group: Group,
     pub suggested: u32,
+    pub held: u32,
     pub in_progress: u32,
-    pub ready_for_review: u32,
     pub new_by_day: [u32; DAYS],
     pub rows_total: u32,
     pub rows: Vec<Row>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Summary {
+    pub act_now: u32,
+    pub needs_you: u32,
+    pub in_flight: u32,
+    pub snoozed: u32,
+    pub done: u32,
+    pub findings: u32,
+    pub insights: u32,
+}
+
+#[must_use]
+pub fn summary(rows: &[Row]) -> Summary {
+    let tray_count = |wanted: crate::inbox::item::Tray| {
+        count_problems(rows.iter().filter(|row| row.tray() == wanted))
+    };
+    let pending_kind = |kind: crate::inbox::item::Kind| {
+        count_problems(rows.iter().filter(|row| {
+            row.tray() == crate::inbox::item::Tray::NeedsYou
+                && row.has(|item| item.id.kind() == kind)
+        }))
+    };
+    Summary {
+        act_now: count_problems(act_now(rows)),
+        needs_you: tray_count(crate::inbox::item::Tray::NeedsYou),
+        in_flight: tray_count(crate::inbox::item::Tray::InFlight),
+        snoozed: tray_count(crate::inbox::item::Tray::Snoozed),
+        done: tray_count(crate::inbox::item::Tray::Done),
+        findings: pending_kind(crate::inbox::item::Kind::Finding),
+        insights: pending_kind(crate::inbox::item::Kind::Insight),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -414,6 +513,13 @@ pub struct View {
     pub stopped_total: u32,
     pub cards: Vec<Card>,
     pub projects: Vec<String>,
+}
+
+impl View {
+    pub(super) fn rows_mut(&mut self) -> Vec<&mut Row> {
+        let cards = self.cards.iter_mut().flat_map(|card| &mut card.rows);
+        self.act_now.iter_mut().chain(&mut self.stopped).chain(cards).collect()
+    }
 }
 
 fn count(length: usize) -> u32 {
@@ -459,12 +565,12 @@ impl Part<'_> {
         self.count(|state| state == crate::inbox::item::State::Suggested)
     }
 
-    fn in_progress(&self) -> u32 {
-        self.count(|state| state.tray() == crate::inbox::item::Tray::InFlight)
+    fn held(&self) -> u32 {
+        self.count(|state| state == crate::inbox::item::State::Held)
     }
 
-    fn ready_for_review(&self) -> u32 {
-        self.count(|state| state == crate::inbox::item::State::ReadyForReview)
+    fn in_progress(&self) -> u32 {
+        self.count(|state| state.tray() == crate::inbox::item::Tray::InFlight)
     }
 }
 
@@ -507,8 +613,8 @@ fn card(part: Part<'_>, query: &Query, now: time::OffsetDateTime) -> Option<Card
     let (skip, take) = if is_open { (query.skip, ROWS_PER_PAGE) } else { (0, ROWS_PER_CARD) };
     Some(Card {
         suggested: part.suggested(),
+        held: part.held(),
         in_progress: part.in_progress(),
-        ready_for_review: part.ready_for_review(),
         new_by_day: new_by_day(&part.all, now),
         rows_total: count(part.shown.len()),
         rows: part.shown.into_iter().skip(skip).take(take).cloned().collect(),
@@ -558,8 +664,8 @@ pub struct Listing {
 pub struct ListedGroup {
     pub group: Group,
     pub suggested: u32,
+    pub held: u32,
     pub in_progress: u32,
-    pub ready_for_review: u32,
     pub rows_total: u32,
 }
 
@@ -571,6 +677,12 @@ pub struct Listed {
     pub groups: Vec<ListedGroup>,
     pub rows: Vec<(Group, Row)>,
     pub next_skip: Option<usize>,
+}
+
+impl Listed {
+    pub(super) fn rows_mut(&mut self) -> Vec<&mut Row> {
+        self.act_now.iter_mut().chain(self.rows.iter_mut().map(|(_, row)| row)).collect()
+    }
 }
 
 #[must_use]
@@ -591,8 +703,8 @@ pub fn list(rows: &[Row], listing: &Listing) -> Listed {
             .map(|part| ListedGroup {
                 group: part.group.clone(),
                 suggested: part.suggested(),
+                held: part.held(),
                 in_progress: part.in_progress(),
-                ready_for_review: part.ready_for_review(),
                 rows_total: count(part.shown.len()),
             })
             .collect(),

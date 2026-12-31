@@ -1,4 +1,5 @@
-import type { StatusTone } from "$lib/components/ui";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import { assertInvariant } from "./invariant.ts";
 import { parseMachineName, type WorkerStatusName } from "./machines.ts";
 
 export const INSIGHT_STATES = Object.freeze([
@@ -345,7 +346,13 @@ export type AnnotationLayoutItem = {
   annotations: [ChartAnnotation, ...ChartAnnotation[]];
 };
 
-const WORKER_COLORS = ["#34d399", "#38bdf8", "#fbbf24", "#c084fc", "#fb7185"] as const;
+const WORKER_COLORS = [
+  "var(--color-chart-aqua)",
+  "var(--color-chart-orange)",
+  "var(--color-chart-green)",
+  "var(--color-chart-pink)",
+  "var(--color-chart-violet)",
+] as const;
 const WORKER_DASH_PATTERNS: readonly SeriesDashPattern[] = [
   "solid",
   "dashed",
@@ -423,6 +430,138 @@ export function resolveActiveCheck(
     if (match !== undefined) return match;
   }
   return series[0];
+}
+
+export const DEFAULT_RETRY_ERROR_MESSAGE = "Retry request failed.";
+
+export const PERFORMANCE_DEPENDENCY = "garimpo:performance";
+export const PROJECT_OBSERVABILITY_DEPENDENCY = "garimpo:project-observability";
+
+export type PerformanceDependency =
+  typeof PERFORMANCE_DEPENDENCY | typeof PROJECT_OBSERVABILITY_DEPENDENCY;
+
+export const PERFORMANCE_ROUTE_IDS = Object.freeze({
+  [PERFORMANCE_DEPENDENCY]: "/performance",
+  [PROJECT_OBSERVABILITY_DEPENDENCY]: "/projects/[slug]/observability",
+} as const satisfies Record<PerformanceDependency, string>);
+
+export type PerformanceRouteId = (typeof PERFORMANCE_ROUTE_IDS)[PerformanceDependency];
+
+const RETRY_ERROR_LABELS: Readonly<Record<PerformanceDependency, string>> = Object.freeze({
+  [PERFORMANCE_DEPENDENCY]: "Retry performance load failed:",
+  [PROJECT_OBSERVABILITY_DEPENDENCY]: "Retry observability load failed:",
+});
+
+assertInvariant(
+  DEFAULT_RETRY_ERROR_MESSAGE.trim().length > 0,
+  "DEFAULT_RETRY_ERROR_MESSAGE must be non-empty",
+);
+
+function isPerformanceDependency(value: string): value is PerformanceDependency {
+  return Object.hasOwn(RETRY_ERROR_LABELS, value);
+}
+
+export function performanceRouteId(dependency: PerformanceDependency): PerformanceRouteId {
+  assertInvariant(
+    isPerformanceDependency(dependency),
+    `unknown performance dependency: ${String(dependency)}`,
+  );
+  const routeId = PERFORMANCE_ROUTE_IDS[dependency];
+  assertInvariant(routeId.startsWith("/"), "performance route id must start with '/'");
+  return routeId;
+}
+
+export type ReadonlyUrl = Readonly<Omit<URL, "searchParams">>;
+
+export type SelectedCheckQuerySyncResult = "unchanged" | "synced" | "url_sync_failed";
+
+export type SyncSelectedCheckQueryOptions<TState> = {
+  readonly checkName: string;
+  readonly checkDurationSeries: readonly Pick<CheckDurationView, "checkName">[];
+  readonly selectedCheckName: string | null;
+  readonly currentUrl: ReadonlyUrl;
+  readonly pageState: TState;
+  readonly onSelect: (checkName: string) => void;
+  readonly replaceState: (url: URL, state: TState) => void;
+};
+
+export function syncSelectedCheckQuery<TState>(
+  options: SyncSelectedCheckQueryOptions<TState>,
+): SelectedCheckQuerySyncResult {
+  assertInvariant(
+    Array.isArray(options.checkDurationSeries),
+    "checkDurationSeries must be an array",
+  );
+  assertInvariant(
+    typeof options.currentUrl === "object" &&
+      options.currentUrl !== null &&
+      typeof options.currentUrl.href === "string" &&
+      options.currentUrl.href.length > 0,
+    "currentUrl must be a URL",
+  );
+  if (options.selectedCheckName === options.checkName) return "unchanged";
+  if (!options.checkDurationSeries.some((item) => item.checkName === options.checkName)) {
+    return "unchanged";
+  }
+  const nextUrl = new URL(options.currentUrl.href);
+  nextUrl.searchParams.set("check", options.checkName);
+  assertInvariant(
+    nextUrl.searchParams.get("check") === options.checkName,
+    "synced URL check query parameter must match selected check",
+  );
+  options.onSelect(options.checkName);
+  try {
+    options.replaceState(nextUrl, options.pageState);
+    return "synced";
+  } catch (caught) {
+    console.error("Failed to sync selected check to URL:", caught);
+    return "url_sync_failed";
+  }
+}
+
+export type RetryInvalidationResult = "skipped" | "succeeded" | "failed";
+
+export type RunRetryInvalidationOptions = {
+  readonly isPending: boolean;
+  readonly dependency: PerformanceDependency;
+  readonly invalidate: (dependency: PerformanceDependency) => Promise<void>;
+  readonly setRetrying: (retrying: boolean) => void;
+  readonly clearFailure: () => void;
+  readonly onFailure: (message: string) => void;
+};
+
+function formatRetryErrorMessage(caught: unknown): string {
+  const trimmed = caught instanceof Error ? caught.message.trim() : "";
+  const message = trimmed.length > 0 ? trimmed : DEFAULT_RETRY_ERROR_MESSAGE;
+  assertInvariant(message.length > 0, "retry error message must be non-empty");
+  return message;
+}
+
+export async function runRetryInvalidation(
+  options: RunRetryInvalidationOptions,
+): Promise<RetryInvalidationResult> {
+  assertInvariant(typeof options.isPending === "boolean", "isPending must be a boolean");
+  assertInvariant(
+    isPerformanceDependency(options.dependency),
+    `unknown performance dependency: ${String(options.dependency)}`,
+  );
+  if (options.isPending) return "skipped";
+  const errorLabel = RETRY_ERROR_LABELS[options.dependency];
+  assertInvariant(errorLabel.trim().length > 0, "retry error label must be non-empty");
+  options.setRetrying(true);
+  try {
+    options.clearFailure();
+    try {
+      await options.invalidate(options.dependency);
+      return "succeeded";
+    } catch (caught) {
+      console.error(errorLabel, caught);
+      options.onFailure(formatRetryErrorMessage(caught));
+      return "failed";
+    }
+  } finally {
+    options.setRetrying(false);
+  }
 }
 
 export function isRatioMetric(metric: InsightMetricName): boolean {
@@ -588,31 +727,31 @@ export function insightStateTone(state: InsightStateName): StatusTone {
 
 const ANNOTATION_ENCODINGS: Readonly<Record<InsightStateName, AnnotationEncoding>> = Object.freeze({
   improved: Object.freeze({
-    stroke: "#34d399",
+    stroke: "var(--color-status-ok-text)",
     dashArray: "6 2",
     prefix: "IMP",
     label: insightStateLabel("improved"),
   }),
   worse: Object.freeze({
-    stroke: "#fb7185",
+    stroke: "var(--color-status-error-text)",
     dashArray: "2 2",
     prefix: "WRS",
     label: insightStateLabel("worse"),
   }),
   tracking: Object.freeze({
-    stroke: "#38bdf8",
+    stroke: "var(--color-status-info-text)",
     dashArray: "6 2 2 2",
     prefix: "TRK",
     label: insightStateLabel("tracking"),
   }),
   no_change: Object.freeze({
-    stroke: "#a1a1aa",
+    stroke: "var(--color-status-neutral-text)",
     dashArray: "4 4",
     prefix: "EQ",
     label: insightStateLabel("no_change"),
   }),
   open: Object.freeze({
-    stroke: "#fbbf24",
+    stroke: "var(--color-status-warning-text)",
     dashArray: "1 3",
     prefix: "OPN",
     label: insightStateLabel("open"),
@@ -636,10 +775,6 @@ export function annotationEncoding(state: InsightStateName): AnnotationEncoding 
       throw new Error(`unexpected insight state: ${String(unexpected)}`);
     }
   }
-}
-
-export function annotationStroke(state: InsightStateName): string {
-  return annotationEncoding(state).stroke;
 }
 
 export function buildAnnotations(

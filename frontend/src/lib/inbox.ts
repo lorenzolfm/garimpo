@@ -9,7 +9,6 @@ export type InboxTrayName = (typeof INBOX_TRAYS)[number]["id"];
 export const INBOX_KINDS = [
   { id: "finding", label: "Finding", plural: "Sentinel findings" },
   { id: "insight", label: "CI insight", plural: "CI insights" },
-  { id: "suggestion", label: "Suggestion", plural: "Loop suggestions" },
 ] as const;
 export type InboxKindName = (typeof INBOX_KINDS)[number]["id"];
 
@@ -21,18 +20,36 @@ export const INBOX_GRADES = [
 ] as const;
 export type InboxGradeName = (typeof INBOX_GRADES)[number]["id"];
 
+const SEVERITY_GRADES: Readonly<Record<string, InboxGradeName>> = {
+  critical: "critical",
+  high: "high",
+  warning: "medium",
+  info: "low",
+};
+
+export function gradeOfSeverity(severity: string): InboxGradeName | null {
+  return Object.hasOwn(SEVERITY_GRADES, severity) ? SEVERITY_GRADES[severity] : null;
+}
+
+export function checkName(id: string): string {
+  const words = id.replace(/[-_]+/g, " ").trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+export function severityLabel(severity: string): string {
+  const grade = gradeOfSeverity(severity);
+  return grade === null ? "Not graded" : labelIn(INBOX_GRADES, grade);
+}
+
 export const INBOX_STATES = [
   { id: "got-worse", label: "Got worse", tray: "needs-you" },
   { id: "not-fixed", label: "Not fixed", tray: "needs-you" },
   { id: "check-now", label: "Check now", tray: "needs-you" },
   { id: "cant-tell", label: "Can't tell if it's fixed", tray: "needs-you" },
-  { id: "ready-for-review", label: "Ready for review", tray: "needs-you" },
   { id: "suggested", label: "Suggested", tray: "needs-you" },
   { id: "held", label: "Held", tray: "needs-you" },
-  { id: "reflect", label: "Did it work?", tray: "needs-you" },
   { id: "filing", label: "Being filed", tray: "in-flight" },
   { id: "filed", label: "Issue open", tray: "in-flight" },
-  { id: "in-progress", label: "In progress", tray: "in-flight" },
   { id: "measuring", label: "Measuring the fix", tray: "in-flight" },
   { id: "verifying", label: "Verifying", tray: "in-flight" },
   { id: "snoozed", label: "Snoozed", tray: "snoozed" },
@@ -73,7 +90,6 @@ export interface InboxMemberView {
   subject: string | null;
   probe: string | null;
   projectSlug: string | null;
-  loopName: string | null;
   state: InboxStateName;
   note: string | null;
   grade: InboxGradeName;
@@ -85,6 +101,7 @@ export interface InboxMemberView {
   stoppedAt: string | null;
   comebacks: number;
   issueUrl: string | null;
+  recommendedFix: string | null;
 }
 
 export interface InboxRowView {
@@ -95,23 +112,41 @@ export interface InboxRowView {
   startedAt: string | null;
   problems: number;
   members: InboxMemberView[];
+  recommendedFix: string | null;
+  note: string | null;
+  isEvent: boolean;
 }
 
 export interface InboxGroupView {
   key: string;
   name: string;
   suggested: number;
+  held: number;
   inProgress: number;
-  readyForReview: number;
   newByDay: number[];
   rowsTotal: number;
   rows: InboxRowView[];
 }
 
+export interface InboxKindCountsView {
+  findings: number;
+  insights: number;
+}
+
+export interface InboxSummaryView {
+  actNow: number;
+  counts: Record<InboxTrayName, number>;
+  pendingByKind: InboxKindCountsView;
+  isPartial: boolean;
+  missing: InboxKindName[];
+  isCut: boolean;
+  sentinelPaused: boolean;
+}
+
 export interface SourceCheckView {
   source: CheckedSourceName;
   checkedAt: string | null;
-  failure: { since: string | null; error: string } | null;
+  failure: { since: string; error: string } | null;
 }
 
 export interface CheckResultView {
@@ -240,7 +275,7 @@ export function comebacksText(comebacks: number): string {
   return comebacks === 1 ? "came back once" : `came back ${comebacks} times`;
 }
 
-export function placeText(row: InboxRowView): string {
+export function placeText(row: Pick<InboxRowView, "members">): string {
   const places = new Set(
     row.members.map((item) => item.projectSlug ?? item.subject).filter((place) => place !== null),
   );
@@ -263,8 +298,16 @@ export function ageText(iso: string, now: number): string {
 }
 
 export function activityText(iso: string, now: number): string {
+  const wait = ageText(new Date(now).toISOString(), Date.parse(iso));
+  if (wait !== "now") {
+    return `in ${wait}`;
+  }
   const age = ageText(iso, now);
   return age === "now" ? "just now" : `${age} ago`;
+}
+
+export function dueText(iso: string, now: number): string {
+  return Date.parse(iso) > now ? activityText(iso, now) : "due now";
 }
 
 export function openForText(iso: string, now: number): string {

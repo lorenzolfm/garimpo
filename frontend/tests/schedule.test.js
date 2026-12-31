@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const TOKEN = "test-schedule-admin-token";
 const COOKIE = `garimpo_session=${TOKEN}`;
@@ -122,10 +122,7 @@ before(async () => {
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
 
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
 
   scheduleLib = /** @type {typeof scheduleLib} */ (
     await vite.ssrLoadModule("/src/lib/schedule.ts")
@@ -544,29 +541,37 @@ function postAction(path, body) {
 }
 
 describe("schedule pure logic", () => {
-  it("maps every slot status and crash flag to the six display states", () => {
+  it("maps every slot status and crash flag to a display state", () => {
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "scheduled", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "scheduled", hasCrashedJob: false, runState: null }),
       "booked",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "active", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "active", hasCrashedJob: false, runState: "running" }),
       "running",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "completed", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({
+        status: "completed",
+        hasCrashedJob: false,
+        runState: "succeeded",
+      }),
       "done",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "completed", hasCrashedJob: true }),
+      scheduleLib.slotDisplayState({
+        status: "completed",
+        hasCrashedJob: true,
+        runState: "failed",
+      }),
       "crashed",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "missed", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "missed", hasCrashedJob: false, runState: null }),
       "missed",
     );
     assert.equal(
-      scheduleLib.slotDisplayState({ status: "cancelled", hasCrashedJob: false }),
+      scheduleLib.slotDisplayState({ status: "cancelled", hasCrashedJob: false, runState: null }),
       "cancelled",
     );
   });
@@ -630,6 +635,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -651,6 +657,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -691,6 +698,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -769,8 +777,9 @@ describe("schedule pure logic", () => {
         status: /** @type {"completed"} */ ("completed"),
         runId: "10",
         runPublicId: null,
-        runState: "succeeded",
+        runState: /** @type {"succeeded"} */ ("succeeded"),
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -792,6 +801,7 @@ describe("schedule pure logic", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -842,8 +852,9 @@ describe("schedule pure logic", () => {
         status: /** @type {"completed"} */ ("completed"),
         runId: "10",
         runPublicId: RUN_PUBLIC_ID,
-        runState: "succeeded",
+        runState: /** @type {"succeeded"} */ ("succeeded"),
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -1234,6 +1245,205 @@ describe("schedule pure logic", () => {
     );
   });
 
+  it("evaluates schedule and slot batch-lane fit against workers and projects", () => {
+    /** @type {import("../src/lib/schedule").WorkerOption[]} */
+    const workers = [
+      {
+        name: "mini-worker-02",
+        status: "online",
+        arch: "x86_64",
+        fuzzCapable: true,
+        paused: false,
+        batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
+      },
+      {
+        name: "bm-no-lane",
+        status: "online",
+        arch: "x86_64",
+        fuzzCapable: true,
+        paused: false,
+        batchLane: null,
+      },
+      {
+        name: "bm-fuzz-01",
+        status: "online",
+        arch: "x86_64",
+        fuzzCapable: true,
+        paused: false,
+        batchLane: { maxCpuMillicores: 8000, maxMemoryMib: 16384 },
+      },
+    ];
+    /** @type {import("../src/lib/schedule").ProjectScheduleOption[]} */
+    const projects = [
+      {
+        publicId: ELO_PROJECT_ID,
+        slug: "parser-rs",
+        enabled: true,
+        config: {
+          status: "synced",
+          targets: [
+            {
+              publicId: TARGET_A_ID,
+              name: "fuzz_ast",
+              kind: "fuzz",
+              cpuMillicores: 4000,
+              memoryMib: 4096,
+              defaultDurationSeconds: 3600,
+              enabled: true,
+            },
+            {
+              publicId: TARGET_B_ID,
+              name: "fuzz_lexer",
+              kind: "fuzz",
+              cpuMillicores: 1000,
+              memoryMib: 1024,
+              defaultDurationSeconds: 3600,
+              enabled: true,
+            },
+            {
+              publicId: "01950000-0000-7000-8000-000000000015",
+              name: "fuzz_disabled_huge",
+              kind: "fuzz",
+              cpuMillicores: 16000,
+              memoryMib: 32768,
+              defaultDurationSeconds: 3600,
+              enabled: false,
+            },
+            {
+              publicId: TARGET_MUT_ID,
+              name: "mut_mem_heavy",
+              kind: "mutation",
+              cpuMillicores: 1000,
+              memoryMib: 8192,
+              defaultDurationSeconds: 3600,
+              enabled: true,
+            },
+          ],
+        },
+      },
+      {
+        publicId: OTHER_PROJECT_ID,
+        slug: "unsynced-proj",
+        enabled: true,
+        config: { status: "not_synced" },
+      },
+    ];
+
+    const cpuFail = scheduleLib.checkScheduleItemFitsBatchLane(
+      { capacityUnit: "mini-worker-02", projectPublicId: ELO_PROJECT_ID, kind: "fuzz" },
+      workers,
+      projects,
+    );
+    assert.equal(cpuFail.ok, false);
+    assert.deepEqual([...cpuFail.exceedingTargetIds], [TARGET_A_ID]);
+    assert.match(cpuFail.message, /mini-worker-02 batch lane \(2\.0 CPU · 4096 MiB\)/);
+    assert.match(cpuFail.message, /fuzz_ast \(4\.0 CPU · 4096 MiB\)/);
+
+    const memFail = scheduleLib.checkScheduleItemFitsBatchLane(
+      { capacityUnit: " mini-worker-02 ", projectPublicId: ELO_PROJECT_ID, kind: "mutation" },
+      workers,
+      projects,
+    );
+    assert.equal(memFail.ok, false);
+    assert.deepEqual([...memFail.exceedingTargetIds], [TARGET_MUT_ID]);
+    assert.match(memFail.message, /mut_mem_heavy \(1\.0 CPU · 8192 MiB\)/);
+
+    assert.equal(
+      scheduleLib.checkScheduleItemFitsBatchLane(
+        { capacityUnit: "bm-fuzz-01", projectPublicId: ELO_PROJECT_ID, kind: "fuzz" },
+        workers,
+        projects,
+      ).ok,
+      true,
+    );
+    assert.equal(
+      scheduleLib.checkScheduleItemFitsBatchLane(
+        { capacityUnit: "unpaired-box", projectPublicId: ELO_PROJECT_ID, kind: "fuzz" },
+        workers,
+        projects,
+      ).ok,
+      true,
+    );
+    assert.equal(
+      scheduleLib.checkScheduleItemFitsBatchLane(
+        { capacityUnit: "bm-no-lane", projectPublicId: ELO_PROJECT_ID, kind: "fuzz" },
+        workers,
+        projects,
+      ).ok,
+      true,
+    );
+    assert.equal(
+      scheduleLib.checkScheduleItemFitsBatchLane(
+        { capacityUnit: "mini-worker-02", projectPublicId: OTHER_PROJECT_ID, kind: "fuzz" },
+        workers,
+        projects,
+      ).ok,
+      true,
+    );
+    assert.equal(
+      scheduleLib.checkScheduleItemFitsBatchLane(
+        { capacityUnit: "mini-worker-02", projectPublicId: "missing-project", kind: "fuzz" },
+        workers,
+        projects,
+      ).ok,
+      true,
+    );
+
+    assert.throws(
+      () =>
+        scheduleLib.checkScheduleItemFitsBatchLane(
+          {
+            capacityUnit: "mini-worker-02",
+            projectPublicId: ELO_PROJECT_ID,
+            kind: /** @type {any} */ ("ci"),
+          },
+          workers,
+          projects,
+        ),
+      /checkScheduleItemFitsBatchLane requires a valid batch kind/,
+    );
+
+    const activeBlocked = scheduleLib.scheduleToggleControl(
+      { enabled: true, projectSlug: "parser-rs", kind: "fuzz" },
+      cpuFail,
+    );
+    assert.deepEqual(activeBlocked, {
+      blocked: false,
+      title: undefined,
+      ariaLabel: "Pause schedule for parser-rs fuzz",
+    });
+
+    const pausedOk = scheduleLib.scheduleToggleControl(
+      { enabled: false, projectSlug: "parser-rs", kind: "fuzz" },
+      { ok: true },
+    );
+    assert.deepEqual(pausedOk, {
+      blocked: false,
+      title: undefined,
+      ariaLabel: "Resume schedule for parser-rs fuzz",
+    });
+
+    const pausedBlocked = scheduleLib.scheduleToggleControl(
+      { enabled: false, projectSlug: "parser-rs", kind: "fuzz" },
+      cpuFail,
+    );
+    assert.equal(pausedBlocked.blocked, true);
+    assert.match(pausedBlocked.title ?? "", /Edit the schedule to pick a larger machine\.$/);
+    assert.match(
+      pausedBlocked.ariaLabel,
+      /^Resume schedule for parser-rs fuzz unavailable: .*Edit the schedule to pick a larger/,
+    );
+
+    assert.throws(
+      () =>
+        scheduleLib.scheduleToggleControl(
+          { enabled: false, projectSlug: " ", kind: "fuzz" },
+          { ok: true },
+        ),
+      /scheduleToggleControl requires a non-empty projectSlug/,
+    );
+  });
+
   it("filters slots and recurring schedules by combined machine, project, and kind", () => {
     const baseSlot = {
       schedulePublicId: null,
@@ -1246,6 +1456,7 @@ describe("schedule pure logic", () => {
       runPublicId: null,
       runState: null,
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: null,
       updatedAt: null,
       shardIndex: null,
@@ -1368,6 +1579,7 @@ describe("schedule SSR and accessibility", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -1703,6 +1915,7 @@ describe("schedule SSR and accessibility", () => {
             runPublicId: null,
             runState: null,
             hasCrashedJob: false,
+            failureReason: null,
             createdAt: null,
             updatedAt: null,
           },
@@ -1711,6 +1924,7 @@ describe("schedule SSR and accessibility", () => {
           jobs: [],
         },
         projects: [unsyncedProject, syncedFuzzOnlyProject],
+        workers: [],
         browserTimeZone: "UTC",
         now: new Date("2026-12-16T12:00:00.000Z"),
         closeHref: "/schedule",
@@ -1740,6 +1954,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: RUN_PUBLIC_ID,
       runState: "running",
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: "2026-12-16T10:00:00.000Z",
       updatedAt: "2026-12-16T10:00:00.000Z",
       shardIndex: null,
@@ -1850,6 +2065,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: RUN_PUBLIC_ID,
       runState: "running",
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: "2026-12-16T10:00:00.000Z",
       updatedAt: "2026-12-16T10:00:00.000Z",
       shardIndex: 3,
@@ -2068,6 +2284,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: RUN_PUBLIC_ID,
       runState: "succeeded",
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: null,
       updatedAt: null,
       shardIndex: null,
@@ -2078,6 +2295,7 @@ describe("schedule SSR and accessibility", () => {
       props: {
         detail: { slot: fuzzSlot, schedule: null, run: null, jobs: [] },
         projects: [],
+        workers: [],
         browserTimeZone: "UTC",
         now: new Date("2026-12-17T10:00:00.000Z"),
         closeHref: "/schedule",
@@ -2095,6 +2313,7 @@ describe("schedule SSR and accessibility", () => {
       props: {
         detail: { slot: { ...fuzzSlot, kind: "mutation" }, schedule: null, run: null, jobs: [] },
         projects: [],
+        workers: [],
         browserTimeZone: "UTC",
         now: new Date("2026-12-17T10:00:00.000Z"),
         closeHref: "/schedule",
@@ -2157,6 +2376,7 @@ describe("schedule SSR and accessibility", () => {
       runPublicId: null,
       runState: null,
       hasCrashedJob: false,
+      failureReason: null,
       createdAt: null,
       updatedAt: null,
       shardIndex: 1,
@@ -2281,6 +2501,230 @@ describe("schedule SSR and accessibility", () => {
     assert.match(emptyFiltered.body, /Clear filters/);
   });
 
+  it("hides the empty-slots banner for a project-only filter with visible CI runs", () => {
+    /** @param {Record<string, unknown>} overrides */
+    const renderWith = (overrides) =>
+      render(schedulePage, {
+        props: {
+          data: {
+            pageTitle: "Schedule",
+            problem: null,
+            ciSchedules: [],
+            ciSchedulesProblem: null,
+            ciScheduleRuns: [],
+            ciScheduleRunsProblem: null,
+            loadedAt: "2026-12-17T08:00:00.000Z",
+            weekStart: "2026-12-14",
+            machineFilter: null,
+            projectFilter: "elo",
+            kindFilter: null,
+            selectedSlotId: null,
+            selectedSlotState: { kind: "none" },
+            queryPrefill: { openBooking: false },
+            projects: [],
+            workers: [],
+            schedules: [],
+            slots: [],
+            ...overrides,
+          },
+          form: null,
+        },
+      });
+
+    const eachCiRun = {
+      schedulePublicId: "01950000-0000-7000-8000-000000000901",
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "nightly-check",
+      cronExpression: "0 3 * * *",
+      branch: "main",
+      timeZone: "UTC",
+      runs: {
+        kind: "each",
+        occurrences: [{ scheduledAt: "2026-12-17T03:00:00.000Z", outcome: { kind: "upcoming" } }],
+      },
+    };
+
+    const hourlyCiRun = {
+      schedulePublicId: "01950000-0000-7000-8000-000000000902",
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      name: "frequent-smoke",
+      cronExpression: "*/15 * * * *",
+      branch: "main",
+      timeZone: "UTC",
+      runs: {
+        kind: "hourly",
+        hours: [
+          {
+            startsAt: "2026-12-17T03:00:00.000Z",
+            upcoming: 4,
+            started: 0,
+            skipped: 0,
+            missed: 0,
+          },
+        ],
+      },
+    };
+
+    const projectOnlyEach = renderWith({ ciScheduleRuns: [eachCiRun] });
+    assert.doesNotMatch(projectOnlyEach.body, /No slots match the current filters/);
+
+    const projectOnlyHourly = renderWith({ ciScheduleRuns: [hourlyCiRun] });
+    assert.doesNotMatch(projectOnlyHourly.body, /No slots match the current filters/);
+
+    const projectOnlyEmptyRuns = renderWith({ ciScheduleRuns: [] });
+    assert.match(projectOnlyEmptyRuns.body, /No slots match the current filters/);
+
+    const projectOnlyEmptyOccurrences = renderWith({
+      ciScheduleRuns: [
+        { ...eachCiRun, runs: { kind: "each", occurrences: [] } },
+        { ...hourlyCiRun, runs: { kind: "hourly", hours: [] } },
+      ],
+    });
+    assert.match(projectOnlyEmptyOccurrences.body, /No slots match the current filters/);
+
+    const projectOnlyOutOfWeekEach = renderWith({
+      ciScheduleRuns: [
+        {
+          ...eachCiRun,
+          runs: {
+            kind: "each",
+            occurrences: [
+              { scheduledAt: "2026-12-13T23:00:00.000Z", outcome: { kind: "missed" } },
+              { scheduledAt: "2026-12-21T03:00:00.000Z", outcome: { kind: "upcoming" } },
+            ],
+          },
+        },
+      ],
+    });
+    assert.match(projectOnlyOutOfWeekEach.body, /No slots match the current filters/);
+
+    const projectOnlyOutOfWeekHourly = renderWith({
+      ciScheduleRuns: [
+        {
+          ...hourlyCiRun,
+          runs: {
+            kind: "hourly",
+            hours: [
+              {
+                startsAt: "2026-12-21T03:00:00.000Z",
+                upcoming: 4,
+                started: 0,
+                skipped: 0,
+                missed: 0,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    assert.match(projectOnlyOutOfWeekHourly.body, /No slots match the current filters/);
+
+    const projectOnlyOtherProjectRuns = renderWith({
+      ciScheduleRuns: [
+        {
+          ...eachCiRun,
+          projectPublicId: OTHER_PROJECT_ID,
+          projectSlug: "garimpo",
+        },
+      ],
+    });
+    assert.match(projectOnlyOtherProjectRuns.body, /No slots match the current filters/);
+
+    const withMachineFilter = renderWith({
+      machineFilter: "m1",
+      ciScheduleRuns: [eachCiRun],
+    });
+    assert.match(withMachineFilter.body, /No slots match the current filters/);
+
+    const withKindFilter = renderWith({
+      kindFilter: "fuzz",
+      ciScheduleRuns: [eachCiRun],
+    });
+    assert.match(withKindFilter.body, /No slots match the current filters/);
+
+    assert.equal(
+      scheduleLib.hasCiScheduleRunsInWeek(
+        [
+          {
+            ...eachCiRun,
+            runs: {
+              kind: "each",
+              occurrences: [
+                { scheduledAt: "2026-12-14T01:00:00.000Z", outcome: { kind: "missed" } },
+              ],
+            },
+          },
+        ],
+        "2026-12-14",
+        "UTC",
+      ),
+      true,
+    );
+    assert.equal(
+      scheduleLib.hasCiScheduleRunsInWeek(
+        [
+          {
+            ...eachCiRun,
+            runs: {
+              kind: "each",
+              occurrences: [
+                { scheduledAt: "2026-12-14T01:00:00.000Z", outcome: { kind: "missed" } },
+              ],
+            },
+          },
+        ],
+        "2026-12-14",
+        "America/Sao_Paulo",
+      ),
+      false,
+    );
+    assert.equal(
+      scheduleLib.hasCiScheduleRunsInWeek(
+        [
+          {
+            ...eachCiRun,
+            runs: {
+              kind: "each",
+              occurrences: [
+                { scheduledAt: "2026-12-21T01:00:00.000Z", outcome: { kind: "upcoming" } },
+              ],
+            },
+          },
+        ],
+        "2026-12-14",
+        "America/Sao_Paulo",
+      ),
+      true,
+    );
+
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({}, 0, false), false);
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, 1, false), false);
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, 0, true), false);
+    assert.equal(scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, 0, false), true);
+    assert.equal(
+      scheduleLib.shouldShowEmptySlotsBanner({ project: "elo", machine: "m1" }, 0, true),
+      true,
+    );
+    assert.equal(
+      scheduleLib.shouldShowEmptySlotsBanner({ project: "elo", kind: "fuzz" }, 0, true),
+      true,
+    );
+    assert.throws(
+      () => scheduleLib.shouldShowEmptySlotsBanner({ project: "elo" }, -1, false),
+      /non-negative/,
+    );
+    assert.throws(
+      () => scheduleLib.hasCiScheduleRunsInWeek([], "not-a-date", "UTC"),
+      /valid weekStartDateKey/,
+    );
+    assert.throws(
+      () => scheduleLib.hasCiScheduleRunsInWeek([], "2026-12-14", "Not/A_Zone"),
+      /valid IANA time zone/,
+    );
+  });
+
   describe("week calendar", () => {
     const WEEK_START = "2026-12-21";
     const THURSDAY = "2026-12-24";
@@ -2300,6 +2744,7 @@ describe("schedule SSR and accessibility", () => {
         runPublicId: null,
         runState: null,
         hasCrashedJob: false,
+        failureReason: null,
         createdAt: null,
         updatedAt: null,
         shardIndex: null,
@@ -2513,6 +2958,7 @@ describe("schedule SSR and accessibility", () => {
             ],
           },
           projects: [],
+          workers: [],
           browserTimeZone: "UTC",
           now: new Date("2026-12-24T15:20:00.000Z"),
           closeHref: "/schedule",
@@ -2983,6 +3429,38 @@ describe("schedule end-to-end HTTP flow", () => {
     );
   });
 
+  it("shows a failed slot with the reason of its own run on the schedule page", async () => {
+    const endsAt = new Date(Date.now() - 3_600_000);
+    const reason = "batch admission denied: 4 CPU exceeds the 1 CPU quota of homelab-1";
+    mockSlots = [
+      {
+        publicId: SLOT_ID,
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        kind: 1,
+        capacityUnit: "homelab-1",
+        startsAt: protoTs(new Date(endsAt.getTime() - 3_600_000)),
+        endsAt: protoTs(endsAt),
+        status: 3,
+        runId: 405n,
+        runPublicId: RUN_PUBLIC_ID,
+        runState: 4,
+        hasCrashedJob: false,
+        createdAt: protoTs(endsAt),
+        updatedAt: protoTs(endsAt),
+        failureReason: reason,
+      },
+    ];
+    const res = await fetch(`${origin}/schedule?slot=${SLOT_ID}`, {
+      headers: { cookie: COOKIE },
+    });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /role="alert"[^>]*>[^]*?Run failed/);
+    assert.ok(html.includes(`>${reason}</p>`));
+    assert.match(html, /bg-status-error-dot[^>]*><\/span>\s*failed/);
+  });
+
   it("renders declarative CI schedules table, badges, filter, and run links", async () => {
     const prev = mockCiSchedules;
     mockCiSchedules = [
@@ -3377,5 +3855,585 @@ describe("schedule end-to-end HTTP flow", () => {
       () => serverScheduleLib.listProjectSchedulesByKind("not-a-uuid", "fuzz"),
       /listProjectSchedulesByKind requires a valid project UUID/,
     );
+  });
+});
+
+describe("schedule batch-lane inline warnings and guards", () => {
+  const disabledResumeButton = new RegExp(
+    '<button(?=[^>]*disabled="")' +
+      '(?=[^>]*aria-label="Resume schedule for parser-rs fuzz unavailable:)',
+  );
+  /** @type {import("../src/lib/schedule").WorkerOption[]} */
+  const workers = [
+    {
+      name: "mini-worker-02",
+      status: "online",
+      arch: "x86_64",
+      fuzzCapable: true,
+      paused: false,
+      batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
+    },
+    {
+      name: "bm-fuzz-01",
+      status: "online",
+      arch: "x86_64",
+      fuzzCapable: true,
+      paused: false,
+      batchLane: { maxCpuMillicores: 8000, maxMemoryMib: 16384 },
+    },
+  ];
+
+  /** @type {import("../src/lib/schedule").ProjectScheduleOption[]} */
+  const projects = [
+    {
+      publicId: ELO_PROJECT_ID,
+      slug: "parser-rs",
+      enabled: true,
+      config: {
+        status: "synced",
+        targets: [
+          {
+            publicId: TARGET_A_ID,
+            name: "fuzz_ast",
+            kind: "fuzz",
+            cpuMillicores: 4000,
+            memoryMib: 8192,
+            defaultDurationSeconds: 3600,
+            enabled: true,
+          },
+          {
+            publicId: TARGET_B_ID,
+            name: "fuzz_lexer",
+            kind: "fuzz",
+            cpuMillicores: 1500,
+            memoryMib: 1024,
+            defaultDurationSeconds: 3600,
+            enabled: true,
+          },
+        ],
+      },
+    },
+  ];
+
+  const baseSchedule = {
+    projectPublicId: ELO_PROJECT_ID,
+    projectSlug: "parser-rs",
+    kind: /** @type {"fuzz"} */ ("fuzz"),
+    daysOfWeek: {
+      monday: true,
+      tuesday: true,
+      wednesday: true,
+      thursday: true,
+      friday: true,
+      saturday: true,
+      sunday: true,
+    },
+    startMinuteOfDay: 60,
+    timeZone: "UTC",
+    durationSeconds: 21600,
+    createdAt: "2026-12-16T10:00:00.000Z",
+    updatedAt: "2026-12-16T10:00:00.000Z",
+    shardCount: null,
+    nextShard: null,
+    shardCoverage: null,
+    lastRun: null,
+  };
+
+  it("renders inline Exceeds lane warnings and disables Resume for paused schedules", () => {
+    const activeExceeding = {
+      ...baseSchedule,
+      publicId: "01950000-0000-7000-8000-000000000921",
+      capacityUnit: "mini-worker-02",
+      enabled: true,
+    };
+    const pausedExceeding = {
+      ...baseSchedule,
+      publicId: "01950000-0000-7000-8000-000000000922",
+      capacityUnit: "mini-worker-02",
+      enabled: false,
+    };
+    const activeFitting = {
+      ...baseSchedule,
+      publicId: "01950000-0000-7000-8000-000000000923",
+      capacityUnit: "bm-fuzz-01",
+      enabled: true,
+    };
+
+    const { body } = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
+          loadedAt: "2026-12-27T12:00:00.000Z",
+          weekStart: "2026-12-28",
+          machineFilter: null,
+          projectFilter: null,
+          kindFilter: null,
+          selectedSlotId: null,
+          queryPrefill: { openBooking: false },
+          selectedSlotState: { kind: "none" },
+          projects,
+          workers,
+          schedules: [activeExceeding, pausedExceeding, activeFitting],
+          slots: [],
+        },
+        form: null,
+      },
+    });
+
+    assert.equal(body.match(/>Exceeds lane</g)?.length, 2);
+    assert.match(body, /border-status-error-border[^>]*>[\s\S]*?>Exceeds lane</);
+    assert.match(body, /border-status-warning-border[^>]*>[\s\S]*?>Exceeds lane</);
+    assert.match(
+      body,
+      /mini-worker-02 batch lane \(2\.0 CPU · 4096 MiB\) cannot run 1 enabled target: fuzz_ast/,
+    );
+    assert.match(body, disabledResumeButton);
+    assert.match(body, /aria-label="Edit schedule for parser-rs fuzz"/);
+    assert.match(body, /aria-label="Pause schedule for parser-rs fuzz"/);
+    assert.doesNotMatch(
+      body,
+      /<button(?=[^>]*disabled="")(?=[^>]*aria-label="Edit schedule for parser-rs fuzz")/,
+    );
+    assert.doesNotMatch(
+      body,
+      /<button(?=[^>]*disabled="")(?=[^>]*aria-label="Pause schedule for parser-rs fuzz")/,
+    );
+  });
+
+  it("renders SlotDetailPanel alert, disables Start now, and flags exceeding targets", () => {
+    /** @type {import("../src/lib/schedule").SlotView} */
+    const scheduledSlot = {
+      publicId: SLOT_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "parser-rs",
+      schedulePublicId: SCHEDULE_ID,
+      scheduleDate: "2026-12-28",
+      scheduleTimeZone: "UTC",
+      kind: "fuzz",
+      capacityUnit: "mini-worker-02",
+      startsAt: "2026-12-28T01:00:00.000Z",
+      endsAt: "2026-12-28T07:00:00.000Z",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      hasCrashedJob: false,
+      failureReason: null,
+      createdAt: null,
+      updatedAt: null,
+      shardIndex: null,
+      shardCount: null,
+    };
+
+    const exceedingPanel = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: scheduledSlot,
+          schedule: {
+            ...baseSchedule,
+            publicId: SCHEDULE_ID,
+            capacityUnit: "mini-worker-02",
+            enabled: true,
+          },
+          run: null,
+          jobs: [],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-27T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+
+    assert.match(exceedingPanel.body, /role="alert"/);
+    assert.match(
+      exceedingPanel.body,
+      /mini-worker-02 batch lane \(2\.0 CPU · 4096 MiB\) cannot run 1 enabled target: fuzz_ast/,
+    );
+    assert.match(
+      exceedingPanel.body,
+      /Edit the schedule to pick a larger machine to run this slot\./,
+    );
+    assert.match(
+      exceedingPanel.body,
+      /<button(?=[^>]*disabled="")(?=[^>]*aria-label="Start now unavailable:)/,
+    );
+    assert.match(exceedingPanel.body, /4\.0 CPU · 8192 MiB/);
+    assert.match(exceedingPanel.body, /1\.5 CPU · 1024 MiB/);
+    assert.equal(exceedingPanel.body.match(/>Exceeds lane</g)?.length, 1);
+    assert.match(exceedingPanel.body, /<tr class="bg-status-error-bg text-status-error-text">/);
+
+    const fittingPanel = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: { ...scheduledSlot, capacityUnit: "bm-fuzz-01" },
+          schedule: {
+            ...baseSchedule,
+            publicId: SCHEDULE_ID,
+            capacityUnit: "bm-fuzz-01",
+            enabled: true,
+          },
+          run: null,
+          jobs: [],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-27T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.doesNotMatch(fittingPanel.body, /role="alert"/);
+    assert.doesNotMatch(fittingPanel.body, />Exceeds lane</);
+    assert.doesNotMatch(fittingPanel.body, /Start now unavailable:/);
+
+    const completedPanel = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: { ...scheduledSlot, status: "completed", runState: "succeeded" },
+          schedule: null,
+          run: null,
+          jobs: [],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-28T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.doesNotMatch(completedPanel.body, /role="alert"/);
+    assert.doesNotMatch(completedPanel.body, />Exceeds lane</);
+
+    const slotWithJobsPanel = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: scheduledSlot,
+          schedule: null,
+          run: null,
+          jobs: [
+            {
+              id: "10",
+              publicId: JOB_A_PUBLIC_ID,
+              name: "fuzz:fuzz_ast",
+              targetName: "fuzz_ast",
+              kind: "fuzz",
+              state: "running",
+              attempt: 1,
+              maxAttempts: 1,
+              exitCode: null,
+              budgetSeconds: 3600,
+              shard: null,
+              startedAt: "2026-12-28T01:00:00.000Z",
+              stoppingAt: null,
+              finishedAt: null,
+            },
+          ],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-27T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.doesNotMatch(slotWithJobsPanel.body, /role="alert"/);
+    assert.doesNotMatch(slotWithJobsPanel.body, />Exceeds lane</);
+  });
+
+  it("surfaces schedule batch-lane warnings in SlotDetailPanel for paused/completed slots", () => {
+    /** @type {import("../src/lib/schedule").SlotView} */
+    const completedSlot = {
+      publicId: SLOT_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "parser-rs",
+      schedulePublicId: SCHEDULE_ID,
+      scheduleDate: "2026-12-27",
+      scheduleTimeZone: "UTC",
+      kind: "fuzz",
+      capacityUnit: "mini-worker-02",
+      startsAt: "2026-12-27T01:00:00.000Z",
+      endsAt: "2026-12-27T07:00:00.000Z",
+      status: "completed",
+      runId: "99",
+      runPublicId: "01950000-0000-7000-8000-000000000999",
+      runState: "succeeded",
+      hasCrashedJob: false,
+      failureReason: null,
+      createdAt: null,
+      updatedAt: null,
+      shardIndex: null,
+      shardCount: null,
+    };
+
+    const pausedScheduleCompletedSlot = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: completedSlot,
+          schedule: {
+            ...baseSchedule,
+            publicId: SCHEDULE_ID,
+            capacityUnit: "mini-worker-02",
+            enabled: false,
+          },
+          run: null,
+          jobs: [],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-28T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.match(pausedScheduleCompletedSlot.body, /role="status"/);
+    assert.doesNotMatch(pausedScheduleCompletedSlot.body, /role="alert"/);
+    assert.match(
+      pausedScheduleCompletedSlot.body,
+      /Edit the schedule to pick a larger machine before resuming it\./,
+    );
+    assert.match(pausedScheduleCompletedSlot.body, disabledResumeButton);
+
+    const activeScheduleCompletedSlot = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: completedSlot,
+          schedule: {
+            ...baseSchedule,
+            publicId: SCHEDULE_ID,
+            capacityUnit: "mini-worker-02",
+            enabled: true,
+          },
+          run: null,
+          jobs: [],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-28T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.match(activeScheduleCompletedSlot.body, /role="alert"/);
+    assert.match(
+      activeScheduleCompletedSlot.body,
+      /Edit the schedule to pick a larger machine for upcoming slots\./,
+    );
+    assert.match(
+      activeScheduleCompletedSlot.body,
+      /aria-label="Pause schedule for parser-rs fuzz"/,
+    );
+    assert.doesNotMatch(
+      activeScheduleCompletedSlot.body,
+      /<button(?=[^>]*disabled="")(?=[^>]*aria-label="Pause schedule for parser-rs fuzz")/,
+    );
+
+    const pausedScheduleSameMachineScheduledSlot = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: {
+            ...completedSlot,
+            status: "scheduled",
+            runId: null,
+            runPublicId: null,
+            runState: null,
+            startsAt: "2026-12-28T01:00:00.000Z",
+            endsAt: "2026-12-28T07:00:00.000Z",
+          },
+          schedule: {
+            ...baseSchedule,
+            publicId: SCHEDULE_ID,
+            capacityUnit: "mini-worker-02",
+            enabled: false,
+          },
+          run: null,
+          jobs: [],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-27T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.equal(pausedScheduleSameMachineScheduledSlot.body.match(/role="alert"/g)?.length, 1);
+    assert.doesNotMatch(pausedScheduleSameMachineScheduledSlot.body, /role="status"/);
+    assert.match(
+      pausedScheduleSameMachineScheduledSlot.body,
+      /Edit the schedule to pick a larger machine before starting or resuming it\./,
+    );
+    assert.match(
+      pausedScheduleSameMachineScheduledSlot.body,
+      /<button(?=[^>]*disabled="")(?=[^>]*aria-label="Start now unavailable:)/,
+    );
+    assert.match(pausedScheduleSameMachineScheduledSlot.body, disabledResumeButton);
+
+    const fittingSlotWithOversizedPausedSchedule = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: {
+            ...completedSlot,
+            capacityUnit: "bm-fuzz-01",
+            status: "scheduled",
+            runId: null,
+            runPublicId: null,
+            runState: null,
+            startsAt: "2026-12-28T01:00:00.000Z",
+            endsAt: "2026-12-28T07:00:00.000Z",
+          },
+          schedule: {
+            ...baseSchedule,
+            publicId: SCHEDULE_ID,
+            capacityUnit: "mini-worker-02",
+            enabled: false,
+          },
+          run: null,
+          jobs: [],
+        },
+        projects,
+        workers,
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-27T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.doesNotMatch(fittingSlotWithOversizedPausedSchedule.body, /role="alert"/);
+    assert.match(fittingSlotWithOversizedPausedSchedule.body, /role="status"/);
+    assert.doesNotMatch(fittingSlotWithOversizedPausedSchedule.body, /Start now unavailable:/);
+    assert.match(fittingSlotWithOversizedPausedSchedule.body, disabledResumeButton);
+  });
+});
+
+describe("idle fuzzing runs on /schedule", () => {
+  /** @type {import("../src/lib/schedule").IdleRunView} */
+  const activeIdleRun = {
+    id: "901",
+    publicId: "01950000-0000-7000-8000-000000000901",
+    projectId: "1",
+    projectSlug: "elo",
+    trigger: "idle",
+    state: "running",
+    createdAt: "2026-12-27T11:55:00.000Z",
+    startedAt: "2026-12-27T11:55:05.000Z",
+    finishedAt: null,
+  };
+  /** @type {import("../src/lib/schedule").IdleRunView} */
+  const completedIdleRun = {
+    id: "900",
+    publicId: "01950000-0000-7000-8000-000000000900",
+    projectId: "2",
+    projectSlug: "other",
+    trigger: "idle",
+    state: "succeeded",
+    createdAt: "2026-12-27T10:00:00.000Z",
+    startedAt: "2026-12-27T10:00:02.000Z",
+    finishedAt: "2026-12-27T10:30:00.000Z",
+  };
+
+  it("classifies active idle runs and filters by project and kind", () => {
+    assert.equal(scheduleLib.isActiveIdleRun(activeIdleRun), true);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...activeIdleRun, state: "pending" }), true);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...activeIdleRun, state: "waiting" }), true);
+    assert.equal(scheduleLib.isActiveIdleRun(completedIdleRun), false);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...completedIdleRun, state: "failed" }), false);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...completedIdleRun, state: "cancelled" }), false);
+
+    const all = [activeIdleRun, completedIdleRun];
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: null }).length, 2);
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "fuzz" }).length, 2);
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "mutation" }).length, 0);
+    const eloOnly = scheduleLib.filterIdleRuns(all, { project: "ELO", kind: null });
+    assert.deepEqual(
+      eloOnly.map((run) => run.id),
+      ["901"],
+    );
+    const missingSlugRun = { ...completedIdleRun, id: "902", projectId: "99", projectSlug: null };
+    assert.equal(
+      scheduleLib.filterIdleRuns([missingSlugRun], { project: null, kind: null }).length,
+      1,
+    );
+    assert.equal(
+      scheduleLib.filterIdleRuns([missingSlugRun], { project: "elo", kind: null }).length,
+      0,
+    );
+  });
+
+  it("renders active Idle badge in Next up and recent Idle fuzzing runs section", () => {
+    /** @type {import("../src/lib/schedule").IdleRunView} */
+    const unresolvedProjectRun = {
+      ...completedIdleRun,
+      id: "902",
+      projectId: "99",
+      projectSlug: null,
+    };
+    const { body } = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
+          idleRuns: [activeIdleRun, completedIdleRun, unresolvedProjectRun],
+          idleRunsProblem: null,
+          loadedAt: "2026-12-27T12:00:00.000Z",
+          weekStart: "2026-12-28",
+          machineFilter: "homelab-2",
+          projectFilter: null,
+          kindFilter: null,
+          selectedSlotId: null,
+          queryPrefill: { openBooking: false },
+          selectedSlotState: { kind: "none" },
+          projects: [],
+          workers: [],
+          schedules: [],
+          slots: [],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /Idle fuzzing runs/);
+    assert.match(body, /border-dashed/);
+    assert.match(body, />Idle</);
+    assert.match(body, /href="\/runs\/901"/);
+    assert.match(body, /href="\/runs\?trigger=idle"/);
+    assert.match(body, />#99</);
+    assert.doesNotMatch(body, /\/projects\/%2399/);
+    const idleSectionStart = body.indexOf("Idle fuzzing runs");
+    assert.ok(idleSectionStart >= 0);
+    const idleSection = body.slice(idleSectionStart, idleSectionStart + 600);
+    assert.doesNotMatch(idleSection, /Filtered: homelab-2/);
   });
 });

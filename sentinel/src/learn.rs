@@ -40,6 +40,21 @@ impl Dial {
         }
     }
 
+    const fn spoken(self) -> &'static str {
+        match self {
+            Self::Threshold | Self::MinCount => "limit",
+            Self::MinActiveMinutes => "waiting time",
+        }
+    }
+
+    fn amount(self, value: f64) -> String {
+        match self {
+            Self::Threshold => crate::config::format_value(value),
+            Self::MinCount => crate::problem::words::count(value, "log line", "log lines"),
+            Self::MinActiveMinutes => crate::problem::words::count(value, "minute", "minutes"),
+        }
+    }
+
     const fn table(self) -> &'static str {
         match self {
             Self::Threshold => "metric_probe",
@@ -76,6 +91,21 @@ impl Setting {
 pub struct ProbeKey {
     pub probe: crate::config::ProbeName,
     pub project: Option<String>,
+}
+
+fn spoken(probe: &crate::config::ProbeName) -> String {
+    crate::problem::words::capital(&crate::problem::words::spoken(&probe.to_string()))
+}
+
+impl ProbeKey {
+    #[must_use]
+    pub fn spoken(&self) -> String {
+        let check = spoken(&self.probe);
+        match &self.project {
+            Some(project) => format!("“{check}” in {project}"),
+            None => format!("“{check}”"),
+        }
+    }
 }
 
 impl std::fmt::Display for ProbeKey {
@@ -169,42 +199,48 @@ impl Change {
     #[must_use]
     pub const fn label(&self) -> &'static str {
         match self {
-            Self::MuteFinding { .. } => "Mute a finding that people keep closing as not planned",
-            Self::MuteProbe { .. } => "Mute a probe where nobody acts on it",
-            Self::CapSeverity { .. } => "Lower the severity of a noisy probe",
-            Self::RaiseSeverity { .. } => "Raise the severity of a problem that came back",
-            Self::Threshold { .. } => "Change the threshold of a noisy probe",
+            Self::MuteFinding { .. } => "Mute a problem that people keep closing as not planned",
+            Self::MuteProbe { .. } => "Mute a check that nobody acts on",
+            Self::CapSeverity { .. } => "Lower the priority of a check that few people act on",
+            Self::RaiseSeverity { .. } => "Raise the priority of a problem that came back",
+            Self::Threshold { .. } => "Change the limit of a check that few people act on",
             Self::Snooze { .. } => "Snooze suggestions that nobody acted on",
-            Self::AddTestProbe { .. } => "Add a probe for a project whose tests keep failing",
+            Self::AddTestProbe { .. } => "Watch the tests of a project that keep failing",
         }
     }
 }
 
 impl std::fmt::Display for Change {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let grade = crate::grade::Grade::of_severity;
         match self {
-            Self::MuteFinding { fingerprint } => write!(formatter, "Mute finding {fingerprint}"),
-            Self::MuteProbe { probe, subject: None } => write!(formatter, "Mute probe {probe}"),
+            Self::MuteFinding { .. } => formatter.write_str(self.label()),
+            Self::MuteProbe { probe, subject: None } => {
+                write!(formatter, "Mute “{}”", spoken(probe))
+            },
             Self::MuteProbe { probe, subject: Some(subject) } => {
-                write!(formatter, "Mute probe {probe} for {subject}")
+                write!(formatter, "Mute “{}” for {subject}", spoken(probe))
             },
             Self::CapSeverity { probe, from, to } => {
-                write!(formatter, "Lower the severity of {probe} from {from} to {to}")
+                let (from, to) = (grade(*from), grade(*to));
+                write!(formatter, "Lower the priority of {} from {from} to {to}", probe.spoken())
             },
-            Self::RaiseSeverity { fingerprint, from, to } => {
-                write!(formatter, "Raise the severity of {fingerprint} from {from} to {to}")
+            Self::RaiseSeverity { from, to, .. } => {
+                let (from, to) = (grade(*from), grade(*to));
+                write!(formatter, "{} from {from} to {to}", self.label())
             },
             Self::Threshold { probe, project, dial, from, to } => {
                 let probe = ProbeKey { probe: probe.clone(), project: project.clone() };
-                let name = dial.as_str();
-                write!(formatter, "Change {name} of {probe} from {from} to {to}")
+                let limit = dial.spoken();
+                let (from, to) = (dial.amount(*from), dial.amount(*to));
+                write!(formatter, "Change the {limit} of {} from {from} to {to}", probe.spoken())
             },
             Self::Snooze { probe, fingerprints, days } => {
                 let count = plural(fingerprints.len(), "suggestion", "suggestions");
-                write!(formatter, "Snooze {count} from {probe} for {days} days")
+                write!(formatter, "Snooze {count} from {} for {days} days", probe.spoken())
             },
             Self::AddTestProbe { project, .. } => {
-                write!(formatter, "Add a test probe for project {project}")
+                write!(formatter, "Watch the fuzz and mutation tests of {project}")
             },
         }
     }
@@ -217,6 +253,23 @@ pub struct Proposal {
     pub affected: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+}
+
+impl Proposal {
+    #[must_use]
+    pub fn title(&self) -> String {
+        match (&self.change, &self.about) {
+            (Change::MuteFinding { .. }, Some(about)) => format!("Mute “{about}”"),
+            (Change::RaiseSeverity { from, to, .. }, Some(about)) => {
+                let grade = crate::grade::Grade::of_severity;
+                let (from, to) = (grade(*from), grade(*to));
+                format!("Raise the priority of “{about}” from {from} to {to}")
+            },
+            (change, _) => change.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,13 +730,14 @@ fn quieten(
         .or_else(|| lower_severity(probe, worst))
         .or_else(|| mute_whole_probe(probe))?;
     let mut evidence = vec![format!(
-        "In the last {} days {} {}: {} acted on, {} closed as not planned or muted, {} ignored.",
+        "In the last {} days {} found {}: {} acted on, {} closed as not planned or muted, {} \
+         ignored.",
         WINDOW.whole_days(),
-        probe,
+        probe.spoken(),
         if tallies.raised == 1 {
-            "raised 1 finding".to_owned()
+            "1 problem".to_owned()
         } else {
-            format!("raised {} findings", tallies.raised)
+            format!("{} problems", tallies.raised)
         },
         tallies.acted,
         tallies.dismissed,
@@ -694,7 +748,8 @@ fn quieten(
     evidence.extend(examples("Nobody acted on", &dropped));
     evidence.extend(examples("Someone acted on", &acted));
     let file_text = file_text(&change, records[0].kind);
-    Some(Proposal { change, evidence, affected: tallies.dismissed + tallies.ignored, file_text })
+    let affected = tallies.dismissed + tallies.ignored;
+    Some(Proposal { change, evidence, affected, file_text, about: None })
 }
 
 type Remedy = (Change, String);
@@ -761,7 +816,8 @@ fn move_threshold(
     };
     let kept = acted.len();
     let reason = format!(
-        "At {to}, {silenced} of the {} findings nobody acted on go away{}.",
+        "At {}, {silenced} of the {} problems that nobody acted on go away{}.",
+        setting.dial.amount(to),
         dropped.len(),
         if kept == 0 {
             String::new()
@@ -807,7 +863,7 @@ fn lower_severity(probe: &ProbeKey, from: crate::finding::Severity) -> Option<Re
         crate::finding::Severity::Warning => crate::finding::Severity::Info,
         crate::finding::Severity::Info => return None,
     };
-    let reason = "No threshold separates the findings people acted on from the rest.".to_owned();
+    let reason = "No limit separates the problems that people acted on from the rest.".to_owned();
     Some((Change::CapSeverity { probe: probe.clone(), from, to }, reason))
 }
 
@@ -815,7 +871,7 @@ fn mute_whole_probe(probe: &ProbeKey) -> Option<Remedy> {
     if probe.project.is_some() {
         return None;
     }
-    let reason = "Its findings already have the lowest severity.".to_owned();
+    let reason = "Its problems already have the lowest priority.".to_owned();
     Some((Change::MuteProbe { probe: probe.probe.clone(), subject: None }, reason))
 }
 
@@ -830,8 +886,9 @@ fn summarise(probe: &ProbeKey, records: &[&Record], now: time::OffsetDateTime) -
     old.truncate(SNOOZED_AT_ONCE_MAX);
     let first = old.first()?;
     let mut evidence = vec![format!(
-        "{} from {probe} waited {} days or more. The oldest is from {}.",
+        "{} from {} waited {} days or more. The oldest is from {}.",
         plural(old.len(), "suggestion", "suggestions"),
+        probe.spoken(),
         SUMMARISED_AFTER.whole_days(),
         crate::render::when(first.raised_at),
     )];
@@ -845,6 +902,7 @@ fn summarise(probe: &ProbeKey, records: &[&Record], now: time::OffsetDateTime) -
         },
         evidence,
         file_text: None,
+        about: None,
     })
 }
 
@@ -858,7 +916,8 @@ fn mute_refused(past: &Past) -> Option<Proposal> {
         past.not_planned, past.title
     )];
     let file_text = file_text(&change, crate::finding::ProbeKind::Metric);
-    Some(Proposal { change, evidence, affected: past.not_planned, file_text })
+    let about = Some(past.title.clone());
+    Some(Proposal { change, evidence, affected: past.not_planned, file_text, about })
 }
 
 fn raise_regressed(past: &Past) -> Option<Proposal> {
@@ -877,7 +936,8 @@ fn raise_regressed(past: &Past) -> Option<Proposal> {
         ),
     ];
     let change = Change::RaiseSeverity { fingerprint: past.fingerprint, from: past.severity, to };
-    Some(Proposal { change, evidence, affected: 1, file_text: None })
+    let about = Some(past.title.clone());
+    Some(Proposal { change, evidence, affected: 1, file_text: None, about })
 }
 
 fn cover(uncovered: &[Uncovered]) -> Vec<Proposal> {
@@ -897,7 +957,7 @@ fn cover(uncovered: &[Uncovered]) -> Vec<Proposal> {
                 consecutive_failures: CONSECUTIVE_FAILURES,
             };
             let mut evidence =
-                vec![format!("No probe watches the fuzz and mutation targets of {project}.")];
+                vec![format!("Nothing watches the fuzz and mutation tests of {project}.")];
             for item in &items {
                 evidence.push(format!(
                     "{} failed {} times in a row: {}",
@@ -908,7 +968,7 @@ fn cover(uncovered: &[Uncovered]) -> Vec<Proposal> {
             }
             let file_text = file_text(&change, crate::finding::ProbeKind::Failures);
             let affected = u32::try_from(items.len()).unwrap_or(u32::MAX);
-            Some(Proposal { change, evidence, affected, file_text })
+            Some(Proposal { change, evidence, affected, file_text, about: None })
         })
         .collect()
 }
@@ -952,12 +1012,15 @@ fn file_text(change: &Change, kind: crate::finding::ProbeKind) -> Option<String>
 
 fn described(record: &Record) -> String {
     let title = &record.title;
+    let subject = record.subject.as_str();
+    let named = if crate::problem::mentions(title, subject) {
+        title.clone()
+    } else {
+        format!("{subject}: {title}")
+    };
     match record.observed {
-        Some(value) => {
-            let shown = crate::config::format_value(value);
-            format!("{}: {title} (measured {shown})", record.subject)
-        },
-        None => format!("{}: {title}", record.subject),
+        Some(value) => format!("{named} (measured {})", crate::problem::words::number(value)),
+        None => named,
     }
 }
 
@@ -1032,7 +1095,7 @@ pub fn digest(
         .iter()
         .take(DIGEST_IMPROVEMENTS)
         .map(|proposal| Improvement {
-            title: proposal.change.to_string(),
+            title: proposal.title(),
             label: proposal.change.label().to_owned(),
         })
         .collect();

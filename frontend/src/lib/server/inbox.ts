@@ -13,7 +13,6 @@ import type {
   VerdictName,
 } from "$lib/fix-check";
 import type {
-  ActNowView,
   CheckedSourceName,
   InboxGradeName,
   InboxGroupingName,
@@ -22,6 +21,7 @@ import type {
   InboxQuery,
   InboxRowView,
   InboxStateName,
+  InboxSummaryView,
   InboxTrayName,
   InboxView,
   SourceCheckView,
@@ -37,7 +37,6 @@ import type {
   StartView,
   VerbName,
 } from "$lib/inbox-item";
-import { SuggestionLevel } from "$lib/proto/garimpo/v1/analyses";
 import {
   FixAnswer,
   FixComparison,
@@ -51,6 +50,7 @@ import {
   InboxGrouping,
   InboxKind,
   InboxOrigin,
+  SolutionLevel,
   InboxState,
   InboxTray,
   InboxVerb,
@@ -68,8 +68,15 @@ import {
   type InboxRow,
   type InboxSameProblem,
   type InboxSource,
-} from "$lib/proto/garimpo/v1/loops";
-import { authMetadata, InvalidResponseError, loops, unary } from "./grpc";
+} from "$lib/proto/garimpo/v1/inbox";
+import {
+  authMetadata,
+  describeGrpcError,
+  grpcStatusToHttp,
+  InvalidResponseError,
+  inbox,
+  unary,
+} from "./grpc";
 import { timestampToIso } from "./proto";
 
 const ACT_NOW_TIMEOUT_MS = 1_500;
@@ -85,7 +92,6 @@ const TRAYS: Record<InboxTrayName, InboxTray> = {
 const KINDS: Record<InboxKindName, InboxKind> = {
   finding: InboxKind.FINDING,
   insight: InboxKind.INSIGHT,
-  suggestion: InboxKind.SUGGESTION,
 };
 
 const GRADES: Record<InboxGradeName, InboxGrade> = {
@@ -96,13 +102,10 @@ const GRADES: Record<InboxGradeName, InboxGrade> = {
 };
 
 const STATES: Record<InboxStateName, InboxState> = {
-  "ready-for-review": InboxState.READY_FOR_REVIEW,
   suggested: InboxState.SUGGESTED,
   held: InboxState.HELD,
-  reflect: InboxState.REFLECT,
   filing: InboxState.FILING,
   filed: InboxState.FILED,
-  "in-progress": InboxState.IN_PROGRESS,
   measuring: InboxState.MEASURING,
   snoozed: InboxState.SNOOZED,
   muted: InboxState.MUTED,
@@ -124,11 +127,10 @@ const GROUPINGS: Record<InboxGroupingName, InboxGrouping> = {
 };
 
 const ORIGINS: Record<OriginName, InboxOrigin> = {
-  investigation: InboxOrigin.INVESTIGATION,
   model: InboxOrigin.MODEL,
   runbook: InboxOrigin.RUNBOOK,
   rules: InboxOrigin.RULES,
-  loop: InboxOrigin.LOOP,
+  evidence: InboxOrigin.EVIDENCE,
 };
 
 const VERBS: Record<VerbName, InboxVerb> = {
@@ -139,10 +141,10 @@ const VERBS: Record<VerbName, InboxVerb> = {
   "note-and-close": InboxVerb.NOTE_AND_CLOSE,
 };
 
-const LEVELS: Record<LevelName, SuggestionLevel> = {
-  low: SuggestionLevel.LOW,
-  medium: SuggestionLevel.MEDIUM,
-  high: SuggestionLevel.HIGH,
+const LEVELS: Record<LevelName, SolutionLevel> = {
+  low: SolutionLevel.LOW,
+  medium: SolutionLevel.MEDIUM,
+  high: SolutionLevel.HIGH,
 };
 
 const REASONS: Record<ArchiveReasonName, InboxArchiveReason> = {
@@ -182,7 +184,6 @@ const COMPARISONS: Record<ComparisonName, FixComparison> = {
 const CHECK_SOURCES: Record<CheckSourceName, FixSource> = {
   metrics: FixSource.METRICS,
   logs: FixSource.LOGS,
-  database: FixSource.DATABASE,
 };
 
 const CHECKED: Record<CheckedSourceName, InboxCheckSource> = {
@@ -201,8 +202,16 @@ function nameOf<Name extends string>(names: Record<Name, number>, value: number)
   return found;
 }
 
+export function gradeName(grade: InboxGrade | undefined): InboxGradeName | null {
+  return grade === undefined || grade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, grade);
+}
+
 function webUrl(url: string | undefined): string | null {
   return url !== undefined && /^https?:\/\//.test(url) ? url : null;
+}
+
+function textOrNull(text: string): string | null {
+  return text.trim() || null;
 }
 
 function memberView(member: InboxMember): InboxMemberView {
@@ -216,19 +225,18 @@ function memberView(member: InboxMember): InboxMemberView {
     subject: member.subject || null,
     probe: member.probe || null,
     projectSlug: member.projectSlug || null,
-    loopName: member.loopName || null,
     state: nameOf(STATES, member.state),
     note: member.note || null,
     grade: nameOf(GRADES, member.grade),
     reason: member.reason,
     ruledGrade: nameOf(GRADES, member.ruledGrade),
-    chosenGrade:
-      member.chosenGrade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, member.chosenGrade),
+    chosenGrade: gradeName(member.chosenGrade),
     startedAt: timestampToIso(member.startedAt),
     changedAt: timestampToIso(member.changedAt),
     stoppedAt: timestampToIso(member.stoppedAt),
     comebacks: member.comebacks,
     issueUrl: webUrl(member.issueUrl),
+    recommendedFix: textOrNull(member.recommendedFix),
   };
 }
 
@@ -244,15 +252,46 @@ function rowView(row: InboxRow): InboxRowView {
     startedAt: timestampToIso(row.startedAt),
     problems: row.problems,
     members: row.members.map(memberView),
+    recommendedFix: textOrNull(row.recommendedFix),
+    note: textOrNull(row.note),
+    isEvent: row.isEvent,
   };
 }
 
 function sourceCheckView({ source, checkedAt, failure }: InboxCheck): SourceCheckView {
+  const checked = timestampToIso(checkedAt);
+  let parsedFailure: SourceCheckView["failure"] = null;
+  if (failure) {
+    const since = timestampToIso(failure.since);
+    if (since === null) {
+      throw new InvalidResponseError("A failing source check has no time");
+    }
+    const error = failure.error.trim();
+    if (error === "") {
+      throw new InvalidResponseError("A failing source check has no error");
+    }
+    parsedFailure = { since, error };
+  }
+  if (checked === null && parsedFailure === null) {
+    throw new InvalidResponseError("A source check has neither a time nor a failure");
+  }
   return {
     source: nameOf(CHECKED, source),
-    checkedAt: timestampToIso(checkedAt),
-    failure: failure ? { since: timestampToIso(failure.since), error: failure.error } : null,
+    checkedAt: checked,
+    failure: parsedFailure,
   };
+}
+
+function sourceCheckViews(checks: readonly InboxCheck[]): SourceCheckView[] {
+  const seen = new Set<CheckedSourceName>();
+  return checks.map((check) => {
+    const view = sourceCheckView(check);
+    if (seen.has(view.source)) {
+      throw new InvalidResponseError(`Duplicate source check for ${view.source}`);
+    }
+    seen.add(view.source);
+    return view;
+  });
 }
 
 export async function listInbox(
@@ -260,7 +299,7 @@ export async function listInbox(
   query: InboxQuery,
   grouping: InboxGroupingName,
 ): Promise<InboxView> {
-  const client = loops();
+  const client = inbox();
   const response = await unary(
     client,
     client.listInbox,
@@ -278,7 +317,7 @@ export async function listInbox(
     { metadata: authMetadata(token) },
   );
   return {
-    checks: response.checks.map(sourceCheckView),
+    checks: sourceCheckViews(response.checks),
     counts: {
       "needs-you": response.needsYou,
       "in-flight": response.inFlight,
@@ -293,8 +332,8 @@ export async function listInbox(
       key: group.key,
       name: group.name,
       suggested: group.suggested,
+      held: group.held,
       inProgress: group.inProgress,
-      readyForReview: group.readyForReview,
       newByDay: group.newByDay,
       rowsTotal: group.rowsTotal,
       rows: group.rows.map(rowView),
@@ -306,18 +345,55 @@ export async function listInbox(
   };
 }
 
-export async function countActNow(token: string): Promise<ActNowView | null> {
+export async function listSourceChecks(token: string): Promise<SourceCheckView[]> {
+  const client = inbox();
+  const response = await unary(
+    client,
+    client.listSourceChecks,
+    {},
+    { metadata: authMetadata(token) },
+  );
+  return sourceCheckViews(response.checks);
+}
+
+export async function getInboxSummary(
+  token: string,
+  options?: { timeoutMs?: number },
+): Promise<InboxSummaryView> {
+  const client = inbox();
+  const response = await unary(
+    client,
+    client.getInboxSummary,
+    {},
+    { metadata: authMetadata(token), timeoutMs: options?.timeoutMs },
+  );
+  if (!response.pendingByKind) {
+    throw new InvalidResponseError("The inbox summary has no kind counts");
+  }
+  return {
+    actNow: response.actNow,
+    counts: {
+      "needs-you": response.needsYou,
+      "in-flight": response.inFlight,
+      snoozed: response.snoozed,
+      done: response.done,
+    },
+    pendingByKind: {
+      findings: response.pendingByKind.findings,
+      insights: response.pendingByKind.insights,
+    },
+    isPartial: response.isPartial,
+    missing: response.missing.map((kind) => nameOf(KINDS, kind)),
+    isCut: response.isCut,
+    sentinelPaused: response.sentinelPaused,
+  };
+}
+
+export async function tryGetInboxSummary(token: string): Promise<InboxSummaryView | null> {
   try {
-    const client = loops();
-    const { problems, isPartial } = await unary(
-      client,
-      client.countActNow,
-      {},
-      { metadata: authMetadata(token), timeoutMs: ACT_NOW_TIMEOUT_MS },
-    );
-    return { problems, isPartial };
+    return await getInboxSummary(token, { timeoutMs: ACT_NOW_TIMEOUT_MS });
   } catch (caught) {
-    console.error("Counting the Act now problems failed:", caught);
+    console.error("Loading the inbox summary failed:", caught);
     return null;
   }
 }
@@ -327,7 +403,7 @@ export async function setInboxGrade(
   item: { kind: InboxKindName; id: string },
   grade: InboxGradeName | null,
 ): Promise<{ grade: InboxGradeName; reason: string }> {
-  const client = loops();
+  const client = inbox();
   const response = await unary(
     client,
     client.setInboxGrade,
@@ -353,14 +429,21 @@ function linkOf(url: string | undefined): string | null {
   return url !== undefined && /^\/(?![/\\])/.test(url) ? url : webUrl(url);
 }
 
-function sourceView({ id, label, text, url, at }: InboxSource): SourceView {
-  return { id, label, text, url: linkOf(url), at: timestampToIso(at) };
+function sourceView(source: InboxSource): SourceView {
+  return {
+    id: source.id,
+    label: source.label,
+    text: source.text,
+    technicalDetail: textOrNull(source.technicalDetail),
+    url: linkOf(source.url),
+    at: timestampToIso(source.at),
+  };
 }
 
 function ratingView(rating: InboxRating | undefined): RatingView {
-  const level = rating?.level ?? SuggestionLevel.UNSPECIFIED;
+  const level = rating?.level ?? SolutionLevel.UNSPECIFIED;
   return {
-    level: level === SuggestionLevel.UNSPECIFIED ? null : nameOf(LEVELS, level),
+    level: level === SolutionLevel.UNSPECIFIED ? null : nameOf(LEVELS, level),
     note: rating?.note ?? "",
   };
 }
@@ -528,7 +611,7 @@ function sameProblemView({ item, title, isUnderWay }: InboxSameProblem): SamePro
 }
 
 export async function getInboxItem(token: string, item: ItemRef): Promise<ItemView> {
-  const client = loops();
+  const client = inbox();
   const found = await unary(
     client,
     client.getInboxItem,
@@ -541,12 +624,16 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
   return {
     member: memberView(found.member),
     goal: found.goal,
+    whatIsWrong: textOrNull(found.whatIsWrong),
+    whyItMatters: textOrNull(found.whyItMatters),
+    noRecommendation: textOrNull(found.noRecommendation),
     claims: found.claims.map(({ text, sourceIds }) => ({ text, sourceIds })),
     sources: found.sources.map(sourceView),
     solutions: found.solutions.map((solution) => ({
       option: solution.option,
       title: solution.title,
       summary: solution.summary,
+      isRunbook: solution.isRunbook,
       impact: ratingView(solution.impact),
       scope: ratingView(solution.scope),
       risk: ratingView(solution.risk),
@@ -594,12 +681,11 @@ export interface ItemStart {
   solutionTitle: string;
   text: { title: string; body: string } | null;
   digest: string | null;
-  designVersion: string | null;
   plan: PlanEdit | null;
 }
 
 export async function startInboxItem(token: string, item: ItemRef, start: ItemStart) {
-  const client = loops();
+  const client = inbox();
   const { outcome } = await unary(
     client,
     client.startInboxItem,
@@ -609,7 +695,6 @@ export async function startInboxItem(token: string, item: ItemRef, start: ItemSt
       solutionTitle: start.solutionTitle,
       text: start.text ?? undefined,
       digest: start.digest ?? undefined,
-      designVersionPublicId: start.designVersion ?? undefined,
       plan: start.plan === null ? undefined : toPlanEdit(start.plan),
     },
     { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
@@ -625,7 +710,7 @@ export async function archiveInboxItem(
   reason: ArchiveReasonName,
   note: string,
 ) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.archiveInboxItem,
@@ -635,7 +720,7 @@ export async function archiveInboxItem(
 }
 
 export async function setInboxHeart(token: string, item: ItemRef, isHearted: boolean) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.setInboxHeart,
@@ -645,7 +730,7 @@ export async function setInboxHeart(token: string, item: ItemRef, isHearted: boo
 }
 
 export async function snoozeInboxItem(token: string, item: ItemRef, hours: number) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.snoozeInboxItem,
@@ -655,7 +740,7 @@ export async function snoozeInboxItem(token: string, item: ItemRef, hours: numbe
 }
 
 export async function unmuteInboxItem(token: string, item: ItemRef) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.unmuteInboxItem,
@@ -665,12 +750,12 @@ export async function unmuteInboxItem(token: string, item: ItemRef) {
 }
 
 export async function checkFixNow(token: string, item: ItemRef) {
-  const client = loops();
+  const client = inbox();
   await unary(client, client.checkFixNow, { item: toRef(item) }, { metadata: authMetadata(token) });
 }
 
 export async function overruleFix(token: string, item: ItemRef, verdict: VerdictName) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.overruleFix,
@@ -680,11 +765,16 @@ export async function overruleFix(token: string, item: ItemRef, verdict: Verdict
 }
 
 export async function answerFixIssue(token: string, item: ItemRef, answer: FixAnswerName) {
-  const client = loops();
+  const client = inbox();
   await unary(
     client,
     client.answerFixIssue,
     { item: toRef(item), answer: ANSWERS[answer] },
     { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
   );
+}
+
+export function inboxProblem(caught: unknown): { status: number; message: string } {
+  const info = describeGrpcError(caught, { service: "control" });
+  return { status: grpcStatusToHttp(info.code), message: info.message };
 }

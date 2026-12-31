@@ -1,5 +1,6 @@
-import type { StatusTone } from "$lib/components/ui";
-import { formatPoint } from "$lib/loops";
+import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import { assertInvariant } from "$lib/invariant";
+import { formatPoint } from "$lib/solutions";
 
 export const VERDICTS = [
   { id: "fixed", label: "Fixed", tone: "ok", meaning: "The problem is gone." },
@@ -25,7 +26,6 @@ export type ComparisonName = (typeof COMPARISONS)[number]["id"];
 export const CHECK_SOURCES = [
   { id: "metrics", label: "Metrics (PromQL)" },
   { id: "logs", label: "Logs (LogQL)" },
-  { id: "database", label: "Database (SQL)" },
 ] as const;
 export type CheckSourceName = (typeof CHECK_SOURCES)[number]["id"];
 
@@ -134,6 +134,12 @@ export interface PlanEdit {
   added: ProposalView[];
 }
 
+export type PlanFocusTarget =
+  | { kind: "remove"; index: number }
+  | { kind: "draft-name" }
+  | { kind: "edit-toggle" }
+  | { kind: "none" };
+
 export function verdictOf(id: VerdictName) {
   const found = VERDICTS.find((verdict) => verdict.id === id);
   if (found === undefined) {
@@ -153,6 +159,95 @@ export function planEdit(plan: PlanView): PlanEdit {
     })),
     added: [],
   };
+}
+
+function assertNonNegativeInteger(value: number, name: string) {
+  assertInvariant(Number.isInteger(value), `${name} must be an integer`);
+  assertInvariant(value >= 0, `${name} must be non-negative`);
+}
+
+export function canAddCustomCheck(draft: ProposalView, count: number, checksMax: number): boolean {
+  assertNonNegativeInteger(count, "count");
+  assertNonNegativeInteger(checksMax, "checksMax");
+  return draft.title.trim() !== "" && draft.query.trim() !== "" && count < checksMax;
+}
+
+export function addCustomCheck(
+  edit: PlanEdit,
+  draft: ProposalView,
+  checksMax: number,
+): PlanEdit | null {
+  assertNonNegativeInteger(checksMax, "checksMax");
+  const count = edit.kept.length + edit.added.length;
+  if (!canAddCustomCheck(draft, count, checksMax)) {
+    return null;
+  }
+  const title = draft.title.trim();
+  assertInvariant(title.length > 0, "added check title must be non-empty");
+  const added = [...edit.added, { ...draft, title }];
+  assertInvariant(added.length === edit.added.length + 1, "added check count must increase by 1");
+  assertInvariant(edit.kept.length + added.length <= checksMax, "total checks must fit checksMax");
+  return { ...edit, added };
+}
+
+export function dropCustomCheck(edit: PlanEdit, removedIndex: number): PlanEdit | null {
+  assertInvariant(Number.isInteger(removedIndex), "removedIndex must be an integer");
+  if (removedIndex < 0 || removedIndex >= edit.added.length) {
+    return null;
+  }
+  const added = edit.added.filter((_, index) => index !== removedIndex);
+  assertInvariant(added.length === edit.added.length - 1, "added check count must decrease by 1");
+  return { ...edit, added };
+}
+
+export function focusTargetAfterAdd({
+  isEditing,
+  count,
+  checksMax,
+}: {
+  isEditing: boolean;
+  count: number;
+  checksMax: number;
+}): PlanFocusTarget {
+  assertNonNegativeInteger(count, "count");
+  assertNonNegativeInteger(checksMax, "checksMax");
+  if (!isEditing) {
+    return { kind: "none" };
+  }
+  return count < checksMax ? { kind: "draft-name" } : { kind: "edit-toggle" };
+}
+
+export function focusTargetAfterDrop({
+  isEditing,
+  removedIndex,
+  remainingAddedCount,
+  count,
+  checksMax,
+}: {
+  isEditing: boolean;
+  removedIndex: number;
+  remainingAddedCount: number;
+  count: number;
+  checksMax: number;
+}): PlanFocusTarget {
+  assertNonNegativeInteger(removedIndex, "removedIndex");
+  assertNonNegativeInteger(remainingAddedCount, "remainingAddedCount");
+  assertNonNegativeInteger(count, "count");
+  assertNonNegativeInteger(checksMax, "checksMax");
+  assertInvariant(
+    remainingAddedCount <= count,
+    "remainingAddedCount must not exceed total check count",
+  );
+  if (!isEditing) {
+    return { kind: "none" };
+  }
+  if (remainingAddedCount > 0) {
+    const index = Math.min(removedIndex, remainingAddedCount - 1);
+    assertInvariant(index >= 0, "focus remove index must be non-negative");
+    assertInvariant(index < remainingAddedCount, "focus remove index must be in bounds");
+    return { kind: "remove", index };
+  }
+  return count < checksMax ? { kind: "draft-name" } : { kind: "edit-toggle" };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

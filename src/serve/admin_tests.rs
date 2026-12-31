@@ -1591,8 +1591,6 @@ fn the_response_oneofs_match_the_service_descriptors() {
                 "/garimpo.v1.SchedulesService/ListCiScheduleRuns".to_owned(),
                 "schedules.each.occurrences.outcome".to_owned(),
             ),
-            ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
-            ("/garimpo.v1.AnalystService/Lease".to_owned(), "assignment.design.subject".to_owned()),
             ("/garimpo.v1.LoopsService/GetInboxItem".to_owned(), "start".to_owned()),
             (
                 "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
@@ -1607,6 +1605,7 @@ fn the_response_oneofs_match_the_service_descriptors() {
                 "fix.rows.at_start.outcome".to_owned()
             ),
             ("/garimpo.v1.LoopsService/StartInboxItem".to_owned(), "outcome".to_owned()),
+            ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
             ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),
         ]
     );
@@ -1730,6 +1729,14 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     let never = crons(&mut client, &other).await.unwrap();
     set_cron(&mut client, &other, purge, Some(true)).await.unwrap();
     let look = served.look().await.unwrap();
+    look.execute(
+        "INSERT INTO crons (key, enabled, changed_at, changed_by_admin_user_id)
+         SELECT 'track-suggestions', enabled, changed_at, changed_by_admin_user_id
+         FROM crons WHERE key = $1::text",
+        &[&purge],
+    )
+    .await
+    .unwrap();
     let select = "SELECT EXTRACT(EPOCH FROM date_trunc('second', changed_at))::bigint,
                          EXTRACT(MICROSECONDS FROM changed_at)::bigint % 1000000
                   FROM crons WHERE key = $1::text";
@@ -1760,7 +1767,7 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     });
     let after = |key: &str| if key == purge { on.clone() } else { never_changed(key) };
     assert!(switched == listed(&after), "the cron switched on is listed with its change");
-    assert_eq!(count(&served, "crons").await, 1);
+    assert_eq!(count(&served, "crons").await, 2);
     let bodies = bodies(&served).await;
     let asked: Vec<_> = bodies
         .iter()

@@ -1,18 +1,24 @@
 <script lang="ts">
+  import SecondFactorFields from "$lib/components/SecondFactorFields.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import FormField from "$lib/components/ui/FormField.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import {
-    AlertBanner,
-    Button,
-    FormField,
-    HiddenInput,
-    SectionHeading,
-    SelectInput,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+    canDismissPasskeyRemove,
+    resolvePasskeyRemoveState,
+    type RemoveDisclosureOverride,
+  } from "$lib/auth-ui";
+  import { createGuardedEnhance } from "$lib/form-submit";
   import { shortId } from "$lib/format";
+  import { assertInvariant } from "$lib/invariant";
+  import type { WebAuthnSupport } from "$lib/step-up";
   import {
     createPasskeyCredential,
     getPasskeyAssertion,
@@ -29,7 +35,7 @@
   const totpEnabled = $derived(data.totpEnabled);
   const hasPasskeys = $derived(data.passkeys.ok && data.passkeys.items.length > 0);
 
-  let webauthnSupported = $state(false);
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
   let passkeyName = $state("");
   let stepUpChoice = $state<"password" | "passkey">("password");
   const stepUpKind = $derived.by((): "password" | "passkey" => {
@@ -45,60 +51,83 @@
   let addError = $state<string | null>(null);
   let addSuccess = $state<string | null>(null);
 
-  type RemoveDisclosureOverride =
-    | { readonly forForm: ActionData; readonly state: "closed" }
-    | { readonly forForm: ActionData; readonly state: "open"; readonly credentialId: string };
-
-  let removeOverride = $state.raw<RemoveDisclosureOverride | null>(null);
-  const activeRemoveId = $derived.by((): string | null => {
-    if (removeOverride !== null && removeOverride.forForm === form) {
-      return removeOverride.state === "open" ? removeOverride.credentialId : null;
-    }
-    if (form?.removed) {
-      return null;
-    }
-    const serverCredentialId = form?.removeCredentialId;
-    return serverCredentialId ? serverCredentialId : null;
-  });
+  let removeOverride = $state.raw<RemoveDisclosureOverride<ActionData> | null>(null);
+  const passkeyIds = $derived(
+    data.passkeys.ok
+      ? new Set(data.passkeys.items.map((passkey) => passkey.credentialId))
+      : new Set<string>(),
+  );
+  const removeState = $derived(resolvePasskeyRemoveState(form, removeOverride, passkeyIds));
+  const activeRemoveId = $derived(removeState.activeRemoveId);
+  const removeError = $derived(removeState.errorPlacement);
   let removeSecondFactorKind = $derived<"totp" | "recovery">(
     form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
   );
   let removing = $state(false);
 
+  const removeEnhance = createGuardedEnhance({
+    isPending: () => removing,
+    onStart: () => {
+      removing = true;
+    },
+    onFinish: () => {
+      assertInvariant(removing, "removeEnhance must own removing state");
+      removing = false;
+    },
+    updateOptions: { refreshAll: true },
+  });
+
   onMount(() => {
-    webauthnSupported = isWebAuthnSupported();
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   async function openRemovePanel(credentialId: string) {
+    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
+    if (removing) {
+      return;
+    }
     removeOverride = { forForm: form, state: "open", credentialId };
     await tick();
-    document.getElementById(`rm-pwd-${credentialId}`)?.focus();
+    if (activeRemoveId === credentialId && !removing && typeof document !== "undefined") {
+      document.getElementById(`rm-pwd-${credentialId}`)?.focus();
+    }
   }
 
   async function closeRemovePanel(credentialId: string) {
+    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
+    if (activeRemoveId !== credentialId || !canDismissPasskeyRemove(activeRemoveId, removing)) {
+      return;
+    }
     removeOverride = { forForm: form, state: "closed" };
     await tick();
-    document.getElementById(`rm-trigger-${credentialId}`)?.focus();
+    if (activeRemoveId === null && typeof document !== "undefined") {
+      document.getElementById(`rm-trigger-${credentialId}`)?.focus();
+    }
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    const targetId = activeRemoveId;
     if (
-      activeRemoveId === null ||
+      targetId === null ||
+      !canDismissPasskeyRemove(targetId, removing) ||
       event.key !== "Escape" ||
       event.isComposing ||
       event.defaultPrevented
     ) {
       return;
     }
-    const row = document.getElementById(`rm-row-${activeRemoveId}`);
+    const row = document.getElementById(`rm-row-${targetId}`);
     if (row?.contains(document.activeElement)) {
       event.preventDefault();
-      void closeRemovePanel(activeRemoveId);
+      void closeRemovePanel(targetId);
     }
   }
 
   async function handleAddPasskey(event: SubmitEvent) {
     event.preventDefault();
+    if (adding) {
+      return;
+    }
     addError = null;
     addSuccess = null;
 
@@ -168,8 +197,15 @@
     } catch (caught) {
       addError = caught instanceof Error ? caught.message : String(caught);
     } finally {
-      adding = false;
-      await invalidateAll();
+      try {
+        await invalidateAll();
+      } catch {
+        if (addSuccess !== null) {
+          addSuccess = `${addSuccess} Reload the page to see the updated list.`;
+        }
+      } finally {
+        adding = false;
+      }
     }
   }
 </script>
@@ -184,8 +220,8 @@
       <AlertBanner tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
-    {#if form?.removeError}
-      <AlertBanner tone="error">{form.removeError}</AlertBanner>
+    {#if removeError.kind === "banner"}
+      <AlertBanner tone="error">{removeError.message}</AlertBanner>
     {/if}
 
     {#if !data.passkeys.ok}
@@ -200,6 +236,10 @@
           {#each data.passkeys.items as passkey (passkey.credentialId)}
             {@const isRemoveOpen = activeRemoveId === passkey.credentialId}
             {@const removeFormId = `rm-form-${passkey.credentialId}`}
+            {@const inlineError =
+              removeError.kind === "inline" && removeError.credentialId === passkey.credentialId
+                ? removeError.message
+                : null}
             <li id={`rm-row-${passkey.credentialId}`} class="space-y-3 p-5">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -214,6 +254,7 @@
                   type="button"
                   variant={isRemoveOpen ? "secondary" : "danger"}
                   size="sm"
+                  disabled={removing}
                   aria-expanded={isRemoveOpen}
                   aria-controls={removeFormId}
                   aria-label={isRemoveOpen
@@ -236,17 +277,15 @@
                   id={removeFormId}
                   method="POST"
                   action="?/remove"
-                  use:enhance={() => {
-                    removing = true;
-                    return async ({ update }) => {
-                      removing = false;
-                      await update({ refreshAll: true });
-                    };
-                  }}
+                  use:enhance={removeEnhance}
                   class="space-y-3 rounded-control border border-border-subtle bg-surface-header/70
                          p-4"
                 >
                   <input type="hidden" name="credentialId" value={passkey.credentialId} />
+
+                  {#if inlineError}
+                    <AlertBanner tone="error">{inlineError}</AlertBanner>
+                  {/if}
 
                   <FormField
                     for={`rm-pwd-${passkey.credentialId}`}
@@ -263,47 +302,18 @@
                     />
                   </FormField>
 
-                  {#if totpEnabled}
-                    <div class="grid gap-3 sm:grid-cols-2">
-                      <FormField
-                        for={`rm-sf-kind-${passkey.credentialId}`}
-                        label="Second Factor"
-                        density="sm"
-                      >
-                        <SelectInput
-                          id={`rm-sf-kind-${passkey.credentialId}`}
-                          name="secondFactorKind"
-                          size="sm"
-                          bind:value={removeSecondFactorKind}
-                        >
-                          <option value="totp">Authenticator code (TOTP)</option>
-                          <option value="recovery">One-time recovery code</option>
-                        </SelectInput>
-                      </FormField>
-
-                      <FormField
-                        for={`rm-sf-code-${passkey.credentialId}`}
-                        label={removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
-                        density="sm"
-                      >
-                        <TextInput
-                          id={`rm-sf-code-${passkey.credentialId}`}
-                          name="secondFactorCode"
-                          type="text"
-                          required
-                          size="sm"
-                          mono
-                          autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
-                          inputmode={removeSecondFactorKind === "totp" ? "numeric" : "text"}
-                          placeholder={removeSecondFactorKind === "totp"
-                            ? "123456"
-                            : "XXXX-XXXX-XXXX-XXXX"}
-                        />
-                      </FormField>
-                    </div>
-                  {:else}
-                    <HiddenInput name="secondFactorKind" value="none" />
-                  {/if}
+                  <SecondFactorFields
+                    enabled={totpEnabled}
+                    hiddenFallback
+                    kindId={`rm-sf-kind-${passkey.credentialId}`}
+                    codeId={`rm-sf-code-${passkey.credentialId}`}
+                    kindName="secondFactorKind"
+                    codeName="secondFactorCode"
+                    layout="grid"
+                    size="sm"
+                    totpLabel="TOTP code"
+                    bind:kind={removeSecondFactorKind}
+                  />
 
                   <Button type="submit" variant="danger" size="sm" disabled={removing}>
                     {removing ? "Removing..." : "Confirm removal"}
@@ -331,11 +341,13 @@
       </p>
     </div>
 
-    {#if !webauthnSupported}
+    {#if webauthnSupport === "checking"}
+      <p class="text-sm text-fg-secondary">Checking browser passkey support...</p>
+    {:else if webauthnSupport === "unsupported"}
       <p class="text-sm text-fg-secondary">
         WebAuthn passkeys are not supported in this browser context.
       </p>
-    {:else}
+    {:else if webauthnSupport === "supported"}
       {#if addError}
         <AlertBanner tone="error">{addError}</AlertBanner>
       {/if}
@@ -376,32 +388,14 @@
             />
           </FormField>
 
-          {#if totpEnabled}
-            <div class="grid gap-4 sm:grid-cols-2">
-              <FormField for="addSecondFactorKind" label="Second Factor">
-                <SelectInput id="addSecondFactorKind" bind:value={addSecondFactorKind}>
-                  <option value="totp">Authenticator code (TOTP)</option>
-                  <option value="recovery">One-time recovery code</option>
-                </SelectInput>
-              </FormField>
-
-              <FormField
-                for="addSecondFactorCode"
-                label={addSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-              >
-                <TextInput
-                  id="addSecondFactorCode"
-                  type="text"
-                  required
-                  mono
-                  autocomplete={addSecondFactorKind === "totp" ? "one-time-code" : "off"}
-                  inputmode={addSecondFactorKind === "totp" ? "numeric" : "text"}
-                  bind:value={addSecondFactorCode}
-                  placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-                />
-              </FormField>
-            </div>
-          {/if}
+          <SecondFactorFields
+            enabled={totpEnabled}
+            kindId="addSecondFactorKind"
+            codeId="addSecondFactorCode"
+            layout="grid"
+            bind:kind={addSecondFactorKind}
+            bind:code={addSecondFactorCode}
+          />
         {/if}
 
         <Button type="submit" variant="primary" disabled={adding}>

@@ -434,10 +434,6 @@ fn a_time_outside_the_clock_is_refused() {
             "resultType": "streams", "result": [{"stream": {}, "values": [[at, "line"]]}]}});
         let streams = serde_json::to_vec(&streams).unwrap();
         assert!(refused(sentinel::sources::parse_stream_lines(&streams).unwrap_err()), "{at}");
-        let spans = serde_json::json!({"traces": [{"traceID": "t", "spanSets": [{"spans": [
-            {"spanID": "s", "startTimeUnixNano": at, "durationNanos": "1"}]}]}]});
-        let spans = serde_json::to_vec(&spans).unwrap();
-        assert!(refused(sentinel::sources::parse_spans(&spans).unwrap_err()), "{at}");
     }
     for at in [-1.0, 1e300] {
         let matrix = serde_json::json!({"status": "success", "data": {
@@ -445,41 +441,4 @@ fn a_time_outside_the_clock_is_refused() {
         let matrix = serde_json::to_vec(&matrix).unwrap();
         assert!(refused(sentinel::sources::parse_matrix(&matrix).unwrap_err()), "{at}");
     }
-}
-
-#[test]
-fn series_labels_and_metric_types_are_read() {
-    let series = sentinel::sources::parse_series_labels(
-        br#"{"status":"success","data":[{"__name__":"up","job":"elo"}]}"#,
-    );
-    assert_eq!(series.unwrap()[0]["__name__"], "up");
-    assert_eq!(
-        sentinel::sources::parse_series_labels(br#"{"status":"success"}"#).unwrap().len(),
-        0
-    );
-    assert!(sentinel::sources::parse_series_labels(br#"{"status":"error"}"#).is_err());
-    let types = sentinel::sources::parse_metric_types(
-        br#"{"status":"success","data":{"up":[{"type":"gauge","help":"h","unit":""}],"x":[]}}"#,
-    );
-    assert_eq!(types.unwrap().into_iter().collect::<Vec<_>>(), [("up".into(), "gauge".into())]);
-}
-
-#[test]
-fn spans_are_read_without_what_their_trace_says_of_its_root() {
-    let body = br#"{"traces":[{"traceID":"t1","rootServiceName":"hello","rootTraceName":"secret",
-        "spanSets":[{"matched":3,"spans":[{"spanID":"s1","name":"child",
-          "startTimeUnixNano":"5","durationNanos":"7","attributes":[
-            {"key":"service.name","value":{"stringValue":"elo"}},
-            {"key":"status","value":{"stringValue":"error"}},
-            {"key":"http.status_code","value":{"intValue":500}}]}]}]}],"metrics":{}}"#;
-    let found = sentinel::sources::parse_spans(body).unwrap();
-    assert!(found.more_spans);
-    assert_eq!(found.traces, 1);
-    assert!(!format!("{found:?}").contains("secret"));
-    let span = &found.spans[0];
-    assert_eq!((span.service.as_str(), span.name.as_str()), ("elo", "child"));
-    assert_eq!((span.started_at.unix_timestamp_nanos(), span.duration_ns), (5, 7));
-    let attributes: Vec<(&str, &str)> =
-        span.attributes.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-    assert_eq!(attributes, [("http.status_code", "500"), ("status", "error")]);
 }

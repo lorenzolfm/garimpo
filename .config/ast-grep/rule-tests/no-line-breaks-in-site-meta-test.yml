@@ -1,0 +1,16 @@
+id: no-line-breaks-in-site-meta
+valid:
+  - <meta property="og:title" content="A guide" />
+  - |
+      <meta property="og:title"
+        content="A guide" />
+  - |
+      <a class="one
+        two" href="/">Home</a>
+invalid:
+  - |
+      <meta property="og:description" content="Connect a project and
+        run a check." />
+  - |
+      <meta name="description" content="Connect a project and
+        run a check.">

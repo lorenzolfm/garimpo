@@ -97,81 +97,27 @@ let
     };
   };
 
-  verifyScript = pkgs.writeShellApplication {
-    name = "verify-garimpo-mutants-image";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.findutils
-      pkgs.gnugrep
-      pkgs.gnused
-      pkgs.gnutar
-      pkgs.gzip
-      pkgs.jq
+  verified = import ./verify-image.nix {
+    inherit pkgs;
+    name = "mutants";
+    uncheckedImage = uncheckedMutantsImage;
+    expectedEntrypoint = [ (lib.getExe runnerEntrypoint) ];
+    expectedWorkingDir = "/workspace";
+    expectedEnv = [
+      "CARGO_NET_OFFLINE=true"
+      "CARGO_PROFILE_TEST_DEBUG=0"
+      "CARGO_INCREMENTAL=0"
+      "NEXTEST_TEST_THREADS=4"
+      "RUST_BACKTRACE=1"
     ];
-    text = ''
-      if [ "$#" -ne 1 ]; then
-        echo "usage: verify-garimpo-mutants-image <image.tar.gz>" >&2
-        exit 2
-      fi
-
-      tarball="$1"
-      if [ ! -f "$tarball" ]; then
-        echo "mutants image tarball not found: $tarball" >&2
-        exit 1
-      fi
-
-      work="$(mktemp --directory)"
-      trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
-
-      tar --extract --gzip --file "$tarball" --directory "$work"
-
-      manifest_ok='type == "array" and length == 1'
-      manifest_ok+=' and (.[0].Config | type == "string" and length > 0)'
-      manifest_ok+=' and (.[0].Layers | type == "array" and length > 0)'
-      if ! jq -e "$manifest_ok" "$work/manifest.json" >/dev/null; then
-        echo "mutants image manifest.json is missing expected Config or Layers" >&2
-        exit 1
-      fi
-
-      config="$work/$(jq -r '.[0].Config' "$work/manifest.json")"
-      user="$(jq -r '.config.User // ""' "$config")"
-      if [ "$user" != "65532:65532" ]; then
-        echo "expected mutants image default User 65532:65532, got: $user" >&2
-        exit 1
-      fi
-
-      workdir="$(jq -r '.config.WorkingDir // ""' "$config")"
-      if [ "$workdir" != "/workspace" ]; then
-        echo "expected mutants image WorkingDir /workspace, got: $workdir" >&2
-        exit 1
-      fi
-
-      entrypoint="$(jq -r '(.config.Entrypoint // [])[0] // ""' "$config")"
-      if [ "$entrypoint" != "${lib.getExe runnerEntrypoint}" ]; then
-        echo "unexpected mutants image Entrypoint: $entrypoint" >&2
-        exit 1
-      fi
-
-      for expected_env in \
-        'CARGO_NET_OFFLINE=true' \
-        'CARGO_PROFILE_TEST_DEBUG=0' \
-        'CARGO_INCREMENTAL=0' \
-        'NEXTEST_TEST_THREADS=4' \
-        'RUST_BACKTRACE=1'; do
-        if ! jq -e --arg v "$expected_env" '.config.Env | index($v) != null' "$config" >/dev/null
-        then
-          echo "mutants image missing expected Env entry: $expected_env" >&2
-          exit 1
-        fi
-      done
-
-      if ! jq -e '.config.Env | any(startswith("SERVICE_VERSION=") and length > 16)' \
-        "$config" >/dev/null
-      then
-        echo "mutants image missing non-empty SERVICE_VERSION Env entry" >&2
-        exit 1
-      fi
-
+    requiredDirs = [
+      "data"
+      "tmp"
+      "workspace"
+    ];
+    checkJobRun = true;
+    extraRuntimeInputs = [ pkgs.gnused ];
+    extraChecks = ''
       if ! jq -e '.config.Env | any(startswith("PATH=") and length > 5)' "$config" >/dev/null
       then
         echo "mutants image missing PATH Env entry" >&2
@@ -192,43 +138,6 @@ let
         exit 1
       fi
 
-      for expected_label in \
-        'org.opencontainers.image.revision' \
-        'org.opencontainers.image.source'; do
-        if ! jq -e --arg k "$expected_label" \
-          '(.config.Labels[$k] | type == "string" and length > 0)' "$config" >/dev/null
-        then
-          echo "mutants image missing non-empty OCI label: $expected_label" >&2
-          exit 1
-        fi
-      done
-
-      rootfs="$work/rootfs"
-      mkdir -p "$rootfs"
-      while IFS= read -r layer; do
-        tar --extract --preserve-permissions --file "$work/$layer" --directory "$rootfs"
-      done < <(jq -r '.[0].Layers[]' "$work/manifest.json")
-
-      resolve_in_rootfs() {
-        local entry="$1" target
-        if [ -L "$entry" ]; then
-          target="$(readlink "$entry")"
-          case "$target" in
-            /*) printf '%s%s\n' "$rootfs" "$target" ;;
-            *) printf '%s/%s\n' "$(dirname "$entry")" "$target" ;;
-          esac
-        else
-          printf '%s\n' "$entry"
-        fi
-      }
-
-      resolved_bin_dir="$(resolve_in_rootfs "$rootfs/bin")"
-      resolved_job_run="$(resolve_in_rootfs "$resolved_bin_dir/garimpo-job-run")"
-      if [ ! -x "$resolved_job_run" ]; then
-        echo "mutants image missing executable /bin/garimpo-job-run" >&2
-        exit 1
-      fi
-
       IFS=':' read -r -a path_dirs <<< "$path_env"
       for required_tool in cargo cargo-mutants cargo-nextest protoc; do
         tool_found=0
@@ -246,21 +155,6 @@ let
         fi
       done
 
-      if [ ! -d "$rootfs/data" ] || [ -L "$rootfs/data" ] ||
-        [ ! -d "$rootfs/tmp" ] || [ -L "$rootfs/tmp" ]; then
-        echo "mutants image missing /data or /tmp directories" >&2
-        exit 1
-      fi
-      tmp_mode="$(stat --format '%a' "$rootfs/tmp")"
-      if [ "$tmp_mode" != "1777" ]; then
-        echo "expected mutants image /tmp mode 1777, got: $tmp_mode" >&2
-        exit 1
-      fi
-
-      if [ ! -d "$rootfs/workspace" ] || [ -L "$rootfs/workspace" ]; then
-        echo "mutants image /workspace must be a real directory" >&2
-        exit 1
-      fi
       for required_file in \
         Cargo.toml \
         Cargo.lock \
@@ -316,11 +210,7 @@ let
       fi
     '';
   };
-
-  image = pkgs.runCommand "garimpo-mutants-image.tar.gz" { } ''
-    ${lib.getExe verifyScript} ${uncheckedMutantsImage}
-    ln -s ${uncheckedMutantsImage} "$out"
-  '';
+  inherit (verified) verifyScript image;
 
   check =
     pkgs.runCommand "garimpo-mutants-image-check"

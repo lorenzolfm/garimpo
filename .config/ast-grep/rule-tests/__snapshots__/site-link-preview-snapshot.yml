@@ -1,0 +1,14 @@
+id: site-link-preview
+snapshots:
+  "<head><meta property=\"og:title\" content=\"Guide\" /></head>":
+    labels:
+    - source: <head><meta property="og:title" content="Guide" /></head>
+      style: primary
+      start: 0
+      end: 57
+  <html><head><title>Guide</title></head></html>:
+    labels:
+    - source: <html><head><title>Guide</title></head></html>
+      style: primary
+      start: 0
+      end: 46

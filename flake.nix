@@ -9,7 +9,7 @@
   };
 
   outputs =
-    {
+    inputs@{
       self,
       nixpkgs,
       rust-overlay,
@@ -38,7 +38,6 @@
           pkgs = import nixpkgs {
             inherit system;
             overlays = [ rust-overlay.overlays.default ];
-            config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
           };
 
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
@@ -47,57 +46,39 @@
             _: prev: { writeTOML = prev.writeTOMLViaRemarshal; }
           );
 
-          cargoFiles = pkgs.lib.fileset.unions [
-            (craneLib.fileset.cargoTomlAndLock ./.)
-            (craneLib.fileset.rust ./.)
-            ./proto
-            ./.env
-            ./migrations
-            ./analyst/src/browser
-          ];
-
-          src = pkgs.lib.fileset.toSource {
+          files = import ./nix/files.nix {
+            inherit (pkgs) lib;
             root = ./.;
-            fileset = cargoFiles;
+          };
+          inherit (files) sources;
+
+          onlyCratesOf = package: src: {
+            inherit src;
+            postPatch = ''
+              for crate in ${pkgs.lib.escapeShellArgs (files.cratesOutside package)}; do
+                mkdir --parents "$crate/src"
+                touch "$crate/src/lib.rs"
+              done
+            '';
           };
 
-          lintSrc = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              cargoFiles
-              ./examples
-              ./garimpo.toml
-              ./sentinel/tests/probes.toml
-              (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
-            ];
-          };
-
-          testSrc = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              cargoFiles
-              ./.cargo/config.toml
-              ./.config/nextest.toml
-              ./examples
-              ./fuzz/corpus
-              ./garimpo.toml
-              ./sentinel/tests/probes.toml
-            ];
-          };
-
-          mutantsSrc = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              cargoFiles
-              ./.cargo/config.toml
-              ./.cargo/mutants.toml
-              ./.config/nextest.toml
-              ./examples
-              ./fuzz/corpus
-              ./garimpo.toml
-              ./sentinel/tests/probes.toml
-            ];
-          };
+          integrationTests = pkgs.writeText "garimpo-integration-tests" (
+            pkgs.lib.concatMapStrings (file: "${file}\n") (
+              pkgs.lib.sort builtins.lessThan files.integrationTests
+            )
+          );
+          seesEveryTest = ''
+            cargo metadata --no-deps --offline --format-version 1 |
+              ${pkgs.lib.getExe pkgs.jq} --raw-output '
+                (.workspace_root + "/") as $root
+                | .packages[].targets[] | select(.kind == ["test"])
+                | "./" + (.src_path | ltrimstr($root))
+              ' | LC_ALL=C sort > "$NIX_BUILD_TOP/integration-tests"
+            if ! diff -u ${integrationTests} "$NIX_BUILD_TOP/integration-tests"; then
+              echo "cargo sees other integration tests here than the repository holds" >&2
+              exit 1
+            fi
+          '';
 
           buildTools = [
             toolchain
@@ -178,7 +159,8 @@
 
           common = {
             pname = "garimpo";
-            inherit version src;
+            inherit version;
+            src = sources.workspace;
             strictDeps = true;
             nativeBuildInputs = [ pkgs.protobuf ];
             nativeCheckInputs = [ pkgs.cargo-nextest ];
@@ -186,7 +168,6 @@
 
           ciServerArgs = "--package garimpo --bin garimpo";
           ciWorkerArgs = "--package garimpo-worker --bin garimpo-worker";
-          ciAnalystArgs = "--package garimpo-analyst --bin garimpo-analyst";
 
           deps = craneLib.buildDepsOnly (
             common
@@ -194,7 +175,6 @@
               buildPhaseCargoCommand = ''
                 cargoWithProfile build --locked ${ciServerArgs}
                 cargoWithProfile build --locked ${ciWorkerArgs}
-                cargoWithProfile build --locked ${ciAnalystArgs}
               '';
               doCheck = false;
             }
@@ -215,7 +195,8 @@
             }
           );
 
-          tested =
+          testedOn =
+            testRun:
             assert pkgs.lib.assertMsg (
               builtins.isInt testThreadsMin && testThreadsMin >= 1
             ) "testThreadsMin must be a positive integer";
@@ -224,7 +205,7 @@
               // testProfile
               // {
                 pnameSuffix = "-tested";
-                src = testSrc;
+                src = sources.test;
                 cargoArtifacts = testDeps;
                 doCheck = true;
                 doInstallCargoArtifacts = false;
@@ -240,6 +221,11 @@
                 NEXTEST_PROFILE = "ci";
                 NEXTEST_SHOW_PROGRESS = "counter";
                 buildPhaseCargoCommand = ''
+                  ${seesEveryTest}
+                  if ! grep --quiet '^PROPTEST_RNG_SEED = ' .cargo/config.toml; then
+                    echo "without a seed in .cargo/config.toml, each build tests other cases" >&2
+                    exit 1
+                  fi
                   cargo nextest run --no-run --locked ${testRun}
                 '';
                 checkPhaseCargoCommand = ''
@@ -283,9 +269,11 @@
                 '';
               }
             );
+          tested = testedOn testRun;
 
           ciServer = craneLib.buildPackage (
             common
+            // onlyCratesOf "garimpo" sources.server
             // {
               cargoArtifacts = deps;
               cargoExtraArgs = "--locked ${ciServerArgs}";
@@ -301,13 +289,11 @@
             }
           );
 
-          workerBuild = import ./nix/worker-build.nix {
-            inherit (pkgs) lib;
-            root = ./.;
-          };
+          workerBuild = import ./nix/worker-build.nix { source = sources.workerBuild; };
 
           ciWorker = craneLib.buildPackage (
             common
+            // onlyCratesOf "garimpo-worker" sources.worker
             // {
               pname = "garimpo-worker";
               cargoArtifacts = deps;
@@ -320,24 +306,6 @@
                 homepage = "https://github.com/lorenzolfm/garimpo";
                 license = pkgs.lib.licenses.asl20;
                 mainProgram = "garimpo-worker";
-                platforms = systems;
-              };
-            }
-          );
-
-          ciAnalyst = craneLib.buildPackage (
-            common
-            // {
-              pname = "garimpo-analyst";
-              cargoArtifacts = deps;
-              cargoExtraArgs = "--locked ${ciAnalystArgs}";
-              doCheck = false;
-
-              meta = {
-                description = "Pull-based runner that analyzes projects for garimpo";
-                homepage = "https://github.com/lorenzolfm/garimpo";
-                license = pkgs.lib.licenses.asl20;
-                mainProgram = "garimpo-analyst";
                 platforms = systems;
               };
             }
@@ -443,60 +411,6 @@
                 ln --symbolic ${unchecked} "$out"
               '';
 
-          revision = self.rev or "dirty";
-          uncheckedImage = pkgs.dockerTools.buildLayeredImage {
-            name = common.pname;
-            tag = "local";
-            contents = [ pkgs.cacert ];
-            config = {
-              Entrypoint = [ binary ];
-              Env = [
-                "SERVICE_VERSION=${revision}"
-                "GARIMPO_COMMIT=${self.rev or "none"}"
-                "RUST_LOG=info"
-                "DRAIN_SECONDS=4"
-                "MIGRATE_WAIT_SECONDS=60"
-                "ADMIN_HASHER_SLOTS=2"
-                "ADMIN_ERROR_FLOOR_MILLIS=1000"
-                "TRUSTED_PROXIES=none"
-                "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-              ];
-              User = "65532:65532";
-              Labels = {
-                "org.opencontainers.image.revision" = revision;
-                "org.opencontainers.image.source" = ciServer.meta.homepage;
-              };
-            };
-          };
-
-          checkedImage = checkImage "garimpo-checked-image.tar.gz" uncheckedImage [ binary ];
-
-          image =
-            pkgs.runCommand "garimpo-image.tar.gz"
-              {
-                nativeBuildInputs = [
-                  pkgs.gnutar
-                  pkgs.gzip
-                  pkgs.jq
-                ];
-              }
-              ''
-                tar --extract --gzip --file ${checkedImage} manifest.json
-                config="$(jq --raw-output '.[0].Config' manifest.json)"
-                tar --extract --gzip --file ${checkedImage} "$config"
-                named='.config.Labels["org.opencontainers.image.revision"] as $revision'
-                named+=' | (if $revision == "dirty" then "none" else $revision end) as $commit'
-                named+=' | [.config.Env[] | select(startswith("GARIMPO_COMMIT="))]'
-                named+=' == ["GARIMPO_COMMIT=" + $commit]'
-                if ! jq --exit-status "$named" "$config" >/dev/null; then
-                  jq '.config | {Env, Labels}' "$config" >&2
-                  echo "the image's GARIMPO_COMMIT is not its revision, or none for a dirty tree:" \
-                    "the server would not start, or would log requests under another commit" >&2
-                  exit 1
-                fi
-                ln --symbolic ${checkedImage} "$out"
-              '';
-
           workerDeploy = import ./nix/worker-deploy-check.nix {
             inherit pkgs;
             root = ./.;
@@ -510,25 +424,6 @@
           sentinelProbes = import ./nix/sentinel-probes.nix {
             inherit pkgs;
             root = ./.;
-          };
-
-          workerImageBundle = import ./nix/worker-image.nix {
-            inherit
-              pkgs
-              crane
-              toolchain
-              version
-              src
-              revision
-              workerBuild
-              ;
-            inherit (ciWorker.meta) homepage;
-            inherit (ciWorker) meta;
-          };
-
-          analystImageBundle = import ./nix/analyst-image.nix {
-            inherit pkgs checkImage revision;
-            analyst = ciAnalyst;
           };
 
           clippyRun = "--all-targets --workspace";
@@ -613,7 +508,165 @@
 
           gatedClippy = run: clippyGated "cargoWithProfile clippy --locked ${run} -- -D warnings";
 
-          testOnlyQueriesRun = "--workspace --lib --bins";
+          clippyIsolatedWorkersMax = 4;
+
+          clippyIsolated =
+            assert pkgs.lib.assertMsg (
+              builtins.isInt clippyIsolatedWorkersMax && clippyIsolatedWorkersMax >= 1
+            ) "clippyIsolatedWorkersMax must be a positive integer";
+            ''
+              (
+                set -o pipefail
+                build_cores="''${NIX_BUILD_CORES:-}"
+                if [[ ! "$build_cores" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "NIX_BUILD_CORES is not a positive integer: '$build_cores'" >&2
+                  exit 1
+                fi
+
+                crates=(${pkgs.lib.escapeShellArgs isolatedCrates})
+                crate_count="''${#crates[@]}"
+                if [ "$crate_count" -lt 1 ]; then
+                  echo "clippyIsolated has no crates to check" >&2
+                  exit 1
+                fi
+
+                workers_max=${toString clippyIsolatedWorkersMax}
+                worker_count="$build_cores"
+                if [ "$worker_count" -gt "$workers_max" ]; then
+                  worker_count="$workers_max"
+                fi
+                if [ "$worker_count" -gt "$crate_count" ]; then
+                  worker_count="$crate_count"
+                fi
+                worker_jobs=$((build_cores / worker_count))
+
+                if [ "$worker_count" -lt 1 ]; then
+                  echo "worker_count ($worker_count) must be at least 1" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt "$workers_max" ]; then
+                  echo "worker_count ($worker_count) exceeds workers_max ($workers_max)" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt "$crate_count" ]; then
+                  echo "worker_count ($worker_count) exceeds crate_count ($crate_count)" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt "$build_cores" ]; then
+                  echo "worker_count ($worker_count) exceeds build_cores ($build_cores)" >&2
+                  exit 1
+                fi
+                if [ "$worker_jobs" -lt 1 ]; then
+                  echo "worker_jobs ($worker_jobs) must be at least 1" >&2
+                  exit 1
+                fi
+                if [ $((worker_count * worker_jobs)) -gt "$build_cores" ]; then
+                  echo "worker_count * worker_jobs exceeds build_cores ($build_cores)" >&2
+                  exit 1
+                fi
+
+                base_target="''${CARGO_TARGET_DIR:-target}"
+                if [ ! -d "$base_target" ]; then
+                  echo "clippyIsolated base_target '$base_target' is not a directory" >&2
+                  exit 1
+                fi
+                if [ -L "$base_target" ]; then
+                  echo "clippyIsolated base_target '$base_target' must not be a symlink" >&2
+                  exit 1
+                fi
+                if [ "$worker_count" -gt 1 ]; then
+                  if [ -z "''${NIX_BUILD_TOP:-}" ]; then
+                    echo "clippyIsolated requires NIX_BUILD_TOP to be set" >&2
+                    exit 1
+                  fi
+                  if [ ! -d "$NIX_BUILD_TOP" ]; then
+                    echo "clippyIsolated NIX_BUILD_TOP '$NIX_BUILD_TOP' is not a directory" >&2
+                    exit 1
+                  fi
+                fi
+
+                worker_root=""
+
+                ${import ./nix/side-by-side.nix}
+
+                cleanup_clippy_isolated() {
+                  local pid
+                  stop_the_rest
+                  for pid in "''${pids[@]}"; do
+                    wait "$pid" 2>/dev/null || true
+                  done
+                  if [ -n "$worker_root" ]; then
+                    rm -rf -- "$worker_root"
+                  fi
+                }
+                trap cleanup_clippy_isolated EXIT
+
+                if [ "$worker_count" -gt 1 ]; then
+                  worker_root="$(
+                    mktemp --directory --tmpdir="$NIX_BUILD_TOP" clippy-isolated.XXXXXX
+                  )"
+                  for ((worker_index = 1; worker_index < worker_count; worker_index++)); do
+                    target_dir="$worker_root/target-$worker_index"
+                    cp --archive --reflink=auto -- "$base_target" "$target_dir"
+                  done
+                fi
+
+                run_worker() {
+                  if [ "$#" -lt 2 ]; then
+                    echo "run_worker requires a target_dir and at least one crate" >&2
+                    exit 1
+                  fi
+                  local target_dir="$1"
+                  shift
+                  if [ ! -d "$target_dir" ]; then
+                    echo "run_worker target_dir '$target_dir' is not a directory" >&2
+                    exit 1
+                  fi
+                  if [[ ! "''${worker_jobs:-}" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "run_worker worker_jobs is not a positive integer" >&2
+                    exit 1
+                  fi
+                  local crate
+                  clippy_log=""
+                  trap 'if [ -n "''${clippy_log:-}" ]; then rm -f -- "$clippy_log"; fi' EXIT
+                  export CARGO_TARGET_DIR="$target_dir"
+                  export CARGO_BUILD_JOBS="$worker_jobs"
+                  for crate in "$@"; do
+                    ${gatedClippy ''-p "$crate" --lib''}
+                  done
+                }
+
+                dispatched_crate_count=0
+                for ((worker_index = 0; worker_index < worker_count; worker_index++)); do
+                  shard=()
+                  crate_index="$worker_index"
+                  while [ "$crate_index" -lt "$crate_count" ]; do
+                    shard+=("''${crates[crate_index]}")
+                    crate_index=$((crate_index + worker_count))
+                  done
+                  if [ "''${#shard[@]}" -lt 1 ]; then
+                    echo "worker-$worker_index received an empty crate shard" >&2
+                    exit 1
+                  fi
+                  dispatched_crate_count=$((dispatched_crate_count + ''${#shard[@]}))
+                  if [ "$worker_index" -eq 0 ]; then
+                    target_dir="$base_target"
+                  else
+                    target_dir="$worker_root/target-$worker_index"
+                  fi
+                  start "worker-$worker_index" run_worker "$target_dir" "''${shard[@]}"
+                done
+
+                if [ "$dispatched_crate_count" -ne "$crate_count" ]; then
+                  echo "dispatched $dispatched_crate_count crates, expected $crate_count" >&2
+                  exit 1
+                fi
+
+                finish "these clippyIsolated workers failed"
+              )
+            '';
+
+          testOnlyQueriesRun = "--package garimpo --lib --bins";
 
           checkedDeps = craneLib.buildDepsOnly (
             common
@@ -631,16 +684,19 @@
             name: run:
             let
               part = pkgs.lib.toLower (pkgs.lib.removePrefix "clippy" name);
+              from = if name == "clippyFuzz" then onlyCratesOf "fuzz" else src: { inherit src; };
+              command = if name == "clippyIsolated" then clippyIsolated else run gatedClippy;
             in
             craneLib.cargoClippy (
               common
+              // from sources.${name}
               // {
                 pname = common.pname + pkgs.lib.optionalString (part != "") "-${part}";
-                src = lintSrc;
                 cargoArtifacts = checkedDeps;
                 buildPhase = ''
                   runHook preBuild
-                  ${run gatedClippy}
+                  ${pkgs.lib.optionalString (files.reads.${name} ? tests) seesEveryTest}
+                  ${command}
                   runHook postBuild
                 '';
                 doCheck = false;
@@ -651,6 +707,7 @@
 
           testOnlyQueries = craneLib.mkCargoDerivation (
             common
+            // onlyCratesOf "garimpo" sources.testOnlyQueries
             // {
               pnameSuffix = "-test-only-queries";
               cargoArtifacts = checkedDeps;
@@ -665,104 +722,74 @@
             }
           );
 
-          fmtRust = craneLib.cargoFmt {
-            inherit (common) pname version;
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                cargoFiles
-                ./rustfmt.toml
-              ];
-            };
-            cargoExtraArgs = "--all";
-            doInstallCargoArtifacts = false;
+          failsWithout = name: ''
+            if [ -z "$(find . -type f -name '${name}' -print -quit)" ]; then
+              echo "there is no ${name} here to check" >&2
+              exit 1
+            fi
+          '';
+
+          fmtRust = {
+            tools = [
+              toolchain
+              pkgs.coreutils
+              pkgs.diffutils
+            ];
+            src = sources.fmtRust;
+            text = ''
+              ${seesEveryTest}
+              cargo fmt --all --check
+            '';
           };
 
-          fmtNix =
-            pkgs.runCommand "garimpo-fmt-nix"
-              {
-                nativeBuildInputs = [ pkgs.nixfmt ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
-                };
-              }
-              ''
-                find "$src" -name '*.nix' -exec nixfmt --check {} +
-                touch "$out"
-              '';
+          fmtNix = {
+            tools = [
+              pkgs.findutils
+              pkgs.nixfmt
+            ];
+            src = sources.fmtNix;
+            text = ''
+              ${failsWithout "*.nix"}
+              find . -name '*.nix' -exec nixfmt --check {} +
+            '';
+          };
 
-          shellcheck =
-            pkgs.runCommand "garimpo-shellcheck"
-              {
-                nativeBuildInputs = [
-                  pkgs.findutils
-                  pkgs.shellcheck
-                ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "sh") ./scripts;
-                };
-              }
-              ''
-                set -euo pipefail
-                mapfile -d "" sh_files < <(find "$src" -type f -name '*.sh' -print0)
-                wait "$!"
-                if [ "''${#sh_files[@]}" -eq 0 ]; then
-                  echo "shellcheck: no .sh files found under scripts/" >&2
-                  exit 1
-                fi
-                shellcheck -- "''${sh_files[@]}"
-                touch "$out"
-              '';
+          shellcheck = {
+            tools = [
+              pkgs.findutils
+              pkgs.shellcheck
+            ];
+            src = sources.shellcheck;
+            text = ''
+              ${failsWithout "*.sh"}
+              find . -type f -name '*.sh' -exec shellcheck -- {} +
+            '';
+          };
 
-          actionlint =
-            pkgs.runCommand "garimpo-actionlint"
-              {
-                nativeBuildInputs = [
-                  pkgs.actionlint
-                  pkgs.findutils
-                ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.fileFilter (
-                    file: file.hasExt "yml" || file.hasExt "yaml"
-                  ) ./.github/workflows;
-                };
-              }
-              ''
-                set -euo pipefail
-                cd "$src"
-                mapfile -d "" workflow_files < <(
-                  find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
-                )
-                wait "$!"
-                if [ "''${#workflow_files[@]}" -eq 0 ]; then
-                  echo "actionlint: no workflow files found under .github/workflows/" >&2
-                  exit 1
-                fi
-                actionlint -- "''${workflow_files[@]}"
-                touch "$out"
-              '';
+          actionlint = {
+            tools = [
+              pkgs.actionlint
+              pkgs.findutils
+            ];
+            src = sources.actionlint;
+            text = ''
+              mapfile -d "" workflow_files < <(
+                find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
+              )
+              wait "$!"
+              if [ "''${#workflow_files[@]}" -eq 0 ]; then
+                echo "there is no workflow under .github/workflows/ to check" >&2
+                exit 1
+              fi
+              actionlint -- "''${workflow_files[@]}"
+            '';
+          };
 
-          fmtProto =
-            pkgs.runCommand "garimpo-fmt-proto"
-              {
-                nativeBuildInputs = [ pkgs.buf ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.unions [
-                    ./buf.yaml
-                    ./proto
-                  ];
-                };
-              }
-              ''
-                cd "$src"
-                export BUF_CACHE_DIR="$NIX_BUILD_TOP/buf"
-                buf format --diff --exit-code
-                touch "$out"
-              '';
+          fmtProto = {
+            tools = [ pkgs.buf ];
+            src = sources.fmtProto;
+            text = "buf format --diff --exit-code";
+          };
 
           rustfmtConfig = builtins.fromTOML (builtins.readFile ./rustfmt.toml);
           width = rustfmtConfig.max_width;
@@ -870,34 +897,52 @@
 
           lineWidth = import ./nix/line-width.nix { inherit pkgs width; };
 
-          lineWidthCheck =
-            pkgs.runCommand "garimpo-line-width"
-              {
-                nativeBuildInputs = [
-                  lineWidth
-                  pkgs.findutils
-                ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.difference ./. (
-                    pkgs.lib.fileset.unions [
-                      ./README.md
-                      ./docs
-                      ./examples/loops/recordings
-                      ./fuzz/corpus
-                      ./frontend/package-lock.json
-                      ./prototypes
-                      ./scripts
-                      ./site
-                    ]
-                  );
-                };
-              }
-              ''
-                cd "$src"
-                find . -type f -print0 | xargs --null line-width
-                touch "$out"
+          lineWidthCheck = {
+            tools = [
+              lineWidth
+              pkgs.findutils
+            ];
+            src = sources.lineWidth;
+            text = ''
+              ${failsWithout "*"}
+              find . -type f -print0 | xargs --null line-width
+            '';
+          };
+
+          devLint =
+            let
+              record = import ./nix/dev/commands/lint.nix { inherit pkgs; };
+            in
+            {
+              inherit (record) tools;
+              src = sources.devLint;
+              text = ''
+                cp --recursive . "$HOME/repository"
+                chmod --recursive u+w "$HOME/repository"
+                cd "$HOME/repository"
+                git init --quiet
+                git add --force .
+                set -- --without-base
+                ${record.text}
               '';
+            };
+
+          shellProgram =
+            program:
+            let
+              text = builtins.unsafeDiscardStringContext program.text;
+            in
+            {
+              tools = [
+                pkgs.bash
+                pkgs.shellcheck
+              ];
+              text = ''
+                program=${pkgs.writeText program.name text}
+                bash -n -O extglob "$program"
+                shellcheck "$program"
+              '';
+            };
 
           vulnixWhitelist =
             let
@@ -923,56 +968,57 @@
                 && builtins.match "[0-9]{4}-[0-9]{2}-[0-9]{2}" entry.until != null;
               wrong = lib.filterAttrs (_: entry: !right entry) entries;
             in
-            assert lib.assertMsg (wrong == { }) (
-              "vulnix.toml: these need CVE ids in cve, a YYYY-MM-DD in until and lines in comment, "
-              + "and nothing else: "
-              + toString (builtins.attrNames wrong)
-            );
-            pkgs.runCommand "garimpo-vulnix-whitelist" { } ''
-              latest=$(date --utc --date 'today + 6 months' +%F)
-              check_until() {
-                if [ "$(date --utc --date "$2" +%F 2>/dev/null)" != "$2" ]; then
-                  echo "vulnix.toml: $1's until, $2, is no day of the calendar" >&2
-                  exit 1
-                fi
-                if [[ "$2" > "$latest" ]]; then
-                  echo "vulnix.toml: $1's until, $2, is past $latest, 6 months from today" >&2
-                  exit 1
-                fi
-              }
-              ${lib.concatStrings (
-                lib.mapAttrsToList (name: entry: ''
-                  check_until ${lib.escapeShellArg name} ${lib.escapeShellArg entry.until}
-                '') entries
-              )}
-              touch "$out"
-            '';
-
-          selectExpressionsAreOneValue =
-            pkgs.runCommand "garimpo-select-expressions"
-              {
-                nativeBuildInputs = [ pkgs.gnugrep ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "rs") ./.;
-                };
-              }
-              ''
-                cd "$src"
-                status=0
-                found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
-                  'select_expression\s*=\s*\(' .)" || status=$?
-                case "$status" in
-                  0)
-                    printf '%s\n' "$found" >&2
-                    echo "a select_expression is one value: give each column a field of its own" >&2
+            {
+              tools = [ pkgs.coreutils ];
+              text =
+                if wrong != { } then
+                  ''
+                    echo "vulnix.toml: these need CVE ids in cve, a YYYY-MM-DD in until and" \
+                      "lines in comment, and nothing else:" \
+                      ${lib.escapeShellArg (toString (builtins.attrNames wrong))} >&2
                     exit 1
-                    ;;
-                  1) ;;
-                  *) exit "$status" ;;
-                esac
-                touch "$out"
-              '';
+                  ''
+                else
+                  ''
+                    latest="$(date --utc --date 'today + 6 months' +%F)"
+                    ${lib.toShellVar "untils" (lib.mapAttrs (_: entry: entry.until) entries)}
+                    for name in "''${!untils[@]}"; do
+                      until="''${untils[$name]}"
+                      if [ "$(date --utc --date "$until" +%F 2>/dev/null)" != "$until" ]; then
+                        echo "vulnix.toml: $name's until, $until, is no day of the calendar" >&2
+                        exit 1
+                      fi
+                      if [[ "$until" > "$latest" ]]; then
+                        echo "vulnix.toml: $name's until, $until, is past $latest," \
+                          "6 months from today" >&2
+                        exit 1
+                      fi
+                    done
+                  '';
+            };
+
+          selectExpressionsAreOneValue = {
+            tools = [
+              pkgs.findutils
+              pkgs.gnugrep
+            ];
+            src = sources.selectExpressionsAreOneValue;
+            text = ''
+              ${failsWithout "*.rs"}
+              status=0
+              found="$(grep --recursive --files-with-matches --null-data --perl-regexp \
+                'select_expression\s*=\s*\(' .)" || status=$?
+              case "$status" in
+                0)
+                  printf '%s\n' "$found" >&2
+                  echo "a select_expression is one value: give each column a field of its own" >&2
+                  exit 1
+                  ;;
+                1) ;;
+                *) exit "$status" ;;
+              esac
+            '';
+          };
 
           attestedLastRelease =
             let
@@ -1003,15 +1049,7 @@
                   pkgs.gawk
                   postgres.postgresql
                 ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.unions [
-                    ./.config/migrations-last-release.toml
-                    ./database/src/schema.rs
-                    ./diesel.toml
-                    ./migrations
-                  ];
-                };
+                src = sources.migrations;
 
                 __darwinAllowLocalNetworking = true;
               }
@@ -1234,28 +1272,14 @@
                 fi
 
                 diesel print-schema > "$NIX_BUILD_TOP/schema.rs"
-                if ! diff -u database/src/schema.rs "$NIX_BUILD_TOP/schema.rs"; then
-                  echo "database/src/schema.rs isn't what the migrations make: run dev schema" >&2
+                if ! diff -u database/schema/src/schema.rs "$NIX_BUILD_TOP/schema.rs"; then
+                  echo "database/schema/src/schema.rs isn't what the migrations make:" \
+                    "run dev schema" >&2
                   exit 1
                 fi
 
                 touch "$out"
               '';
-
-          webSrc = pkgs.lib.fileset.toSource {
-            root = ./frontend;
-            fileset = pkgs.lib.fileset.unions [
-              ./frontend/.prettierignore
-              ./frontend/.prettierrc
-              ./frontend/package.json
-              ./frontend/package-lock.json
-              ./frontend/scripts
-              ./frontend/src
-              ./frontend/tests
-              ./frontend/tsconfig.json
-              ./frontend/vite.config.ts
-            ];
-          };
 
           webDepsHash = "sha256-JjlANCiUqy4NAE+VaWWquMN0yIAx1MXbHEKMiI8DoxE=";
 
@@ -1354,14 +1378,12 @@
           web = pkgs.buildNpmPackage {
             pname = "garimpo-web";
             inherit version;
-            src = webSrc;
+            src = sources.web;
+            sourceRoot = "source/frontend";
             nodejs = pkgs.nodejs_24;
             npmDeps = webDeps;
             dontPatchShebangs = true;
             nativeBuildInputs = [ pkgs.protobuf ];
-            preBuild = ''
-              cp -r ${./proto} ../proto
-            '';
             installPhase = ''
               runHook preInstall
               npm prune --omit=dev
@@ -1381,16 +1403,21 @@
           webCheck = pkgs.buildNpmPackage {
             pname = "garimpo-web-check";
             inherit version;
-            src = webSrc;
+            src = sources.webCheck;
+            sourceRoot = "source/frontend";
             nodejs = pkgs.nodejs_24;
             npmDeps = webDeps;
             nativeBuildInputs = [ pkgs.protobuf ];
             buildPhase = ''
               runHook preBuild
-              cp -r ${./proto} ../proto
-              npm run check
-              npm run format:check
-              npm test
+              npm run sync
+              (
+                ${import ./nix/side-by-side.nix}
+                start check npm run check:only
+                start format npm run format:check
+                start test npm run test:only
+                finish "webCheck failed"
+              )
               runHook postBuild
             '';
             installPhase = ''
@@ -1399,28 +1426,6 @@
           };
 
           webRuntime = pkgs.nodejs-slim_24;
-
-          uncheckedWebImage = pkgs.dockerTools.buildLayeredImage {
-            name = "garimpo-web";
-            tag = "local";
-            config = {
-              Entrypoint = [
-                "${webRuntime}/bin/node"
-                "${web}/build/index.js"
-              ];
-              WorkingDir = "${web}";
-              Env = [
-                "NODE_ENV=production"
-                "HOST=0.0.0.0"
-                "PORT=3000"
-              ];
-              User = "65532:65532";
-              Labels = {
-                "org.opencontainers.image.revision" = revision;
-                "org.opencontainers.image.source" = web.meta.homepage;
-              };
-            };
-          };
 
           nodeLibraryPrograms =
             map (program: "${pkgs.c-ares}/bin/${program}") [
@@ -1444,15 +1449,9 @@
             ]
             ++ [ "${pkgs.zstd.out}/bin/pzstd" ];
 
-          webImage = checkImage "garimpo-web-image.tar.gz" uncheckedWebImage (
-            [ "${webRuntime}/bin/node" ] ++ nodeLibraryPrograms
-          );
-
           services = [
             ciServer
             ciWorker
-            ciAnalyst
-            analystImageBundle.claude
             web
             webRuntime
             pkgs.cacert
@@ -1491,32 +1490,6 @@
             inherit pkgs systems;
           };
 
-          fuzzImageBundle = import ./nix/fuzz-image.nix {
-            inherit
-              pkgs
-              craneLib
-              version
-              revision
-              ;
-            src = testSrc;
-            garimpoToml = ./garimpo.toml;
-            inherit (ciServer.meta) homepage;
-            runnerEntrypoint = runnerEntrypointBundle.package;
-          };
-
-          mutantsImageBundle = import ./nix/mutants-image.nix {
-            inherit
-              pkgs
-              craneLib
-              toolchain
-              revision
-              ;
-            src = mutantsSrc;
-            garimpoToml = ./garimpo.toml;
-            inherit (ciServer.meta) homepage;
-            runnerEntrypoint = runnerEntrypointBundle.package;
-          };
-
           dev = import ./nix/dev {
             inherit
               pkgs
@@ -1525,6 +1498,7 @@
               clippyRun
               clippyFuzzRun
               clippyGated
+              clippyIsolatedWorkersMax
               isolatedCrates
               testRun
               doctestLimit
@@ -1619,67 +1593,313 @@
             '';
           };
 
-          deployImages = {
-            garimpo = image;
-            garimpo-analyst = analystImageBundle.image;
-            garimpo-web = webImage;
-            garimpo-worker = workerImageBundle.image;
-          };
-          batchImages = {
-            garimpo-fuzz = fuzzImageBundle.image;
-            garimpo-mutants = mutantsImageBundle.image;
-          };
+          shippedAt =
+            revision:
+            let
+              uncheckedImage = pkgs.dockerTools.buildLayeredImage {
+                name = common.pname;
+                tag = "local";
+                contents = [ pkgs.cacert ];
+                config = {
+                  Entrypoint = [ binary ];
+                  Env = [
+                    "SERVICE_VERSION=${revision}"
+                    "GARIMPO_COMMIT=${if revision == "dirty" then "none" else revision}"
+                    "RUST_LOG=info"
+                    "DRAIN_SECONDS=4"
+                    "MIGRATE_WAIT_SECONDS=60"
+                    "ADMIN_HASHER_SLOTS=2"
+                    "ADMIN_ERROR_FLOOR_MILLIS=1000"
+                    "TRUSTED_PROXIES=none"
+                    "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+                  ];
+                  User = "65532:65532";
+                  Labels = {
+                    "org.opencontainers.image.revision" = revision;
+                    "org.opencontainers.image.source" = ciServer.meta.homepage;
+                  };
+                };
+              };
 
-          deployBundle = import ./nix/deploy.nix {
-            inherit
-              pkgs
-              revision
-              ci
-              batchImages
-              ;
-            root = ./.;
-            images = deployImages;
-            publicPackages = {
-              garimpo = ciServer;
-              garimpo-web = web;
-              garimpo-worker = ciWorker;
+              checkedImage = checkImage "garimpo-checked-image.tar.gz" uncheckedImage [ binary ];
+
+              serverImage =
+                pkgs.runCommand "garimpo-image.tar.gz"
+                  {
+                    nativeBuildInputs = [
+                      pkgs.gnutar
+                      pkgs.gzip
+                      pkgs.jq
+                    ];
+                  }
+                  ''
+                    tar --extract --gzip --file ${checkedImage} manifest.json
+                    config="$(jq --raw-output '.[0].Config' manifest.json)"
+                    tar --extract --gzip --file ${checkedImage} "$config"
+                    named='.config.Labels["org.opencontainers.image.revision"] as $revision'
+                    named+=' | (if $revision == "dirty" then "none" else $revision end) as $commit'
+                    named+=' | [.config.Env[] | select(startswith("GARIMPO_COMMIT="))]'
+                    named+=' == ["GARIMPO_COMMIT=" + $commit]'
+                    if ! jq --exit-status "$named" "$config" >/dev/null; then
+                      jq '.config | {Env, Labels}' "$config" >&2
+                      echo "the image's GARIMPO_COMMIT is not its revision, or none for a dirty" \
+                        "tree: the server would not start, or would log requests under another" \
+                        "commit" >&2
+                      exit 1
+                    fi
+                    ln --symbolic ${checkedImage} "$out"
+                  '';
+
+              uncheckedWebImage = pkgs.dockerTools.buildLayeredImage {
+                name = "garimpo-web";
+                tag = "local";
+                config = {
+                  Entrypoint = [
+                    "${webRuntime}/bin/node"
+                    "${web}/build/index.js"
+                  ];
+                  WorkingDir = "${web}";
+                  Env = [
+                    "NODE_ENV=production"
+                    "HOST=0.0.0.0"
+                    "PORT=3000"
+                  ];
+                  User = "65532:65532";
+                  Labels = {
+                    "org.opencontainers.image.revision" = revision;
+                    "org.opencontainers.image.source" = web.meta.homepage;
+                  };
+                };
+              };
+
+              webImage = checkImage "garimpo-web-image.tar.gz" uncheckedWebImage (
+                [ "${webRuntime}/bin/node" ] ++ nodeLibraryPrograms
+              );
+
+              workerImage = import ./nix/worker-image.nix {
+                inherit
+                  pkgs
+                  crane
+                  toolchain
+                  version
+                  revision
+                  workerBuild
+                  ;
+                src = sources.workspace;
+                onlyWorker = onlyCratesOf "garimpo-worker" sources.worker;
+                inherit (ciWorker.meta) homepage;
+                inherit (ciWorker) meta;
+              };
+
+              fuzzImage = import ./nix/fuzz-image.nix {
+                inherit
+                  pkgs
+                  craneLib
+                  version
+                  revision
+                  ;
+                src = sources.workspace;
+                onlyFuzz = onlyCratesOf "fuzz" sources.fuzzImage;
+                garimpoToml = ./garimpo.toml;
+                inherit (ciServer.meta) homepage;
+                runnerEntrypoint = runnerEntrypointBundle.package;
+              };
+
+              mutantsImage = import ./nix/mutants-image.nix {
+                inherit
+                  pkgs
+                  craneLib
+                  toolchain
+                  revision
+                  ;
+                src = sources.mutants;
+                garimpoToml = ./garimpo.toml;
+                inherit (ciServer.meta) homepage;
+                runnerEntrypoint = runnerEntrypointBundle.package;
+              };
+
+              images = {
+                garimpo = serverImage;
+                garimpo-web = webImage;
+                garimpo-worker = workerImage.image;
+              };
+              batchImages = {
+                garimpo-fuzz = fuzzImage.image;
+                garimpo-mutants = mutantsImage.image;
+              };
+
+              deployBundle = import ./nix/deploy.nix {
+                inherit
+                  pkgs
+                  revision
+                  ci
+                  images
+                  batchImages
+                  ;
+                root = ./.;
+                publicPackages = {
+                  garimpo = ciServer;
+                  garimpo-web = web;
+                  garimpo-worker = ciWorker;
+                };
+                batchChecks = [
+                  fuzzImage.check
+                  mutantsImage.check
+                ];
+              };
+
+              packages = {
+                inherit dev serviceClosures web;
+                garimpo = ciServer;
+                garimpo-worker = ciWorker;
+                default = ciServer;
+                runnerEntrypoint = runnerEntrypointBundle.package;
+              }
+              // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+                image = serverImage;
+                inherit webImage;
+                workerImage = workerImage.image;
+                fuzzImage = fuzzImage.image;
+                mutantsImage = mutantsImage.image;
+              }
+              // pkgs.lib.optionalAttrs deploys {
+                inherit (deployBundle) deploy publishBatchImages;
+              };
+            in
+            {
+              inherit
+                batchImages
+                deployBundle
+                fuzzImage
+                images
+                mutantsImage
+                packages
+                workerImage
+                ;
             };
-            batchChecks = [
-              fuzzImageBundle.check
-              mutantsImageBundle.check
-            ];
-          };
+          released = shippedAt (self.rev or "dirty");
+          checked = shippedAt "0123456789abcdef0123456789abcdef01234567";
 
           serverBuilds = {
             inherit (moduleChecks) quickstart quickstartFlags;
             inherit serviceClosures;
+            workerImage = checked.workerImage.check;
           }
-          // pkgs.lib.optionalAttrs deploys { inherit (deployBundle) deploy; };
+          // pkgs.lib.optionalAttrs deploys { inherit (checked.deployBundle) deploy; };
 
           server = pkgs.linkFarm "garimpo-server" serverBuilds // serverBuilds;
 
-          lintChecks = import ./nix/lint-checks.nix {
+          lint = import ./nix/lint.nix {
             inherit pkgs;
-            root = ./.;
+            checks = {
+              inherit
+                actionlint
+                devLint
+                fmtNix
+                fmtProto
+                fmtRust
+                selectExpressionsAreOneValue
+                shellcheck
+                vulnixWhitelist
+                weeklyScript
+                ;
+              formatter = shellProgram formatter;
+              installGitHooks = shellProgram installGitHooks;
+              lineWidth = lineWidthCheck;
+              preCommitHook = shellProgram preCommitHook;
+            }
+            // pkgs.lib.optionalAttrs deploys { deployScript = checked.deployBundle.check; };
           };
 
           rustBuilds = {
-            inherit (lintChecks) lint;
             garimpo = ciServer;
-            garimpo-analyst = ciAnalyst;
             garimpo-worker = ciWorker;
           }
           // clippyChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            garimpo-fuzz = fuzzImageBundle.fuzzBuilt;
-            garimpo-mutants-workspace = mutantsImageBundle.workspace;
-            garimpo-worker-static = workerImageBundle.staticWorker;
+            garimpo-fuzz = checked.fuzzImage.fuzzBuilt;
+            garimpo-mutants-workspace = checked.mutantsImage.workspace;
+            garimpo-worker-static = checked.workerImage.staticWorker;
           };
 
-          rustBuildsIgnoreCommit = import ./nix/rust-builds-ignore-commit.nix {
-            inherit pkgs system rustBuilds;
+          jobs =
+            checks
+            // pkgs.lib.genAttrs ci.nix.extra_outputs (
+              output: checked.packages.${pkgs.lib.removePrefix "packages.{system}." output}
+            );
+          partsOf = job: pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "${job}.${name}");
+          jobsInParts =
+            removeAttrs jobs [
+              "lint"
+              "server"
+            ]
+            // partsOf "lint" lint.passthru
+            // pkgs.lib.optionalAttrs (jobs ? server) (partsOf "server" serverBuilds);
+
+          jobsIgnoreCommit = import ./nix/jobs-ignore-commit.nix {
+            inherit
+              pkgs
+              system
+              inputs
+              files
+              rustBuilds
+              ;
+            jobs = jobsInParts;
             root = ./.;
-            inputs = { inherit nixpkgs rust-overlay crane; };
+          };
+
+          checkedProgram =
+            {
+              package,
+              src,
+              args,
+              env ? { },
+            }:
+            assert pkgs.lib.assertMsg (
+              builtins.isString package && package != ""
+            ) "checkedProgram: package must be a non-empty string";
+            assert pkgs.lib.assertMsg (
+              builtins.isString args && args != ""
+            ) "checkedProgram: args must be a non-empty string";
+            assert pkgs.lib.assertMsg (
+              builtins.isAttrs env && !(env ? src) && !(env ? postPatch)
+            ) "checkedProgram: env must be an attribute set without src or postPatch";
+            craneLib.mkCargoDerivation (
+              common
+              // onlyCratesOf package src
+              // env
+              // {
+                pname = "${package}-check";
+                cargoArtifacts = checkedDeps;
+                buildPhaseCargoCommand = cargoCheck args;
+                doCheck = false;
+                doInstallCargoArtifacts = false;
+              }
+            );
+
+          filters = import ./nix/filters.nix {
+            inherit pkgs files;
+            jobs = checks // lint.passthru;
+            programs = {
+              inherit web;
+              server = ciServer;
+            };
+            checkedPrograms = {
+              worker = checkedProgram {
+                package = "garimpo-worker";
+                src = sources.worker;
+                args = ciWorkerArgs;
+                env = {
+                  GARIMPO_WORKER_BUILD = workerBuild;
+                };
+              };
+            };
+            fuzzTested = testedOn "--package fuzz";
+          };
+
+          oneJobPerBuild = import ./nix/one-job-per-build.nix {
+            inherit pkgs sources jobs;
+            shared = [ ciWorker ];
           };
 
           formatter = pkgs.writeShellApplication {
@@ -1720,61 +1940,26 @@
             '';
           };
 
-          packages = {
-            inherit dev serviceClosures web;
-            garimpo = ciServer;
-            garimpo-worker = ciWorker;
-            garimpo-analyst = ciAnalyst;
-            axe-core = import ./nix/axe-core.nix { inherit pkgs; };
-            default = ciServer;
-            runnerEntrypoint = runnerEntrypointBundle.package;
-          }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit image webImage;
-            workerImage = workerImageBundle.image;
-            analystImage = analystImageBundle.image;
-            fuzzImage = fuzzImageBundle.image;
-            mutantsImage = mutantsImageBundle.image;
-          }
-          // pkgs.lib.optionalAttrs deploys {
-            inherit (deployBundle) deploy publishBatchImages;
-          };
-
           checks = {
             inherit
-              actionlint
-              fmtRust
-              fmtNix
-              fmtProto
+              lint
               migrations
-              shellcheck
-              webCheck
-              workerDeploy
-              ;
-            lineWidth = lineWidthCheck;
-            inherit
-              selectExpressionsAreOneValue
               sentinelProbes
               testOnlyQueries
-              vulnixWhitelist
-              weeklyScript
+              webCheck
+              workerDeploy
               ;
             runnerEntrypoint = runnerEntrypointBundle.check;
             test = tested;
             testPostgres = testPostgresCheck;
             devShell = shell.inputDerivation;
-            inherit formatter installGitHooks preCommitHook;
           }
           // clippyChecks
-          // lintChecks
           // builtins.removeAttrs moduleChecks (builtins.attrNames serverBuilds)
           // sharedCiChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit server;
-            workerImage = workerImageBundle.check;
-            analystImage = analystImageBundle.check;
-          }
-          // pkgs.lib.optionalAttrs deploys { deployScript = deployBundle.check; };
+          };
 
           deploys = system == "x86_64-linux";
           deployGates = import ./nix/deploy-gates.nix {
@@ -1782,31 +1967,34 @@
               ci
               system
               checks
-              packages
               services
               serverBuilds
-              deployImages
-              batchImages
               dev
               ;
+            inherit (checked) batchImages packages;
+            deployImages = checked.images;
             inherit (pkgs) lib;
             project = builtins.fromTOML (builtins.readFile ./garimpo.toml);
           };
         in
         {
-          inherit rustBuilds;
+          inherit
+            filters
+            jobsIgnoreCommit
+            jobsInParts
+            oneJobPerBuild
+            rustBuilds
+            ;
           packages =
-            packages
+            released.packages
             // pkgs.lib.optionalAttrs deploys {
               deploy =
                 assert deployGates.valid;
-                packages.deploy;
+                released.packages.deploy;
               publishBatchImages =
                 assert deployGates.valid;
-                packages.publishBatchImages;
+                released.packages.publishBatchImages;
             };
-          rustCheck = rustBuildsIgnoreCommit;
-
           checks =
             assert mutantTimeoutOutlastsNextest;
             assert mutantsRunDefaultProfile;
@@ -1829,11 +2017,14 @@
     {
       devShells = nixpkgs.lib.mapAttrs (_: built: { default = built.shell; }) bySystem;
 
-      lib = {
-        eloMutantsImage = nixpkgs.lib.mapAttrs (_: built: built.eloMutantsImage) bySystem;
-        rustBuilds = nixpkgs.lib.mapAttrs (_: built: built.rustBuilds) bySystem;
-        rustBuildsIgnoreCommit = nixpkgs.lib.mapAttrs (_: built: built.rustCheck) bySystem;
-      };
+      lib = nixpkgs.lib.genAttrs [
+        "eloMutantsImage"
+        "filters"
+        "jobsIgnoreCommit"
+        "jobsInParts"
+        "oneJobPerBuild"
+        "rustBuilds"
+      ] (name: nixpkgs.lib.mapAttrs (_: built: built.${name}) bySystem);
 
       packages = nixpkgs.lib.mapAttrs (_: built: built.packages) bySystem;
 

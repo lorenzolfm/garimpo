@@ -1,17 +1,15 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import { afterNavigate } from "$app/navigation";
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
-  import {
-    Button,
-    DataTable,
-    SectionHeading,
-    SelectInput,
-    StatusBadge,
-    SurfaceCard,
-    type DataTableColumns,
-  } from "$lib/components/ui";
+  import Button from "$lib/components/ui/Button.svelte";
+  import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SelectInput from "$lib/components/ui/SelectInput.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { failureCauseColor } from "$lib/failures";
   import { itemHref, kindHref } from "$lib/inbox";
   import { workerStatusTone } from "$lib/machines";
   import {
@@ -64,14 +62,14 @@
   const runSeries: ChartSeries[] = $derived([
     {
       label: "p50",
-      color: "#38bdf8",
+      color: "var(--color-chart-aqua)",
       values: perf.runDurationDaily.map((d) => d.p50Seconds),
       dashPattern: "solid",
       markerShape: "circle",
     },
     {
       label: "p95",
-      color: "#fbbf24",
+      color: "var(--color-chart-orange)",
       values: perf.runDurationDaily.map((d) => d.p95Seconds),
       dashPattern: "dashed",
       markerShape: "diamond",
@@ -89,28 +87,28 @@
     return [
       {
         label: "waiting p50",
-        color: "#fbbf24",
+        color: "var(--color-chart-orange)",
         values: series.daily.map((d) => d.waitingP50Seconds),
         dashPattern: "dashed",
         markerShape: "diamond",
       },
       {
         label: "running p50",
-        color: "#38bdf8",
+        color: "var(--color-chart-aqua)",
         values: series.daily.map((d) => d.runningP50Seconds),
         dashPattern: "solid",
         markerShape: "circle",
       },
       {
         label: "total p50",
-        color: "#34d399",
+        color: "var(--color-chart-green)",
         values: series.daily.map((d) => d.resultP50Seconds),
         dashPattern: "solid",
         markerShape: "square",
       },
       {
         label: "total p95",
-        color: "#c084fc",
+        color: "var(--color-chart-pink)",
         values: series.daily.map((d) => d.resultP95Seconds),
         dashPattern: "dashed",
         markerShape: "triangle",
@@ -122,14 +120,14 @@
   const waitSeries: ChartSeries[] = $derived([
     {
       label: "p50",
-      color: "#34d399",
+      color: "var(--color-chart-aqua)",
       values: perf.queueWaitDaily.map((d) => d.p50Seconds),
       dashPattern: "solid",
       markerShape: "circle",
     },
     {
       label: "p95",
-      color: "#f59e0b",
+      color: "var(--color-chart-orange)",
       values: perf.queueWaitDaily.map((d) => d.p95Seconds),
       dashPattern: "dashed",
       markerShape: "diamond",
@@ -142,14 +140,14 @@
   const failSeries: ChartSeries[] = $derived([
     {
       label: "infra",
-      color: "#fbbf24",
+      color: failureCauseColor("infrastructure"),
       values: perf.failureRateDaily.map((d) => d.infraFailureRate),
       dashPattern: "solid",
       markerShape: "circle",
     },
     {
       label: "code",
-      color: "#fb7185",
+      color: failureCauseColor("code"),
       values: perf.failureRateDaily.map((d) => d.codeFailureRate),
       dashPattern: "dashed",
       markerShape: "square",
@@ -166,7 +164,7 @@
   const flakySeries: ChartSeries[] = $derived([
     {
       label: "flaky rate",
-      color: "#c084fc",
+      color: "var(--color-chart-violet)",
       values: perf.flakyRateDaily.map((d) => d.flakyRate),
       dashPattern: "solid",
       markerShape: "triangle",
@@ -181,14 +179,14 @@
       ? [
           {
             label: "p50",
-            color: "#38bdf8",
+            color: "var(--color-chart-aqua)",
             values: activeCheck.daily.map((d) => d.p50Seconds),
             dashPattern: "solid",
             markerShape: "circle",
           },
           {
             label: "p95",
-            color: "#fbbf24",
+            color: "var(--color-chart-orange)",
             values: activeCheck.daily.map((d) => d.p95Seconds),
             dashPattern: "dashed",
             markerShape: "diamond",
@@ -425,12 +423,12 @@
             data-check-row={check.checkName}
             data-selected={isActive ? "true" : undefined}
             class={`transition-colors ${
-              isActive ? "bg-accent/10" : "hover:bg-surface-elevated/60"
+              isActive ? "bg-surface-elevated" : "hover:bg-surface-elevated/60"
             }`}
           >
             <td
               class={`px-4 py-2.5 font-mono font-medium ${
-                isActive ? "border-l-2 border-l-accent pl-3.5" : ""
+                isActive ? "border-l-2 border-l-fg-primary pl-3.5" : ""
               }`}
             >
               <div class="flex items-center gap-2">
@@ -440,14 +438,14 @@
                   size="sm"
                   aria-pressed={isActive}
                   onclick={() => onSelectCheck(check.checkName)}
-                  class="text-left font-mono aria-pressed:font-semibold aria-pressed:text-accent"
+                  class="text-left font-mono aria-pressed:font-semibold"
                 >
                   {check.checkName}
                 </Button>
                 {#if isActive}
                   <span
-                    class="rounded border border-accent/30 bg-accent/15 px-1.5 py-0.5
-                           font-mono text-[10px] text-accent"
+                    class="rounded border border-border-strong bg-surface px-1.5 py-0.5
+                           font-mono text-[10px] text-fg-primary"
                   >
                     rank {idx + 1}
                   </span>
@@ -482,8 +480,10 @@
               <div class="inline-flex items-center justify-end gap-1.5">
                 <Button
                   type="button"
-                  variant={isActive ? "primary" : "secondary"}
+                  variant="secondary"
                   size="sm"
+                  class="aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
+                         aria-pressed:font-semibold"
                   aria-pressed={isActive}
                   aria-label={`Inspect ${check.checkName}`}
                   onclick={() => onSelectCheck(check.checkName)}
@@ -547,10 +547,7 @@
         {#each perf.workerUtilisation as worker (worker.workerId)}
           <tr class="hover:bg-surface-elevated/60">
             <td class="px-4 py-2.5 font-mono font-semibold text-fg-primary">
-              <a
-                href="/machines"
-                class="underline-offset-4 transition-colors hover:text-accent hover:underline"
-              >
+              <a href="/machines" class="underline-offset-4 transition-colors hover:underline">
                 {worker.workerName}
               </a>
             </td>
@@ -658,8 +655,8 @@
                   target="_blank"
                   rel="noreferrer"
                   class="inline-flex min-h-6 items-center rounded-control border
-                       border-border-default bg-surface-subtle px-2.5 py-1 font-mono text-xs
-                       text-accent hover:border-accent"
+                       border-border-control bg-surface-subtle px-2.5 py-1 font-mono text-xs
+                       text-fg-primary hover:border-fg-primary"
                 >
                   #{insight.githubIssueNumber}
                 </a>
@@ -714,17 +711,16 @@
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div class="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-fg-muted">
                 {#if insight.state !== "open"}
-                  <span>tracking since <Timestamp iso={insight.trackingStartedAt} /></span>
+                  <span>tracking since <RelativeTime iso={insight.trackingStartedAt} /></span>
                 {/if}
                 {#if evaluation !== null}
-                  <span>evaluated <Timestamp iso={evaluation.evaluatedAt} /></span>
+                  <span>evaluated <RelativeTime iso={evaluation.evaluatedAt} /></span>
                 {/if}
               </div>
               <a
                 href={itemHref({ kind: "insight", id: insight.id })}
-                class="inline-flex items-center gap-1 text-xs font-medium text-accent
-                       underline-offset-4 transition-colors hover:text-accent-hover
-                       hover:underline"
+                class="inline-flex items-center gap-1 text-xs font-medium text-fg-primary
+                       underline underline-offset-4 hover:decoration-2"
               >
                 <span>Open in the inbox</span>
                 <span aria-hidden="true">→</span>

@@ -3,7 +3,7 @@ default_repo = "lorenzolfm/homelab"
 default_evidence = "templates"
 default_visibility = "private"
 grafana_url = "https://grafana.lorenzo.sh"
-garimpo_url = "https://garimpo.lorenzo.sh"
+console_url = "https://garimpo.tail174781.ts.net"
 min_severity = "warning"
 max_suggestions_per_hour = 5
 max_suggestions_per_day = 20
@@ -307,6 +307,36 @@ severity = "warning"
 title = "{value} {project_slug} jobs ended in {job_state} in the last hour"
 runbook = """
 Inspect failed jobs in garimpo for lease loss, runner crashes, or timeouts."""
+
+[[metric_probe]]
+name = "garimpo-out-of-memory"
+datasource_uid = "mimir"
+promql = '''
+label_replace(
+  sum by (worker_name) (
+    clamp_min(
+      garimpo_jobs_out_of_memory_total{job="garimpo/garimpo"}
+      - (
+        last_over_time(
+          garimpo_jobs_out_of_memory_total{job="garimpo/garimpo"}[2h] offset 1h
+        )
+        or garimpo_jobs_out_of_memory_total{job="garimpo/garimpo"} * 0
+      ),
+      0
+    )
+  ),
+  "service", "garimpo", "", ""
+)'''
+op = ">="
+threshold = 1
+identity_labels = ["worker_name"]
+subject_label = "service"
+severity = "warning"
+title = "{value} jobs ran out of memory on {worker_name} in the last hour"
+runbook = """
+The kernel killed the Nix daemon of the worker, and every build in it died. Compare the expected
+memory of the jobs that ran together with the room that `garimpo admin worker list` shows. A job
+that needs more than garimpo expected was measured too small."""
 
 [[metric_probe]]
 name = "pods-pending"

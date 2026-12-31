@@ -4,7 +4,7 @@ import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
 import { parse } from "devalue";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const session = "test-admin-token";
 const secret = "glsa_do-not-show-me";
@@ -97,10 +97,7 @@ before(async () => {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { DataSourcesService } = await vite.ssrLoadModule(
     "/src/lib/proto/garimpo/v1/data_sources.ts",

@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { assertInvariant } from "$lib/invariant";
   import {
     resolveLiveRefreshAnnouncement,
     resolveLiveRefreshIndicator,
@@ -16,13 +17,35 @@
     onToggle: () => void;
     onRefresh?: () => void;
     disabled?: boolean;
+    refreshing?: boolean;
     status?: LiveRefreshStatus;
   }
 
-  let { paused, onToggle, onRefresh, disabled = false, status = "live" }: Props = $props();
+  let {
+    paused,
+    onToggle,
+    onRefresh,
+    disabled = false,
+    refreshing = false,
+    status = "live",
+  }: Props = $props();
 
   const liveState = $derived(resolveLiveRefreshState(paused, status));
   const indicator = $derived(resolveLiveRefreshIndicator(liveState));
+  const isDisabled = $derived.by(() => {
+    assertInvariant(
+      typeof disabled === "boolean",
+      `disabled must be a boolean, got ${String(disabled)}`,
+    );
+    return disabled;
+  });
+  const isRefreshing = $derived.by(() => {
+    assertInvariant(
+      typeof refreshing === "boolean",
+      `refreshing must be a boolean, got ${String(refreshing)}`,
+    );
+    return refreshing;
+  });
 
   let announcement = $state("");
   let previousState: LiveRefreshState | undefined;
@@ -37,7 +60,7 @@
 </script>
 
 <div
-  class="inline-flex flex-wrap items-center rounded-lg border border-border-default bg-surface
+  class="inline-flex flex-wrap items-center rounded-lg border border-border-control bg-surface
          p-0.5"
 >
   <span
@@ -57,8 +80,7 @@
 
   <button
     type="button"
-    aria-pressed={paused}
-    {disabled}
+    disabled={isDisabled}
     onclick={onToggle}
     class="inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs
            font-medium text-fg-primary transition-colors hover:bg-surface-elevated
@@ -83,12 +105,47 @@
 
     <button
       type="button"
-      onclick={onRefresh}
-      class="inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs
-             font-medium text-fg-secondary transition-colors hover:bg-surface-elevated
-             hover:text-fg-primary"
+      aria-busy={isRefreshing}
+      aria-disabled={isRefreshing}
+      onclick={() => {
+        if (!isRefreshing) {
+          onRefresh();
+        }
+      }}
+      class={[
+        "inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs",
+        "font-medium text-fg-secondary transition-colors",
+        isRefreshing
+          ? "cursor-wait bg-surface-elevated/60"
+          : "hover:bg-surface-elevated hover:text-fg-primary",
+      ]}
     >
-      Refresh now
+      {#if isRefreshing}
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          fill="none"
+          class="h-3.5 w-3.5 shrink-0 animate-spin"
+        >
+          <circle
+            cx="8"
+            cy="8"
+            r="5.5"
+            stroke="currentColor"
+            stroke-width="1.5"
+            class="opacity-25"
+          />
+          <path
+            d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+        </svg>
+        <span>Refreshing...</span>
+      {:else}
+        Refresh now
+      {/if}
     </button>
   {/if}
 

@@ -11,20 +11,24 @@ import {
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { checkSources } from "$lib/server/checks";
 import { listInbox, setInboxGrade } from "$lib/server/inbox";
-import { loopsProblem } from "$lib/server/loops";
+import { inboxProblem } from "$lib/server/inbox";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 const YEAR_SECONDS = 31_536_000;
 
-export const load: PageServerLoad = async ({ locals, url, cookies }) => {
+export const load: PageServerLoad = async ({ locals, url, cookies, parent }) => {
   const { token } = requireAuthenticatedSession(locals);
   const query = parseInboxQuery(url.searchParams);
   const grouping = parseGrouping(cookies.get(GROUPING_COOKIE)) ?? "goal";
   try {
-    return { query, grouping, now: Date.now(), ...(await listInbox(token, query, grouping)) };
+    const [inbox, { inboxSummary }] = await Promise.all([
+      listInbox(token, query, grouping),
+      parent(),
+    ]);
+    return { query, grouping, now: Date.now(), ...inbox, summary: inboxSummary };
   } catch (caught) {
-    const { status, message } = loopsProblem(caught);
+    const { status, message } = inboxProblem(caught);
     error(status, message);
   }
 };
@@ -63,7 +67,7 @@ export const actions: Actions = {
       const { grade, reason } = await setInboxGrade(token, { kind, id }, chosen);
       return { regraded: `The grade is now ${labelIn(INBOX_GRADES, grade)}. ${reason}` };
     } catch (caught) {
-      const { status, message } = loopsProblem(caught);
+      const { status, message } = inboxProblem(caught);
       return fail(status, { error: message });
     }
   },

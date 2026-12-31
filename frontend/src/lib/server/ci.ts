@@ -774,6 +774,8 @@ export async function createPairingToken(
   return {
     machineName: input.machineName,
     labels: [...input.labels],
+    codeRule: { kind: input.codeRule.kind, projects: [...input.codeRule.projects] },
+    ttlSeconds: input.ttlSeconds,
     tokenId: response.tokenId.toString(),
     token: response.token,
     expiresAt,
@@ -1028,6 +1030,13 @@ export function workerView(worker: Worker): WorkerView {
         : {
             coresMillicores: worker.budgetLimit.coresMillicores,
             memoryMib: worker.budgetLimit.memoryMib,
+          },
+    nixDaemonMemory:
+      worker.nixDaemonMemory === undefined
+        ? null
+        : {
+            limitMib: worker.nixDaemonMemory.limitMib,
+            roomMib: worker.nixDaemonMemory.roomMib,
           },
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),

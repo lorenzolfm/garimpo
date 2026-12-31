@@ -10,15 +10,15 @@ const at = { seconds: 1_700_000_000n, nanos: 0 };
 
 /** @type {Awaited<ReturnType<typeof startFakeGarimpo>>} */
 let garimpo;
-/** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
-let loops;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/inbox")} */
+let inboxProto;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/sentinel")} */
 let sentinel;
 /** @type {string[]} */
 let calls;
 /** @type {Record<string, { code: number; message: string }>} */
 let refusals;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").InboxCheck[]} */
+/** @type {import("../src/lib/proto/garimpo/v1/inbox").InboxCheck[]} */
 let checks;
 /** @type {import("../src/lib/proto/garimpo/v1/sentinel").GetSentinelStatusResponse} */
 let sentinelStatus;
@@ -64,8 +64,8 @@ before(async () => {
   const { vite, register } = garimpo;
   const admin = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const control = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
-  loops = /** @type {typeof loops} */ (
-    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
+  inboxProto = /** @type {typeof inboxProto} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts")
   );
   sentinel = /** @type {typeof sentinel} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts")
@@ -81,8 +81,8 @@ before(async () => {
   };
   register(admin.AdminService, () => ({ publicId: "admin", totpEnabled: true }));
   register(
-    loops.LoopsService,
-    noted((method) => (method === "ListInbox" ? { checks } : {})),
+    inboxProto.LoopsService,
+    noted((method) => (method === "ListInbox" || method === "ListSourceChecks" ? { checks } : {})),
   );
   register(sentinel.SentinelService, noted(answerSentinel), false);
   register(
@@ -98,7 +98,7 @@ beforeEach(() => {
   calls = [];
   refusals = {};
   scorecard = decided = undefined;
-  const { InboxCheckSource: Source } = loops;
+  const { InboxCheckSource: Source } = inboxProto;
   checks = [
     { source: Source.SENTINEL, checkedAt: at },
     { source: Source.INSIGHTS, checkedAt: { ...at, seconds: at.seconds + 3_600n } },
@@ -233,7 +233,10 @@ describe("Check now", () => {
     checks[1].failure = { since: at, error: "Grafana answered <502>" };
     const body = await read("/inbox");
     assert.match(body, /CI insights can't be checked/);
-    assert.match(body, /It fails since .*2023-11-14 22:13:20 UTC.*Grafana answered &lt;502>/);
+    assert.match(
+      body,
+      /It started to fail .*="2023-11-14 19:13:20 GMT-3">\d+ d ago<.*Grafana answered &lt;502/,
+    );
     assert.doesNotMatch(body, /Sentinel can't be checked/);
   });
 });
@@ -255,8 +258,8 @@ describe("checks page", () => {
 
   it("shows what the last sweep decided, with a link to each finding", async () => {
     const body = await read();
-    assert.match(body, /It saw 7 findings, and 1 probe failed\./);
-    assert.match(body, /api-errors<\/span>: Loki said &lt;b>no/);
+    assert.match(body, /It saw 7 findings, and 1 check failed\./);
+    assert.match(body, /title="api-errors"[^>]*>Api errors<\/span>: Loki said &lt;b>no/);
     assert.match(body, /href="\/inbox\/finding\/1234567890abcdef"[^>]*>\s*Disk is 91% full/);
     assert.match(body, /this hour's suggestions are used up/);
     assert.match(body, /href="https:\/\/github\.com\/acme\/ops\/issues\/42"/);
@@ -272,20 +275,21 @@ describe("checks page", () => {
     sentinelStatus.pause = { pausedAt: at, reason: "Noisy <deploy>" };
     sentinelStatus.lastSweep = undefined;
     const paused = await read();
-    assert.match(paused, /Sentinel is paused since .*Noisy &lt;deploy>/);
+    assert.match(paused, /Sentinel was paused <time[^>]*>\d+ d ago<.*Noisy &lt;deploy>/);
     assert.match(paused, /No sweep yet\./);
     sentinelStatus = sentinel.GetSentinelStatusResponse.create({});
-    assert.match(
-      await read(),
-      /Sentinel has no <code[^>]*>sentinel\.toml<\/code>.*it can't file issues/,
-    );
+    const missing = await read();
+    assert.match(missing, /Sentinel isn't set up on this server yet\. .*it can't file issues/);
+    assert.doesNotMatch(missing, /sentinel\.toml|SENTINEL_|\bprobes?\b/);
   });
 
   it("shows when each source last worked and which one fails", async () => {
     checks = [{ ...checks[0], failure: { since: at, error: "Prometheus is down" } }];
     const body = await read();
-    assert.match(body, /Failing.*Last worked .*It fails since .*Prometheus is down/);
+    assert.match(body, /Failing.*Last worked .*It started to fail .*Prometheus is down/);
     assert.match(body, /CI insights<\/span>.*Never worked yet/);
+    assert.ok(calls.includes("ListSourceChecks"));
+    assert.ok(!calls.includes("ListInbox"));
   });
 
   it("still shows the rest when one part doesn't load", async () => {
@@ -294,10 +298,29 @@ describe("checks page", () => {
     assert.match(body, /Sentinel is temporarily unavailable/);
     assert.match(body, /Last worked/);
     assert.match(body, /Change threshold of api-errors/);
-    refusals = { ListInbox: { code: status.INTERNAL, message: "broken" } };
+    refusals = { ListSourceChecks: { code: status.INTERNAL, message: "broken" } };
     body = await read();
     assert.match(body, /2 of 5/);
     assert.doesNotMatch(body, /Last worked|Never worked/);
+    assert.ok(!calls.includes("ListInbox"));
+  });
+
+  it("refuses malformed source checks without breaking the rest of the page", async () => {
+    const { InboxCheckSource: Source } = inboxProto;
+    for (const malformed of [
+      [
+        { source: Source.SENTINEL, checkedAt: at },
+        { source: Source.SENTINEL, checkedAt: at },
+      ],
+      [{ source: Source.SENTINEL }],
+      [{ source: Source.SENTINEL, failure: { error: "Prometheus is down" } }],
+      [{ source: Source.SENTINEL, failure: { since: at, error: "   " } }],
+    ]) {
+      checks = malformed;
+      const body = await read();
+      assert.match(body, /2 of 5/);
+      assert.doesNotMatch(body, /Last worked|Never worked/);
+    }
   });
 
   it("links back to the inbox", async () => {
@@ -331,12 +354,22 @@ describe("learning", () => {
     const body = await read();
     assert.match(body, /25%/);
     assert.match(body, />2 h</);
-    assert.match(body, /metric[^<]*· shop/);
+    assert.match(body, /metric · <a[^>]*href="\/projects\/shop"[^>]*>shop<\/a>/);
     assert.match(body, /Grade raised by a person<\/dt> <dd[^>]*>6</);
     assert.match(body, /Grade lowered by a person<\/dt> <dd[^>]*>7</);
     assert.match(body, /2 up, 1 down/);
     assert.match(body, /Expected<\/dt> <dd[^>]*>13</);
     assert.match(body, /3 not worth it, 1 wrong/);
+  });
+
+  it("refuses a precision that is not a ratio, and still shows the rest", async () => {
+    const tallies = { raised: 1, acted: 1, dismissed: 0, ignored: 0, undecided: 0 };
+    for (const precision of [Number.NaN, -0.5, 1.5]) {
+      scorecard = { ...sentinel.SentinelScorecard.create(), total: { ...tallies, precision } };
+      const body = await read();
+      assert.doesNotMatch(body, /Is Sentinel worth your attention/);
+      assert.match(body, /Last worked/);
+    }
   });
 
   it("offers a suggested change with its evidence and applies nothing by itself", async () => {

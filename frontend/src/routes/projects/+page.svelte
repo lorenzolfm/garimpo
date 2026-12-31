@@ -6,20 +6,18 @@
   import DispatchRunModal, {
     type DispatchRunProject,
   } from "$lib/components/DispatchRunModal.svelte";
-  import {
-    AlertBanner,
-    Button,
-    CheckboxInput,
-    ChoiceInput,
-    CopyButton,
-    LiveRefreshControl,
-    PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    StatusBadge,
-    SurfaceCard,
-    TextInput,
-  } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import Button from "$lib/components/ui/Button.svelte";
+  import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
+  import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
+  import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import TextInput from "$lib/components/ui/TextInput.svelte";
   import { runStateLabel } from "$lib/labels";
   import {
     GITHUB_APP_SETTINGS_URL,
@@ -31,6 +29,7 @@
     starterCiTemplate,
     type StarterCiTemplateId,
   } from "$lib/projects";
+  import { createLivePoll } from "$lib/live-poll.svelte";
   import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
@@ -76,8 +75,6 @@
 
   type ResolvedUndeclaredState = Awaited<PageData["undeclaredState"]>;
 
-  let paused = $state(false);
-  let refreshing = false;
   let settledUndeclared = $state<ResolvedUndeclaredState | null>(null);
   let undeclaredEpoch = 0;
   let starterTemplateId = $state<StarterCiTemplateId>("nix");
@@ -207,38 +204,13 @@
     );
   });
 
-  async function refresh() {
-    if (refreshing || pollingPausedByForm) {
-      return;
-    }
-    refreshing = true;
-    try {
+  const poll = createLivePoll({
+    intervalMs: REFRESH_MS,
+    refresh: async () => {
       await invalidate("garimpo:projects");
-    } catch (caught) {
-      console.error("Refreshing projects failed:", caught);
-    } finally {
-      refreshing = false;
-    }
-  }
-
-  function togglePause() {
-    if (pollingPausedByForm) {
-      return;
-    }
-    paused = !paused;
-    if (!paused) {
-      void refresh();
-    }
-  }
-
-  $effect(() => {
-    if (paused || pollingPausedByForm) {
-      return;
-    }
-    const timer = setInterval(() => {
-      void refresh();
-    }, REFRESH_MS);
-    return () => clearInterval(timer);
+    },
+    errorMessage: "Refreshing projects failed:",
+    enabled: () => !pollingPausedByForm,
   });
 
   function openDispatchModal(project: DispatchRunProject) {
@@ -285,10 +257,12 @@
     inputs for that branch, across free workers.
     {#snippet status()}
       <LiveRefreshControl
-        paused={paused || pollingPausedByForm}
+        paused={poll.effectivePaused}
         disabled={pollingPausedByForm}
-        onToggle={togglePause}
-        onRefresh={pollingPausedByForm ? undefined : () => void refresh()}
+        status={poll.status}
+        refreshing={poll.refreshing}
+        onToggle={poll.togglePause}
+        onRefresh={pollingPausedByForm ? undefined : () => void poll.refresh()}
       />
     {/snippet}
   </PageHeader>
@@ -329,7 +303,7 @@
           rel="noreferrer"
           target="_blank"
           class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
-                 hover:text-accent"
+                 hover:decoration-2"
         >
           Open GitHub App settings
         </a>
@@ -350,7 +324,7 @@
           <a
             href={`/projects/${project.slug}`}
             class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
-                   hover:text-accent"
+                   hover:decoration-2"
           >
             Inspect {project.slug}
           </a>
@@ -390,7 +364,7 @@
                   <a
                     href={`/projects/${project.slug}`}
                     class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
-                         transition-colors hover:text-accent hover:underline"
+                         transition-colors hover:underline"
                   >
                     {project.slug}
                   </a>
@@ -403,7 +377,7 @@
                       href={`/runs/${defaultBranchRun.id}`}
                       aria-label={runAriaLabel}
                       class="inline-flex flex-wrap items-center gap-1.5 rounded-control text-xs
-                             text-fg-secondary transition-colors hover:text-accent"
+                             text-fg-secondary transition-colors hover:text-fg-primary"
                     >
                       <StatusBadge
                         tone={stateTone(defaultBranchRun.state)}
@@ -474,7 +448,7 @@
                       rel="noreferrer"
                       target="_blank"
                       class="ml-1 font-medium text-fg-primary underline underline-offset-2
-                             transition-colors hover:text-accent"
+                             transition-colors hover:decoration-2"
                     >
                       GitHub App settings
                     </a>
@@ -488,7 +462,7 @@
                       href="#starter-ci-config"
                       onclick={openStarterCiConfig}
                       class="ml-1 font-medium text-fg-primary underline underline-offset-2
-                             transition-colors hover:text-accent"
+                             transition-colors hover:decoration-2"
                     >
                       Add a starter ci.toml
                     </a>
@@ -505,7 +479,7 @@
                     <a
                       href={`/projects/${project.slug}`}
                       class="shrink-0 font-medium text-fg-primary underline underline-offset-2
-                             transition-colors hover:text-accent"
+                             transition-colors hover:decoration-2"
                     >
                       View details
                     </a>
@@ -557,7 +531,7 @@
               rel="noreferrer"
               target="_blank"
               class="font-medium text-fg-primary underline underline-offset-2 transition-colors
-                     hover:text-accent"
+                     hover:decoration-2"
             >
               GitHub App settings
             </a>.
@@ -667,8 +641,8 @@
                   <div class="flex flex-wrap items-center gap-2">
                     <a
                       href={`https://github.com/${repo.repository}`}
-                      class="font-mono text-sm font-medium text-fg-primary transition-colors
-                             hover:text-accent"
+                      class="font-mono text-sm font-medium text-fg-primary underline-offset-2
+                             hover:underline"
                       rel="noreferrer"
                       target="_blank">{repo.repository}</a
                     >
@@ -826,12 +800,7 @@
               checked={modeValue === "gate"}
               onchange={() => (modeValue = "gate")}
             >
-              <span
-                class={[
-                  "block font-mono text-xs font-semibold",
-                  modeValue === "gate" ? "text-accent" : "text-fg-primary",
-                ]}
-              >
+              <span class="block font-mono text-xs font-semibold text-fg-primary">
                 Gate (default)
               </span>
               <span class="mt-1 block text-xs text-fg-secondary">

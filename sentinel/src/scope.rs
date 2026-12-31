@@ -51,7 +51,7 @@ macro_rules! scoped_text {
     };
 }
 
-scoped_text!(ScopedPromql, ScopedLogql, ScopedTraceql);
+scoped_text!(ScopedPromql, ScopedLogql);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatchOp {
@@ -185,16 +185,6 @@ impl MetricsScope {
     pub fn scope(&self, query: &str, window_seconds: u32) -> Result<ScopedPromql, Refused> {
         ScopedPromql::new(crate::scope::promql::scope(query, &self.matcher, window_seconds)?)
     }
-
-    pub fn everything(&self) -> Result<ScopedPromql, Refused> {
-        ScopedPromql::new(format!("{{{}}}", self.matcher))
-    }
-
-    pub fn metrics_named(&self, names: &[String]) -> Result<ScopedPromql, Refused> {
-        let pattern = any_of(names.iter().map(String::as_str));
-        let names = Matcher::new("__name__", MatchOp::Regex, pattern);
-        ScopedPromql::new(format!("{{{}, {names}}}", self.matcher))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,12 +222,6 @@ impl LogScope {
         ScopedLogql::new(self.selector())
     }
 
-    #[must_use]
-    pub fn pipeline_of<'a>(&self, query: &'a str) -> &'a str {
-        let query = query.trim();
-        query.strip_prefix(self.selector().as_str()).map_or(query, str::trim_start)
-    }
-
     pub fn scope(&self, pipeline: &str) -> Result<ScopedLogql, Refused> {
         let stages = crate::scope::logql::pipeline(pipeline)?;
         let selector = self.selector();
@@ -245,80 +229,8 @@ impl LogScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraceScope {
-    services: Vec<String>,
-}
-
-impl TraceScope {
-    pub fn new(services: &[&str]) -> Result<Self, Refused> {
-        let services = named(services)?.into_iter().map(str::to_owned).collect();
-        Ok(Self { services })
-    }
-
-    #[must_use]
-    pub fn holds(&self, service: &str) -> bool {
-        self.services.iter().any(|held| held == service)
-    }
-
-    fn services_filter(&self) -> String {
-        let services = self.services.iter().map(|service| {
-            format!("{} = {}", crate::scope::traceql::SERVICE, crate::scope::lex::quote(service))
-        });
-        format!("( {} )", join(services, " || "))
-    }
-
-    #[must_use]
-    pub fn filter_of<'a>(&self, query: &'a str) -> &'a str {
-        let query = query.trim();
-        let select = format!("| select({})", crate::scope::traceql::SELECTED);
-        let spans = query.strip_suffix(select.as_str()).unwrap_or(query).trim_end();
-        let scope = self.services_filter();
-        if spans == format!("{{ {scope} }}") {
-            return "";
-        }
-        spans
-            .strip_prefix(format!("{{ {scope} && ( ").as_str())
-            .and_then(|rest| rest.strip_suffix(" ) }"))
-            .unwrap_or(query)
-    }
-
-    pub fn scope(&self, filter: &str) -> Result<ScopedTraceql, Refused> {
-        let filter = crate::scope::traceql::filter(filter)?;
-        let scope = self.services_filter();
-        let spans = if filter.is_empty() {
-            format!("{{ {scope} }}")
-        } else {
-            format!("{{ {scope} && ( {filter} ) }}")
-        };
-        ScopedTraceql::new(format!("{spans} | select({})", crate::scope::traceql::SELECTED))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_scoped_query_is_scoped_again_to_the_same_streams_and_spans() {
-        let logs = super::LogScope::new("shop", &["api", "web"]).unwrap();
-        for pipeline in ["", "|= \"panic\"", "| json | level = \"error\""] {
-            let scoped = logs.scope(pipeline).unwrap();
-            let again = logs.scope(logs.pipeline_of(scoped.as_str())).unwrap();
-            assert_eq!(scoped, again);
-        }
-        assert_eq!(logs.pipeline_of(" |= \"panic\" "), "|= \"panic\"");
-        assert!(logs.scope(logs.pipeline_of("{namespace=\"other\"} |= \"panic\"")).is_err());
-
-        let traces = super::TraceScope::new(&["api", "web"]).unwrap();
-        for filter in ["", "status = error", "( status = error ) || ( duration > 1s )"] {
-            let scoped = traces.scope(filter).unwrap();
-            let again = traces.scope(traces.filter_of(scoped.as_str())).unwrap();
-            assert_eq!(scoped, again);
-        }
-        assert_eq!(traces.filter_of("status = error"), "status = error");
-        let other = super::TraceScope::new(&["other"]).unwrap().scope("status = error").unwrap();
-        assert!(traces.scope(traces.filter_of(other.as_str())).is_err());
-    }
-
     #[test]
     fn a_scoped_promql_is_scoped_again() {
         let metrics = super::MetricsScope::new(&["api"], &["shop"]).unwrap();

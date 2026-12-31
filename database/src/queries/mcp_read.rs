@@ -1,5 +1,4 @@
 use crate::Run as _;
-use diesel::PgExpressionMethods as _;
 use diesel::PgJsonbExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
@@ -50,14 +49,6 @@ pub enum WorkerVisibility {
     NonRevoked,
     All,
 }
-
-pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::jobs::table);
-pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::jobs::table, crate::schema::runs::table);
-pair_not_equal!(crate::schema::jobs::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::runs::table, crate::schema::projects::table);
-pair_not_equal!(crate::schema::insights::table, crate::schema::projects::table);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -167,6 +158,8 @@ pub struct WorkerSummaryRow {
     pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
     pub budget_limit_cores_millicores: Option<crate::types::PositiveInteger>,
     pub budget_limit_memory_mib: Option<crate::types::PositiveInteger>,
+    pub nix_daemon_memory_limit_mib: Option<crate::types::PositiveInteger>,
+    pub nix_daemon_memory_room_mib: Option<crate::types::PositiveInteger>,
     pub code_rule: crate::types::WorkerCodeRule,
     pub code_projects: Option<crate::types::ci::CodeProjects>,
 }
@@ -236,6 +229,16 @@ impl WorkerSummaryRow {
             self.id,
             self.budget_limit_cores_millicores,
             self.budget_limit_memory_mib,
+        )
+    }
+
+    pub fn nix_daemon_memory(
+        &self,
+    ) -> Result<Option<crate::queries::ci_workers::NixDaemonMemory>, crate::Error> {
+        crate::queries::ci_workers::NixDaemonMemory::from_columns(
+            self.id,
+            self.nix_daemon_memory_limit_mib,
+            self.nix_daemon_memory_room_mib,
         )
     }
 }
@@ -415,14 +418,14 @@ pub async fn get_job_identity_by_id(
 }
 
 type LogChunkOctetLength =
-    crate::queries::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
+    database_schema::sql_functions::chunk_octet_length<crate::schema::job_log_chunks::data>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::job_log_chunks)]
 struct LogChunkTailRow {
     byte_offset: crate::types::NonNegativeInteger,
     #[diesel(
-        select_expression = crate::queries::sql_functions::chunk_octet_length(
+        select_expression = database_schema::sql_functions::chunk_octet_length(
             crate::schema::job_log_chunks::data
         )
     )]
@@ -964,7 +967,6 @@ pub async fn list_jobs_by_kind_filtered(
 pub enum InsightsOf {
     EveryProject,
     ProjectAndFleet(crate::types::ProjectId),
-    ProjectOnly(crate::types::ProjectId),
 }
 
 pub async fn list_insights_filtered(
@@ -991,15 +993,6 @@ pub async fn list_insights_filtered(
                     .eq(project)
                     .or(crate::schema::insights::evidence_json.contains(affected)),
             )
-        },
-        InsightsOf::ProjectOnly(project) => {
-            let fleet = crate::types::insights::InsightFingerprint::parse(
-                crate::queries::insights::FLEET_QUEUE.to_owned(),
-            )
-            .unwrap_or_else(|_| unreachable!("valid queue fingerprint"));
-            query
-                .filter(crate::schema::insights::project_id.eq(project))
-                .filter(crate::schema::insights::fingerprint.is_distinct_from(fleet))
         },
     };
     if let Some(filter_state) = state {

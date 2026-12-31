@@ -121,7 +121,7 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> 
     let config_toml = database::types::ConfigToml::try_from(raw_toml.to_owned())
         .map_err(|error| error.to_string())?;
     let total_targets = parsed.fuzz_targets().len() + parsed.mutation_targets().len();
-    assert!(total_targets >= 1);
+    assert!(total_targets >= 1 || !parsed.triggers().schedules().is_empty());
     assert!(total_targets <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX));
 
     let mut targets = Vec::with_capacity(total_targets);
@@ -310,8 +310,7 @@ pub async fn enqueue_unsynced_config_syncs(
         if page.more_after().is_some() {
             tracing::warn!(
                 limit = database::queries::projects::CONFIG_SYNC_SCAN_MAX.get(),
-                "more unsynced projects exist than one config sync scan batch; deferring remaining \
-                 projects"
+                "more projects need a config sync than one scan batch; deferring remaining projects"
             );
         }
         let mut enqueued: usize = 0;
@@ -334,7 +333,7 @@ async fn write_synced_config(
     (database::queries::projects::ProjectRow, Vec<database::queries::projects::TargetRow>),
     database::Error,
 > {
-    assert_ne!(prepared.targets.len(), 0);
+    assert!(!prepared.targets.is_empty() || !prepared.ci_schedules.is_empty());
     let project = database::queries::projects::save_synced_config(
         connection,
         project_id,
@@ -620,26 +619,6 @@ pub async fn list(
     .await
 }
 
-pub(crate) async fn only(
-    pool: &database::Pool,
-    id: database::types::ProjectId,
-    after: Option<database::types::ProjectId>,
-) -> Result<ListProjectsPage, database::Error> {
-    if after.is_some_and(|after| after >= id) {
-        return Ok(ListProjectsPage { projects: Vec::new(), next_after: None });
-    }
-    pool.read(async move |connection| {
-        let project = database::queries::projects::get_by_id(connection, id).await?;
-        let targets =
-            database::queries::projects::list_targets_for_projects(connection, &[id]).await?;
-        let projects = project
-            .into_iter()
-            .map(|project| ProjectWithTargets { project, targets: targets.clone() });
-        Ok(ListProjectsPage { projects: projects.collect(), next_after: None })
-    })
-    .await
-}
-
 pub async fn set_project_enabled(
     pool: &database::Pool,
     public_id: database::types::Uuidv7,
@@ -679,4 +658,39 @@ pub async fn set_target_enabled(
         Ok(SetTargetEnabledOutcome::Updated { project_public_id, target })
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn prepare_config_sync_accepts_schedule_only_manifest_and_rejects_empty() {
+        let schedule_only = r#"
+[project]
+slug = "sched-only"
+repo_url = "https://github.com/lorenzolfm/sched-only"
+default_branch = "main"
+
+[[triggers.schedules]]
+name = "nightly"
+cron = "0 4 * * *"
+"#;
+        let prepared = super::prepare_config_sync(schedule_only).unwrap();
+        assert_eq!(prepared.slug, "sched-only");
+        assert_eq!(prepared.config_toml.as_str(), schedule_only);
+        assert_eq!(prepared.targets, []);
+        assert_eq!(prepared.ci_schedules.len(), 1);
+        assert_eq!(prepared.ci_schedules[0].name.as_deref(), Some("nightly"));
+        assert_eq!(&*prepared.ci_schedules[0].cron_expression, "0 4 * * *");
+        assert_eq!(prepared.ci_schedules[0].ref_name.as_str(), "refs/heads/main");
+        assert_eq!(prepared.ci_schedules[0].time_zone.as_str(), "UTC");
+
+        let empty = r#"
+[project]
+slug = "empty"
+repo_url = "https://github.com/lorenzolfm/empty"
+default_branch = "main"
+"#;
+        let error = super::prepare_config_sync(empty).unwrap_err();
+        assert!(error.contains("triggers.schedules"), "unexpected error: {error}");
+    }
 }

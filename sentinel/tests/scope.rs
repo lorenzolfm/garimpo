@@ -4,9 +4,6 @@ mod tests {
 
     const PROMQL_SCOPE: &str = "job=~\"(?:(?:default|elo|elo-signet)/)?(?:elo|elo-signet)\"";
     const LOGQL_SCOPE: &str = "{namespace=\"default\", service_name=~\"elo|elo-signet\"}";
-    const TRACEQL_SCOPE: &str =
-        "{ ( resource.service.name = \"elo\" || resource.service.name = \"elo-signet\" )";
-    const TRACEQL_END: &str = " } | select(name, status, kind, resource.service.name)";
 
     fn metrics() -> sentinel::scope::MetricsScope {
         sentinel::scope::MetricsScope::new(&["elo", "elo-signet"], &["elo", "default"]).unwrap()
@@ -14,10 +11,6 @@ mod tests {
 
     fn logs() -> sentinel::scope::LogScope {
         sentinel::scope::LogScope::new("default", &["elo", "elo-signet"]).unwrap()
-    }
-
-    fn traces() -> sentinel::scope::TraceScope {
-        sentinel::scope::TraceScope::new(&["elo", "elo-signet"]).unwrap()
     }
 
     const HOUR: u32 = 3_600;
@@ -34,16 +27,6 @@ mod tests {
         logs()
             .scope(pipeline)
             .map(|scoped| scoped.as_str().strip_prefix(LOGQL_SCOPE).unwrap().trim().to_owned())
-            .map_err(|refused| refused.to_string())
-    }
-
-    fn traceql(filter: &str) -> Result<String, String> {
-        traces()
-            .scope(filter)
-            .map(|scoped| {
-                let inner = scoped.as_str().strip_prefix(TRACEQL_SCOPE).unwrap();
-                inner.strip_suffix(TRACEQL_END).unwrap().trim().to_owned()
-            })
             .map_err(|refused| refused.to_string())
     }
 
@@ -170,7 +153,6 @@ mod tests {
             assert_eq!(logql(pipeline).as_deref(), Ok(scoped), "{pipeline}");
         }
         assert_eq!(promql(r#"{a="\a"}"#).as_deref(), Ok(r#"{SCOPE, a="\u0007"}"#));
-        assert_eq!(traceql(r#"name = "\a""#).as_deref(), Ok(r#"&& ( name = "\u0007" )"#));
     }
 
     #[test]
@@ -222,55 +204,18 @@ mod tests {
     }
 
     #[test]
-    fn a_span_filter_is_held_inside_the_service() {
-        for (filter, scoped) in [
-            ("", ""),
-            ("status=error||name=`a`", r#"&& ( status = error || name = "a" )"#),
-            (
-                r#"(span.http.route =~ "/x.*" && duration>1.5s) || .db.system != nil"#,
-                r#"&& ( ( span.http.route =~ "/x.*" && duration > 1.5s ) || .db.system != nil )"#,
-            ),
-            (r#"name = "} || { true""#, r#"&& ( name = "} || { true" )"#),
-            ("true // x", "&& ( true / / "),
-        ] {
-            if filter.contains("//") {
-                assert!(traceql(filter).is_err());
-            } else {
-                assert_eq!(traceql(filter).as_deref(), Ok(scoped), "{filter}");
-            }
-        }
-        for (filter, reason) in [
-            ("true) || (true", "no more closing parentheses"),
-            ("(true", "a closing parenthesis"),
-            ("true } || { true", "garimpo writes the braces"),
-            ("true | count() > 1", "garimpo writes the braces"),
-            ("parent.resource.service.name = \"hello\"", "isn't a field of the span itself"),
-            ("rootServiceName = \"hello\"", "isn't a field of the span itself"),
-            ("trace:rootName = \"x\"", "isn't a field of the span itself"),
-            ("traceDuration > 1s", "isn't a field of the span itself"),
-            ("span.parent:id = 1", "isn't a field of the span itself"),
-        ] {
-            let refused = traceql(filter).expect_err(filter);
-            assert!(refused.contains(reason), "{filter}: {refused}");
-        }
-    }
-
-    #[test]
     fn a_scope_without_a_service_is_refused() {
         assert!(sentinel::scope::MetricsScope::new(&[], &["elo"]).is_err());
         assert!(sentinel::scope::LogScope::new("default", &[]).is_err());
-        assert!(sentinel::scope::TraceScope::new(&[""]).is_err());
     }
 
     #[test]
     fn a_dot_in_a_service_name_matches_only_a_dot() {
         let scope = sentinel::scope::MetricsScope::new(&["elo.api"], &[]).unwrap();
         assert_eq!(
-            scope.everything().unwrap().as_str(),
+            scope.scope("{}", HOUR).unwrap().as_str(),
             r#"{job=~"(?:(?:elo\\.api)/)?(?:elo\\.api)"}"#
         );
-        let named = scope.metrics_named(&["a:b".to_owned(), "c".to_owned()]).unwrap();
-        assert!(named.as_str().ends_with(r#", __name__=~"a\\:b|c"}"#), "{named:?}");
     }
 
     const FRAGMENTS: [&str; 62] = [
@@ -489,28 +434,6 @@ mod tests {
                 let is_clean = !code.contains(['{', '}', '[', ']', '#', '`']);
                 proptest::prop_assert!(is_clean, "{}", scoped.as_str());
                 proptest::prop_assert!(code.is_empty() || code.starts_with([' ']));
-            }
-        }
-
-        #[test]
-        fn a_hostile_span_filter_never_closes_the_group_it_is_in(filter in hostile()) {
-            if let Ok(scoped) = traces().scope(&filter) {
-                let rest = scoped.as_str().strip_prefix(TRACEQL_SCOPE).unwrap();
-                let code = without_strings(rest.strip_suffix(TRACEQL_END).unwrap());
-                if code.is_empty() {
-                    return Ok(());
-                }
-                let held = code.strip_prefix(" && ( ").unwrap().strip_suffix(')').unwrap();
-                proptest::prop_assert!(!held.contains(['{', '}', '#', '`']), "{}", scoped.as_str());
-                proptest::prop_assert!(!held.replace("||", "").contains('|'));
-                let is_parent = |word: &str| word.starts_with("parent");
-            proptest::prop_assert!(!held.split(' ').any(is_parent), "{}", scoped.as_str());
-                let mut depth = 0_i32;
-                for character in held.chars() {
-                    depth += i32::from(character == '(') - i32::from(character == ')');
-                    proptest::prop_assert!(depth >= 0, "{}", scoped.as_str());
-                }
-                proptest::prop_assert_eq!(depth, 0);
             }
         }
     }

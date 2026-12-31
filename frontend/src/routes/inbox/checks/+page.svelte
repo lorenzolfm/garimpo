@@ -1,8 +1,11 @@
 <script lang="ts">
-  import Timestamp from "$lib/components/Timestamp.svelte";
+  import RelativeTime from "$lib/components/RelativeTime.svelte";
   import Learning from "$lib/components/inbox/Learning.svelte";
   import SweepPlan from "$lib/components/inbox/SweepPlan.svelte";
-  import { AlertBanner, PageHeader, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { CHECKED_SOURCES } from "$lib/inbox";
   import type { PageProps } from "./$types";
 
@@ -11,7 +14,7 @@
   const checks = $derived(data.checks.data);
   const status = $derived(data.status.data);
   const learning = $derived(data.learning.data);
-  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+  const link = "text-fg-primary underline underline-offset-2 hover:decoration-2";
 </script>
 
 {#snippet used(name: string, count: number, most: number)}
@@ -50,14 +53,14 @@
             {/if}
             <span class="text-fg-secondary">
               {#if check?.checkedAt}
-                Last worked <Timestamp iso={check.checkedAt} />
+                Last worked <RelativeTime iso={check.checkedAt} />
               {:else}
                 Never worked yet
               {/if}
             </span>
             {#if check?.failure}
               <span class="basis-full wrap-anywhere">
-                It fails since <Timestamp iso={check.failure.since} />: {check.failure.error}
+                It started to fail <RelativeTime iso={check.failure.since} />: {check.failure.error}
               </span>
             {/if}
           </li>
@@ -73,8 +76,9 @@
     {#if status}
       {#if status.pause}
         <AlertBanner tone="warning">
-          Sentinel is paused since <Timestamp iso={status.pause.at} />: {status.pause.reason}. It
-          sweeps, suggests and files nothing until <code>garimpo admin sentinel resume</code>.
+          Sentinel was paused <RelativeTime iso={status.pause.at} />: {status.pause.reason}. It
+          sweeps, suggests and files nothing until somebody runs
+          <code>garimpo admin sentinel resume</code>.
         </AlertBanner>
       {/if}
       {#if status.budget}
@@ -94,8 +98,8 @@
         </div>
       {:else}
         <p class="max-w-3xl text-sm text-fg-secondary">
-          Sentinel has no <code>sentinel.toml</code>. It still checks the probes and the test
-          results of each project, but it can't file issues.
+          Sentinel isn't set up on this server yet. It still runs the checks of each project and
+          reads its test results, but it can't file issues.
         </p>
       {/if}
       <div class="space-y-3">

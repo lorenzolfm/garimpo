@@ -3,6 +3,7 @@ pub mod batch;
 pub mod changed_files;
 pub mod check_conditions;
 pub mod config;
+pub mod corpus_merge;
 pub mod daemon_observer;
 pub mod deploy_gates;
 pub mod gate;
@@ -2170,18 +2171,18 @@ default_branch = "main"
 [[triggers.schedules]]
 name = "weekly"
 cron = "0 6 * * 1"
-
-[[fuzz_targets]]
-name = "parser"
-image = "ghcr.io/example/demo-fuzz:main"
-binary = "/targets/parser"
-default_duration_seconds = 60
-cpu_millicores = 500
-memory_mib = 256
 "#,
         )
         .unwrap();
         assert!(validate().is_ok());
+
+        let mut out = Vec::new();
+        let command = crate::Command::ValidateConfig { path: temp.path().join("garimpo.toml") };
+        crate::run(&command, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "project.slug: demo\nfuzz_targets: 0\nmutation_targets: 0\n"
+        );
     }
 
     #[test]

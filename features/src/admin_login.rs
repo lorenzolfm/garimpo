@@ -52,7 +52,14 @@ pub async fn end_sessions(database: &database::Pool) -> Result<u32, database::Er
 #[cfg(test)]
 mod tests {
     async fn opened(setup: &crate::admin_sessions::tests::Setup) -> crate::admin_sessions::Token {
-        let login = crate::admin_login::Login::None { admin: named(setup).await };
+        opened_as(setup, named(setup).await).await
+    }
+
+    async fn opened_as(
+        setup: &crate::admin_sessions::tests::Setup,
+        admin: database::types::Uuidv7,
+    ) -> crate::admin_sessions::Token {
+        let login = crate::admin_login::Login::None { admin };
         match crate::admin_login::open_session(&setup.database, login).await.unwrap() {
             crate::admin_login::OpenOutcome::Opened(token) => token,
             crate::admin_login::OpenOutcome::LoginRequired
@@ -106,6 +113,23 @@ mod tests {
         assert_eq!(crate::admin_login::end_sessions(&setup.database).await.unwrap(), 0);
         assert!(setup.has_session(&signed_in.token).await);
         assert_eq!(ends(&setup).await, [Some("signed_out".to_owned()), None]);
+    }
+
+    #[tokio::test]
+    async fn two_open_sessions_without_a_login_are_both_ended() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = opened(&setup).await;
+        let other = crate::admin_permissions::tests::issued(&setup, "other@example.com").await;
+        let second = opened_as(&setup, other.public_id).await;
+        assert!(setup.has_session(&first).await);
+        assert!(setup.has_session(&second).await);
+
+        let ended = crate::admin_login::end_sessions(&setup.database).await.unwrap();
+
+        assert_eq!(ended, 2);
+        assert!(!setup.has_session(&first).await);
+        assert!(!setup.has_session(&second).await);
+        assert_eq!(setup.sessions().await, ["signed_out", "replaced", "signed_out"]);
     }
 
     #[tokio::test]

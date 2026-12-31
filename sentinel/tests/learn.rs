@@ -6,7 +6,7 @@ const CONFIG: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
 default_visibility = "private"
-garimpo_url = "https://garimpo.example"
+console_url = "https://garimpo.example"
 
 [[metric_probe]]
 name = "restarts"
@@ -536,7 +536,7 @@ fn an_accepted_mute_says_that_a_person_accepted_it() {
     };
     assert_eq!(
         hold.to_string(),
-        format!("muted by a change someone accepted: Mute finding {}", finding[0].fingerprint())
+        "muted by a change someone accepted: Mute a problem that people keep closing as not planned"
     );
 }
 
@@ -549,7 +549,7 @@ fn digest(audience: sentinel::render::Audience) -> (String, sentinel::finding::F
     let config = config();
     let context = sentinel::render::Context {
         grafana_url: None,
-        garimpo_url: config.policy().garimpo_url(),
+        console_url: config.policy().console_url(),
         evidence: sentinel::config::EvidencePolicy::Templates,
         audience,
         now: now(),
@@ -563,7 +563,8 @@ fn the_digest_keeps_probe_names_out_of_a_public_repository() {
     assert_eq!(finding.title(), "Sentinel digest for 2026-W49");
     assert!(!finding.can_be_explained(), "its text has no room for an explanation");
     assert!(alert("first").can_be_explained());
-    for part in ["0% (0 acted on, of 5 decided)", "1. Change threshold of restarts", "| `restarts`"]
+    for part in
+        ["0% (0 acted on, of 5 decided)", "1. Change the limit of “Restarts”", "| `restarts`"]
     {
         assert!(private.contains(part), "{part} in {private}");
     }
@@ -572,7 +573,10 @@ fn the_digest_keeps_probe_names_out_of_a_public_repository() {
     {
         let (public, _) = digest(audience);
         assert!(!public.contains("restarts"), "{public}");
-        assert!(public.contains("1. Change the threshold of a noisy probe"), "{public}");
+        assert!(
+            public.contains("1. Change the limit of a check that few people act on"),
+            "{public}"
+        );
         assert!(public.contains("https://garimpo.example/inbox/checks#learning"));
     }
     let nothing = sentinel::learn::Scorecard::measure(&[], &[], now());

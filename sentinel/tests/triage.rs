@@ -91,7 +91,7 @@ fn holds_explain_themselves_in_one_line() {
     let cases = [
         (
             sentinel::triage::Hold::Muted { reason: "noisy".to_owned() },
-            "muted in sentinel.toml: noisy",
+            "muted in Sentinel's settings: noisy",
         ),
         (
             sentinel::triage::Hold::MutedByHuman { repo: "acme/ops".to_owned(), number: 7 },
@@ -113,10 +113,7 @@ fn holds_explain_themselves_in_one_line() {
             sentinel::triage::Hold::RepoDayBudget { repo: "acme/ops".to_owned() },
             "today's suggestions for acme/ops are used up",
         ),
-        (
-            sentinel::triage::Hold::NoGithub,
-            "Sentinel has no sentinel.toml, so it can't file issues",
-        ),
+        (sentinel::triage::Hold::NoGithub, "Sentinel isn't set up here, so it can't file issues"),
         (
             sentinel::triage::Hold::MutedByChange { change: "mute web".to_owned() },
             "muted by a change someone accepted: mute web",
@@ -213,7 +210,7 @@ fn the_budget_counts_suggestions_of_the_last_hour_and_day_and_of_each_repository
         suggested("acme/web", now() - time::Duration::HOUR + second),
     ];
     let mut budget = sentinel::budget::Budget::new(limits, &made, now());
-    assert_eq!((budget.hour_used(), budget.day_used()), (1, 3));
+    assert_eq!(budget.day_used(), 3);
     let ops = sentinel::config::Repo::parse("acme/ops").unwrap();
     let web = sentinel::config::Repo::parse("acme/web").unwrap();
     let docs = sentinel::config::Repo::parse("acme/docs").unwrap();
@@ -255,7 +252,6 @@ fn a_critical_suggestion_is_checked_only_against_critical_ones_with_the_same_lim
     assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
     assert_eq!(budget.try_spend(&ops, urgent), Ok(()));
     assert_eq!(budget.try_spend(&ops, urgent), full);
-    assert_eq!((budget.hour_used(), budget.critical_hour_used()), (4, 2));
 
     let spent = [
         critical("acme/ops", hour_ago),
@@ -263,7 +259,7 @@ fn a_critical_suggestion_is_checked_only_against_critical_ones_with_the_same_lim
         critical("acme/ops", now() - time::Duration::DAY),
     ];
     let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
-    assert_eq!((budget.day_used(), budget.critical_day_used()), (2, 2));
+    assert_eq!(budget.day_used(), 2);
     assert_eq!(budget.try_spend(&ops, normal), Ok(()));
     let full = Err(sentinel::triage::Hold::DayBudget);
     assert_eq!(budget.try_spend(&ops, normal), full);
@@ -290,7 +286,7 @@ fn a_withdrawn_suggestion_gives_its_place_in_the_day_back_and_keeps_the_one_in_t
 
     let spent = [withdrawn("acme/ops", earlier), suggested("acme/web", earlier)];
     let mut budget = sentinel::budget::Budget::new(limits, &spent, now());
-    assert_eq!((budget.hour_used(), budget.day_used()), (0, 1));
+    assert_eq!(budget.day_used(), 1);
     assert_eq!(
         budget.try_spend(&web, normal),
         Err(sentinel::triage::Hold::RepoDayBudget { repo: "acme/web".to_owned() })
@@ -299,7 +295,7 @@ fn a_withdrawn_suggestion_gives_its_place_in_the_day_back_and_keeps_the_one_in_t
 
     let comes_and_goes = [withdrawn("acme/ops", now())];
     let mut budget = sentinel::budget::Budget::new(limits, &comes_and_goes, now());
-    assert_eq!((budget.hour_used(), budget.day_used()), (1, 0));
+    assert_eq!(budget.day_used(), 0);
     assert_eq!(
         budget.try_spend(&ops, normal),
         Err(sentinel::triage::Hold::RepoHourBudget { repo: "acme/ops".to_owned() })
@@ -429,7 +425,9 @@ fn the_highest_grade_gets_the_budget_first_and_critical_passes_a_spent_day() {
         sentinel::triage::plan_with_history(&found, history, &[], &config, now())
             .items()
             .iter()
-            .map(|item| (item.finding.title().to_owned(), item.decision.verb()))
+            .map(|item| {
+                (item.finding.alert().unwrap().alertname().to_owned(), item.decision.verb())
+            })
             .collect::<Vec<_>>()
     };
     let order = |verbs: [&'static str; 4]| {
@@ -467,7 +465,7 @@ fn a_waiting_suggestion_spends_no_budget_and_new_ones_stop_at_the_day_budget() {
     let tally = plan.tally();
     assert_eq!((tally.opened, tally.held, tally.waiting), (1, 1, 1));
     for item in plan.items() {
-        let waits = item.finding.title() == "waits";
+        let waits = item.finding.alert().unwrap().alertname() == "waits";
         assert_eq!(item.waiting, waits);
         if waits {
             assert_eq!(item.decision.verb(), "open");
@@ -555,7 +553,7 @@ fn non_adjacent_duplicate_fingerprints_keep_only_the_highest_severity() {
     let plan = sentinel::triage::plan(&findings, &[], &config, now());
     assert_eq!(plan.items().len(), 2);
     assert_eq!(plan.tally().opened, 2);
-    let disk = plan.items().iter().find(|item| item.finding.title() == "disk-full").unwrap();
+    let disk = plan.items().iter().find(|item| item.finding.title() == "Disk full").unwrap();
     assert_eq!(disk.finding.severity(), sentinel::finding::Severity::Critical);
 }
 
@@ -686,7 +684,7 @@ fn triage_index_matches_ledger_best_across_duplicates_and_ties() {
 
     for item in plan.items() {
         let expected = sentinel::ledger::best(&ledger, item.finding.fingerprint()).unwrap();
-        match item.finding.title() {
+        match item.finding.alert().unwrap().alertname() {
             "open-beats-closed" => {
                 assert_eq!(expected.number(), 10);
                 assert!(matches!(

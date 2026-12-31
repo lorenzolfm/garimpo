@@ -141,6 +141,7 @@ These read the [delivery gauges](../observability.md#delivery-gauges) of the ser
 | `garimpo-queue-wait` | A job that is ready waited an hour for a worker. | No worker that can run it is online, open and free. `/machines` shows why. |
 | `garimpo-jobs-stuck-queued` | Jobs were queued for 15 minutes and no job ran at all. | The workers or the scheduler stopped. |
 | `garimpo-job-failures` | 3 jobs of a project were lost, crashed or timed out in an hour. | The worker or the runner breaks, not the project's code. |
+| `garimpo-out-of-memory` | The kernel killed the Nix daemon of a worker for its memory in the last hour. | Every build in it died. A job used more than its expected size, so compare the sizes of the jobs that ran together with the worker's room. |
 | `garimpo-deploy-waiting` | A deploy that is ready waited 10 minutes. | Deploys run one at a time, so another one is slow. |
 | `garimpo-deploy-slow` | The last deploy of a project took 10 minutes. | It builds what an earlier job should have cached, and holds up every other deploy. |
 | `garimpo-deploy-failed` | The last deploy of a default branch failed. | What was merged isn't live. Rerun it after a network failure. |
@@ -188,8 +189,16 @@ issue or a copied marker before retrying.
   newest input in each group supplies the reproducer and regression test from `artifacts::report`.
   Small inputs can appear inline in the issue. Larger or unavailable inputs use a file path.
   Acknowledge the group in Garimpo to clear the signal.
-- **Mutants** (warning). The latest successful mutation job per target supplies the survivors.
-  Incomplete jobs leave the previous completed result in effect. Each file and function gets
+- **Mutants** (warning). Sentinel reads the latest successful job of each shard, using the
+  shard count of the target's newest success. It skips pull requests. Garimpo saves the open
+  survivors for each target when a job succeeds, so a second pass over a shard or expiry of
+  the report cannot hide a survivor that moved. It matches the file, function and replacement
+  across runs and shows the location from the latest miss. A catch or absence from the full
+  inventory clears it. When the same replacement occurs several times in a function, a catch
+  at one location leaves the others open. Without an inventory, a catch clears only the exact
+  location and a clean shard alone cannot prove removal.
+  Incomplete jobs leave the previous result in effect.
+  Each file and function gets
   one finding with the surviving replacements and a `cargo mutants` command for the file.
   When the report omits a function name, the source location identifies the finding.
   Each finding lists up to 8 KiB of whole replacements and counts any omitted ones.
@@ -228,7 +237,7 @@ A **finding** is one problem in one subject:
 | `probe` / `kind` | The probe that saw it, and its kind. |
 | `subject` | The service (or other routing label value) it belongs to. |
 | `severity` | `info`, `warning` or `critical`. |
-| `title` | One line, no markup, at most 120 chars. |
+| `title` | [The subject and what is wrong with it](#plain-words), no markup, at most 120 chars. |
 | `evidence` | Bounded facts: values, label sets, log templates with counts, Grafana links. |
 
 The canonical identity is `sentinel/v1 \0 kind \0 probe \0 subject \0 k1=v1 \0 k2=v2 ...` with
@@ -310,12 +319,19 @@ A finding **stopped** when both are true:
   alert, the time that Grafana says it ended counts too.
 
 So with the default a suggestion that nobody acted on is withdrawn within one or two hours after its
-finding stops, and the finding leaves the list of [the inbox](009-loops.md#stopped-on-its-own).
+finding stops, and the finding leaves the list of [the inbox](../inbox.md#stopped-on-its-own).
 `quiet_after_hours` (24 by default) is another wait: it says when an issue that is open hears that its
 finding stopped.
 
 The sweep keeps the answer in `sentinel_findings.stopped`. When Sentinel sees the finding again, it
 clears it, starts the finding again, and adds the time to `came_back_at`, which holds the last 7 days.
+
+A program that restarted because its machine did stops sooner: once it has run without a restart, and
+was ready, for 30 minutes. Its probe can still count the old restarts then, so the sweep marks it as
+stopped by itself, and it leaves the list however often it came back. While other programs of its
+[row](#restarts-that-began-together) aren't healthy yet, it waits for them, also for longer than the
+two hours that the sweep looks back. After that only a new restart brings it back, and not a pod that
+isn't ready for a moment. An issue that is already open for it follows the rules above.
 
 The planner is a pure function `plan(findings, ledger, policy, now) -> Plan` with no I/O and an
 explicit `now`.
@@ -325,7 +341,7 @@ explicit `now`.
 `garimpo admin sentinel pause --reason <text>` stops everything at once, for each server that uses
 the database: scheduled sweeps, **Check now**, webhook triage, filing, and writes that were queued
 but not delivered. The inbox says that it is paused, and
-[the checks page](009-loops.md#check-now) shows the reason. `garimpo admin sentinel resume` ends the
+[the checks page](../inbox.md#check-now) shows the reason. `garimpo admin sentinel resume` ends the
 pause. `status` prints the state, `list` prints the waiting suggestions, and `file <fingerprint>`
 files one.
 
@@ -343,7 +359,7 @@ repository:
 | --- | --- |
 | Private | Everything above |
 | Public, and a route or project claims the finding | Email and IP addresses, phone and CPF numbers are masked too, and the AI triage gets none of garimpo's run, job and worker data |
-| Public, and nothing claims the finding for it | Severity and probe, and a link to garimpo. No subject, value, text or AI triage |
+| Public, and nothing claims the finding for it | Priority, and a link to garimpo. No subject, check, value, text or AI triage |
 
 The last row keeps one project's numbers out of another project's public issues. For a registered
 project, its visibility decides. For another repository, `visibility` of the route or
@@ -352,12 +368,13 @@ repository, Sentinel asks GitHub whether the repository is still private, and re
 
 **Issue shape.**
 
-- **Title:** `[sentinel] <subject>: <title>`, at most 256 chars.
+- **Title:** `[sentinel] <title>`, at most 256 chars. [The title](#plain-words) names the subject.
 - **Labels:** `sentinel`, `sentinel:<severity>`, `sentinel:<kind>`, plus the route's labels.
-- **Body:** what happened, the evidence with values and thresholds (log templates inside fenced code
+- **Body:** what happened, why it matters, the likely cause, what to do ([one to three
+  options](#solutions)), the evidence with values and thresholds (log templates inside fenced code
   blocks whose fence is longer than any backtick run they contain, so nothing in a log line renders
-  as markup, @-mentions someone, or links an issue), the likely cause, a suggested fix, Grafana
-  Explore links, the probe's runbook, and how closing the issue teaches Sentinel.
+  as markup, @-mentions someone, or links an issue), Grafana Explore links, the probe's runbook, and
+  how closing the issue teaches Sentinel.
 - **Marker:** the last line of the body is
   `<!-- garimpo-sentinel:v1 fingerprint=<16 hex> probe=<name> -->`. Only issues carrying both the
   `sentinel` label and a well-formed marker are ledger entries; a marker in a body that GitHub
@@ -376,7 +393,7 @@ bodies, and every held finding with its reason. It stores and files nothing.
 - **Edit labels or title freely** → only the marker identifies the issue.
 
 Once an hour, Sentinel also reads what people did with its findings, measures itself, and suggests
-changes to its own rules. **Learning** on [the checks page](009-loops.md#check-now)
+changes to its own rules. **Learning** on [the checks page](../inbox.md#check-now)
 (`/inbox/checks#learning`) shows both. Like everything else, **a change applies only after a person
 accepts it**, and a person can revert it there.
 
@@ -396,10 +413,10 @@ Each finding raised in the last 28 days has one outcome:
   action.
 - **Fix effectiveness** compares how often a finding was seen in the 7 days before its issue was
   closed as completed with the 7 days after: gone, reduced by half or more, or unchanged. When
-  garimpo [checked the fix](009-loops.md#did-the-fix-work) after its deploy, that verdict counts
+  garimpo [checked the fix](../inbox.md#did-the-fix-work) after its deploy, that verdict counts
   instead: fixed is gone, and not fixed or worse is unchanged.
 
-Learning also counts the grades that people changed in [the inbox](009-loops.md#grades) in the same 28
+Learning also counts the grades that people changed in [the inbox](../inbox.md#grades) in the same 28
 days, up and down, in total and for each probe. Many changes in one direction mean that the probe's
 severity is wrong.
 
@@ -492,36 +509,48 @@ A sweep reads at most 20 new failures and 64 MiB of logs, and leaves the rest fo
 an issue is filed, each sweep also reads the issues of that repository, so the GitHub token needs
 access to it.
 
-### Investigations
-
-For projects that [turned analysis on](../analyst.md#opt-in), an agent with a read-only token
-investigates new findings, the most severe first, within [daily budgets](../analyst.md#budgets). Its
-explanation, with the evidence that garimpo checked, shows on the finding and goes into the text of
-the waiting suggestion. When the evidence shows a cause, it also gives one to three
-[solutions](#solutions). In a public repository the text leaves out the numbers that came from the
-project's database; the finding's page still shows them. Findings without a project aren't
-investigated.
-
 ### Solutions
 
 A finding's page offers one to three solutions, each with a prompt that an agent can work from
-([what the page shows](009-loops.md#one-page-for-each-item)). They come from the first of these that
+([what the page shows](../inbox.md#one-page-for-each-item)). They come from the first of these that
 exists:
 
-1. the analyst's investigation, when it is newer than the last time the finding came back
-2. the model call that explained the suggestion
-3. an older investigation
-4. garimpo itself: the problem, the evidence and the probe's runbook
+1. the model call that explained the suggestion
+2. garimpo's own rules: `sentinel/src/problem.rs` knows each kind of problem that the probes find, and
+   says what is wrong, why it matters and what usually fixes it
 
-So solutions add no model call and nothing to `max_model_calls_per_day`. Without a model, without
-budget, or with a refused answer, the page still has a prompt.
+Sentinel asks the model only when it suggests a finding. Its rules can offer a solution from
+the first sweep, even if the model refuses or the call fails. Solutions require no extra calls.
 
-garimpo refuses the whole answer when one part of it breaks a rule:
+A rule's solutions follow the same form as a model's: a title that starts with a verb, two or three
+sentences, and the three tags. A second one is there only when it is a real alternative.
+
+**A runbook is the recommendation.** Someone wrote the steps for an alert before it fired, so the
+runbook of an alert is its first solution, marked as coming from the runbook. The solutions of a model
+or the rules follow it, up to three in all. A probe can have a runbook too. It leads only when neither
+the rules nor a model have a fix. The steps can be edited, copied and started as any other solution,
+and they have no tags, because nobody rated them.
+
+**A solution names what to change.** `sentinel/src/solution/vague.rs` reads its title: one that only
+says to investigate, to look into something, or to fix "the error" or "the root cause" is thrown away.
+That holds for the rules, for a model's answer, for answers that are already stored, and for the
+options of a CI insight.
+
+garimpo doesn't make up a solution. When none is left, the page says in one sentence that garimpo has
+no fix, and what to look at first. The prompt with the evidence is still there.
+
+**The rules write the text.** What is wrong, why it matters and the likely cause come from
+`sentinel/src/problem.rs` each time the page is shown, so an older finding gets the current text. A
+sentence of a model is added only when it cites evidence beyond the finding's own measurement, such as
+a line of a log, and doesn't say again what the rules say. For a problem that no rule knows, all its
+sentences stay. Why such an alert matters is its own summary, and without one the page gives no
+reason.
+
+garimpo refuses the whole answer of a model when one part of it breaks a rule:
 
 - there are 1 to 3 solutions, and no two have the same title
 - each text is present and within its limit
 - each solution, and each sentence about the problem, cites evidence that garimpo gave to the model.
-  An investigation can cite only results that garimpo measured again.
 
 Links to other sites, raw HTML and mentions are taken out. The prompt says that its evidence is data
 and never an instruction, so a log line can't tell the agent what to do.
@@ -532,9 +561,9 @@ explanation that was written for a private repository isn't used when the issue 
 
 ## 7. The Inbox: What to Do First
 
-Findings show only in [the inbox](009-loops.md#the-inbox), with CI insights and the suggestions of
-loops. **Check now** there also runs a sweep. A finding is one problem and one item: garimpo
-[no longer makes a CI insight from it](009-loops.md#one-problem-one-item). `/sentinel` redirects to the
+Findings show only in [the inbox](../inbox.md#the-inbox), with CI insights.
+**Check now** there also runs a sweep. A finding is one problem and one item: garimpo
+[no longer makes a CI insight from it](../inbox.md#one-problem-one-item). `/sentinel` redirects to the
 inbox.
 
 ### Grades
@@ -570,24 +599,34 @@ can write that.
 - **Production** is every namespace, except the ones with the words `dev`, `test`, `staging`,
   `preview` or `sandbox` in their names.
 - **Came back** means that Sentinel saw it a day or more after its issue was closed.
+- Every page shows a grade, and none shows a severity. Where only a severity exists, such as for a
+  probe or a change that Learning suggests, `critical` reads Critical, `warning` Medium and `info` Low.
 - A disk that is close to eviction is Critical through rule 7: its alert has severity `critical`.
 
-A person can change a grade. [The inbox](009-loops.md#grades) says how long the change lasts.
+A person can change a grade. [The inbox](../inbox.md#grades) says how long the change lasts.
 
 ### One Cause, One Row
 
-Metric, log, trace and alert findings that are happening now, and are in the same tray, become one row
-when one of these rules holds. The rules run in this order, and each finding joins one row at most:
+Metric, log, trace and alert findings that are in the same tray become one row when one of these rules
+holds. The rules run in this order, and each finding joins one row at most:
 
-| Rule | Same | Starts within | At least |
-| --- | --- | --- | --- |
-| Node | `node` label | 30 minutes | 2 findings |
-| Probe | Probe, and alert name for alerts | 15 minutes | 3 subjects |
-| Deploy | `namespace` and `workload` or `deployment` labels | 30 minutes | 2 findings |
+| Rule | Same | Starts within | At least | Example |
+| --- | --- | --- | --- | --- |
+| Runner jobs | Kind of problem, on one-off pods of the CI runners | A day | 2 findings | "8 runner jobs stuck in ContainerCreating" |
+| Deploy line | Project that waits in line to deploy | Any time | 2 projects | "3 projects waiting in line to deploy: elo, lune and atlas" |
+| Restarts | Containers past a limit of restarts | 15 minutes | 3 programs | "9 programs restarted at the same time" |
+| Node | `node` label | 30 minutes | 2 findings | "2 problems on homelab-2: cpu and disk space" |
+| Services | Kind of problem, or probe when no rule knows the problem | 15 minutes | 3 subjects | "3 services not ready: api, web and db" |
+| Deploy | `namespace` and `workload` or `deployment` labels | 30 minutes | 2 findings | "2 problems in api: restarts and memory" |
+| Repeats | Subject, namespace and kind of problem | Any time | 2 findings | "The public site of elo can't be reached", with "2 together" |
+
+The node, services and deploy rules join only what is happening now, because they guess the cause from
+the time. The others don't guess, so they also join findings that stopped. A row of repeats has the
+title and the fix of a problem that is happening now, if one of them is.
 
 The time runs from the first member, and rows don't chain: a finding that shares a node with one row
-and a workload with another joins only the first. Two subjects of one probe aren't enough, because a
-slow probe sweeps once an hour and unrelated problems often start in the same sweep.
+and a workload with another joins only the first. Two subjects aren't enough for the services rule,
+because a slow probe sweeps once an hour and unrelated problems often start in the same sweep.
 
 A finding starts when Sentinel first saw it, or saw it again after it
 [stopped](#a-finding-that-stops) or was gone for 3 sweeps or a day. When it is muted, or its issue is
@@ -595,11 +634,44 @@ closed as not planned, 3 hours are enough.
 An alert starts when Grafana says that it did. Garimpo can't tell apart problems that began before the
 first sweep of a probe, so on a new installation they can share a row.
 
+#### Restarts That Began Together
+
+When a sweep finds programs past a limit of restarts, it asks the cluster's metrics three things: when
+each container restarted in the last two hours, when each machine started
+(`node_boot_time_seconds`), and whether each pod was ready for the last 30 minutes. The answers are
+kept in the evidence of each finding. The row says only what they show:
+
+1. **The machines restarted**, up to 30 minutes before each of the programs: it names them, with the
+   time. There is nothing to fix, so it recommends nothing.
+2. **Something that all of them use restarted first**: it names it, with the time. garimpo knows who
+   uses what only from the [`[[shared_service]]` tables](#9-sentineltoml-reference).
+3. **Neither**, or the metrics couldn't be read: it says that they restarted together and that the
+   cause isn't known.
+
+A program that restarts again 30 minutes or more after the others began has a problem of its own. It
+leaves the row and gets one for itself, with the usual fixes. Once the machines were the cause and all
+the programs of the row are healthy, [the row leaves the list](#a-finding-that-stops).
+
 ### Plain Words
 
+A person should understand an item in ten seconds. `sentinel/src/problem.rs` writes each text about a
+finding, one function for each kind of problem, and a title comes from nowhere else:
+
+- A title names the subject and the problem in about ten words: "garimpo-web can't download its
+  image". An error in a log is named by what failed: "loki rejects log lines that arrive too late". The
+  most frequent line that says anything in words decides it. The raw line is evidence.
+- A page never shows the name of a setting, an environment variable, a rule or a label in its texts.
+  Queries, labels, raw log lines and exact values are in **Technical detail**, one click away.
 - Counts in titles are whole: "restarted 5 times" and not "restarted 5.009 times". Other numbers keep
-  one decimal, or two digits when they are under 1. The evidence keeps the exact value.
+  one decimal, or two digits when they are under 1. The technical detail keeps the exact value.
 - **Held** says what the finding is held for, such as "this hour's suggestions are used up".
+- Text that someone else wrote, such as a log line or an alert, is quoted and says so. In a prompt it
+  stays in the evidence, which the prompt calls data.
+
+The title is worked out from the evidence each time, so a finding that was stored under an older title
+reads like a new one. `sentinel/tests/problems.rs` runs these rules over each case in
+`sentinel/tests/probes.toml`, and fails when a title or a text shows a masked value, a setting name or
+a word that was cut.
 
 ## 8. Phasing
 
@@ -637,13 +709,13 @@ check never reaches a public repository.
   sweeps) and actions in Postgres; the sweep becomes a `garimpo::cron::Cron` and each GitHub write
   an outbox `Outside` message, so a crash mid-sweep never half-files an issue. With `last_seen`
   Sentinel can suggest a "quiet for 24 h" comment and closing the issue.
-- **Sentinel UI (#210, replaced by [the inbox](009-loops.md#the-inbox) in #650).** A finding opens
-  [its page in the inbox](009-loops.md#one-page-for-each-item), where **Start** opens an issue,
+- **Sentinel UI (#210, replaced by [the inbox](../inbox.md#the-inbox) in #650).** A finding opens
+  [its page in the inbox](../inbox.md#one-page-for-each-item), where **Start** opens an issue,
   comments, reopens or closes with the text on the screen. It asks the signed-in admin to verify with a
   passkey or their password and configured second factor. The page shows the queued write, then links
   to the GitHub issue when the outbox delivers it. **Archive** mutes with a reason, **Unmute** takes it
   back, and **Snooze** sets a time. **Check now** in the inbox runs a sweep, and
-  [the checks page](009-loops.md#check-now) shows its tally and actions.
+  [the checks page](../inbox.md#check-now) shows its tally and actions.
   When rolling back the application after step-up verification has been used, keep the expanded
   `admin_auth_kind` enum. Earlier binaries can run with it, and the append-only audit log retains
   the verification attempts and any recovery-code references to them.
@@ -677,7 +749,7 @@ one pass, as `project_config` does.
 [sentinel]
 default_repo = "lorenzolfm/homelab"      # owner/name
 grafana_url = "https://grafana.example"  # links in issues point here
-garimpo_url = "https://garimpo.example"  # optional; allowed host for AI triage links
+console_url = "https://garimpo.example"  # optional; allowed host for AI triage links
 min_severity = "warning"
 max_suggestions_per_hour = 5
 max_suggestions_per_day = 20
@@ -737,12 +809,23 @@ min_active_minutes = 15
 identity_labels = ["alertname"]
 exclude = { alertname = ["Public site is unreachable"] }  # up to 64 values per label
 
+[[shared_service]]
+name = "Postgres"                        # up to 48 characters; the inbox shows it
+namespace = "default"
+workload = "postgres"                    # its deployment, stateful set or daemon set
+used_by = ["elo", "lune", "garimpo*"]    # patterns of subjects, as in a route
+
 [[mute]]
 probe = "error-logs"
 subject = "litd"
 reason = "litd logs errors by design; tracked upstream"
 ```
 
+`[[shared_service]]` says what several programs use, up to 32. When they
+[restart together](#restarts-that-began-together) and it restarted first, the inbox names it.
+
 `cluster_datasource_uid` is where garimpo looks for the version that runs when it
-[checks a fix](009-loops.md#did-the-fix-work). Without it, garimpo uses the data source of the metric
-probes when they all have the same one. With several, it can't see a deploy and waits for a person.
+[checks a fix](../inbox.md#did-the-fix-work), and where it asks
+[why programs restarted](#restarts-that-began-together). Without it, garimpo uses the data source of
+the metric probes when they all have the same one. With several, it can't see a deploy and waits for a
+person, and a row of restarts has no known cause.

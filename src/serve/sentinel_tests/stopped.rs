@@ -36,12 +36,6 @@ async fn age_findings(db: &tokio_postgres::Client, minutes: i32) {
     db.execute(sql, &[&minutes]).await.unwrap();
 }
 
-async fn age_suggestions(db: &tokio_postgres::Client) {
-    let sql = "UPDATE sentinel_actions SET created_at = created_at - INTERVAL '2 hours',
-                   explained_at = explained_at - INTERVAL '2 hours'";
-    db.execute(sql, &[]).await.unwrap();
-}
-
 async fn day_used(harness: &mut crate::serve::sentinel_tests::SentinelHarness) -> u32 {
     harness.status().await.budget.unwrap().suggested_last_day
 }
@@ -50,13 +44,17 @@ async fn day_used(harness: &mut crate::serve::sentinel_tests::SentinelHarness) -
 async fn a_finding_that_stops_gives_its_place_in_the_day_to_a_held_one_and_no_model_call_back() {
     let alerts = |name| crate::serve::sentinel_tests::alerts_json(&[(name, "db", "warning")]);
     let config = with_policy("max_suggestions_per_day = 1");
-    let mut harness =
-        crate::serve::sentinel_tests::SentinelHarness::start(&config, alerts("DiskFull")).await;
+    let mut harness = crate::serve::sentinel_tests::SentinelHarness::start_at(
+        &config,
+        alerts("DiskFull"),
+        crate::serve::sentinel_tests::mid_week(),
+    )
+    .await;
     let stops = harness.sweep().await.actions[0].fingerprint.clone();
     harness.suggestion(&stops, OPEN).await;
     let db = harness.sql().await;
     db.execute("UPDATE sentinel_actions SET explained_at = created_at", &[]).await.unwrap();
-    age_suggestions(&db).await;
+    harness.advance(time::Duration::hours(2));
 
     harness.mocks.set_alerts(alerts("PoolEmpty"));
     let held = harness.sweep().await;
@@ -67,22 +65,19 @@ async fn a_finding_that_stops_gives_its_place_in_the_day_to_a_held_one_and_no_mo
     assert!(harness.detail(&stops).await.suggestion.is_some(), "it was missed once");
     assert_eq!(day_used(&mut harness).await, 1);
 
+    let now = harness.now().unix_timestamp();
     db.execute(
-        "UPDATE sentinel_findings SET first_seen = now() - INTERVAL '9 days',
-             last_seen = now() - INTERVAL '59 minutes' WHERE fingerprint = $1::text",
-        &[&stops],
+        "UPDATE sentinel_findings
+         SET first_seen = to_timestamp($1::bigint) - INTERVAL '9 days',
+             last_seen = to_timestamp($1::bigint) - INTERVAL '59 minutes'
+         WHERE fingerprint = $2::text",
+        &[&now, &stops],
     )
     .await
     .unwrap();
     harness.sweep().await;
     assert!(harness.detail(&stops).await.suggestion.is_some(), "it was seen less than 1 h ago");
-    db.execute(
-        "UPDATE sentinel_findings SET last_seen = now() - INTERVAL '1 hour'
-         WHERE fingerprint = $1::text",
-        &[&stops],
-    )
-    .await
-    .unwrap();
+    harness.advance(time::Duration::minutes(1));
     harness.sweep().await;
     let stopped = harness.detail(&stops).await;
     assert_eq!(stopped.suggestion, None);
@@ -297,6 +292,7 @@ fn one_note(
             slow: false,
             unswept_probes: Vec::new(),
         },
+        over: Vec::new(),
         study: None,
     }
 }

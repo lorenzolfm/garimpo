@@ -59,6 +59,7 @@ impl features::webhook_recovery::HookDeliveries for OneMissed {
     {
         assert_eq!(cursor, None);
         let missed = features::webhook_recovery::HookDelivery {
+            repository_id: None,
             id: 1,
             guid: database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
                 "delivery-metrics-missed",
@@ -2646,6 +2647,340 @@ async fn worker_headroom_and_job_size_metrics_use_bounded_labels_and_omit_stale(
         "job size metrics must never attach PR-controlled check.name label"
     );
     assert!((peak_pts[0].sum - 2_048.0).abs() < 1e-6);
+
+    pg_task.abort();
+}
+
+#[tokio::test]
+async fn pull_request_author_counts_batch_parity_and_single_select_query() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let connections = std::num::NonZeroU16::new(4).unwrap();
+    let setup_pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+
+    let upsert = async |slug: &str, repo_id: i64, enabled: bool| -> database::types::ProjectId {
+        let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+            features::ci_projects::upsert_project(
+                &setup_pool,
+                &database::queries::ci_projects::UpsertProjectInput {
+                    slug: database::types::ProjectSlug::try_from(slug).unwrap(),
+                    github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                    github_repo: database::types::GithubRepoName::try_from(slug).unwrap(),
+                    github_repo_id: database::types::PositiveBigint::try_from(repo_id).unwrap(),
+                    installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
+                        .unwrap(),
+                    create_only: false,
+                    default_branch: None,
+                    visibility: database::types::ProjectVisibility::Public,
+                    mode: None,
+                    trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                        authors: database::types::ci::TrustedAuthors::parse(vec![
+                            "lorenzolfm".to_owned(),
+                        ])
+                        .unwrap(),
+                        allow_forks: false,
+                    },
+                    default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])
+                        .unwrap(),
+                    config_override_toml: None,
+                    cache_name: None,
+                    enabled,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("project upsert for {slug} must succeed");
+        };
+        project.id
+    };
+
+    let alpha_id = upsert("alpha", 909_601, true).await;
+    let gamma_id = upsert("gamma", 909_602, true).await;
+    let beta_id = upsert("beta", 909_603, true).await;
+    let delta_id = upsert("delta", 909_604, true).await;
+    let exact_eight_id = upsert("exact-eight", 909_607, true).await;
+    let disabled_id = upsert("disabled-proj", 909_605, false).await;
+    let unsynced_id = upsert("unsynced-proj", 909_606, true).await;
+
+    let empty_counts = setup_pool
+        .read(async move |connection| {
+            database::queries::pull_requests::count_pull_requests_by_author(connection).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(empty_counts, Vec::new());
+
+    let now = setup_pool.now().get();
+    let make_records = |specs: &[(&str, usize, usize, usize)]| {
+        let mut records = Vec::new();
+        let mut next_number: i64 = 1;
+        for &(author, open_count, merged_count, closed_count) in specs {
+            for (count, state) in [
+                (open_count, database::types::PullRequestState::Open),
+                (merged_count, database::types::PullRequestState::Merged),
+                (closed_count, database::types::PullRequestState::Closed),
+            ] {
+                for _ in 0..count {
+                    records.push(database::queries::pull_requests::PullRequestRecord {
+                        number: database::types::PositiveBigint::try_from(next_number).unwrap(),
+                        author: database::types::PullRequestAuthor::try_from(author).unwrap(),
+                        state,
+                        github_updated_at: now - time::Duration::seconds(next_number),
+                    });
+                    next_number += 1;
+                }
+            }
+        }
+        records
+    };
+
+    let beta_records = make_records(&[("alice", 2, 0, 1), ("other", 0, 1, 0)]);
+    let delta_records = make_records(&[("bob", 1, 0, 0), ("carol", 0, 1, 0)]);
+    let exact_eight_records = make_records(&[
+        ("dev-1", 1, 0, 0),
+        ("dev-2", 0, 1, 0),
+        ("dev-3", 0, 0, 1),
+        ("dev-4", 1, 0, 0),
+        ("dev-5", 0, 1, 0),
+        ("dev-6", 0, 0, 1),
+        ("dev-7", 1, 0, 0),
+        ("dev-8", 0, 1, 0),
+    ]);
+    let gamma_records = make_records(&[
+        ("author-01", 5, 5, 0),
+        ("author-02", 4, 4, 1),
+        ("author-03", 3, 4, 1),
+        ("author-04", 2, 4, 1),
+        ("other", 1, 4, 1),
+        ("author-06", 0, 4, 1),
+        ("author-07", 2, 2, 0),
+        ("author-08a", 1, 1, 1),
+        ("author-08b", 1, 1, 1),
+        ("author-10", 0, 1, 1),
+    ]);
+    let disabled_records = make_records(&[("ignored", 2, 1, 0)]);
+    let unsynced_records = make_records(&[("ignored", 2, 1, 0)]);
+
+    setup_pool
+        .write(async move |connection| {
+            database::queries::pull_requests::record_project_pull_request_sync(
+                connection, alpha_id, now,
+            )
+            .await?;
+            database::queries::pull_requests::upsert_pull_requests(
+                connection,
+                beta_id,
+                &beta_records,
+            )
+            .await?;
+            database::queries::pull_requests::record_project_pull_request_sync(
+                connection, beta_id, now,
+            )
+            .await?;
+            database::queries::pull_requests::upsert_pull_requests(
+                connection,
+                delta_id,
+                &delta_records,
+            )
+            .await?;
+            database::queries::pull_requests::record_project_pull_request_sync(
+                connection, delta_id, now,
+            )
+            .await?;
+            database::queries::pull_requests::upsert_pull_requests(
+                connection,
+                exact_eight_id,
+                &exact_eight_records,
+            )
+            .await?;
+            database::queries::pull_requests::record_project_pull_request_sync(
+                connection,
+                exact_eight_id,
+                now,
+            )
+            .await?;
+            database::queries::pull_requests::upsert_pull_requests(
+                connection,
+                gamma_id,
+                &gamma_records,
+            )
+            .await?;
+            database::queries::pull_requests::record_project_pull_request_sync(
+                connection, gamma_id, now,
+            )
+            .await?;
+            database::queries::pull_requests::upsert_pull_requests(
+                connection,
+                disabled_id,
+                &disabled_records,
+            )
+            .await?;
+            database::queries::pull_requests::record_project_pull_request_sync(
+                connection,
+                disabled_id,
+                now,
+            )
+            .await?;
+            database::queries::pull_requests::upsert_pull_requests(
+                connection,
+                unsynced_id,
+                &unsynced_records,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let count_selects = || -> u64 {
+        meters.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let last = finished.last().unwrap();
+        last.scope_metrics()
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .filter(|metric| metric.name() == "db.client.operation.duration")
+            .flat_map(|metric| {
+                let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                    opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                ) = metric.data()
+                else {
+                    panic!("db.client.operation.duration is a histogram");
+                };
+                histogram.data_points().cloned().collect::<Vec<_>>()
+            })
+            .filter(|point| {
+                point.attributes().any(|kv| {
+                    kv.key.as_str() == "db.operation.name" && kv.value.as_str() == "SELECT"
+                })
+            })
+            .map(|point| point.count())
+            .sum()
+    };
+
+    let observed_pool = database::testing::pool(test_database.url(), connections, wait).unwrap();
+    let _warmup = observed_pool
+        .read(async move |connection| {
+            database::queries::pull_requests::count_pull_requests_by_author(connection).await
+        })
+        .await
+        .unwrap();
+
+    let before = count_selects();
+    let counts = observed_pool
+        .read(async move |connection| {
+            database::queries::pull_requests::count_pull_requests_by_author(connection).await
+        })
+        .await
+        .unwrap();
+    let after = count_selects();
+
+    assert_eq!(after - before, 1, "count_pull_requests_by_author must run in 1 SQL SELECT query");
+
+    let row = |slug: &str, author: &str, open: u64, merged: u64, closed: u64| {
+        let project_slug = database::types::ProjectSlug::try_from(slug).unwrap();
+        let label = if author == database::queries::pull_requests::PULL_REQUEST_OTHER_AUTHOR {
+            database::queries::pull_requests::PullRequestAuthorLabel::other()
+        } else {
+            database::queries::pull_requests::PullRequestAuthorLabel::from_author(
+                database::types::PullRequestAuthor::try_from(author).unwrap(),
+            )
+        };
+        [
+            database::queries::pull_requests::PullRequestAuthorCount {
+                project_slug: project_slug.clone(),
+                author: label.clone(),
+                state: database::types::PullRequestState::Open,
+                pull_requests: open,
+            },
+            database::queries::pull_requests::PullRequestAuthorCount {
+                project_slug: project_slug.clone(),
+                author: label.clone(),
+                state: database::types::PullRequestState::Merged,
+                pull_requests: merged,
+            },
+            database::queries::pull_requests::PullRequestAuthorCount {
+                project_slug,
+                author: label,
+                state: database::types::PullRequestState::Closed,
+                pull_requests: closed,
+            },
+        ]
+    };
+
+    let expected: Vec<database::queries::pull_requests::PullRequestAuthorCount> = [
+        row("beta", "alice", 2, 0, 1),
+        row("beta", "other", 0, 1, 0),
+        row("delta", "bob", 1, 0, 0),
+        row("delta", "carol", 0, 1, 0),
+        row("exact-eight", "dev-1", 1, 0, 0),
+        row("exact-eight", "dev-2", 0, 1, 0),
+        row("exact-eight", "dev-3", 0, 0, 1),
+        row("exact-eight", "dev-4", 1, 0, 0),
+        row("exact-eight", "dev-5", 0, 1, 0),
+        row("exact-eight", "dev-6", 0, 0, 1),
+        row("exact-eight", "dev-7", 1, 0, 0),
+        row("exact-eight", "dev-8", 0, 1, 0),
+        row("gamma", "author-01", 5, 5, 0),
+        row("gamma", "author-02", 4, 4, 1),
+        row("gamma", "author-03", 3, 4, 1),
+        row("gamma", "author-04", 2, 4, 1),
+        row("gamma", "author-06", 0, 4, 1),
+        row("gamma", "author-07", 2, 2, 0),
+        row("gamma", "author-08a", 1, 1, 1),
+        row("gamma", "other", 2, 6, 3),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    assert_eq!(counts, expected);
+
+    let (pg, pg_conn) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let pg_task = tokio::spawn(async move {
+        drop(pg_conn.await);
+    });
+
+    let overflow = pg
+        .query("SELECT * FROM count_pull_requests_by_author_batch(1, 8, 'other')", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(overflow.code(), Some(&tokio_postgres::error::SqlState::PROGRAM_LIMIT_EXCEEDED));
+
+    for null_sql in [
+        "SELECT * FROM count_pull_requests_by_author_batch(NULL, 8, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, NULL, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, 8, NULL)",
+    ] {
+        let err = pg.query(null_sql, &[]).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&tokio_postgres::error::SqlState::NULL_VALUE_NOT_ALLOWED),
+            "expected null_value_not_allowed for: {null_sql}",
+        );
+    }
+
+    for invalid_sql in [
+        "SELECT * FROM count_pull_requests_by_author_batch(0, 8, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(-1, 8, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, 0, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, -1, 'other')",
+        "SELECT * FROM count_pull_requests_by_author_batch(8, 8, '')",
+    ] {
+        let err = pg.query(invalid_sql, &[]).await.unwrap_err();
+        assert_eq!(
+            err.code(),
+            Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
+            "expected check_violation for: {invalid_sql}",
+        );
+    }
 
     pg_task.abort();
 }

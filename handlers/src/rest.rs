@@ -256,32 +256,8 @@ impl axum::response::IntoResponse for Refusal {
     }
 }
 
-impl From<crate::parse::FieldError> for Refusal {
-    fn from(error: crate::parse::FieldError) -> Self {
-        Self::new(axum::http::StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
-    }
-}
-
-impl From<axum::extract::rejection::JsonRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::JsonRejection) -> Self {
-        Self::new(rejection.status(), rejection.body_text())
-    }
-}
-
 impl From<axum::extract::rejection::BytesRejection> for Refusal {
     fn from(rejection: axum::extract::rejection::BytesRejection) -> Self {
-        Self::new(rejection.status(), rejection.body_text())
-    }
-}
-
-impl From<axum::extract::rejection::QueryRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::QueryRejection) -> Self {
-        Self::new(axum::http::StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text())
-    }
-}
-
-impl From<axum::extract::rejection::PathRejection> for Refusal {
-    fn from(rejection: axum::extract::rejection::PathRejection) -> Self {
         Self::new(rejection.status(), rejection.body_text())
     }
 }
@@ -425,13 +401,12 @@ mod tests {
             commit: features::admin_logs::RunningCommit::NONE,
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
+            job_logs: features::job_logs::new().0,
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,
             issue_opener: None,
             data_source_connector: std::sync::Arc::new(Unconnected),
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
