@@ -55,12 +55,17 @@ pub enum Role {
 #[serde(tag = "at", rename_all = "snake_case")]
 pub enum Place {
     Insight,
+    #[serde(rename = "project")]
+    RetiredProject,
 }
 
 impl Place {
     #[must_use]
     pub const fn label(&self) -> &'static str {
-        "garimpo insights"
+        match self {
+            Self::Insight => "garimpo insights",
+            Self::RetiredProject => "retired project check",
+        }
     }
 }
 
@@ -91,11 +96,20 @@ pub enum Deploy {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Plan {
+    #[serde(deserialize_with = "stored_checks")]
     pub checks: Vec<Check>,
     pub watch_hours: u32,
     pub deploy: Deploy,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+fn stored_checks<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Check>, D::Error> {
+    let checks = <Vec<Check> as serde::Deserialize>::deserialize(input)?;
+    if !(1..=CHECKS_MAX).contains(&checks.len()) {
+        return Err(serde::de::Error::custom("invalid number of fix checks"));
+    }
+    Ok(checks)
 }
 
 impl Plan {

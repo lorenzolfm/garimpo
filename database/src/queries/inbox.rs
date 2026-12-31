@@ -220,13 +220,47 @@ pub async fn regrades_of(
     Ok(rows.iter().map(Regrade::from_row).collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnoozeHours(u32);
+
+impl SnoozeHours {
+    pub fn new(hours: u32) -> Result<Self, &'static str> {
+        if (1..=2160).contains(&hours) {
+            Ok(Self(hours))
+        } else {
+            Err("must be between 1 and 2160")
+        }
+    }
+
+    #[must_use]
+    pub fn duration(self) -> time::Duration {
+        time::Duration::hours(i64::from(self.0))
+    }
+
+    fn note(self) -> crate::types::NonEmptyText {
+        crate::types::NonEmptyText::try_from(format!("{} hours", self.0))
+            .unwrap_or_else(|_| unreachable!("a duration is nonempty"))
+    }
+
+    fn from_note(note: Option<&str>) -> Result<Self, crate::Error> {
+        note.and_then(|text| text.strip_suffix(" hours"))
+            .and_then(|hours| hours.parse().ok())
+            .and_then(|hours| Self::new(hours).ok())
+            .ok_or_else(|| {
+                crate::Error::Query(diesel::result::Error::DeserializationError(
+                    "invalid insight snooze duration".into(),
+                ))
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Deed {
     Start,
     Archive(crate::types::inbox::ArchiveReason),
     Heart,
     Unheart,
-    Snooze,
+    Snooze(SnoozeHours),
     Unmute,
 }
 
@@ -239,7 +273,7 @@ impl Deed {
             Self::Archive(reason) => (crate::types::inbox::InboxDeed::Archive, Some(*reason)),
             Self::Heart => (crate::types::inbox::InboxDeed::Heart, None),
             Self::Unheart => (crate::types::inbox::InboxDeed::Unheart, None),
-            Self::Snooze => (crate::types::inbox::InboxDeed::Snooze, None),
+            Self::Snooze(_) => (crate::types::inbox::InboxDeed::Snooze, None),
             Self::Unmute => (crate::types::inbox::InboxDeed::Unmute, None),
         }
     }
@@ -271,23 +305,25 @@ pub struct Done {
 }
 
 impl Done {
-    fn from_row(row: DeedRow) -> Self {
+    fn from_row(row: DeedRow) -> Result<Self, crate::Error> {
         let deed = match (row.deed, row.archive_reason) {
             (crate::types::inbox::InboxDeed::Archive, Some(reason)) => Deed::Archive(reason),
             (crate::types::inbox::InboxDeed::Start, None) => Deed::Start,
             (crate::types::inbox::InboxDeed::Heart, None) => Deed::Heart,
             (crate::types::inbox::InboxDeed::Unheart, None) => Deed::Unheart,
-            (crate::types::inbox::InboxDeed::Snooze, None) => Deed::Snooze,
+            (crate::types::inbox::InboxDeed::Snooze, None) => {
+                Deed::Snooze(SnoozeHours::from_note(row.note.as_deref())?)
+            },
             (crate::types::inbox::InboxDeed::Unmute, None) => Deed::Unmute,
             _ => unreachable!("inbox_deeds_reason_of_archive"),
         };
-        Self {
+        Ok(Self {
             item: Item::Insight(row.insight_id),
             deed,
             note: row.note,
             admin: row.admin_user_id,
             at: row.at,
-        }
+        })
     }
 }
 
@@ -299,6 +335,13 @@ pub async fn insert_deed(
     admin: Option<crate::types::AdminUserId>,
 ) -> Result<(), crate::Error> {
     let Item::Insight(insight) = item;
+    let duration;
+    let note = if let Deed::Snooze(hours) = deed {
+        duration = hours.note();
+        Some(&duration)
+    } else {
+        note
+    };
     let (deed, reason) = deed.columns();
     let at = connection.now().get();
     diesel::insert_into(crate::schema::inbox_deeds::table)
@@ -329,7 +372,7 @@ pub async fn deeds_of(
                 .await?
         },
     };
-    Ok(rows.into_iter().map(Done::from_row).collect())
+    rows.into_iter().map(Done::from_row).collect()
 }
 
 pub async fn archives(
@@ -348,7 +391,7 @@ pub async fn archives(
                 .await?
         },
     };
-    Ok(rows.into_iter().map(Done::from_row).collect())
+    rows.into_iter().map(Done::from_row).collect()
 }
 
 pub async fn snoozes(
@@ -366,5 +409,5 @@ pub async fn snoozes(
         .select(DeedRow::as_select())
         .load_up_to(connection, TRACKED_MAX)
         .await?;
-    Ok(rows.into_iter().map(Done::from_row).collect())
+    rows.into_iter().map(Done::from_row).collect()
 }

@@ -381,6 +381,11 @@
         The counts above cover this job. The clusters also include survivors from earlier shards.
       </p>
     {/if}
+    {#if details.survivorsTruncated}
+      <p class="text-status-warning-text">
+        Some survivors from earlier shards are missing because the report reached its limit.
+      </p>
+    {/if}
     {#if surviving === 0}
       <p class="text-fg-secondary">No survivors among the tested mutants.</p>
     {:else}

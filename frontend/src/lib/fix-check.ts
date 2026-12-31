@@ -172,6 +172,9 @@ export function parsePlanEdit(text: string): PlanEdit | null {
   if (!isRecord(raw) || !Array.isArray(raw.kept)) {
     return null;
   }
+  if ("added" in raw && (!Array.isArray(raw.added) || raw.added.length > 0)) {
+    return null;
+  }
   const { digest, watchHours } = raw;
   const kept = raw.kept.map(readKept);
   if (typeof digest !== "string" || !isCount(watchHours)) {

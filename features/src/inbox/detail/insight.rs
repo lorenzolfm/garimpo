@@ -402,7 +402,7 @@ pub(super) async fn read(
     let repository = format!("{}/{}", found.github_owner.as_str(), found.github_repo.as_str());
     let items = crate::inbox::sources::insight_items(connection, vec![(**insight).clone()]).await?;
     let grade = items.first().map_or(crate::grade::Grade::Low, |item| item.ruled.grade);
-    let audience = crate::insights::audience(connection, Some(insight.project_id)).await?;
+    let audience = crate::insights::audience(connection, Some(&repository)).await?;
     let offers = offers(project, insight, audience, around.base_url, grade);
     let sources = measured(insight, None)
         .into_iter()

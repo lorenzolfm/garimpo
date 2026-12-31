@@ -54,11 +54,7 @@ impl Row {
     }
 
     fn stopped_at(&self) -> Option<time::OffsetDateTime> {
-        self.members
-            .iter()
-            .filter(|item| item.state == crate::inbox::item::State::Stopped)
-            .filter_map(|item| item.stopped_at)
-            .max()
+        self.members.iter().filter_map(crate::inbox::item::Item::stopped_at).max()
     }
 
     fn matches(&self, filter: &Filter) -> bool {

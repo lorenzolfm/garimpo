@@ -1276,11 +1276,10 @@ impl PendingEvaluation {
 
 pub(crate) async fn audience(
     connection: &mut database::ReadConnection<'_>,
-    id: Option<database::types::ProjectId>,
+    repository: Option<&str>,
 ) -> Result<crate::solution::Audience, database::Error> {
-    if let Some(id) = id
-        && let Some(project) = database::queries::projects::get_by_id(connection, id).await?
-        && project.visibility == database::types::ProjectVisibility::Private
+    if let Some(repository) = repository
+        && database::queries::projects::repository_is_private(connection, repository).await?
     {
         return Ok(crate::solution::Audience::Private);
     }

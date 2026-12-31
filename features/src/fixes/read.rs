@@ -74,6 +74,10 @@ impl Reader<'_> {
     pub(crate) async fn read_each(&self) -> Result<Vec<crate::check::Reading>, database::Error> {
         let mut readings = Vec::with_capacity(self.plan.checks.len());
         for check in &self.plan.checks {
+            if check.place == crate::check::Place::RetiredProject {
+                readings.push(unreadable("the project data source was retired"));
+                continue;
+            }
             let reading = self.insight(check);
             readings.push(match tokio::time::timeout(CHECK_TIME_MAX, reading).await {
                 Ok(reading) => reading?,

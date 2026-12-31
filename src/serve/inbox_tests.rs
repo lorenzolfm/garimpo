@@ -167,10 +167,7 @@ async fn list_source_checks_requires_auth_and_reads_only_source_checks() {
     let worked = features::checks::worked(bench.pool(), features::checks::Success::Insights);
     database::within(database::Budget::of(1), worked).await;
 
-    for table in ["insights"] {
-        let sql = format!("ALTER TABLE {table} RENAME TO {table}_gone");
-        bench.client().batch_execute(&sql).await.unwrap();
-    }
+    bench.client().batch_execute("ALTER TABLE insights RENAME TO insights_gone").await.unwrap();
 
     let checks = list_checks().await;
     assert_eq!(checks.len(), 1);
@@ -184,6 +181,27 @@ async fn list_source_checks_requires_auth_and_reads_only_source_checks() {
 }
 
 #[tokio::test]
+async fn expired_suggestions_show_when_they_stopped() {
+    let bench = Box::pin(Bench::start()).await;
+    add_insight(&bench, "Slow build", "metrics:slowest-check:build").await;
+    bench
+        .client()
+        .batch_execute(
+            "UPDATE insights SET state = 'dismissed', expiry_reason = 'Build is fast again',
+         updated_at = now()",
+        )
+        .await
+        .unwrap();
+    let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
+    assert_eq!(inbox.stopped_total, 1);
+    let member = &inbox.stopped[0].members[0];
+    assert_eq!(member.state(), crate::proto::InboxState::Stopped);
+    assert!(member.stopped_at.is_some());
+    assert_eq!(member.stopped_at, member.changed_at);
+    bench.closer.close();
+}
+
+#[tokio::test]
 async fn grading_snoozing_and_archiving_an_insight_update_act_now() {
     let bench = Box::pin(Bench::start()).await;
     let id = add_insight(&bench, "Slow build", "metrics:slowest-check:build").await;
@@ -192,9 +210,16 @@ async fn grading_snoozing_and_archiving_an_insight_update_act_now() {
     assert_eq!(set_grade(&bench, kind, &id, grade).await.unwrap().grade(), grade);
     assert_eq!(count(&bench).await, (1, false));
     let item = Some(crate::proto::InboxRef { kind: kind.into(), id });
-    let request =
-        bench.with_session(crate::proto::SnoozeInboxItemRequest { item: item.clone(), hours: 24 });
-    bench.inbox.clone().snooze_inbox_item(request).await.unwrap();
+    let snooze = async |hours| {
+        let request =
+            bench.with_session(crate::proto::SnoozeInboxItemRequest { item: item.clone(), hours });
+        bench.inbox.clone().snooze_inbox_item(request).await
+    };
+    for hours in [0, 2161] {
+        assert_eq!(snooze(hours).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+    }
+    snooze(2160).await.unwrap();
+    snooze(24).await.unwrap();
     assert_eq!(count(&bench).await, (0, false));
     let waiting = list(&bench, asks(crate::proto::InboxTray::Snoozed)).await.unwrap();
     assert_eq!(waiting.snoozed, 1);

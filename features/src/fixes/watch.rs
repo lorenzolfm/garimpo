@@ -396,8 +396,11 @@ impl Step<'_> {
         Ok(Next::At(self.pace()))
     }
 
-    fn is_measuring_still(readings: &[crate::check::Reading]) -> bool {
-        readings.iter().any(|reading| matches!(reading, crate::check::Reading::Unreadable(_)))
+    fn is_measuring_still(&self, readings: &[crate::check::Reading]) -> bool {
+        self.plan.checks.iter().zip(readings).any(|(check, reading)| {
+            check.place == crate::check::Place::Insight
+                && matches!(reading, crate::check::Reading::Unreadable(_))
+        })
     }
 
     async fn watching(&mut self) -> Result<Next, database::Error> {
@@ -431,7 +434,7 @@ impl Step<'_> {
             self.save(self.watch.round, stage, moment.at(), &after, say).await?;
             let is_late = elapsed
                 >= time::Duration::hours(i64::from(self.plan.watch_hours)) + INSIGHT_EXTRA_MAX;
-            if is_last && !is_late && Self::is_measuring_still(&after) {
+            if is_last && !is_late && self.is_measuring_still(&after) {
                 return Ok(Next::At(self.now + LOOK_EVERY_LATER * 6));
             }
             let of = |round, stage| stage_of(&stored, round, stage, count);

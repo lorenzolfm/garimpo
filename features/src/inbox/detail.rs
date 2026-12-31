@@ -240,7 +240,7 @@ fn done(done: database::queries::inbox::Done) -> Event {
         },
         database::queries::inbox::Deed::Heart => "Marked as useful".to_owned(),
         database::queries::inbox::Deed::Unheart => "No longer marked as useful".to_owned(),
-        database::queries::inbox::Deed::Snooze => "Snoozed".to_owned(),
+        database::queries::inbox::Deed::Snooze(_) => "Snoozed".to_owned(),
         database::queries::inbox::Deed::Unmute => "Unmuted".to_owned(),
     };
     Event {

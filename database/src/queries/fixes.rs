@@ -536,45 +536,6 @@ pub async fn deployed(
     .await
 }
 
-pub async fn runs_now(
-    connection: &mut crate::WriteConnection<'_>,
-    id: crate::types::FixWatchId,
-    version: &crate::types::fixes::RunningVersion,
-) -> Result<bool, crate::Error> {
-    diesel::update(
-        crate::schema::fix_watches::table
-            .filter(crate::schema::fix_watches::id.eq(id))
-            .filter(
-                crate::schema::fix_watches::state.eq(crate::types::fixes::FixWatchState::Watching),
-            )
-            .filter(crate::schema::fix_watches::deployed_version.is_distinct_from(version)),
-    )
-    .set(crate::schema::fix_watches::deployed_version.eq(version))
-    .execute_at_most_one(connection)
-    .await
-}
-
-pub async fn rolled_back(
-    connection: &mut crate::WriteConnection<'_>,
-    id: crate::types::FixWatchId,
-    reason: &crate::types::NonEmptyText,
-) -> Result<bool, crate::Error> {
-    diesel::update(
-        crate::schema::fix_watches::table.filter(crate::schema::fix_watches::id.eq(id)).filter(
-            crate::schema::fix_watches::state.eq(crate::types::fixes::FixWatchState::Watching),
-        ),
-    )
-    .set((
-        crate::schema::fix_watches::state.eq(crate::types::fixes::FixWatchState::Waiting),
-        crate::schema::fix_watches::deployed_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::fix_watches::deployed_version
-            .eq(None::<crate::types::fixes::RunningVersion>),
-        crate::schema::fix_watches::stuck_reason.eq(reason),
-    ))
-    .execute_at_most_one(connection)
-    .await
-}
-
 pub async fn judge(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::FixWatchId,

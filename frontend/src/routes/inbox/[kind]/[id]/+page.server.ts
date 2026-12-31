@@ -1,8 +1,7 @@
 import { inboxProblem } from "$lib/server/inbox";
 import { VERDICTS, parsePlanEdit } from "$lib/fix-check";
 import { parseKind } from "$lib/inbox";
-import { ARCHIVE_NOTE_MAX_LENGTH, ARCHIVE_REASONS } from "$lib/inbox-item";
-import { SNOOZE_LENGTHS } from "$lib/inbox-item";
+import { ARCHIVE_NOTE_MAX_LENGTH, ARCHIVE_REASONS, SNOOZE_LENGTHS } from "$lib/inbox-item";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import {
   answerFixIssue,
@@ -77,7 +76,7 @@ function readStart(form: FormData) {
   const planText = readFormString(form, "plan");
   const plan = planText === "" ? null : parsePlanEdit(planText);
   if (planText !== "" && plan === null) {
-    return "The checks can't be read. Each one needs a name, a query and a number.";
+    return "The checks can't be read. Reload the page and review the plan before starting.";
   }
   return {
     plan,

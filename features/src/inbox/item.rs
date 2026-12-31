@@ -161,13 +161,17 @@ pub struct Item {
     pub started_at: time::OffsetDateTime,
     pub raised_at: time::OffsetDateTime,
     pub changed_at: time::OffsetDateTime,
-    pub stopped_at: Option<time::OffsetDateTime>,
     pub issue_url: Option<String>,
     pub pull_request_url: Option<String>,
     pub fix: Option<String>,
 }
 
 impl Item {
+    #[must_use]
+    pub fn stopped_at(&self) -> Option<time::OffsetDateTime> {
+        (self.state == State::Stopped).then_some(self.changed_at)
+    }
+
     #[must_use]
     pub fn problem(&self) -> ItemId {
         self.id.clone()

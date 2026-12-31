@@ -114,7 +114,7 @@ pub struct InboxSummary {
 pub async fn count_act_now(pool: &database::Pool) -> Result<ActNow, database::Error> {
     let everything =
         pool.read(async |connection| sources::insights_for_act_now(connection).await).await?;
-    Ok(ActNow { problems: view::count_act_now(everything.items), is_partial: false })
+    Ok(ActNow { problems: view::count_act_now(everything.items), is_partial: everything.is_cut })
 }
 
 pub async fn summary(pool: &database::Pool) -> Result<InboxSummary, database::Error> {

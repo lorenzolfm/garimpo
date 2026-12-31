@@ -7,6 +7,7 @@ pub struct Loaded {
 
 #[derive(Debug, Clone)]
 pub(super) struct ActNowLoaded {
+    pub is_cut: bool,
     pub items: Vec<crate::inbox::item::Item>,
 }
 
@@ -220,7 +221,6 @@ fn item_of_insight(
         started_at: insight.created_at,
         raised_at: insight.created_at,
         changed_at: insight.updated_at,
-        stopped_at: None,
         issue_url,
         pull_request_url,
         fix,
@@ -277,9 +277,10 @@ pub(super) async fn insights_for_act_now(
         })
         .collect();
     let page = database::queries::insights::list_for_act_now(connection, &watched).await?;
+    let is_cut = page.more_after().is_some();
     let insights = page.into_rows();
     if insights.is_empty() {
-        return Ok(ActNowLoaded { items: Vec::new() });
+        return Ok(ActNowLoaded { is_cut, items: Vec::new() });
     }
     let previous: Vec<_> =
         insights.iter().filter_map(|insight| insight.previous_insight_id).collect();
@@ -295,7 +296,7 @@ pub(super) async fn insights_for_act_now(
             item_of_insight(insight, &improved, &regrades, &checked, InsightMode::ActNow)
         })
         .collect();
-    Ok(ActNowLoaded { items: apply_snoozes(connection, items).await? })
+    Ok(ActNowLoaded { is_cut, items: apply_snoozes(connection, items).await? })
 }
 
 async fn apply_snoozes(
@@ -314,12 +315,8 @@ async fn apply_snoozes(
         let ids: Vec<_> = waiting.keys().copied().collect();
         for done in database::queries::inbox::snoozes(connection, &ids).await? {
             let database::queries::inbox::Item::Insight(id) = done.item;
-            if let Some(hours) = done
-                .note
-                .as_deref()
-                .and_then(|note| note.strip_suffix(" hours"))
-                .and_then(|n| n.parse::<u32>().ok())
-                && done.at + time::Duration::hours(i64::from(hours)) > connection.now().get()
+            if let database::queries::inbox::Deed::Snooze(hours) = done.deed
+                && connection.now().get() - done.at < hours.duration()
                 && let Some(item) = waiting.get_mut(&id)
             {
                 item.state = crate::inbox::item::State::Snoozed;

@@ -348,11 +348,10 @@ impl crate::grpc::whole::public::LoopsService for Inbox {
             &audit_body,
             |by| async move {
                 let id = crate::grpc::inbox::parse_ref(&body.item)?;
-                if !(1..=2160).contains(&body.hours) {
-                    return Err(crate::grpc::inbox::invalid("hours", "must be between 1 and 2160"));
-                }
+                let hours = database::queries::inbox::SnoozeHours::new(body.hours)
+                    .map_err(|error| crate::grpc::inbox::invalid("hours", error))?;
                 let pool = &self.state.database;
-                let outcome = features::inbox::deeds::snooze(pool, id, body.hours, Some(by))
+                let outcome = features::inbox::deeds::snooze(pool, id, hours, Some(by))
                     .await
                     .map_err(|error| crate::grpc::database_status(&error))?;
                 did(outcome)?;

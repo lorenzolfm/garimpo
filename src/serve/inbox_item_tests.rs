@@ -69,6 +69,69 @@ async fn read(
 }
 
 #[tokio::test]
+async fn a_retired_project_check_keeps_its_position_beside_the_insight() {
+    let bench = Box::pin(crate::serve::inbox_tests::Bench::start()).await;
+    let raw = crate::serve::inbox_tests::add_insight(&bench, "Slow", "metrics:slowest-check").await;
+    let insight = raw.parse::<i64>().unwrap();
+    let plan = serde_json::json!({
+        "deploy": {"on": "merge"}, "watch_hours": 24,
+        "checks": [
+            {"role": "problem", "title": "Errors", "place": {"at":"project", "source":"logs"},
+             "query": "errors", "window_minutes": 60, "comparison": ">", "threshold": 0},
+            {"role": "problem", "title": "Build", "place": {"at":"insight"},
+             "window_minutes": 60, "comparison": ">", "threshold": 216, "before": 240}
+        ]
+    });
+    bench
+        .client()
+        .execute(
+            "INSERT INTO fix_watches
+            (public_id, insight_id, plan_json, started_at, state, next_look_at, round)
+         VALUES (uuidv7(), $1, $2::text::jsonb, now(), 'waiting', now(), 0)",
+            &[&insight, &plan.to_string()],
+        )
+        .await
+        .unwrap();
+    let sources = features::fixes::Sources { pool: bench.pool(), github: None };
+    let look = features::fixes::watch::look_at_due(sources, || false);
+    let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
+    let looked = Box::pin(database::within(budget, look)).await.unwrap();
+    assert_eq!(looked.looked_at, 1);
+    assert_eq!(looked.errors, 0);
+    assert_eq!(looked.judged, 0);
+    let id = features::inbox::item::ItemId::Insight(insight.try_into().unwrap());
+    let fix = read(&bench, id).await.fix.unwrap();
+    assert_eq!(fix.rows.len(), 2);
+    let first = &fix.rows[0].at_start.as_ref().unwrap().reading;
+    assert!(matches!(first, features::check::Reading::Unreadable(_)));
+    let second = &fix.rows[1].at_start.as_ref().unwrap().reading;
+    assert_eq!(*second, features::check::Reading::Found(240.0));
+    bench.closer.close();
+}
+
+#[tokio::test]
+async fn a_public_alias_of_a_private_project_masks_the_issue_draft() {
+    let bench = Box::pin(crate::serve::inbox_tests::Bench::start()).await;
+    let raw = crate::serve::inbox_tests::add_insight(&bench, "Slow", "metrics:slowest-check").await;
+    let id =
+        features::inbox::item::ItemId::Insight(raw.parse::<i64>().unwrap().try_into().unwrap());
+    bench.client().batch_execute("UPDATE insights SET action = 'Check 10.1.2.3'").await.unwrap();
+    let private = read(&bench, id.clone()).await;
+    assert!(private.offers[0].draft.body.contains("10.1.2.3"));
+    bench
+        .client()
+        .batch_execute(
+            "UPDATE projects SET github_owner = 'LORENZOLFM', github_repo = 'ELO',
+             visibility = 'public' WHERE slug = 'elsewhere'",
+        )
+        .await
+        .unwrap();
+    let public = read(&bench, id).await;
+    assert!(!public.offers[0].draft.body.contains("10.1.2.3"));
+    bench.closer.close();
+}
+
+#[tokio::test]
 async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_request() {
     let bench = Box::pin(crate::serve::inbox_tests::Bench::start()).await;
     let title = "Slow clippy";

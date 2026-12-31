@@ -80,6 +80,13 @@ after(async () => {
 });
 
 describe("FixPlan", () => {
+  it("rejects a stale form that would silently drop a custom check", () => {
+    const parse = fixCheck.parsePlanEdit;
+    assert.deepEqual(parse(JSON.stringify(baseEdit)), baseEdit);
+    assert.deepEqual(parse(JSON.stringify({ ...baseEdit, added: [] })), baseEdit);
+    assert.equal(parse(JSON.stringify({ ...baseEdit, added: [{ source: "logs" }] })), null);
+  });
+
   it("exposes aria-expanded without aria-pressed on the edit disclosure toggle", () => {
     const { body } = render(FixPlan, {
       props: { plan: basePlan, edit: baseEdit, onedit: () => {} },

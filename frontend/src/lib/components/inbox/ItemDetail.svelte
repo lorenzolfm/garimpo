@@ -137,8 +137,6 @@
     }
   });
 
-  $effect(() => {});
-
   $effect(() => {
     if (tab === "activity") {
       itemActivityLoader.ensure();

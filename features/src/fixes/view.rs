@@ -525,9 +525,7 @@ pub(crate) async fn history(
         let events = database::queries::fixes::events(connection, watch.id).await?;
         history.events.extend(events.iter().map(|event| shown(event, repository.as_deref())));
     }
-    let audience =
-        crate::insights::audience(connection, target.as_ref().and_then(|target| target.project_id))
-            .await?;
+    let audience = crate::insights::audience(connection, repository.as_deref()).await?;
     history.prompt = as_prompt(&history.tried, audience);
     let plan = match crate::fixes::plan_of(latest) {
         Ok(plan) => plan,

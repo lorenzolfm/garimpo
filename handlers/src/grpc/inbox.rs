@@ -137,6 +137,7 @@ fn proto_ref(id: &features::inbox::item::ItemId) -> crate::proto::InboxRef {
 
 fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember {
     let id = proto_ref(&item.id);
+    let stopped_at = item.stopped_at().map(crate::grpc::timestamp);
     let chosen = item
         .choice
         .map_or(crate::proto::InboxGrade::Unspecified, |choice| proto_grade(choice.grade));
@@ -153,7 +154,7 @@ fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember 
         started_at: Some(crate::grpc::timestamp(item.started_at)),
         changed_at: Some(crate::grpc::timestamp(item.changed_at)),
         issue_url: item.issue_url.unwrap_or_default(),
-        stopped_at: item.stopped_at.map(crate::grpc::timestamp),
+        stopped_at,
         recommended_fix: item.fix.unwrap_or_default(),
     }
 }
@@ -205,7 +206,7 @@ pub(super) fn proto_summary(
         snoozed: summary.snoozed,
         done: summary.done,
         pending_by_kind: Some(crate::proto::InboxKindCounts { insights: summary.insights }),
-        is_partial: !inbox.missing.is_empty(),
+        is_partial: inbox.is_cut || !inbox.missing.is_empty(),
         missing: inbox.missing.into_iter().map(|kind| proto_kind(kind).into()).collect(),
         is_cut: inbox.is_cut,
     }

@@ -16,7 +16,6 @@ pub(crate) struct Target {
     pub(crate) owner: database::types::GithubLogin,
     pub(crate) repo: database::types::GithubRepoName,
     pub(crate) installation_id: Option<database::types::PositiveBigint>,
-    pub(crate) project_id: Option<database::types::ProjectId>,
     pub(crate) issue_number: Option<database::types::PositiveInteger>,
 }
 
@@ -40,7 +39,6 @@ pub(crate) async fn target(
             database::queries::insights::get_insight_with_project(connection, *id).await?.map(
                 |found| Target {
                     issue_number: found.insight.lifecycle.github_issue_number(),
-                    project_id: Some(found.insight.project_id),
                     owner: found.github_owner,
                     repo: found.github_repo,
                     installation_id: found.installation_id,

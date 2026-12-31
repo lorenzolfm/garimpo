@@ -16,7 +16,6 @@ pub const CARGO_LOG_SCAN_BYTES_MAX: i32 = 512 * 1024;
 const CARGO_LOG_SCAN_CHUNK_JOBS: usize = 32;
 const CARGO_LOG_CHUNKS_PER_CHUNK_MAX: u16 = 2048;
 
-pub const COPIES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 pub const LIST_LIMIT_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(LIST_LIMIT_MAX)
 {
     Some(value) => value,

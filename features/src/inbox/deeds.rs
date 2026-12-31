@@ -55,7 +55,7 @@ pub fn hearted_at(newest_first: &[database::queries::inbox::Done]) -> Option<tim
             database::queries::inbox::Deed::Unheart => Some(None),
             database::queries::inbox::Deed::Start
             | database::queries::inbox::Deed::Archive(_)
-            | database::queries::inbox::Deed::Snooze
+            | database::queries::inbox::Deed::Snooze(_)
             | database::queries::inbox::Deed::Unmute => None,
         })
         .flatten()
@@ -134,10 +134,9 @@ pub async fn archive(
 pub async fn snooze(
     pool: &database::Pool,
     id: crate::inbox::item::ItemId,
-    hours: u32,
+    hours: database::queries::inbox::SnoozeHours,
     by: By,
 ) -> Result<DeedOutcome, database::Error> {
-    assert!((1..=2160).contains(&hours));
     pool.write(async move |connection| {
         let Some((item, items)) = crate::inbox::find(connection, &id).await? else {
             return Ok(DeedOutcome::NotFound);
@@ -150,9 +149,8 @@ pub async fn snooze(
         }) {
             return Ok(DeedOutcome::NotNow("only a suggestion can wait"));
         }
-        let note = database::types::NonEmptyText::try_from(format!("{hours} hours"))
-            .unwrap_or_else(|_| unreachable!("a duration is nonempty"));
-        record(connection, &item, &database::queries::inbox::Deed::Snooze, Some(&note), by).await?;
+        let deed = database::queries::inbox::Deed::Snooze(hours);
+        record(connection, &item, &deed, None, by).await?;
         Ok(DeedOutcome::Done)
     })
     .await

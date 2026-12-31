@@ -1412,6 +1412,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     .unwrap_or_else(|_| unreachable!("count bounded by OUTCOMES_MAX"))
             }),
             survivors,
+            survivors_truncated: Some(report.survivors_truncated),
             next_offset,
             actionable_clusters,
             cosmetic_clusters,

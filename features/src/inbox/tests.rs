@@ -27,7 +27,6 @@ fn plain(
         started_at: ago(60),
         raised_at: ago(60),
         changed_at: ago(60),
-        stopped_at: None,
         issue_url: None,
         pull_request_url: None,
         fix: None,
@@ -67,11 +66,11 @@ fn what_is_done_shows_the_latest_first() {
         },
         crate::inbox::item::Item {
             changed_at: ago(1),
-            ..insight(1, low, crate::inbox::item::State::Dismissed)
+            ..insight(2, low, crate::inbox::item::State::Dismissed)
         },
     ]);
-    let kinds: Vec<_> = rows.iter().map(|row| row.head().id.kind()).collect();
-    assert_eq!(kinds, [crate::inbox::item::Kind::Insight, crate::inbox::item::Kind::Insight]);
+    let states: Vec<_> = rows.iter().map(|row| row.head().state).collect();
+    assert_eq!(states, [crate::inbox::item::State::Dismissed, crate::inbox::item::State::Resolved]);
     assert_eq!(crate::inbox::view::act_now(&rows), Vec::<&crate::inbox::view::Row>::new());
 }
 
@@ -102,7 +101,7 @@ fn what_stopped_on_its_own_in_the_last_day_is_listed_beside_what_needs_you() {
     let high = crate::grade::Grade::High;
     let stopped = |number, minutes| crate::inbox::item::Item {
         title: format!("insight {number}"),
-        stopped_at: Some(ago(minutes)),
+        changed_at: ago(minutes),
         ..insight(number, high, crate::inbox::item::State::Stopped)
     };
     let day = 24 * 60;
@@ -111,11 +110,7 @@ fn what_stopped_on_its_own_in_the_last_day_is_listed_beside_what_needs_you() {
         stopped(2, 90),
         stopped(3, day),
         stopped(4, day - 1),
-        insight(1, high, crate::inbox::item::State::Stopped),
-        crate::inbox::item::Item {
-            stopped_at: Some(ago(90)),
-            ..insight(5, high, crate::inbox::item::State::Filed)
-        },
+        insight(5, high, crate::inbox::item::State::Filed),
         insight(6, high, crate::inbox::item::State::Suggested),
     ]);
     let mut asked = query(crate::inbox::item::Tray::NeedsYou);
