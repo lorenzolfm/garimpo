@@ -20,44 +20,29 @@ pub struct BatchTargetResources<'a> {
     pub resources: BatchResourceRequest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BatchTargetAdmissibilityStatus {
-    Admissible,
-    Inadmissible,
-    Unknown,
-}
-
-impl BatchTargetAdmissibilityStatus {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Admissible => "admissible",
-            Self::Inadmissible => "inadmissible",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchTargetAdmissibility {
-    pub status: BatchTargetAdmissibilityStatus,
-    pub reason: Option<String>,
+pub enum BatchTargetAdmissibility {
+    Admissible,
+    Inadmissible(String),
+    Unknown,
 }
 
 impl BatchTargetAdmissibility {
     #[must_use]
-    pub const fn admissible() -> Self {
-        Self { status: BatchTargetAdmissibilityStatus::Admissible, reason: None }
+    pub const fn status(&self) -> &'static str {
+        match self {
+            Self::Admissible => "admissible",
+            Self::Inadmissible(_) => "inadmissible",
+            Self::Unknown => "unknown",
+        }
     }
 
     #[must_use]
-    pub const fn unknown() -> Self {
-        Self { status: BatchTargetAdmissibilityStatus::Unknown, reason: None }
-    }
-
-    #[must_use]
-    pub const fn inadmissible(reason: String) -> Self {
-        Self { status: BatchTargetAdmissibilityStatus::Inadmissible, reason: Some(reason) }
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Inadmissible(reason) => Some(reason),
+            Self::Admissible | Self::Unknown => None,
+        }
     }
 }
 
@@ -96,37 +81,38 @@ pub fn format_exceeds_worker_lane(
 #[must_use]
 pub fn evaluate_target_admissibility(
     target: BatchTargetResources<'_>,
-    workers: &[database::queries::ci_workers::ActiveBatchLaneWorker],
-    scheduled_capacity_units: &[&str],
+    fleet: &database::queries::ci_workers::ActiveBatchFleet,
+    scheduled: &[&database::queries::ci_workers::ActiveBatchLaneWorker],
 ) -> BatchTargetAdmissibility {
-    if workers.is_empty() {
-        return BatchTargetAdmissibility::unknown();
-    }
-    for &unit in scheduled_capacity_units {
-        if let Some(worker) = workers.iter().find(|worker| worker.name.as_str() == unit)
-            && let Some(reason) = format_exceeds_worker_lane(
-                target.name,
-                target.resources,
-                worker.name.as_str(),
-                worker.lane,
-            )
-        {
-            return BatchTargetAdmissibility::inadmissible(reason);
+    let workers = &fleet.lane_workers;
+    assert!(workers.len() <= usize::from(database::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX));
+    assert!(scheduled.len() <= workers.len());
+    for worker in scheduled {
+        if let Some(reason) = format_exceeds_worker_lane(
+            target.name,
+            target.resources,
+            worker.name.as_str(),
+            worker.lane,
+        ) {
+            return BatchTargetAdmissibility::Inadmissible(reason);
         }
+    }
+    if workers.is_empty() || fleet.truncated {
+        return BatchTargetAdmissibility::Unknown;
     }
     let fits_any = workers.iter().any(|worker| {
         *target.resources.cpu_millicores <= *worker.lane.max_cpu_millicores
             && *target.resources.memory_mib <= *worker.lane.max_memory_mib
     });
     if fits_any {
-        return BatchTargetAdmissibility::admissible();
+        return BatchTargetAdmissibility::Admissible;
     }
     if workers.len() == 1 {
         let only = &workers[0];
         if let Some(reason) =
             format_exceeds_worker_lane(target.name, target.resources, only.name.as_str(), only.lane)
         {
-            return BatchTargetAdmissibility::inadmissible(reason);
+            return BatchTargetAdmissibility::Inadmissible(reason);
         }
     }
     let max_cpu = workers
@@ -163,130 +149,80 @@ pub fn evaluate_target_admissibility(
             target.name, *target.resources.cpu_millicores, *target.resources.memory_mib,
         ),
     };
-    BatchTargetAdmissibility::inadmissible(reason)
+    BatchTargetAdmissibility::Inadmissible(reason)
 }
 
-#[must_use]
-pub fn evaluate_target_row_admissibility(
-    target: &database::queries::projects::TargetRow,
-    workers: &[database::queries::ci_workers::ActiveBatchLaneWorker],
-    schedules: &[database::queries::schedules::ScheduleRow],
-) -> Option<BatchTargetAdmissibility> {
-    let kind = match target.kind {
-        database::types::JobKind::Fuzz => database::types::BatchKind::Fuzz,
-        database::types::JobKind::Mutation => database::types::BatchKind::Mutation,
-        database::types::JobKind::NixEval
-        | database::types::JobKind::NixBuild
-        | database::types::JobKind::Step => return None,
-    };
-    let scheduled_units: Vec<&str> = schedules
-        .iter()
-        .filter(|schedule| schedule.kind == kind)
-        .map(|schedule| schedule.capacity_unit.as_str())
+type ScheduledLanes<'a> = std::collections::BTreeMap<
+    (database::types::ProjectId, database::types::BatchKind),
+    Vec<&'a database::queries::ci_workers::ActiveBatchLaneWorker>,
+>;
+
+async fn scheduled_lanes<'a>(
+    connection: &mut database::ReadConnection<'_>,
+    project_ids: &[database::types::ProjectId],
+    fleet: &'a database::queries::ci_workers::ActiveBatchFleet,
+) -> Result<ScheduledLanes<'a>, database::Error> {
+    let mut lanes = ScheduledLanes::new();
+    if fleet.lane_workers.is_empty() {
+        return Ok(lanes);
+    }
+    let workers: std::collections::BTreeMap<_, _> =
+        fleet.lane_workers.iter().map(|worker| (worker.name.as_str(), worker)).collect();
+    assert_eq!(workers.len(), fleet.lane_workers.len());
+    let units: Vec<database::types::CapacityUnitId> = workers
+        .keys()
+        .map(|name| {
+            name.parse().unwrap_or_else(|_| unreachable!("worker names are capacity units"))
+        })
         .collect();
-    Some(evaluate_target_admissibility(
-        BatchTargetResources {
+    for batch in project_ids.chunks(usize::from(database::queries::schedules::LANE_PROJECTS_MAX)) {
+        let schedules =
+            database::queries::schedules::list_scheduled_lanes(connection, batch, &units).await?;
+        for schedule in schedules {
+            let worker = workers[schedule.capacity_unit.as_str()];
+            lanes.entry((schedule.project_id, schedule.kind)).or_default().push(worker);
+        }
+    }
+    Ok(lanes)
+}
+
+pub(crate) async fn evaluate_targets_admissibility_for_projects<'a>(
+    connection: &mut database::ReadConnection<'_>,
+    targets: impl Iterator<Item = &'a database::queries::projects::TargetRow> + Clone,
+) -> Result<
+    std::collections::BTreeMap<database::types::TargetId, BatchTargetAdmissibility>,
+    database::Error,
+> {
+    let projects: std::collections::BTreeSet<_> =
+        targets.clone().map(|target| target.project_id).collect();
+    let mut results = std::collections::BTreeMap::new();
+    if projects.is_empty() {
+        return Ok(results);
+    }
+    let project_ids: Vec<_> = projects.into_iter().collect();
+    let fleet = database::queries::ci_workers::list_active_batch_fleet(connection).await?;
+    let lanes = scheduled_lanes(connection, &project_ids, &fleet).await?;
+    for target in targets {
+        let kind = match target.kind {
+            database::types::JobKind::Fuzz => database::types::BatchKind::Fuzz,
+            database::types::JobKind::Mutation => database::types::BatchKind::Mutation,
+            database::types::JobKind::NixEval
+            | database::types::JobKind::NixBuild
+            | database::types::JobKind::Step => unreachable!("targets_batch_kind constraint"),
+        };
+        let request = BatchTargetResources {
             name: target.name.as_str(),
             kind,
             resources: BatchResourceRequest {
                 cpu_millicores: target.cpu_millicores,
                 memory_mib: target.memory_mib,
             },
-        },
-        workers,
-        &scheduled_units,
-    ))
-}
-
-pub(crate) async fn evaluate_targets_admissibility_for_projects(
-    connection: &mut database::ReadConnection<'_>,
-    targets: &[database::queries::projects::TargetRow],
-) -> Result<
-    std::collections::BTreeMap<database::types::TargetId, BatchTargetAdmissibility>,
-    database::Error,
-> {
-    if targets.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
-    let fleet = database::queries::ci_workers::list_active_batch_fleet(connection).await?;
-    let mut schedules_by_project: std::collections::BTreeMap<
-        database::types::ProjectId,
-        Vec<database::queries::schedules::ScheduleRow>,
-    > = std::collections::BTreeMap::new();
-    if !fleet.lane_workers.is_empty() {
-        let project_ids: std::collections::BTreeSet<database::types::ProjectId> =
-            targets.iter().map(|target| target.project_id).collect();
-        for project_id in project_ids {
-            let schedules = database::queries::schedules::list_enabled_schedules_for_project(
-                connection, project_id,
-            )
-            .await?;
-            schedules_by_project.insert(project_id, schedules);
-        }
-    }
-    let mut results = std::collections::BTreeMap::new();
-    for target in targets {
-        let schedules = schedules_by_project.get(&target.project_id).map_or(&[][..], Vec::as_slice);
-        if let Some(admissibility) =
-            evaluate_target_row_admissibility(target, &fleet.lane_workers, schedules)
-        {
-            results.insert(target.id, admissibility);
-        }
+        };
+        let scheduled = lanes.get(&(target.project_id, kind)).map_or(&[][..], Vec::as_slice);
+        let decision = evaluate_target_admissibility(request, &fleet, scheduled);
+        assert!(results.insert(target.id, decision).is_none());
     }
     Ok(results)
-}
-
-pub(crate) async fn evaluate_project_targets_admissibility(
-    connection: &mut database::ReadConnection<'_>,
-    project_id: database::types::ProjectId,
-    targets: &[database::queries::projects::TargetRow],
-) -> Result<
-    std::collections::BTreeMap<database::types::TargetId, BatchTargetAdmissibility>,
-    database::Error,
-> {
-    if targets.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
-    let fleet = database::queries::ci_workers::list_active_batch_fleet(connection).await?;
-    let schedules = if fleet.lane_workers.is_empty() {
-        Vec::new()
-    } else {
-        database::queries::schedules::list_enabled_schedules_for_project(connection, project_id)
-            .await?
-    };
-    let mut results = std::collections::BTreeMap::new();
-    for target in targets {
-        if let Some(admissibility) =
-            evaluate_target_row_admissibility(target, &fleet.lane_workers, &schedules)
-        {
-            results.insert(target.id, admissibility);
-        }
-    }
-    Ok(results)
-}
-
-#[must_use]
-fn check_targets_fit_fleet(
-    targets: &[BatchTargetResources<'_>],
-    fleet: &database::queries::ci_workers::ActiveBatchFleet,
-    schedules: &[database::queries::schedules::ScheduleRow],
-) -> Option<String> {
-    if targets.is_empty() || fleet.lane_workers.is_empty() {
-        return None;
-    }
-    for &target in targets {
-        let scheduled_units: Vec<&str> = schedules
-            .iter()
-            .filter(|schedule| schedule.kind == target.kind)
-            .map(|schedule| schedule.capacity_unit.as_str())
-            .collect();
-        let admissibility =
-            evaluate_target_admissibility(target, &fleet.lane_workers, &scheduled_units);
-        if let Some(reason) = admissibility.reason {
-            return Some(reason);
-        }
-    }
-    None
 }
 
 pub(crate) async fn check_targets_fit_capacity_unit(
@@ -339,10 +275,16 @@ pub(crate) async fn check_config_targets_fit_batch_lanes(
     if fleet.lane_workers.is_empty() {
         return Ok(None);
     }
-    let schedules =
-        database::queries::schedules::list_enabled_schedules_for_project(connection, project_id)
-            .await?;
-    Ok(check_targets_fit_fleet(targets, &fleet, &schedules))
+    let lanes = scheduled_lanes(connection, &[project_id], &fleet).await?;
+    for &target in targets {
+        let scheduled = lanes.get(&(project_id, target.kind)).map_or(&[][..], Vec::as_slice);
+        if let BatchTargetAdmissibility::Inadmissible(reason) =
+            evaluate_target_admissibility(target, &fleet, scheduled)
+        {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -549,39 +491,45 @@ mod tests {
         }
     }
 
+    fn fleet(
+        lane_workers: Vec<database::queries::ci_workers::ActiveBatchLaneWorker>,
+    ) -> database::queries::ci_workers::ActiveBatchFleet {
+        database::queries::ci_workers::ActiveBatchFleet { lane_workers, truncated: false }
+    }
+
     #[test]
     fn evaluate_target_admissibility_unknown_when_no_reporting_workers() {
         let result = super::evaluate_target_admissibility(
             target("garimpo-mutants", database::types::BatchKind::Mutation, 8000, 4096),
-            &[],
+            &fleet(vec![]),
             &[],
         );
-        assert_eq!(result, super::BatchTargetAdmissibility::unknown());
-        assert_eq!(result.status.as_str(), "unknown");
+        assert_eq!(result, super::BatchTargetAdmissibility::Unknown);
+        assert_eq!(result.status(), "unknown");
     }
 
     #[test]
     fn evaluate_target_admissibility_admissible_when_fitting_homelab_lane() {
-        let workers = [worker("homelab-2", 2000, 1536)];
+        let workers = fleet(vec![worker("homelab-2", 2000, 1536)]);
         let result = super::evaluate_target_admissibility(
             target("fuzz_parser", database::types::BatchKind::Fuzz, 2000, 1536),
             &workers,
-            &["homelab-2"],
+            &[&workers.lane_workers[0]],
         );
-        assert_eq!(result, super::BatchTargetAdmissibility::admissible());
-        assert_eq!(result.status.as_str(), "admissible");
+        assert_eq!(result, super::BatchTargetAdmissibility::Admissible);
+        assert_eq!(result.status(), "admissible");
     }
 
     #[test]
     fn evaluate_target_admissibility_flags_garimpo_mutants_against_2000m_1536mi_lane() {
-        let workers = [worker("homelab-2", 2000, 1536)];
+        let workers = fleet(vec![worker("homelab-2", 2000, 1536)]);
         let result = super::evaluate_target_admissibility(
             target("garimpo-mutants", database::types::BatchKind::Mutation, 8000, 4096),
             &workers,
             &[],
         );
-        assert_eq!(result.status, super::BatchTargetAdmissibilityStatus::Inadmissible);
-        let reason = result.reason.as_deref().unwrap();
+        assert_eq!(result.status(), "inadmissible");
+        let reason = result.reason().unwrap();
         assert!(reason.contains("garimpo-mutants"), "unexpected reason: {reason}");
         assert!(reason.contains("8000m CPU"), "unexpected reason: {reason}");
         assert!(reason.contains("4096 MiB memory"), "unexpected reason: {reason}");
@@ -591,48 +539,36 @@ mod tests {
 
     #[test]
     fn evaluate_target_admissibility_checks_scheduled_worker_even_if_larger_worker_exists() {
-        let workers = [worker("homelab-2", 2000, 1536), worker("desktop-1", 8000, 8192)];
+        let workers = fleet(vec![worker("homelab-2", 2000, 1536), worker("desktop-1", 8000, 8192)]);
         let result = super::evaluate_target_admissibility(
             target("garimpo-mutants", database::types::BatchKind::Mutation, 4000, 2048),
             &workers,
-            &["homelab-2"],
+            &[&workers.lane_workers[0]],
         );
-        assert_eq!(result.status, super::BatchTargetAdmissibilityStatus::Inadmissible);
-        let reason = result.reason.as_deref().unwrap();
+        assert_eq!(result.status(), "inadmissible");
+        let reason = result.reason().unwrap();
         assert!(reason.contains("homelab-2"), "unexpected reason: {reason}");
     }
 
     #[test]
-    fn check_targets_fit_fleet_still_rejects_in_mixed_fleet_with_unreported_worker() {
-        let fleet = database::queries::ci_workers::ActiveBatchFleet {
-            lane_workers: vec![worker("homelab-2", 2000, 1536)],
-            has_unreported_worker: true,
-        };
-        let targets = [target("garimpo-mutants", database::types::BatchKind::Mutation, 8000, 4096)];
-        let reason = super::check_targets_fit_fleet(&targets, &fleet, &[]);
-        assert!(reason.is_some());
-        let reason = reason.unwrap();
-        assert!(reason.contains("2000m CPU"), "unexpected reason: {reason}");
-        assert!(reason.contains("1536 MiB memory"), "unexpected reason: {reason}");
+    fn incomplete_fleet_only_proves_known_schedule_violations() {
+        let mut workers = fleet(vec![worker("small", 2000, 1536)]);
+        workers.truncated = true;
+        let request = target("mutants", database::types::BatchKind::Mutation, 8000, 4096);
+        assert_eq!(
+            super::evaluate_target_admissibility(request, &workers, &[]),
+            super::BatchTargetAdmissibility::Unknown,
+        );
+        let scheduled = [&workers.lane_workers[0]];
+        let decision = super::evaluate_target_admissibility(request, &workers, &scheduled);
+        assert!(decision.reason().unwrap().contains("small"));
     }
 
     #[test]
-    fn check_targets_fit_fleet_allows_fitting_target_in_mixed_fleet() {
-        let fleet = database::queries::ci_workers::ActiveBatchFleet {
-            lane_workers: vec![worker("homelab-2", 2000, 1536)],
-            has_unreported_worker: true,
-        };
-        let targets = [target("fuzz_parser", database::types::BatchKind::Fuzz, 1000, 1024)];
-        assert_eq!(super::check_targets_fit_fleet(&targets, &fleet, &[]), None);
-    }
-
-    #[test]
-    fn check_targets_fit_fleet_allows_cold_start_with_no_reporting_workers() {
-        let fleet = database::queries::ci_workers::ActiveBatchFleet {
-            lane_workers: Vec::new(),
-            has_unreported_worker: true,
-        };
-        let targets = [target("garimpo-mutants", database::types::BatchKind::Mutation, 8000, 4096)];
-        assert_eq!(super::check_targets_fit_fleet(&targets, &fleet, &[]), None);
+    fn cpu_and_memory_must_fit_the_same_lane() {
+        let workers = fleet(vec![worker("cpu", 8000, 1536), worker("memory", 2000, 8192)]);
+        let request = target("mutants", database::types::BatchKind::Mutation, 8000, 4096);
+        let decision = super::evaluate_target_admissibility(request, &workers, &[]);
+        assert!(decision.reason().unwrap().contains("no single worker"));
     }
 }

@@ -7443,11 +7443,18 @@ github_repo_id = 7003
     )
     .await
     .unwrap();
-    let features::projects::GetProjectOutcome::Found { project: elo_proj, targets: elo_targets } =
-        elo
+    let features::projects::GetProjectOutcome::Found {
+        project: elo_proj,
+        targets: elo_targets,
+        admissibility,
+    } = elo
     else {
         panic!("expected elo project");
     };
+    assert_eq!(admissibility.len(), elo_targets.len());
+    for target in &elo_targets {
+        assert_eq!(admissibility[&target.id], features::batch::BatchTargetAdmissibility::Unknown);
+    }
     assert_eq!(elo_proj.config_sync_error, None);
     assert_eq!(elo_proj.config_sync_error_at, None);
     let elo_names: std::collections::BTreeSet<&str> =
@@ -7468,7 +7475,7 @@ github_repo_id = 7003
         )
         .await
         .unwrap();
-        let features::projects::GetProjectOutcome::Found { project, targets } = found else {
+        let features::projects::GetProjectOutcome::Found { project, targets, .. } = found else {
             panic!("expected {slug} project");
         };
         assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");

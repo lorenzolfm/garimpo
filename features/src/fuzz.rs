@@ -557,12 +557,12 @@ pub async fn get_project_fuzzing(
             .filter(|target| target.kind == database::types::JobKind::Fuzz)
             .collect();
 
-        let mut admissibility_by_target = crate::batch::evaluate_project_targets_admissibility(
-            connection,
-            project.id,
-            &fuzz_targets,
-        )
-        .await?;
+        let mut admissibility_by_target =
+            crate::batch::evaluate_targets_admissibility_for_projects(
+                connection,
+                fuzz_targets.iter(),
+            )
+            .await?;
 
         let fuzz_jobs =
             database::queries::fuzz::list_fuzz_jobs_for_project(connection, project.id).await?;
@@ -678,7 +678,7 @@ pub async fn get_project_fuzzing(
             });
             let admissibility = admissibility_by_target
                 .remove(&target.id)
-                .unwrap_or_else(crate::batch::BatchTargetAdmissibility::unknown);
+                .unwrap_or_else(|| unreachable!("every fuzz target was evaluated"));
             target_summaries.push(FuzzTargetSummary { target, last_run, admissibility });
         }
 

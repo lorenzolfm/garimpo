@@ -166,18 +166,18 @@ fn proto_project(
 fn proto_target_admissibility(
     value: &features::batch::BatchTargetAdmissibility,
 ) -> crate::proto::TargetAdmissibility {
-    let status = match value.status {
-        features::batch::BatchTargetAdmissibilityStatus::Admissible => {
+    let status = match value {
+        features::batch::BatchTargetAdmissibility::Admissible => {
             crate::proto::TargetAdmissibilityStatus::Admissible.into()
         },
-        features::batch::BatchTargetAdmissibilityStatus::Inadmissible => {
+        features::batch::BatchTargetAdmissibility::Inadmissible(_) => {
             crate::proto::TargetAdmissibilityStatus::Inadmissible.into()
         },
-        features::batch::BatchTargetAdmissibilityStatus::Unknown => {
+        features::batch::BatchTargetAdmissibility::Unknown => {
             crate::proto::TargetAdmissibilityStatus::Unknown.into()
         },
     };
-    crate::proto::TargetAdmissibility { status, reason: value.reason.clone() }
+    crate::proto::TargetAdmissibility { status, reason: value.reason().map(str::to_owned) }
 }
 
 fn proto_target(
@@ -1733,7 +1733,10 @@ mod tests {
                     memory_mib: database::types::PositiveInteger::try_from(4096).unwrap(),
                 },
             },
-            &workers,
+            &database::queries::ci_workers::ActiveBatchFleet {
+                lane_workers: workers.to_vec(),
+                truncated: false,
+            },
             &[],
         );
         let proto = super::proto_target_admissibility(&admissibility);
@@ -1744,14 +1747,13 @@ mod tests {
         assert!(reason.contains("1536 MiB memory"), "unexpected reason: {reason}");
 
         let ok = super::proto_target_admissibility(
-            &features::batch::BatchTargetAdmissibility::admissible(),
+            &features::batch::BatchTargetAdmissibility::Admissible,
         );
         assert_eq!(ok.status, i32::from(crate::proto::TargetAdmissibilityStatus::Admissible));
         assert_eq!(ok.reason, None);
 
-        let unknown = super::proto_target_admissibility(
-            &features::batch::BatchTargetAdmissibility::unknown(),
-        );
+        let unknown =
+            super::proto_target_admissibility(&features::batch::BatchTargetAdmissibility::Unknown);
         assert_eq!(unknown.status, i32::from(crate::proto::TargetAdmissibilityStatus::Unknown));
         assert_eq!(unknown.reason, None);
     }

@@ -2064,9 +2064,9 @@ async fn execute_json(
                                     kind: target.kind.as_str().to_owned(),
                                     enabled: target.enabled,
                                     admissibility_status: admissibility
-                                        .map(|entry| entry.status.as_str().to_owned()),
+                                        .map(|entry| entry.status().to_owned()),
                                     admissibility_reason: admissibility
-                                        .and_then(|entry| entry.reason.clone()),
+                                        .and_then(|entry| entry.reason().map(str::to_owned)),
                                 }
                             })
                             .collect(),
@@ -2568,9 +2568,9 @@ async fn execute_json(
                                     default_duration_seconds: *row.target.default_duration_seconds,
                                     enabled: row.target.enabled,
                                     admissibility_status: entry
-                                        .map(|value| value.status.as_str().to_owned()),
+                                        .map(|value| value.status().to_owned()),
                                     admissibility_reason: entry
-                                        .and_then(|value| value.reason.clone()),
+                                        .and_then(|value| value.reason().map(str::to_owned)),
                                     updated_at: format_timestamp(row.target.updated_at),
                                 }
                             })

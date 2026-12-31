@@ -53,7 +53,11 @@
     {/snippet}
   </ScheduledRunsSection>
 
-  {#if data.targets.length > 0}
+  {#if data.targets === null}
+    <AlertBanner tone="warning">
+      Could not load mutation targets. Their batch lane limits are unavailable.
+    </AlertBanner>
+  {:else if data.targets.length > 0}
     <section aria-labelledby="mutation-targets-heading" class="space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <h2
@@ -88,14 +92,14 @@
                   label="not admissible"
                   size="sm"
                   live={false}
-                  title={target.admissibility.reason ?? undefined}
+                  title={target.admissibility.reason}
                 />
               {/if}
             </div>
             <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
               {formatTargetResources(target)}
             </p>
-            {#if target.admissibility?.status === "inadmissible" && target.admissibility.reason}
+            {#if target.admissibility?.status === "inadmissible"}
               <p class="mt-1 text-xs text-status-warning-text">
                 {target.admissibility.reason}
               </p>

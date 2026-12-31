@@ -467,11 +467,11 @@ pub async fn list_fuzz_targets_and_runs(
         )
         .await?;
 
-        let target_rows: Vec<database::queries::projects::TargetRow> =
-            targets.iter().map(|row| row.target.clone()).collect();
-        let admissibility =
-            crate::batch::evaluate_targets_admissibility_for_projects(connection, &target_rows)
-                .await?;
+        let admissibility = crate::batch::evaluate_targets_admissibility_for_projects(
+            connection,
+            targets.iter().map(|row| &row.target),
+        )
+        .await?;
 
         Ok(ListFuzzTargetsAndRunsOutcome::Listed {
             targets,

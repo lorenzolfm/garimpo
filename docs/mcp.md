@@ -86,6 +86,12 @@ List registered projects and their fuzz/mutation targets.
 
 **Returns:** `{ projects: [{ id, public_id, slug, github_owner, github_repo, default_branch, visibility, default_labels, enabled, targets: [{ public_id, name, kind, enabled, admissibility_status, admissibility_reason }], created_at, updated_at }], next_after }`.
 
+Both project and fuzz target lists report `admissibility_status`. An `admissible` target fits
+one reporting worker and every reporting worker named by an enabled schedule of its kind in
+that project. An `inadmissible` target includes the limiting resources in `admissibility_reason`.
+The status is `unknown` when no lanes report or the fleet exceeds the 500-lane scan limit,
+unless a known scheduled lane already rules the target out. This check does not reserve capacity.
+
 ### `list_runs`
 
 List CI runs newest-first with optional filters.

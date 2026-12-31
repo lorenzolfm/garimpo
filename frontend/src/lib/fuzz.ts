@@ -74,12 +74,8 @@ export type TargetLastRunView = {
   previous: PreviousFuzzRunView | null;
 };
 
-export type TargetAdmissibilityStatus = "admissible" | "inadmissible" | "unknown";
-
-export type TargetAdmissibilityView = {
-  status: TargetAdmissibilityStatus;
-  reason: string | null;
-};
+export type TargetAdmissibilityView =
+  { status: "admissible" | "unknown" } | { status: "inadmissible"; reason: string };
 
 export type FuzzTargetSummaryView = {
   publicId: string;

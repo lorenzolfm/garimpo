@@ -189,11 +189,14 @@ export function targetAdmissibilityView(
   }
   switch (admissibility.status) {
     case TargetAdmissibilityStatus.ADMISSIBLE:
-      return { status: "admissible", reason: null };
+      return { status: "admissible" };
     case TargetAdmissibilityStatus.INADMISSIBLE:
-      return { status: "inadmissible", reason: admissibility.reason ?? null };
+      if (!admissibility.reason?.trim()) {
+        throw new InvalidResponseError("Inadmissible target missing a reason");
+      }
+      return { status: "inadmissible", reason: admissibility.reason };
     case TargetAdmissibilityStatus.UNKNOWN:
-      return { status: "unknown", reason: null };
+      return { status: "unknown" };
     default:
       return null;
   }

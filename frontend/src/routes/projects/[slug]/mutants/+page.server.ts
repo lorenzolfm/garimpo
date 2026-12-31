@@ -13,7 +13,7 @@ export const load: PageServerLoad = async ({ parent, url }) => {
     }),
     projectMutationTargets(project.slug).catch((caught) => {
       console.error("GetProject failed on project mutants page:", caught);
-      return [];
+      return null;
     }),
   ]);
   return { pageTitle: `${project.slug} · Mutants`, reports, schedules, targets };

@@ -2498,7 +2498,10 @@ mod tests {
                     memory_mib: database::types::PositiveInteger::try_from(4096).unwrap(),
                 },
             },
-            &workers,
+            &database::queries::ci_workers::ActiveBatchFleet {
+                lane_workers: workers.to_vec(),
+                truncated: false,
+            },
             &[],
         );
         let output = crate::mcp::tools::McpTargetOutput {
@@ -2506,8 +2509,8 @@ mod tests {
             name: "garimpo-mutants".to_owned(),
             kind: "mutation".to_owned(),
             enabled: true,
-            admissibility_status: Some(admissibility.status.as_str().to_owned()),
-            admissibility_reason: admissibility.reason.clone(),
+            admissibility_status: Some(admissibility.status().to_owned()),
+            admissibility_reason: admissibility.reason().map(str::to_owned),
         };
         let encoded = serde_json::to_value(output).unwrap();
         assert_eq!(encoded["name"], "garimpo-mutants");
@@ -2525,8 +2528,8 @@ mod tests {
             memory_mib: 4096,
             default_duration_seconds: 600,
             enabled: true,
-            admissibility_status: Some(admissibility.status.as_str().to_owned()),
-            admissibility_reason: admissibility.reason,
+            admissibility_status: Some(admissibility.status().to_owned()),
+            admissibility_reason: admissibility.reason().map(str::to_owned),
             updated_at: "2026-12-13T00:00:00Z".to_owned(),
         };
         let fuzz_encoded = serde_json::to_value(fuzz_output).unwrap();
