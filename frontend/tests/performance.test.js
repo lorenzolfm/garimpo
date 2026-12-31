@@ -1541,7 +1541,7 @@ describe("project observability route and layout", () => {
     assert.match(errBody, /Retry/);
   });
 
-  it("adopts shared UI primitives, keyboard row actions, and 36px TrendChart controls", () => {
+  it("adopts shared UI primitives, keyboard row actions, and touch-size chart controls", () => {
     const stripComments = (/** @type {string} */ html) => html.replace(/<!--[\s\S]*?-->/g, "");
     const { body: emptyProjectsBody } = render(performancePage, {
       props: {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import Button from "$lib/components/ui/Button.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
-  import StatusBadge, { type StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     INSIGHT_STATES,
@@ -20,6 +20,7 @@
     type SeriesDashPattern,
     type SeriesMarkerShape,
   } from "$lib/performance";
+  import { STATUS_SURFACE_CLASSES, STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
 
   export type ChartSeries = {
     key?: string;
@@ -201,22 +202,6 @@
       { index: len - 1, label: dates[len - 1].slice(5), compactOnly: false },
     ];
   });
-
-  const STATUS_TEXT_CLASSES: Readonly<Record<StatusTone, string>> = {
-    ok: "text-status-ok-text",
-    error: "text-status-error-text",
-    warning: "text-status-warning-text",
-    info: "text-status-info-text",
-    neutral: "text-status-neutral-text",
-  };
-
-  const STATUS_PILL_CLASSES: Readonly<Record<StatusTone, string>> = {
-    ok: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
-    error: "border-status-error-border bg-status-error-bg text-status-error-text",
-    warning: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
-    info: "border-status-info-border bg-status-info-bg text-status-info-text",
-    neutral: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
-  };
 
   const tableColumns: DataTableColumns = $derived([
     { label: "Date" },
@@ -498,7 +483,7 @@
           maxHeight="sm"
           stickyHeader
           columns={tableColumns}
-          class="rounded-lg border border-border-subtle bg-canvas/60"
+          class="rounded-lg border border-border-subtle bg-canvas/60 whitespace-nowrap"
         >
           {#each tableRows as row (row.date)}
             <tr class="hover:bg-surface-elevated/60">
@@ -609,7 +594,7 @@
                     "flex max-w-full min-h-11 min-w-11 items-center gap-1 rounded border",
                     "px-2.5 py-1 font-mono text-[11px] font-medium leading-none",
                     "whitespace-nowrap sm:min-h-9 sm:min-w-9",
-                    STATUS_PILL_CLASSES[insightStateTone(anchor.state)],
+                    STATUS_SURFACE_CLASSES[insightStateTone(anchor.state)],
                     isOpen && "ring-2 ring-fg-primary ring-offset-1 ring-offset-surface",
                   ]}
                 >

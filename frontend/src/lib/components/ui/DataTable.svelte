@@ -41,7 +41,9 @@
     | { readonly kind: "toggle"; readonly columnIndex: number }
     | { readonly kind: "dismiss" };
 
-  const COLUMNS_MAX = 32;
+  // The worker utilisation table has a date, up to 256 machines (`WINDOW_WORKERS_MAX` in
+  // `database/ci/src/queries/performance.rs`) and a tracked change.
+  const COLUMNS_MAX = 258;
 
   type HorizontalScrollMetrics = Pick<HTMLElement, "scrollLeft" | "clientWidth" | "scrollWidth">;
 
