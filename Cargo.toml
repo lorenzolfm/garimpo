@@ -244,6 +244,7 @@ serde_json = { version = "1.0.154", features = [
 ], default-features = false }
 sha1 = { version = "0.11.0", features = ["zeroize"], default-features = false }
 sha2 = { version = "0.11.1", features = ["zeroize"], default-features = false }
+socket2 = { version = "0.6.5", default-features = false }
 stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }

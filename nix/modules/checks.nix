@@ -244,6 +244,39 @@ let
         caches = [ (testCache // { url = "https://garimpo.test/cache/other"; }) ];
       };
     }))
+    (assertSomeFailed "darwin-bad-cache-url" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        cacheUrl = "https://cache.test/cache/main";
+      };
+    }))
+    (assertSomeFailed "darwin-bad-bind-interface" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        bindInterface = "too-long-interface-name";
+      };
+    }))
+    (assertSomeFailed "darwin-bad-bind-address" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        bindAddress = "0.0.0.0";
+      };
+    }))
+    (assertSomeFailed "darwin-bad-caffeinate-per-job-path" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        caffeinatePerJob = true;
+        caffeinatePath = "caffeinate";
+      };
+    }))
     (assertSomeFailed "darwin-missing-server-url" (evalDarwin {
       services.garimpo-worker = {
         enable = true;
@@ -918,6 +951,28 @@ let
     in
     builtins.head agent.serviceConfig.ProgramArguments;
 
+  darwinOffClusterEval = assertAllPassed "darwin-off-cluster" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "http://garimpo.tail174781.ts.net:50051";
+      cacheUrl = "https://cache.tail174781.ts.net";
+      bindInterface = "utun4";
+      bindAddress = "100.64.0.10";
+      caffeinatePerJob = true;
+      resources = {
+        nixCores = 4;
+        nixMaxJobs = 1;
+      };
+    };
+  });
+
+  darwinOffClusterLauncher =
+    let
+      agent = darwinOffClusterEval.config.launchd.user.agents.garimpo-worker;
+    in
+    builtins.head agent.serviceConfig.ProgramArguments;
+
   darwinModuleCheck =
     assert darwinStaticAssertions;
     pkgs.runCommand "garimpo-darwin-module-check"
@@ -994,7 +1049,26 @@ let
         grep -qF -- '--nix-gc-target-disk-percent] [70]' <<<"$result"
         grep -qF -- 'GARIMPO_WORKER_NIX_CORES=4' <<<"$result"
         grep -qF -- 'GARIMPO_WORKER_NIX_MAX_JOBS=1' <<<"$result"
+        grep -qF -- '--nix-cores] [4]' <<<"$result"
+        grep -qF -- '--nix-max-jobs] [1]' <<<"$result"
         test -d "$fake_home/Library/Application Support/garimpo-worker"
+
+        off_cluster_home="$TMPDIR/off-cluster-home"
+        mkdir -p "$off_cluster_home"
+        off_cluster_out="$(HOME="$off_cluster_home" ${darwinOffClusterLauncher})"
+        for wanted in \
+          "[--nix-cores] [4]" \
+          "[--nix-max-jobs] [1]" \
+          "[--cache-url] [https://cache.tail174781.ts.net]" \
+          "[--bind-interface] [utun4]" \
+          "[--bind-address] [100.64.0.10]" \
+          "[--caffeinate-per-job] [/usr/bin/caffeinate]" \
+          "GARIMPO_WORKER_CACHE_URL=https://cache.tail174781.ts.net"; do
+          if ! grep -qF -- "$wanted" <<<"$off_cluster_out"; then
+            echo "expected $wanted in off-cluster launcher output: $off_cluster_out" >&2
+            exit 1
+          fi
+        done
 
         darwin_gate_cmd="$(awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$result")"
         if [ -z "$darwin_gate_cmd" ] || [ ! -x "$darwin_gate_cmd" ]; then
