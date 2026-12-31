@@ -125,9 +125,6 @@
     <dt class="text-fg-muted">Found by</dt>
     <dd class="wrap-anywhere">
       {labelIn(INBOX_KINDS, item.kind)}
-      {#if item.loopName}
-        of the loop {item.loopName}
-      {/if}
       {#if item.projectSlug ?? item.subject}
         on <span class="font-mono text-xs">{item.projectSlug ?? item.subject}</span>
       {/if}

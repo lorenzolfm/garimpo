@@ -15,9 +15,6 @@ a token or a network connection.
 The analyst calls `list_integrations` to see what it may read, what is left of each budget, and the
 saved queries. [The MCP reference](mcp.md#integration-tools-analyst-scope-only) lists the tools.
 
-A [loop](design/009-loops.md) can't use these tools. It reads only
-[what its settings allow](design/009-loops.md#what-a-run-reads), and those have no integrations.
-
 ## The Project's File
 
 Each project has one TOML file, named after its slug. garimpo reads every `*.toml` in
@@ -88,7 +85,7 @@ The file never holds a secret, only the path of the file that does. An unknown k
 Reads per day count over the last 24 hours, for the project and not for each analysis. A read that
 was refused by the source or failed counts too. When garimpo verifies an insight it runs the cited
 query again. That is logged and counted, but a spent budget doesn't stop it. A
-[check of a fix](design/009-loops.md#did-the-fix-work) counts too, and does stop at a spent budget: it
+[check of a fix](inbox.md#did-the-fix-work) counts too, and does stop at a spent budget: it
 then says "not read". Between the merge and the deploy it reads each SQL check once an hour. Grafana
 queries keep their [own bounds](observability.md#analyst-queries).
 
@@ -250,7 +247,7 @@ threshold = 0.01
 project's scope to PromQL and LogQL, as it does for `query_metrics` and `query_logs`.
 
 The analyst runs one by name with `run_saved_query`. garimpo doesn't run them on a schedule. A
-[check of a fix](design/009-loops.md#did-the-fix-work) can name a `sql` one, and then reads how many
+[check of a fix](inbox.md#did-the-fix-work) can name a `sql` one, and then reads how many
 rows breach the threshold.
 
 ### Test Them

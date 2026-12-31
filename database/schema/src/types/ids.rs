@@ -107,11 +107,6 @@ diesel_ids!(
     AnalysisId(i64) as BigInt,
     AnalystInsightId(i64) as BigInt,
     ProbeProposalId(i64) as BigInt,
-    ContextItemId(i64) as BigInt,
-    LoopId(i64) as BigInt,
-    SuggestionId(i64) as BigInt,
-    DesignVersionId(i64) as BigInt,
-    TourScreenId(i64) as BigInt,
     FixWatchId(i64) as BigInt,
 );
 
@@ -150,11 +145,6 @@ positive_ids!(
     AnalysisId,
     AnalystInsightId,
     ProbeProposalId,
-    ContextItemId,
-    LoopId,
-    SuggestionId,
-    DesignVersionId,
-    TourScreenId,
     FixWatchId,
     LeaseId,
 );

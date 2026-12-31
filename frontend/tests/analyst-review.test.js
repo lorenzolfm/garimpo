@@ -88,13 +88,13 @@ after(async () => {
  * @param {string} issueBody
  */
 function option(title, issueBody) {
-  return proto.SuggestionOption.create({
+  return proto.SolutionOption.create({
     title,
     summary: "Go back.",
     impact: "Requests answer.",
     scope: "One deploy.",
     risk: "Little.",
-    riskLevel: proto.SuggestionLevel.LOW,
+    riskLevel: proto.SolutionLevel.LOW,
     issueTitle: "Checkout fails",
     issueBody,
   });
@@ -111,7 +111,7 @@ beforeEach(() => {
       summary: "One in ten requests fails.",
       importance: "People can't pay.",
       action: "Go back.",
-      confidence: proto.SuggestionLevel.MEDIUM,
+      confidence: proto.SolutionLevel.MEDIUM,
       state: proto.AnalystInsightState.OPEN,
       harness: "claude",
       model: "sonnet",

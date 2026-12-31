@@ -274,8 +274,6 @@ mod cache_tests;
 #[cfg(test)]
 mod ci_tests;
 #[cfg(test)]
-mod designs_tests;
-#[cfg(test)]
 mod drain_tests;
 #[cfg(test)]
 mod fuzz_tests;
@@ -291,8 +289,6 @@ mod inbox_tests;
 mod integrations_tests;
 #[cfg(test)]
 mod log_upload_tests;
-#[cfg(test)]
-mod loops_tests;
 #[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
@@ -310,7 +306,3 @@ mod schedules_tests;
 mod sentinel_tests;
 #[cfg(test)]
 mod signals_tests;
-#[cfg(test)]
-mod templates_tests;
-#[cfg(test)]
-mod tours_tests;

@@ -15,16 +15,12 @@ Nothing installs or starts the runner for you.
 | --- | --- |
 | `observe` | Probes for the project |
 | `investigate` | An explanation of one finding, or a review of the project |
-| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options. For a loop with a page to redesign, designs of it |
-| `revise` | A new version of one [design](design/010-design-canvas.md), from a person's comments |
 
 An analysis is queued by:
 
 - **Propose probes** or **Review project**, on the project's Observability page.
 - A new finding of the project, less than 24 hours old. The most severe ones go first.
 - Each new day (UTC), as one review.
-- **Run now** on a loop, or the loop's cadence.
-- **Ask for a revision**, on the canvas of a design.
 
 The `enqueue-analyses` cron queues what no person asked for. It runs every 5 minutes.
 
@@ -33,9 +29,6 @@ The `enqueue-analyses` cron queues what no person asked for. It runs every 5 min
 Analysis is off for every project until you turn it on, on the project's Observability page. The
 project needs an enabled scope first. Turning it off cancels the open analyses and revokes their
 tokens. A disabled project is never analyzed.
-
-Loops are apart from this switch. Creating a loop is its opt-in, it needs no enabled scope unless it
-reads signals, and pausing it cancels its open run and revokes the token.
 
 **What the agent reads goes to the harness's provider.** That includes job logs, log lines, span
 attributes, and what the project's [integrations](integrations.md) allow. garimpo masks secrets of
@@ -50,9 +43,7 @@ a secret of an unknown shape passes.
 | One project, per day | 5 |
 | One finding, per 7 days | 2 |
 
-Days are UTC. The page shows the two daily budgets and says when one is reached. Runs of loops count
-in both, and each loop also has its own weekly budget of runs and tokens. A revision of a design
-counts in all of them but the project's.
+Days are UTC. The page shows the two daily budgets and says when one is reached.
 
 ### Leases
 
@@ -61,9 +52,8 @@ A runner leases one analysis at a time, for 60 seconds, and renews every 20. A r
 SIGTERM, the analysis returns to the queue.
 
 Each attempt gets its own `analyst` [MCP token](mcp.md#analyst-tokens), bound to the project. It
-expires one minute after the run's deadline. For a loop, garimpo also refuses the tools outside what
-the loop may read. garimpo revokes it as soon as the attempt ends, so an old
-attempt can't keep reading.
+expires one minute after the run's deadline. garimpo revokes it as soon as the attempt ends,
+so an old attempt can't keep reading.
 
 One tool call can take up to 3 minutes. The runner sets that limit because Claude Code drops a call
 to a remote server after one minute, and [a website audit](integrations.md) can take two.
@@ -91,9 +81,6 @@ filed until a person presses **Start**. See [Sentinel](design/007-sentinel.md#in
 A proposed probe must run inside the project's scope and return data. It is rejected when it would have
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals
 are already waiting.
-
-A suggestion must have two or three options and cite a signal, a CI run of the project or a page that
-the run visited. See [what is checked](design/009-loops.md#what-is-checked).
 
 Proposed probes and insights wait for a person. See [Review](#review).
 
@@ -147,6 +134,9 @@ shows both charts. It measures again every 7 days, for 28 days. Later analyses g
 The `reflect-insights` cron does this every 5 minutes, together with the [CI insights](ci-insights.md).
 
 ## Run It
+
+When upgrading an existing runner, remove `--browser-binary` and `--axe-script` and their values
+from its startup command. The runner exits on either flag.
 
 Build it with `nix build .#garimpo-analyst`. Choose a harness:
 
@@ -224,41 +214,6 @@ garimpo-analyst run \
   --state-dir "$HOME/.local/state/garimpo-analyst"
 ```
 
-### Pages Need a Browser
-
-A loop with pages needs a runner that can open them. Name a Chrome or Chromium:
-
-```sh
-garimpo-analyst run … --browser-binary google-chrome
-```
-
-The runner starts it once to check it, and exits with an error when it doesn't answer. Without the
-option, the runner never gets such a loop, and it waits in the queue for a runner that has it.
-
-For more accessibility checks on [the pages of a tour](design/011-loop-templates.md#pages), give it
-axe-core. garimpo doesn't ship it, because it has its own license, MPL-2.0:
-
-```sh
-axe="$(nix build --no-link --print-out-paths github:lorenzolfm/garimpo#axe-core)"
-garimpo-analyst run … --browser-binary google-chrome --axe-script "$axe/axe.min.js"
-```
-
-The runner drives the browser, and the agent never does: it only sees the screenshots. Each capture
-starts the browser headless, with a new profile that is deleted after it and a `HOME` of its own, so
-it has none of your cookies, logins or extensions. The two talk over pipes, so no debugging port is
-open. The browser keeps its own sandbox.
-
-It opens only public `https://` addresses. All it asks for goes through a proxy inside the runner,
-which looks each name up, refuses it if any of its addresses is private, and connects to the address
-that it checked. So a page, a redirect or a script can't reach your machine, your LAN, your tailnet
-or a cloud's metadata. This also means:
-
-- A staging site on a private address, such as a tailnet name, can't be opened.
-- A redirect through plain `http://` fails, even when it ends at an `https://` page.
-- A host of yours with a public address isn't protected, even if only your network can reach it.
-
-The log names the first private addresses that each visit was refused.
-
 `garimpo admin analyst list` shows the runners. `garimpo admin analyst revoke --name desktop` cuts one
 off.
 
@@ -272,10 +227,6 @@ For API providers (`anthropic` or `openai`), build the API-only image with
 `nix build .#analystApiImage`. It bundles only `garimpo-analyst` and CA certificates, omitting the
 unfree `claude-code` package. Pass `MODEL_PROVIDER`, `MODEL_NAME`, optional `MODEL_API_URL`, and a
 mounted `MODEL_API_KEY_FILE` secret to the container.
-
-The image has no browser, so it takes no designs and no loops with pages. A browser that opens web pages doesn't belong
-in the pod that holds the Claude login, where its own sandbox can't start either. Run a second
-runner with `--browser-binary` on a workstation for them.
 
 Run one replica, replaced with `Recreate`, so that two runners never share a login. Keep it out of the
 garimpo server's pod, which holds the database password and the keys.
@@ -373,7 +324,6 @@ The environment is cleared too. Only `HOME`,
 | `--setting-sources ""`, `--restricted`, `--disable-slash-commands` | No settings, hooks or skills |
 | `--no-session-persistence` | The run isn't saved as a session |
 | `--json-schema`, `--output-format json`, `--verbose` | A checked answer, and the limit's reset time |
-| `--input-format stream-json`, `--output-format stream-json` | For designs and pages: the screenshots go in on stdin, beside the prompt |
 | `--max-turns` | A bound on the run |
 
 Before each run, the runner asks `claude auth status --json`. It goes on only with a subscription login
@@ -397,7 +347,6 @@ zeroizing buffer and never logs it or passes it to subprocesses.
 - `openai` calls `/v1/chat/completions` with `Authorization: Bearer` and `response_format: { "type": "json_object" }`.
 - Both query `tools/list` on garimpo's MCP endpoint and advertise only garimpo's 20 read-only tools.
   Disallowed tool calls are refused without contacting MCP.
-- WebP screenshots for design and page loops are forwarded inline as base64 image blocks.
 - Each run is bounded by `turns_max`, and the final response must be a valid JSON object matching
   the analysis schema's required fields.
 

@@ -881,8 +881,6 @@ struct ClosingPullRequests {
 struct ClosingPullRequestNode {
     number: i32,
     state: String,
-    is_draft: bool,
-    #[serde(default)]
     merged_at: Option<String>,
     #[serde(default)]
     merge_commit: Option<MergeCommit>,
@@ -903,7 +901,7 @@ struct RepositoryName {
 const TRACKED_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { \
      repository(owner: $owner, name: $repo) { issue(number: $number) { state \
      closedByPullRequestsReferences(first: 50, includeClosedPrs: true) { \
-     nodes { number state isDraft mergedAt mergeCommit { oid } \
+     nodes { number state mergedAt mergeCommit { oid } \
      repository { nameWithOwner } } } } } }";
 
 #[derive(serde::Deserialize)]
@@ -1809,7 +1807,7 @@ impl Client {
         repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
-    ) -> Result<features::loops::TrackedIssue, GithubError> {
+    ) -> Result<features::fixes::tracking::TrackedIssue, GithubError> {
         let payload = serde_json::json!({
             "query": TRACKED_ISSUE_QUERY,
             "variables": {
@@ -3154,14 +3152,14 @@ impl features::insights::IssueStatusFetcher for Client {
     }
 }
 
-impl features::loops::IssueTracker for Client {
+impl features::fixes::tracking::IssueTracker for Client {
     fn track_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,
         repo: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
-    ) -> features::loops::Tracking<'a> {
+    ) -> features::fixes::tracking::Tracking<'a> {
         Box::pin(async move {
             self.track_issue(owner, repo, installation_id, issue_number)
                 .await
@@ -3382,168 +3380,32 @@ impl features::github::RepoFileFetcher for Client {
     }
 }
 
-fn build_branch_ref_path(
-    owner: &database::types::GithubLogin,
-    repo: &database::types::GithubRepoName,
-    default_branch: &str,
-) -> Result<String, GithubError> {
-    if default_branch.is_empty()
-        || default_branch.len() > REPO_FILE_REF_MAX_LEN
-        || default_branch.starts_with('/')
-        || default_branch.ends_with('/')
-        || default_branch.chars().any(char::is_control)
-    {
-        return Err(GithubError::InvalidResponse(format!(
-            "invalid default branch '{default_branch}'"
-        )));
-    }
-    let mut encoded_segments = Vec::new();
-    for segment in default_branch.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(GithubError::InvalidResponse(format!(
-                "invalid default branch '{default_branch}'"
-            )));
-        }
-        encoded_segments.push(encode_uri_component(segment));
-    }
-    let encoded_branch = encoded_segments.join("/");
-    let full =
-        format!("/repos/{}/{}/git/ref/heads/{encoded_branch}", owner.as_str(), repo.as_str());
-    assert!(full.starts_with('/'));
-    assert!(full.len() <= URL_MAX_LEN);
-    Ok(full)
-}
-
-impl Client {
-    async fn resolve_branch_head_inner(
-        &self,
-        owner: &database::types::GithubLogin,
-        repo: &database::types::GithubRepoName,
-        hint_installation_id: Option<database::types::PositiveBigint>,
-        default_branch: &str,
-    ) -> Result<Option<database::types::Commit>, GithubError> {
-        let path = build_branch_ref_path(owner, repo, default_branch)?;
-        let path_ref = path.as_str();
-        let expected_ref = format!("refs/heads/{default_branch}");
-        let (reference, _) = self
-            .with_installation_refresh(
-                owner,
-                repo,
-                hint_installation_id,
-                TokenInvalidation::OnInstallationChange,
-                |installation_id| async move {
-                    let (mut token, origin) = self
-                        .get_or_mint_repo_scoped_token(
-                            installation_id,
-                            repo,
-                            RepoTokenScope::ContentsRead,
-                        )
-                        .await?;
-                    let mut response: Result<GitReference, GithubError> =
-                        self.send_get(path_ref, token.bearer.as_str()).await;
-                    if origin == TokenOrigin::Cached
-                        && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
-                    {
-                        self.contents_tokens.lock().await.remove_rejected(&token);
-                        (token, _) = self
-                            .get_or_mint_repo_scoped_token(
-                                installation_id,
-                                repo,
-                                RepoTokenScope::ContentsRead,
-                            )
-                            .await?;
-                        response = self.send_get(path_ref, token.bearer.as_str()).await;
-                    }
-                    if matches!(response, Err(GithubError::HttpStatus { status: 401, .. })) {
-                        self.contents_tokens.lock().await.remove_rejected(&token);
-                    }
-                    response
-                },
-            )
-            .await?;
-        if reference.name != expected_ref {
-            return Ok(None);
-        }
-        Ok(reference.object.sha.parse().ok())
-    }
-}
-
-impl features::analyses::context_files::ContextFileReader for Client {
-    fn resolve_default_branch_head<'a>(
-        &'a self,
-        owner: &'a database::types::GithubLogin,
-        repository: &'a database::types::GithubRepoName,
-        installation_id: Option<database::types::PositiveBigint>,
-        default_branch: &'a str,
-    ) -> features::analyses::context_files::BranchHeadFuture<'a> {
-        Box::pin(async move {
-            match tokio::time::timeout(
-                OPERATION_TIMEOUT,
-                self.resolve_branch_head_inner(owner, repository, installation_id, default_branch),
-            )
-            .await
-            {
-                Ok(Ok(sha)) => sha,
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        %error,
-                        default_branch,
-                        "failed to resolve default branch head commit for loop context"
-                    );
-                    None
-                },
-                Err(_) => {
-                    tracing::warn!(
-                        default_branch,
-                        "timed out resolving default branch head commit for loop context"
-                    );
-                    None
-                },
-            }
-        })
-    }
-
-    fn fetch_context_file<'a>(
-        &'a self,
-        owner: &'a database::types::GithubLogin,
-        repository: &'a database::types::GithubRepoName,
-        installation_id: Option<database::types::PositiveBigint>,
-        file_path: &'a str,
-        commit_sha: database::types::Commit,
-        max_bytes: usize,
-    ) -> features::analyses::context_files::ContextFileFuture<'a> {
-        Box::pin(async move {
-            match self
-                .fetch_repo_file(
-                    owner,
-                    repository,
-                    installation_id,
-                    file_path,
-                    commit_sha.as_str(),
-                    max_bytes,
-                )
-                .await
-            {
-                Ok(RepoFileFetch { file: RepoFileLookup::Found(content), .. }) => {
-                    features::analyses::context_files::ContextFileFetch::Loaded(content)
-                },
-                Ok(RepoFileFetch { file: RepoFileLookup::NotFound, .. }) => {
-                    features::analyses::context_files::ContextFileFetch::Missing
-                },
-                Err(GithubError::ResponseTooLarge { bytes, .. }) => {
-                    features::analyses::context_files::ContextFileFetch::Oversized { bytes }
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        file_path,
-                        commit = commit_sha.as_str(),
-                        "failed to fetch loop context file"
-                    );
-                    features::analyses::context_files::ContextFileFetch::Unreadable
-                },
-            }
-        })
+fn parse_closing_pull_request(
+    pull: ClosingPullRequestNode,
+) -> Result<features::fixes::tracking::ClosingPullRequest, GithubError> {
+    let number = pull.number.try_into().map_err(|_| {
+        GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
+    })?;
+    match (pull.state.as_str(), pull.merged_at) {
+        ("OPEN", None) => Ok(features::fixes::tracking::ClosingPullRequest::Open(number)),
+        ("CLOSED", None) => Ok(features::fixes::tracking::ClosingPullRequest::Closed(number)),
+        ("MERGED", Some(at)) => {
+            let at =
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .map_err(|error| {
+                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
+                    })?;
+            let commit = pull.merge_commit.map(|merged| merged.oid.parse()).transpose().map_err(
+                |error| GithubError::InvalidResponse(format!("invalid pull mergeCommit: {error}")),
+            )?;
+            Ok(features::fixes::tracking::ClosingPullRequest::Merged(
+                database::queries::fixes::Merge { pull_request: number, at, commit },
+            ))
+        },
+        (state, _) => Err(GithubError::InvalidResponse(format!(
+            "pull request #{} has invalid state {state:?} or inconsistent mergedAt",
+            *number
+        ))),
     }
 }
 
@@ -3551,7 +3413,7 @@ fn parse_tracked_issue(
     response: TrackedIssueResponse,
     owner: &database::types::GithubLogin,
     repo: &database::types::GithubRepoName,
-) -> Result<features::loops::TrackedIssue, GithubError> {
+) -> Result<features::fixes::tracking::TrackedIssue, GithubError> {
     if let Some(error) = response.errors.first() {
         let mut message = error.message.clone();
         message.truncate(message.floor_char_boundary(ERROR_BODY_SNIPPET_MAX_BYTES));
@@ -3576,36 +3438,9 @@ fn parse_tracked_issue(
         if !pull.repository.name_with_owner.eq_ignore_ascii_case(&own) {
             continue;
         }
-        let state = match (pull.state.as_str(), pull.is_draft) {
-            ("OPEN", true) => features::loops::PullRequestState::Draft,
-            ("OPEN", false) => features::loops::PullRequestState::Open,
-            ("MERGED", _) => features::loops::PullRequestState::Merged,
-            ("CLOSED", _) => features::loops::PullRequestState::Closed,
-            (other, _) => {
-                return Err(GithubError::InvalidResponse(format!(
-                    "unexpected GitHub pull request state {other:?}"
-                )));
-            },
-        };
-        let number = pull.number.try_into().map_err(|_| {
-            GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
-        })?;
-        let merge = pull
-            .merged_at
-            .map(|at| {
-                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
-                    .map(|at| features::loops::Merge {
-                        at,
-                        commit: pull.merge_commit.and_then(|merged| merged.oid.parse().ok()),
-                    })
-                    .map_err(|error| {
-                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
-                    })
-            })
-            .transpose()?;
-        closed_by.push(features::loops::ClosingPullRequest { number, state, merge });
+        closed_by.push(parse_closing_pull_request(pull)?);
     }
-    Ok(features::loops::TrackedIssue { is_open, closed_by })
+    Ok(features::fixes::tracking::TrackedIssue { is_open, closed_by })
 }
 
 fn parse_issue_status_response(
@@ -4033,9 +3868,9 @@ mod tests {
                         )
                     }
                 } else if method == http::Method::POST && path == "/graphql" {
-                    let pull = |number: i32, state: &str, draft: bool, repo: &str| {
+                    let pull = |number: i32, state: &str, repo: &str| {
                         serde_json::json!({
-                            "number": number, "state": state, "isDraft": draft,
+                            "number": number, "state": state,
                             "repository": { "nameWithOwner": repo }
                         })
                     };
@@ -4049,8 +3884,8 @@ mod tests {
                         serde_json::json!({ "data": { "repository": { "issue": {
                             "state": "OPEN",
                             "closedByPullRequestsReferences": { "nodes": [
-                                pull(7, "OPEN", true, "lorenzolfm/garimpo"),
-                                pull(8, "OPEN", false, "someone/fork"),
+                                pull(7, "OPEN", "lorenzolfm/garimpo"),
+                                pull(8, "OPEN", "someone/fork"),
                                 null
                             ] }
                         } } } })
@@ -4159,6 +3994,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_closing_pull_request_has_a_merge_time_exactly_when_merged() {
+        let parse = |state: &str, at: Option<&str>, oid: Option<&str>| {
+            let pull = serde_json::json!({
+                "number": 8, "state": state, "mergedAt": at,
+                "mergeCommit": oid.map(|oid| serde_json::json!({ "oid": oid })),
+                "repository": { "nameWithOwner": "acme/shop" }
+            });
+            super::parse_closing_pull_request(serde_json::from_value(pull).unwrap())
+        };
+        let at = Some("1970-01-01T00:00:00Z");
+        let sha = "a".repeat(40);
+        let number = 8.try_into().unwrap();
+        for state in ["OPEN", "CLOSED"] {
+            assert!(parse(state, at, None).is_err());
+        }
+        assert!(parse("MERGED", None, Some(&sha)).is_err());
+        assert!(parse("MERGED", Some("invalid"), None).is_err());
+        assert!(parse("MERGED", at, Some("invalid")).is_err());
+        assert!(parse("UNKNOWN", None, None).is_err());
+        assert_eq!(
+            parse("CLOSED", None, None).unwrap(),
+            features::fixes::tracking::ClosingPullRequest::Closed(number)
+        );
+        for oid in [None, Some(sha.as_str())] {
+            let merge = database::queries::fixes::Merge {
+                pull_request: number,
+                at: time::OffsetDateTime::UNIX_EPOCH,
+                commit: oid.map(|raw| raw.parse().unwrap()),
+            };
+            assert_eq!(
+                parse("MERGED", at, oid).unwrap(),
+                features::fixes::tracking::ClosingPullRequest::Merged(merge)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_tracked_issue_names_the_pull_requests_of_its_repository_that_close_it() {
         let state = MockIssueGithubState::new();
@@ -4171,12 +4043,11 @@ mod tests {
         };
 
         let issue = track(3).await.unwrap();
-        let draft = features::loops::ClosingPullRequest {
-            merge: None,
-            number: 7.try_into().unwrap(),
-            state: features::loops::PullRequestState::Draft,
-        };
-        assert_eq!(issue, features::loops::TrackedIssue { is_open: true, closed_by: vec![draft] });
+        let open = features::fixes::tracking::ClosingPullRequest::Open(7.try_into().unwrap());
+        assert_eq!(
+            issue,
+            features::fixes::tracking::TrackedIssue { is_open: true, closed_by: vec![open] }
+        );
         let error = track(404).await.unwrap_err();
         assert!(error.to_string().contains("Could not resolve"), "{error}");
 
@@ -4805,152 +4676,6 @@ fkNCo6xzgu++DC8bJw==
             crate::github::client::RepoFileLookup::Found("slug = \"elo\"\n".to_owned())
         );
         assert_eq!(token_mints.load(std::sync::atomic::Ordering::SeqCst), 2);
-        server.abort();
-    }
-
-    #[test]
-    fn build_branch_ref_path_encodes_segments_and_rejects_traversal() {
-        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
-        let repo = database::types::GithubRepoName::try_from("elo").unwrap();
-        assert_eq!(
-            super::build_branch_ref_path(&owner, &repo, "main").unwrap(),
-            "/repos/lorenzolfm/elo/git/ref/heads/main"
-        );
-        assert_eq!(
-            super::build_branch_ref_path(&owner, &repo, "release/v1#2?x=1").unwrap(),
-            "/repos/lorenzolfm/elo/git/ref/heads/release/v1%232%3Fx%3D1"
-        );
-        for bad in ["", "/main", "main/", "a//b", ".", "..", "a/../b", "main\n"] {
-            assert!(super::build_branch_ref_path(&owner, &repo, bad).is_err(), "{bad}");
-        }
-    }
-
-    #[tokio::test]
-    async fn context_file_reader_classifies_loaded_missing_oversized_and_unreadable() {
-        use features::analyses::context_files::ContextFileReader as _;
-
-        const TEST_PKCS1_BODY: &str = concat!(
-            "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
-            "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
-            "kIox2uPp3Zji9WnfuZ6Qr7zsCEKAEvLOE2KMcvp+865SCk/UBC1KjFbgnRDOM5yF",
-            "DAFIIh3Qlg3MwajY5iq+VDFHblDcZXCocbmQFk1Q138tpPYYDN5srXYpzBp+r4TH",
-            "qDyL9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3",
-            "fXUip0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQABAoIBABf0x7niVyqn/spT",
-            "q3XbuUZJtL72bOCUaYKXHXVAHsHtXzzUBhrlmxANvOC7DZwcQM4sRhCM4nxBqLDo",
-            "00BDZ9GukyHaKsaPY4VitccIZn25TKdKtFBHq4J0qtszQnDqLT3IVOy9u3FTMnFf",
-            "ILhX/5oGgvcdhlmHgMIgMZ7cmA4yYwz7oa0ogXjtbFYp/edh5kEqcai7pNt8h/M4",
-            "ZmOu0bnwf5ucHxtK5WvkywZzh63bru3M0+XNuJ2tkLb96zvTkqcAqylX3cQu6g3O",
-            "ztClFMcZJoxOD5S4qIpzJ72P4ahwMklS3xKnUQngC2LQksP/ubznaEI+dYTBlyLh",
-            "2sQ7KsECgYEA6wz35Qo9S4nbezstJT+GR7MVWRccF4MPPQElwbSAnP/dJnx7XuCX",
-            "gQ+62ark0ZPnFINkc9MtXxZD1xO+BgFbZBHnFhCPQFPVioAhWOqp64OA/H3ZRsOn",
-            "7yIgPLqzUq2bzvarq9ygtQc4LbDxUcajtzbv3BaqAtIpeRY22YLc7w8CgYEAwHmO",
-            "L/K37Gqlie1Pa6WkTn0thPWyedPu4TbeZF+1gjkRfVeQlM50eCITH2wwzska9Mqe",
-            "1ncSrcGhwN5VGNX5Nve2jLBFRDl0CjdpUl+3V6RzViReJd9RPdiU+IOghyQGXnAr",
-            "sERR1/qfPbIXqqLc0v6Z4EEYvbbBKOGS8dEkAokCgYAh7qRWz0yb/BHQT3Gr/+it",
-            "rx+01c47YrMvdlvyA9HRWGqfpLbWsouMmS27QJ151+UzI+i7g8/3+yneAb6b9VQx",
-            "NRhsKgXUHoYkUWz+/hl7o2dai/xy58n1jrKisb0zgVaN4TRVQit9Fsa4aePcj1WR",
-            "HIAyAJ+Yeqh8D4XpjqfAZwKBgQCR55NxpXznKrDyLYLXB2nWVe37rITu9UlQUFel",
-            "nyfo33nymj5vj1Ga/7mfSFR3bNuSVUazLPBr5yzHF8NKYGna0U0AuV7IqQTd+cNN",
-            "PmGtfmwwEMGN1Aux5kyHVsCJsTViwYVcyW2BW+r6ydZG886R446iALbQmYkzhEvw",
-            "I6o4gQKBgH6mGwLYH0ri8WNrOwlGp1yZKR1Yh49nDcWbgB3vWeqHgpnqm0d2Tme9",
-            "gHMD4cnG+pdSSXpZHVLyuy2tIzPbtzotLfnB739WS+IH/kJvw/3sMSYtsA40q05t",
-            "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
-        );
-
-        let sha_hex = "8eb6fc8c243a142cb9cff81b559ad4b6ab2140a5";
-        let app =
-            axum::Router::new().fallback(move |method: http::Method, uri: http::Uri| async move {
-                use axum::response::IntoResponse as _;
-
-                if method == http::Method::POST
-                    && uri.path() == "/app/installations/777/access_tokens"
-                {
-                    return (
-                        http::StatusCode::CREATED,
-                        axum::Json(serde_json::json!({ "token": "ghs_contents_0" })),
-                    )
-                        .into_response();
-                }
-                if method == http::Method::GET
-                    && uri.path() == "/repos/lorenzolfm/elo/git/ref/heads/main"
-                {
-                    return (
-                        http::StatusCode::OK,
-                        axum::Json(serde_json::json!({
-                            "ref": "refs/heads/main",
-                            "object": { "sha": sha_hex }
-                        })),
-                    )
-                        .into_response();
-                }
-                if method == http::Method::GET {
-                    match uri.path() {
-                        "/repos/lorenzolfm/elo/contents/ok.md" => {
-                            return (http::StatusCode::OK, "hello\n").into_response();
-                        },
-                        "/repos/lorenzolfm/elo/contents/big.md" => {
-                            return (http::StatusCode::OK, "x".repeat(64)).into_response();
-                        },
-                        "/repos/lorenzolfm/elo/contents/huge.md" => {
-                            return (
-                                http::StatusCode::OK,
-                                "x".repeat(super::RESPONSE_BODY_MAX_BYTES + 1),
-                            )
-                                .into_response();
-                        },
-                        "/repos/lorenzolfm/elo/contents/bin.dat" => {
-                            return (http::StatusCode::OK, vec![0xff_u8, 0xfe_u8]).into_response();
-                        },
-                        _ => {},
-                    }
-                }
-                (http::StatusCode::NOT_FOUND, "not found").into_response()
-            });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            drop(axum::serve(listener, app).await);
-        });
-
-        let pem = format!(
-            "-----BEGIN RSA PRIVATE KEY-----\n{TEST_PKCS1_BODY}\n-----END RSA PRIVATE KEY-----\n"
-        );
-        let client = crate::github::client::Client::new(
-            database::types::PositiveBigint::try_from(123_456).unwrap(),
-            crate::github::jwt::AppPrivateKey::from_pem(&pem).unwrap(),
-            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap(),
-            "https://garimpo.example.test".parse().unwrap(),
-            None,
-        )
-        .unwrap();
-        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
-        let repo = database::types::GithubRepoName::try_from("elo").unwrap();
-        let inst = Some(database::types::PositiveBigint::try_from(777).unwrap());
-        let expected_sha: database::types::Commit = sha_hex.parse().unwrap();
-
-        let head = client.resolve_default_branch_head(&owner, &repo, inst, "main").await;
-        assert_eq!(head, Some(expected_sha));
-
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "ok.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Loaded("hello\n".to_owned())
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "missing.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Missing
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "big.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Oversized { bytes: Some(64) }
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "huge.md", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Oversized { bytes: None }
-        );
-        assert_eq!(
-            client.fetch_context_file(&owner, &repo, inst, "bin.dat", expected_sha, 32).await,
-            features::analyses::context_files::ContextFileFetch::Unreadable
-        );
         server.abort();
     }
 

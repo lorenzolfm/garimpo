@@ -48,17 +48,10 @@ pub trait Harness: Send + Sync {
 
 pub struct Ask<'a> {
     pub prompt: &'a str,
-    pub images: &'a [Image],
     pub result_schema_json: &'a str,
     pub mcp_url: &'a str,
     pub mcp_token: &'a str,
     pub turns_max: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Image {
-    pub label: String,
-    pub webp: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,15 +132,6 @@ impl Environment {
     pub(crate) fn apply(&self, command: &mut tokio::process::Command) {
         command.env_clear();
         command.envs(&self.0);
-    }
-
-    pub(crate) fn apply_away_from_home(
-        &self,
-        command: &mut tokio::process::Command,
-        home: &std::path::Path,
-    ) {
-        self.apply(command);
-        command.env_remove("CLAUDE_CONFIG_DIR").env("HOME", home);
     }
 }
 

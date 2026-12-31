@@ -162,7 +162,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   count must fit in a `u32`.
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks, the
-`runnerEntrypoint` and `axe-core` packages, and the deny, npm-audit, lint-base and
+`runnerEntrypoint` package, and the deny, npm-audit, lint-base and
 jobs-ignore-commit steps. It counts a check that the pull request skips as passed.
 On `main`, garimpo's `deploy` step publishes and deploys the images. GitHub Actions does it only
 when somebody starts `ci.yml` by hand. No workflow may use a self-hosted runner.

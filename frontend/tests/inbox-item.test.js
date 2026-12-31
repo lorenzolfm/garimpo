@@ -21,13 +21,13 @@ let http;
 let origin;
 /** @type {typeof import("../src/lib/inbox-item")} */
 let lib;
-/** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
+/** @type {typeof import("../src/lib/proto/garimpo/v1/inbox")} */
 let proto;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/analyses")} */
 let analyses;
 /** @type {{ method: string; request: any }[]} */
 let calls;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").GetInboxItemResponse} */
+/** @type {import("../src/lib/proto/garimpo/v1/inbox").GetInboxItemResponse} */
 let item;
 /** @type {Record<string, { code: number; message: string }>} */
 let refusals;
@@ -89,7 +89,7 @@ before(async () => {
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
   proto = /** @type {typeof proto} */ (
-    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts")
   );
   analyses = /** @type {typeof analyses} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts")
@@ -137,7 +137,7 @@ after(async () => {
 
 /** @param {number} option */
 function solution(option) {
-  const { SuggestionLevel: Level } = analyses;
+  const { SolutionLevel: Level } = analyses;
   return proto.InboxSolution.create({
     option,
     title: `Way ${option}`,
@@ -582,12 +582,22 @@ describe("old addresses", () => {
     }
   }
 
+  it("returns 404 for retired pages", async () => {
+    const id = "01900000-0000-7000-8000-000000000003";
+    for (const old of [
+      "/projects/elo/loops",
+      "/projects/elo/loops/1",
+      `/suggestions/${id}`,
+      `/inbox/suggestion/${id}`,
+    ]) {
+      assert.equal((await visit(old)).status, 404, old);
+    }
+  });
+
   it("lead to the item, and keep what they carried", async () => {
-    const suggestion = "01900000-0000-7000-8000-000000000003";
     await leadTo([
       [`/sentinel/${fingerprint}`, path],
       [`/sentinel/${fingerprint}?action=99`, `${path}?action=99`],
-      [`/suggestions/${suggestion}`, `/inbox/suggestion/${suggestion}`],
       ["/insights?focus=12", "/inbox/insight/12"],
       ["/insights?project=elo&signal=metrics&focus=12", "/inbox/insight/12"],
     ]);

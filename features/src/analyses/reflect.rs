@@ -61,7 +61,7 @@ async fn follow(
             })
             .await?;
         let mut closed = Vec::new();
-        for few in page.rows().chunks(crate::loops::TRACKED_TOGETHER_MAX) {
+        for few in page.rows().chunks(crate::fixes::tracking::TRACKED_TOGETHER_MAX) {
             let asked = few
                 .iter()
                 .map(|followed| {
@@ -76,7 +76,8 @@ async fn follow(
                     )
                 })
                 .collect();
-            for (followed, answer) in few.iter().zip(crate::loops::together(asked).await) {
+            for (followed, answer) in few.iter().zip(crate::fixes::tracking::together(asked).await)
+            {
                 match answer {
                     Ok(crate::insights::IssueState::Open) => {},
                     Ok(crate::insights::IssueState::Closed { closed_at }) => {
