@@ -2,6 +2,7 @@
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import GradeLabel from "$lib/components/inbox/GradeLabel.svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
+  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import Skeleton from "$lib/components/ui/Skeleton.svelte";
@@ -43,7 +44,12 @@
     "group flex items-center justify-between gap-2.5 rounded-control border " +
     "border-border-control bg-surface-subtle px-3 py-2 transition-colors " +
     "hover:border-fg-secondary hover:bg-surface-elevated";
-  const rowTitleClass = "truncate text-sm font-medium text-fg-primary group-hover:underline";
+  const rowTitleClass =
+    "line-clamp-2 break-words text-sm font-medium text-fg-primary group-hover:underline";
+  const capacityCellClass =
+    "min-w-0 rounded-control border border-border-subtle bg-surface-subtle px-2 py-2 " +
+    "text-center sm:px-1";
+  const capacityLabelClass = "font-mono text-xs text-fg-muted uppercase";
 
   function failureBadgeLabel(count: number): string {
     return `${count} recent ${count === 1 ? "failure" : "failures"}`;
@@ -70,26 +76,22 @@
 </script>
 
 {#snippet inlineError(problem: string, retryLabel: string)}
-  <div
-    role="status"
-    class="mt-3.5 flex flex-col gap-2.5 rounded-control border border-status-error-border
-           bg-status-error-bg px-3.5 py-3 text-xs"
-  >
-    <p class="leading-relaxed text-status-error-text">{problem}</p>
+  <div class="mt-3.5 space-y-2.5">
+    <AlertBanner tone="error">
+      <p class="text-xs leading-relaxed">{problem}</p>
+    </AlertBanner>
     {#if onRetry}
-      <div>
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          onclick={onRetry}
-          disabled={retrying}
-          aria-label={retryLabel}
-          class="min-h-9 disabled:cursor-wait disabled:opacity-70"
-        >
-          {retrying ? "Retrying…" : "Retry"}
-        </Button>
-      </div>
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        onclick={onRetry}
+        disabled={retrying}
+        aria-label={retryLabel}
+        class="disabled:cursor-wait disabled:opacity-70"
+      >
+        {retrying ? "Retrying…" : "Retry"}
+      </Button>
     {/if}
   </div>
 {/snippet}
@@ -174,17 +176,9 @@
               </p>
             {/if}
 
-            <dl
-              class="grid grid-cols-5 divide-x divide-border-subtle rounded-control border
-                     border-border-subtle bg-surface-subtle"
-            >
-              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
-                <dt
-                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
-                         sm:text-[10px] sm:tracking-wide"
-                >
-                  Online
-                </dt>
+            <dl class="grid grid-cols-2 gap-1.5 sm:grid-cols-5 md:grid-cols-3">
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Online</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -194,13 +188,8 @@
                   {cap.online}
                 </dd>
               </div>
-              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
-                <dt
-                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
-                         sm:text-[10px] sm:tracking-wide"
-                >
-                  Gated
-                </dt>
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Gated</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -210,13 +199,8 @@
                   {cap.gated}
                 </dd>
               </div>
-              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
-                <dt
-                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
-                         sm:text-[10px] sm:tracking-wide"
-                >
-                  Draining
-                </dt>
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Draining</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -226,13 +210,8 @@
                   {cap.draining}
                 </dd>
               </div>
-              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
-                <dt
-                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
-                         sm:text-[10px] sm:tracking-wide"
-                >
-                  Paused
-                </dt>
+              <div class={capacityCellClass}>
+                <dt class={capacityLabelClass}>Paused</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -242,13 +221,8 @@
                   {cap.paused}
                 </dd>
               </div>
-              <div class="min-w-0 px-0.5 py-2 text-center sm:px-1">
-                <dt
-                  class="truncate font-mono text-[9px] tracking-normal text-fg-muted uppercase
-                         sm:text-[10px] sm:tracking-wide"
-                >
-                  Offline
-                </dt>
+              <div class={[capacityCellClass, "col-span-2 sm:col-span-1"]}>
+                <dt class={capacityLabelClass}>Offline</dt>
                 <dd
                   class={[
                     "mt-0.5 font-mono text-sm font-semibold tabular-nums",
@@ -318,8 +292,8 @@
             />
             <a
               href="/runs?state=held"
-              class="inline-flex min-h-6 items-center rounded-full underline underline-offset-2
-                     transition-colors hover:decoration-2"
+              class="inline-flex min-h-11 items-center rounded-full underline underline-offset-2
+                     transition-colors hover:decoration-2 sm:min-h-9"
             >
               <StatusBadge
                 size="sm"
@@ -344,7 +318,7 @@
                 <li>
                   <a href={run.href} class={rowLinkClass}>
                     <div class="min-w-0 flex-1 space-y-0.5">
-                      <p class={rowTitleClass} title={`${run.projectSlug} #${run.id}`}>
+                      <p class={rowTitleClass}>
                         {run.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">#{run.id}</span>
                       </p>
@@ -450,7 +424,7 @@
                 <li>
                   <a href={item.href} class={rowLinkClass}>
                     <div class="min-w-0 flex-1 space-y-0.5">
-                      <p class={rowTitleClass} title={`${item.projectSlug} #${item.id}`}>
+                      <p class={rowTitleClass}>
                         {item.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">#{item.id}</span>
                       </p>
@@ -480,7 +454,7 @@
                         </span>
                       {/if}
                     </div>
-                    <p title={item.error} class="truncate font-mono text-xs text-status-error-text">
+                    <p class="font-mono text-xs break-words text-status-error-text">
                       {item.error}
                     </p>
                   </a>
@@ -547,7 +521,7 @@
                     <li>
                       <a href={insight.href} class={rowLinkClass}>
                         <div class="min-w-0 flex-1 space-y-0.5">
-                          <p class={rowTitleClass} title={insight.title}>
+                          <p class={rowTitleClass}>
                             {insight.title}
                           </p>
                           <p class="truncate font-mono text-xs text-fg-muted">
@@ -634,7 +608,7 @@
                 <li>
                   <a href={slot.href} class={rowLinkClass}>
                     <div class="min-w-0 flex-1 space-y-0.5">
-                      <p class={rowTitleClass} title={slot.projectSlug}>
+                      <p class={rowTitleClass}>
                         {slot.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">
                           · {slot.kind} · {slot.capacityUnit}
