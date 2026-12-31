@@ -179,6 +179,130 @@ describe("runs helpers", () => {
     );
   });
 
+  it("preserves valid text filter drafts across project and trigger dropdown changes", () => {
+    const current = {
+      projectId: "42",
+      state: /** @type {import("../src/lib/runs").RunStateFilter | null} */ ("held"),
+      branch: "release",
+      trigger: /** @type {import("../src/lib/runs").RunTriggerFilter | null} */ ("push"),
+      actor: "alice",
+      sha: "deadbeef",
+    };
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: " main ", actor: " bob ", sha: " A1B2C3D " },
+        { projectId: "7" },
+      ),
+      "/runs?project=7&state=held&branch=main&trigger=push&actor=bob&sha=a1b2c3d",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: " main ", actor: " bob ", sha: " A1B2C3D " },
+        { trigger: "pull_request" },
+      ),
+      "/runs?project=42&state=held&branch=main&trigger=pull-request&actor=bob&sha=a1b2c3d",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "bad ref", actor: "-bad", sha: "abc" },
+        { projectId: null },
+      ),
+      "/runs?state=held&branch=release&trigger=push&actor=alice&sha=deadbeef",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "feature/draft", actor: "bob", sha: "1234abcd" },
+        {
+          projectId: null,
+          state: null,
+          branch: null,
+          trigger: null,
+          actor: null,
+          sha: null,
+        },
+      ),
+      "/runs",
+    );
+
+    assert.equal(
+      runsLib.buildRunsFilterLinkUrl(
+        current,
+        { branch: "feature/draft", actor: "bob", sha: "abc" },
+        { branch: "feature/draft", actor: "bob", sha: "abc" },
+      ),
+      "/runs?project=42&state=held&branch=feature%2Fdraft&trigger=push&actor=bob&sha=abc",
+    );
+  });
+
+  it("builds deterministic focus candidates for held-run release and banner dismissal", () => {
+    assert.equal(runsLib.releaseRunButtonId("4821"), "release-run-4821");
+    assert.equal(runsLib.runRowLinkId("4821"), "run-link-4821");
+    assert.throws(() => runsLib.releaseRunButtonId("  "), /Invariant violation/);
+    assert.throws(() => runsLib.runRowLinkId(""), /Invariant violation/);
+
+    const middle = runsLib.captureHeldRunFocusNeighbors(["10", "20", "30"], "20");
+    assert.deepEqual(runsLib.releaseRunFocusCandidateIds(middle, "deleted", "10"), [
+      "release-run-30",
+      "release-run-10",
+      "run-link-20",
+      runsLib.RUNS_RELEASE_BANNER_LINK_ID,
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
+    assert.deepEqual(runsLib.releaseRunFocusCandidateIds(middle, "retained", "10"), [
+      "release-run-20",
+      "release-run-30",
+      "release-run-10",
+      "run-link-20",
+      runsLib.RUNS_RELEASE_BANNER_LINK_ID,
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
+
+    const onlyHeld = runsLib.captureHeldRunFocusNeighbors(["4821"], "4821");
+    assert.deepEqual(runsLib.releaseRunFocusCandidateIds(onlyHeld, "deleted", null), [
+      "run-link-4821",
+      runsLib.RUNS_RELEASE_BANNER_LINK_ID,
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
+
+    const manyHeld = Array.from({ length: 1100 }, (_, index) => String(index + 1));
+    for (const [releasing, nextId, prevId] of [
+      ["1", "2", null],
+      ["500", "501", "499"],
+      ["1100", null, "1099"],
+      ["2000", null, null],
+    ]) {
+      assert.ok(releasing !== null);
+      assert.deepEqual(runsLib.captureHeldRunFocusNeighbors(manyHeld, releasing), {
+        deletingId: releasing,
+        nextId,
+        prevId,
+      });
+    }
+
+    assert.deepEqual(
+      runsLib.dismissReleaseBannerFocusCandidateIds(
+        { kind: "started_another", runId: "4820", startedRunId: "4822" },
+        "4821",
+      ),
+      ["run-link-4820", "run-link-4822", "run-link-4821", runsLib.RUNS_FILTER_FALLBACK_ID],
+    );
+    assert.deepEqual(
+      runsLib.dismissReleaseBannerFocusCandidateIds({ kind: "released", runId: "4820" }, "4820"),
+      ["run-link-4820", runsLib.RUNS_FILTER_FALLBACK_ID],
+    );
+    assert.deepEqual(runsLib.dismissReleaseBannerFocusCandidateIds(null, null), [
+      runsLib.RUNS_FILTER_FALLBACK_ID,
+    ]);
+  });
+
   it("identifies rerunnable job states", () => {
     for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
       assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);
@@ -765,6 +889,11 @@ describe("runs list page", () => {
     assert.match(body, /Run now/);
     assert.match(body, /was no longer held:[\s\S]*?#4820[\s\S]*?View run #4822/);
     assert.match(body, /href="\/runs\/4822"/);
+    assert.match(body, /id="runs-filter-project"/);
+    assert.match(body, /id="runs-release-banner-link"/);
+    assert.match(body, /id="run-link-4821"/);
+    assert.match(body, /id="run-link-141"/);
+    assert.match(body, /<button[^>]*id="release-run-4821"[^>]*aria-describedby="run-link-4821"/);
     assert.equal((body.match(/Run now/g) ?? []).length, 1);
   });
 
