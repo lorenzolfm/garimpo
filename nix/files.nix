@@ -123,6 +123,7 @@ let
       frontend = fileset.difference frontend (present [
         "frontend/.prettierignore"
         "frontend/.prettierrc"
+        "frontend/scripts/run-tests.js"
         "frontend/tests"
       ]);
     };

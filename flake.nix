@@ -1410,9 +1410,14 @@
             nativeBuildInputs = [ pkgs.protobuf ];
             buildPhase = ''
               runHook preBuild
-              npm run check
-              npm run format:check
-              npm test
+              npm run sync
+              (
+                ${import ./nix/side-by-side.nix}
+                start check npm run check:only
+                start format npm run format:check
+                start test npm run test:only
+                finish "webCheck failed"
+              )
               runHook postBuild
             '';
             installPhase = ''

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 import { CargoLog } from "../src/lib/cargo-log.ts";
 import { resolveHorizontalLogNav, resolveRovingNavKey } from "../src/lib/log-keyboard-nav.ts";
 
@@ -16,11 +16,7 @@ let runLog;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   runs = /** @type {typeof import("../src/lib/runs")} */ (
     await vite.ssrLoadModule("/src/lib/runs.ts")

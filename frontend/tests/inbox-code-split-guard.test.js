@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
 const ITEM_DETAIL = path.join(SRC_DIR, "lib", "components", "inbox", "ItemDetail.svelte");
@@ -189,11 +189,7 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
   let AdminPermissionsPage;
 
   before(async () => {
-    vite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    vite = await createTestViteServer({ appType: "custom" });
     ({ render } = await vite.ssrLoadModule("svelte/server"));
     stepUpLib = /** @type {typeof stepUpLib} */ (await vite.ssrLoadModule("/src/lib/step-up.ts"));
     stepUpModalMod = /** @type {typeof stepUpModalMod} */ (
