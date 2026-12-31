@@ -66,8 +66,7 @@ async fn send_report(
         &report.project,
         crate::github::external_id(target),
         &report.run.head_sha,
-        report.existing_check_run_id,
-        is_retry,
+        crate::github::CheckRunTargetState::for_delivery(report.existing_check_run_id, is_retry),
         &request,
     )
     .await

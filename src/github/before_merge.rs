@@ -162,6 +162,7 @@ async fn report(
     pool: &database::Pool,
     project: &database::queries::ci_projects::Project,
     head: database::types::Commit,
+    is_retry: bool,
 ) -> Result<Plan, crate::outbox::Error> {
     let project_id = project.id;
     let (snapshots, existing) = pool
@@ -201,16 +202,53 @@ async fn report(
         project,
         format!("before-merge-{}", head.as_str()),
         &head,
-        existing,
-        false,
+        crate::github::CheckRunTargetState::for_delivery(existing, is_retry),
         &request,
     )
     .await
     .map_err(|error| error.operator_summary())?;
-    if sent.created {
+    if sent.needs_persist {
         Ok(Plan::Created { project_id, head, id: sent.check_run_id })
     } else {
         Ok(Plan::Skip)
+    }
+}
+
+async fn prepare_update(
+    context: crate::outbox::Context,
+    is_retry: bool,
+    message: features::before_merge::Update,
+) -> Result<Plan, crate::outbox::Error> {
+    let Some(github) = context.github else {
+        return Err("GitHub App is not configured for checklist updates".into());
+    };
+    let project_id = database::types::ProjectId::try_from(message.project_id)?;
+    let pool = context.database.pool();
+    let project = pool
+        .read(async move |connection| {
+            database::queries::ci_projects::find_project_by_id(connection, project_id).await
+        })
+        .await?;
+    let Some(project) = project.filter(|project| project.enabled && project.before_merge_check)
+    else {
+        return Ok(Plan::Skip);
+    };
+    match message.work {
+        features::before_merge::Work::Backfill(page) => backfill(&github, &project, page).await,
+        features::before_merge::Work::Refresh(after) => Ok(Plan::Refresh {
+            project_id,
+            after: after.as_deref().map(database::types::Commit::try_from).transpose()?,
+        }),
+        features::before_merge::Work::Report(sha) => {
+            report(
+                &github,
+                &pool,
+                &project,
+                database::types::Commit::try_from(sha.as_str())?,
+                is_retry,
+            )
+            .await
+        },
     }
 }
 
@@ -222,31 +260,15 @@ impl crate::outbox::Prepared for features::before_merge::Update {
         context: crate::outbox::Context,
         message: Self,
     ) -> Result<Self::Plan, crate::outbox::Error> {
-        let Some(github) = context.github else {
-            return Err("GitHub App is not configured for checklist updates".into());
-        };
-        let project_id = database::types::ProjectId::try_from(message.project_id)?;
-        let pool = context.database.pool();
-        let project = pool
-            .read(async move |connection| {
-                database::queries::ci_projects::find_project_by_id(connection, project_id).await
-            })
-            .await?;
-        let Some(project) = project.filter(|project| project.enabled && project.before_merge_check)
-        else {
-            return Ok(Plan::Skip);
-        };
-        match message.work {
-            features::before_merge::Work::Backfill(page) => backfill(&github, &project, page).await,
-            features::before_merge::Work::Refresh(after) => Ok(Plan::Refresh {
-                project_id,
-                after: after.as_deref().map(database::types::Commit::try_from).transpose()?,
-            }),
-            features::before_merge::Work::Report(sha) => {
-                report(&github, &pool, &project, database::types::Commit::try_from(sha.as_str())?)
-                    .await
-            },
-        }
+        prepare_update(context, false, message).await
+    }
+
+    async fn prepare_attempt(
+        context: crate::outbox::Context,
+        tries: database::queries::outbox::Try,
+        message: Self,
+    ) -> Result<Self::Plan, crate::outbox::Error> {
+        prepare_update(context, tries.get() > 1, message).await
     }
 
     async fn commit(

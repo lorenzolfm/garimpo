@@ -9858,3 +9858,57 @@ async fn check_run_retry_after_timeout_reconciles_existing_check_run_by_external
         .count();
     assert_eq!(created_eval_count, 1);
 }
+
+#[tokio::test]
+async fn in_progress_reconciles_existing_check_run_after_queued_timeout_and_skip() {
+    let harness = WalkingHarness::start(false).await;
+    harness
+        .mock_state
+        .timeout_first_check_run_create_after_creating
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let head_sha = "d".repeat(40);
+    let accepted = push_commit(&harness, "main", &head_sha).await;
+    let job_id = accepted["job_id"].as_i64().unwrap();
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            if !harness.mock_state.created_check_runs.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    tokio::time::timeout(WAIT_MAX * 2, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.path.ends_with("/check-runs/9000")
+                    && req.body["status"] == "in_progress"
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let created_eval_count = harness
+        .mock_state
+        .created_check_runs
+        .lock()
+        .await
+        .iter()
+        .filter(|run| run.name == "garimpo / nix-eval")
+        .count();
+    assert_eq!(created_eval_count, 1);
+}

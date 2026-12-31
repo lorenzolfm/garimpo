@@ -67,25 +67,36 @@ impl Drop for LeaseDropGuard {
         else {
             return;
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            drop(handle.spawn(async move {
-                if let Err(release_error) = database::within(
-                    database::Budget::of(1),
-                    features::ci_runs::release_unstarted_lease(
-                        &database, worker_id, job_id, lease_id,
-                    ),
-                )
-                .await
-                {
-                    tracing::error!(
-                        worker_id = *worker_id,
-                        job_id = *job_id,
-                        lease_id = lease_id.get(),
-                        error = %release_error,
-                        "failed to release unstarted lease after lease_job cancellation"
-                    );
-                }
-            }));
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                drop(handle.spawn(async move {
+                    if let Err(release_error) = database::within(
+                        database::Budget::of(1),
+                        features::ci_runs::release_unstarted_lease(
+                            &database, worker_id, job_id, lease_id,
+                        ),
+                    )
+                    .await
+                    {
+                        tracing::error!(
+                            worker_id = *worker_id,
+                            job_id = *job_id,
+                            lease_id = lease_id.get(),
+                            error = %release_error,
+                            "failed to release unstarted lease after lease_job cancellation"
+                        );
+                    }
+                }));
+            },
+            Err(error) => {
+                tracing::error!(
+                    worker_id = *worker_id,
+                    job_id = *job_id,
+                    lease_id = lease_id.get(),
+                    %error,
+                    "no tokio runtime available to release unstarted lease on drop"
+                );
+            },
         }
     }
 }
@@ -2344,7 +2355,6 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         match self.mint_clone_token(&mut project).await {
                             Ok(clone_token) => clone_token,
                             Err(status) => {
-                                lease_guard.disarm();
                                 if let Err(release_error) =
                                     features::ci_runs::release_unstarted_lease(
                                         &self.state.database,
@@ -2361,6 +2371,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                         "failed to release unstarted lease after clone token error"
                                     );
                                 }
+                                lease_guard.disarm();
                                 return Err(status);
                             },
                         }
@@ -2417,7 +2428,6 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                 cache_substituter.as_ref().map(|substituter| &*substituter.url),
                             ),
                             Err(error) => {
-                                lease_guard.disarm();
                                 if let Err(release_error) =
                                     features::ci_runs::release_unstarted_lease(
                                         &self.state.database,
@@ -2434,6 +2444,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                         "failed to release lease without its cache machines"
                                     );
                                 }
+                                lease_guard.disarm();
                                 return Err(crate::grpc::retried_database_status(&error));
                             },
                         }
@@ -7619,7 +7630,10 @@ mod tests {
         );
 
         lease_task.abort();
-        drop(lease_task.await);
+        let Err(join_error) = lease_task.await else {
+            panic!("expected lease_task cancellation");
+        };
+        assert!(join_error.is_cancelled(), "expected lease_task cancellation, got {join_error:?}");
 
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {

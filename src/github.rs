@@ -163,8 +163,28 @@ fn split_annotation_batches(
 #[derive(Clone, Copy)]
 struct SentCheckRun {
     check_run_id: database::types::PositiveBigint,
-    created: bool,
+    needs_persist: bool,
     refreshed_installation_id: Option<database::types::PositiveBigint>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckRunTargetState {
+    Known(database::types::PositiveBigint),
+    CreateNew,
+    ReconcileOrCreate,
+}
+
+impl CheckRunTargetState {
+    const fn for_delivery(
+        existing: Option<database::types::PositiveBigint>,
+        reconcile_if_missing: bool,
+    ) -> Self {
+        match existing {
+            Some(check_run_id) => Self::Known(check_run_id),
+            None if reconcile_if_missing => Self::ReconcileOrCreate,
+            None => Self::CreateNew,
+        }
+    }
 }
 
 fn external_id(target: features::github::CheckRunTarget) -> String {
@@ -182,41 +202,49 @@ async fn send_check_run(
     project: &database::queries::ci_projects::Project,
     external_id: String,
     head_sha: &database::types::Commit,
-    existing_check_run_id: Option<database::types::PositiveBigint>,
-    is_retry: bool,
+    target_state: CheckRunTargetState,
     request: &crate::github::client::UpdateCheckRunRequest,
 ) -> Result<SentCheckRun, crate::github::client::GithubError> {
     let mut installation_id = project.installation_id;
     let owner = &project.github_owner;
     let repo = &project.github_repo;
-    if let Some(check_run_id) = existing_check_run_id {
-        let refreshed_installation_id =
-            github.update_check_run(installation_id, owner, repo, check_run_id, request).await?;
-        return Ok(SentCheckRun { check_run_id, created: false, refreshed_installation_id });
-    }
     let mut listed_refreshed = None;
-    if is_retry {
-        let listed = github
-            .list_commit_check_runs(installation_id, owner, repo, head_sha, &request.name)
-            .await?;
-        if let Some(fresh_id) = listed.refreshed_installation_id {
-            installation_id = Some(fresh_id);
-            listed_refreshed = Some(fresh_id);
-        }
-        if let Some(found) = listed
-            .check_runs
-            .into_iter()
-            .filter(|run| run.external_id.as_deref() == Some(external_id.as_str()))
-            .max_by_key(|run| *run.id)
-        {
-            let updated_refreshed =
-                github.update_check_run(installation_id, owner, repo, found.id, request).await?;
+    match target_state {
+        CheckRunTargetState::Known(check_run_id) => {
+            let refreshed_installation_id = github
+                .update_check_run(installation_id, owner, repo, check_run_id, request)
+                .await?;
             return Ok(SentCheckRun {
-                check_run_id: found.id,
-                created: true,
-                refreshed_installation_id: updated_refreshed.or(listed_refreshed),
+                check_run_id,
+                needs_persist: false,
+                refreshed_installation_id,
             });
-        }
+        },
+        CheckRunTargetState::ReconcileOrCreate => {
+            let listed = github
+                .list_commit_check_runs(installation_id, owner, repo, head_sha, &request.name)
+                .await?;
+            if let Some(fresh_id) = listed.refreshed_installation_id {
+                installation_id = Some(fresh_id);
+                listed_refreshed = Some(fresh_id);
+            }
+            if let Some(found) = listed
+                .check_runs
+                .into_iter()
+                .filter(|run| run.external_id.as_deref() == Some(external_id.as_str()))
+                .max_by_key(|run| *run.id)
+            {
+                let updated_refreshed = github
+                    .update_check_run(installation_id, owner, repo, found.id, request)
+                    .await?;
+                return Ok(SentCheckRun {
+                    check_run_id: found.id,
+                    needs_persist: true,
+                    refreshed_installation_id: updated_refreshed.or(listed_refreshed),
+                });
+            }
+        },
+        CheckRunTargetState::CreateNew => {},
     }
     let request = crate::github::client::CreateCheckRunRequest {
         name: request.name.clone(),
@@ -230,7 +258,7 @@ async fn send_check_run(
         github.create_check_run(installation_id, owner, repo, &request).await?;
     Ok(SentCheckRun {
         check_run_id,
-        created: true,
+        needs_persist: true,
         refreshed_installation_id: refreshed_installation_id.or(listed_refreshed),
     })
 }
@@ -1488,11 +1516,11 @@ async fn persist_check_run_outcome(
     let check_run_id = sent.check_run_id;
     let refreshed_installation_id =
         sent.refreshed_installation_id.filter(|&fresh_id| Some(fresh_id) != installation_id);
-    if sent.created || refreshed_installation_id.is_some() {
+    if sent.needs_persist || refreshed_installation_id.is_some() {
         let project_id = project.id;
         let (check_outcome, install_outcome) = pool
             .write(async move |connection| {
-                let check_outcome = if sent.created {
+                let check_outcome = if sent.needs_persist {
                     Some(match target {
                         features::github::CheckRunTarget::Job(job_id) => {
                             database::queries::ci_runs::set_job_github_check_run_id(
@@ -1742,13 +1770,16 @@ async fn report_job_check_run_inner(
         output,
     };
     let target = features::github::CheckRunTarget::Job(job_id);
+    let target_state = CheckRunTargetState::for_delivery(
+        check_context.job.github_check_run_id,
+        is_retry || stage != features::github::CheckRunStage::Queued,
+    );
     let mut outcome = send_check_run(
         github,
         &check_context.project,
         external_id(target),
         &check_context.run.head_sha,
-        check_context.job.github_check_run_id,
-        is_retry,
+        target_state,
         &request,
     )
     .await;
@@ -1769,8 +1800,7 @@ async fn report_job_check_run_inner(
             &check_context.project,
             external_id(target),
             &check_context.run.head_sha,
-            check_context.job.github_check_run_id,
-            is_retry,
+            target_state,
             &request,
         )
         .await;
@@ -1908,13 +1938,16 @@ async fn report_run_check_run_inner(
         output,
     };
     let target = features::github::CheckRunTarget::Run(run_id);
+    let target_state = CheckRunTargetState::for_delivery(
+        check_context.run.github_check_run_id,
+        is_retry || stage != features::github::CheckRunStage::Queued,
+    );
     let outcome = send_check_run(
         github,
         &check_context.project,
         external_id(target),
         &check_context.run.head_sha,
-        check_context.run.github_check_run_id,
-        is_retry,
+        target_state,
         &request,
     )
     .await;

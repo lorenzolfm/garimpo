@@ -61,6 +61,15 @@ pub trait Prepared: features::outbox::Message {
         context: Context,
         message: Self,
     ) -> impl Future<Output = Result<Self::Plan, Error>> + Send;
+
+    fn prepare_attempt(
+        context: Context,
+        _tries: database::queries::outbox::Try,
+        message: Self,
+    ) -> impl Future<Output = Result<Self::Plan, Error>> + Send {
+        Self::prepare(context, message)
+    }
+
     fn commit(
         connection: &mut database::WriteConnection<'_>,
         plan: &Self::Plan,
@@ -218,13 +227,15 @@ fn deliver_prepared<M: Prepared>(
     deadline: tokio::time::Instant,
 ) -> Delivery {
     Box::pin(async move {
-        let hold = claimed.hold();
+        let (hold, tries) = (claimed.hold(), claimed.tries());
         let message = match decoded::<M>(claimed.into_payload()) {
             Ok(message) => message,
             Err(failed) => return failed,
         };
         let handled = async {
-            let plan = database::within(M::TRANSACTIONS, M::prepare(context, message)).await?;
+            let plan =
+                database::within(M::TRANSACTIONS, M::prepare_attempt(context, tries, message))
+                    .await?;
             writes
                 .write(async move |connection| {
                     if !database::queries::outbox::finish(connection, hold).await? {
