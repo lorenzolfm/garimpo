@@ -362,7 +362,11 @@ describe("failure cause chart", () => {
       ["network", "Network"],
     ])) {
       const desc = failures.failureCauseDescription(cause);
-      assert.match(body, new RegExp(`title="${desc.replaceAll(".", "\\.")}"`));
+      assert.doesNotMatch(body, /<th[^>]*\btitle=/);
+      assert.match(
+        body,
+        new RegExp(`role="tooltip"[^>]*>[\\s\\S]*?${desc.replaceAll(".", "\\.")}`),
+      );
       assert.match(body, new RegExp(`aria-label="${label} info"`));
     }
     assert.match(body, /<td[^>]*text-right[^>]*>10<\/td>/);

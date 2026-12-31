@@ -136,7 +136,18 @@ describe("DiagnosticSection and DataTable chrome", () => {
           'class="[^"]*\\bborder\\b[^"]*\\bborder-border-subtle\\b[^"]*"',
       ),
     );
-    assert.match(body, /<summary\b[^>]*class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+    assert.doesNotMatch(body, /<details\b[^>]*class="[^"]*\boverflow-hidden\b[^"]*"/);
+    assert.match(
+      body,
+      new RegExp(
+        '<summary\\b[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\brounded-control\\b[^"]*' +
+          '\\bgroup-open:rounded-b-none\\b[^"]*\\bsm:min-h-9\\b[^"]*"',
+      ),
+    );
+    assert.match(
+      body,
+      /<div[^>]*class="[^"]*\boverflow-hidden\b[^"]*\brounded-b-control\b[^"]*\bborder-t\b[^"]*"/,
+    );
     assert.match(body, /Cargo commands \(3\)/);
     assert.match(body, /38\.45s total/);
 

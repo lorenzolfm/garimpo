@@ -41,6 +41,35 @@
     | { readonly kind: "toggle"; readonly columnIndex: number }
     | { readonly kind: "dismiss" };
 
+  export type TableTooltipPlacement = "bottom" | "top";
+
+  export interface TableTooltipRect {
+    readonly top: number;
+    readonly right: number;
+    readonly bottom: number;
+    readonly left: number;
+  }
+
+  export interface TableTooltipSize {
+    readonly width: number;
+    readonly height: number;
+  }
+
+  export interface TableTooltipViewport {
+    readonly width: number;
+    readonly height: number;
+  }
+
+  export interface TableTooltipPosition {
+    readonly left: number;
+    readonly top: number;
+    readonly placement: TableTooltipPlacement;
+  }
+
+  export const TOOLTIP_VIEWPORT_MARGIN_PX = 8;
+  export const TOOLTIP_FALLBACK_WIDTH_PX = 224;
+  export const TOOLTIP_FALLBACK_HEIGHT_PX = 40;
+
   const COLUMNS_MAX = 32;
 
   type HorizontalScrollMetrics = Pick<HTMLElement, "scrollLeft" | "clientWidth" | "scrollWidth">;
@@ -173,6 +202,65 @@
     }
     return next;
   }
+
+  export function isRectVisibleInBounds(rect: TableTooltipRect, bounds: TableTooltipRect): boolean {
+    return (
+      rect.right > bounds.left &&
+      rect.left < bounds.right &&
+      rect.bottom > bounds.top &&
+      rect.top < bounds.bottom
+    );
+  }
+
+  export function computeTableTooltipPosition(
+    triggerRect: TableTooltipRect,
+    tooltipSize: TableTooltipSize,
+    viewport: TableTooltipViewport,
+    align: "left" | "right" = "left",
+  ): TableTooltipPosition {
+    const margin = TOOLTIP_VIEWPORT_MARGIN_PX;
+    const viewportWidth =
+      Number.isFinite(viewport.width) && viewport.width > 0 ? viewport.width : 0;
+    const viewportHeight =
+      Number.isFinite(viewport.height) && viewport.height > 0 ? viewport.height : 0;
+    const rawWidth =
+      Number.isFinite(tooltipSize.width) && tooltipSize.width > 0
+        ? tooltipSize.width
+        : TOOLTIP_FALLBACK_WIDTH_PX;
+    const rawHeight =
+      Number.isFinite(tooltipSize.height) && tooltipSize.height > 0
+        ? tooltipSize.height
+        : TOOLTIP_FALLBACK_HEIGHT_PX;
+    const width =
+      viewportWidth > margin * 2 ? Math.min(rawWidth, viewportWidth - margin * 2) : rawWidth;
+    const height = rawHeight;
+
+    const preferredLeft = align === "right" ? triggerRect.right - width : triggerRect.left;
+    const maxLeft = Math.max(margin, viewportWidth - margin - width);
+    const left = Math.round(Math.min(Math.max(preferredLeft, margin), maxLeft));
+
+    const belowTop = triggerRect.bottom;
+    const aboveTop = triggerRect.top - height;
+    const fitsBelow = belowTop + height <= viewportHeight - margin;
+    const fitsAbove = aboveTop >= margin;
+    const spaceBelow = viewportHeight - triggerRect.bottom;
+    const spaceAbove = triggerRect.top;
+
+    let placement: TableTooltipPlacement;
+    let rawTop: number;
+    if (fitsBelow || (!fitsAbove && spaceBelow >= spaceAbove)) {
+      placement = "bottom";
+      rawTop = belowTop;
+    } else {
+      placement = "top";
+      rawTop = aboveTop;
+    }
+
+    const maxTop = Math.max(margin, viewportHeight - margin - height);
+    const top = Math.round(Math.min(Math.max(rawTop, margin), maxTop));
+
+    return { left, top, placement };
+  }
 </script>
 
 <script lang="ts">
@@ -238,6 +326,7 @@
   let tableEl = $state<HTMLTableElement | undefined>(undefined);
   let scrollState = $state.raw<TableScrollState>(NO_TABLE_SCROLL_STATE);
   let tooltipState = $state.raw<TableTooltipState>(CLOSED_TABLE_TOOLTIP_STATE);
+  let tooltipPosition = $state.raw<TableTooltipPosition | null>(null);
 
   const densityStyles: Record<DataTableDensity, DataTableDensityStyle> = {
     default: {
@@ -399,11 +488,72 @@
     });
   });
 
+  function syncTooltipPosition(columnIndex: number): void {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const wrapper = tableEl?.tHead?.querySelector(`[data-col-tooltip="${columnIndex}"]`);
+    const trigger = wrapper?.querySelector("button");
+    const tooltipEl = wrapper?.querySelector('[role="tooltip"]');
+    if (!(trigger instanceof HTMLElement)) {
+      dispatchTooltip({ kind: "dismiss" });
+      return;
+    }
+
+    const triggerRect = trigger.getBoundingClientRect();
+    const viewportBounds: TableTooltipRect = {
+      top: 0,
+      left: 0,
+      right: window.innerWidth,
+      bottom: window.innerHeight,
+    };
+    if (!isRectVisibleInBounds(triggerRect, viewportBounds)) {
+      dispatchTooltip({ kind: "dismiss" });
+      return;
+    }
+    if (scrollContainerEl) {
+      const scrollerRect = scrollContainerEl.getBoundingClientRect();
+      if (!isRectVisibleInBounds(triggerRect, scrollerRect)) {
+        dispatchTooltip({ kind: "dismiss" });
+        return;
+      }
+    }
+
+    const tooltipRect = tooltipEl instanceof HTMLElement ? tooltipEl.getBoundingClientRect() : null;
+    const align = columns[columnIndex]?.align ?? "left";
+    const nextPos = computeTableTooltipPosition(
+      triggerRect,
+      {
+        width: tooltipRect ? tooltipRect.width : TOOLTIP_FALLBACK_WIDTH_PX,
+        height: tooltipRect ? tooltipRect.height : TOOLTIP_FALLBACK_HEIGHT_PX,
+      },
+      { width: window.innerWidth, height: window.innerHeight },
+      align,
+    );
+    const currentPos = untrack(() => tooltipPosition);
+    if (
+      !currentPos ||
+      currentPos.left !== nextPos.left ||
+      currentPos.top !== nextPos.top ||
+      currentPos.placement !== nextPos.placement
+    ) {
+      tooltipPosition = nextPos;
+    }
+  }
+
   $effect(() => {
     if (tooltipState.kind !== "open" || typeof window === "undefined") {
+      tooltipPosition = null;
       return;
     }
     const activeIndex = tooltipState.columnIndex;
+    const scroller = scrollContainerEl;
+
+    syncTooltipPosition(activeIndex);
+
+    function handleViewportChange() {
+      syncTooltipPosition(activeIndex);
+    }
 
     function handleWindowKeydown(event: KeyboardEvent) {
       if (event.key === "Escape") {
@@ -423,9 +573,15 @@
       }
     }
 
+    scroller?.addEventListener("scroll", handleViewportChange, { passive: true });
+    window.addEventListener("scroll", handleViewportChange, { passive: true, capture: true });
+    window.addEventListener("resize", handleViewportChange, { passive: true });
     window.addEventListener("keydown", handleWindowKeydown);
     window.addEventListener("pointerdown", handleWindowPointerDown);
     return () => {
+      scroller?.removeEventListener("scroll", handleViewportChange);
+      window.removeEventListener("scroll", handleViewportChange, true);
+      window.removeEventListener("resize", handleViewportChange);
       window.removeEventListener("keydown", handleWindowKeydown);
       window.removeEventListener("pointerdown", handleWindowPointerDown);
     };
@@ -445,6 +601,11 @@
         (next.columnIndex !== current.columnIndex || next.reason !== current.reason))
     ) {
       tooltipState = next;
+      if (next.kind === "open") {
+        syncTooltipPosition(next.columnIndex);
+      } else {
+        tooltipPosition = null;
+      }
     }
   }
 
@@ -516,9 +677,9 @@
               {#if column.title !== undefined}
                 {@const tooltipId = `${uid}-col-tip-${index}`}
                 {@const open = isTooltipOpen(index)}
+                {@const activePosition = open ? tooltipPosition : null}
                 <th
                   scope="col"
-                  title={column.title}
                   data-tooltip-open={open ? "true" : undefined}
                   class={[
                     resolved.style.headerCell,
@@ -551,9 +712,10 @@
                       onblur={() => dispatchTooltip({ kind: "blur", columnIndex: index })}
                       onclick={() => dispatchTooltip({ kind: "toggle", columnIndex: index })}
                       onkeydown={(event) => handleTooltipKeydown(event, index)}
-                      class="-my-1 inline-flex h-6 w-6 shrink-0 items-center justify-center
-                             rounded-full text-fg-muted transition-colors hover:text-fg-primary
-                             focus-visible:text-fg-primary"
+                      class="data-table-tooltip-trigger -mx-2.5 -my-3 inline-flex h-11 w-11
+                             shrink-0 items-center justify-center rounded-full text-fg-muted
+                             transition-colors hover:text-fg-primary focus-visible:text-fg-primary
+                             sm:mx-0 sm:-my-1 sm:h-6 sm:w-6"
                     >
                       <svg
                         aria-hidden="true"
@@ -572,12 +734,18 @@
                       id={tooltipId}
                       role="tooltip"
                       data-visible={open ? "true" : "false"}
+                      data-placement={activePosition?.placement ?? "bottom"}
+                      style={activePosition
+                        ? `left: ${activePosition.left}px; top: ${activePosition.top}px;`
+                        : undefined}
                       class={[
-                        "absolute top-full z-30 w-56 pt-1.5 text-left font-sans text-xs " +
+                        "fixed z-50 w-56 max-w-[calc(100vw-1rem)] text-left font-sans text-xs " +
                           "font-normal tracking-normal normal-case whitespace-normal " +
                           "transition-opacity duration-150",
-                        column.align === "right" ? "right-0" : "left-0",
-                        open ? "visible opacity-100" : "invisible pointer-events-none opacity-0",
+                        activePosition?.placement === "top" ? "pb-1.5" : "pt-1.5",
+                        open && activePosition !== null
+                          ? "visible opacity-100"
+                          : "pointer-events-none invisible top-0 left-0 opacity-0",
                       ]}
                     >
                       <span
@@ -642,6 +810,15 @@
 {/if}
 
 <style>
+  @media (pointer: coarse) {
+    .data-table-tooltip-trigger {
+      width: 2.75rem;
+      height: 2.75rem;
+      margin-block: -0.75rem;
+      margin-inline: -0.625rem;
+    }
+  }
+
   .data-table-frame thead th[data-tooltip-open="true"] {
     position: relative;
     z-index: 30;
