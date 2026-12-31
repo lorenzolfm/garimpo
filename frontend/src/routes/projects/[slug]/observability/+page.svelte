@@ -1,9 +1,10 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
-  import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
-  import { navigating, page } from "$app/state";
+  import { afterNavigate, goto } from "$app/navigation";
   import AnalysisPanel from "$lib/components/analyses/AnalysisPanel.svelte";
-  import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
+  import DashboardHost, {
+    type PerformanceDashboardHostState,
+  } from "$lib/components/performance/PerformanceDashboardHost.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
@@ -42,16 +43,10 @@
   import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
   import { itemHref, severityLabel } from "$lib/inbox";
-  import {
-    PROJECT_OBSERVABILITY_DEPENDENCY,
-    resolveActiveCheck,
-    runRetryInvalidation,
-    syncSelectedCheckQuery,
-    windowOptions,
-    type WindowDays,
-  } from "$lib/performance";
+  import { assertNever } from "$lib/invariant";
+  import { PROJECT_OBSERVABILITY_DEPENDENCY, type WindowDays } from "$lib/performance";
   import { tick, untrack } from "svelte";
-  import type { PageData, PageProps } from "./$types";
+  import type { PageProps } from "./$types";
 
   interface ScopeFormValues {
     namespace: string;
@@ -78,11 +73,26 @@
 
   const slug = $derived(data.project.slug);
   const perfState = $derived(data.state);
-  const readyPerformance = $derived(perfState.kind === "ready" ? perfState.performance : null);
+  const hostState = $derived.by((): PerformanceDashboardHostState => {
+    switch (perfState.kind) {
+      case "ready":
+        return {
+          kind: "ready",
+          performance: perfState.performance,
+          selectedCheck: perfState.selectedCheck,
+        };
+      case "performance_error":
+        return {
+          kind: "error",
+          problem: perfState.problem,
+          selectedCheck: perfState.selectedCheck,
+        };
+      default:
+        return assertNever(perfState, "ProjectObservabilityState");
+    }
+  });
   const windowDays = $derived(data.windowDays);
 
-  let localCheckSelection = $state<string | null>(null);
-  let retryFailure = $state.raw<{ data: PageData; message: string } | null>(null);
   let confirmDeleteProbeId = $state<string | null>(null);
 
   type PendingPageMutation =
@@ -91,72 +101,21 @@
   let activeMutationToken = 0;
 
   afterNavigate(() => {
-    localCheckSelection = null;
-    retryFailure = null;
     confirmDeleteProbeId = null;
     activeMutationToken += 1;
     pendingMutation = null;
   });
 
-  const serverSelectedCheck = $derived(perfState.selectedCheck);
-  const selectedCheckName = $derived(localCheckSelection ?? serverSelectedCheck);
-  const activeCheck = $derived(
-    readyPerformance
-      ? resolveActiveCheck(readyPerformance.checkDurationSeries, selectedCheckName)
-      : null,
-  );
-
-  let retrying = $state(false);
-  const isPending = $derived(
-    navigating.to?.route.id === "/projects/[slug]/observability" || retrying,
-  );
-
-  function selectWindow(days: WindowDays): void {
+  function selectWindow(days: WindowDays, activeCheckName: string | null): void {
     if (days === windowDays && perfState.kind === "ready") return;
     const params = new URLSearchParams();
     params.set("days", String(days));
-    const check = activeCheck?.checkName ?? selectedCheckName;
-    if (check !== null) params.set("check", check);
+    if (activeCheckName !== null) params.set("check", activeCheckName);
     void goto(`/projects/${encodeURIComponent(slug)}/observability?${params.toString()}`).catch(
       (caught) => {
         console.error("Observability navigation failed:", caught);
       },
     );
-  }
-
-  function selectCheck(checkName: string): void {
-    if (readyPerformance === null) return;
-    syncSelectedCheckQuery({
-      checkName,
-      checkDurationSeries: readyPerformance.checkDurationSeries,
-      selectedCheckName,
-      currentUrl: page.url,
-      pageState: page.state,
-      onSelect: (nextCheck) => {
-        localCheckSelection = nextCheck;
-      },
-      replaceState,
-    });
-  }
-
-  async function retry(): Promise<void> {
-    const attemptData = data;
-    await runRetryInvalidation({
-      isPending,
-      dependency: PROJECT_OBSERVABILITY_DEPENDENCY,
-      invalidate,
-      setRetrying: (value) => {
-        retrying = value;
-      },
-      clearFailure: () => {
-        retryFailure = null;
-      },
-      onFailure: (message) => {
-        if (data === attemptData) {
-          retryFailure = { data: attemptData, message };
-        }
-      },
-    });
   }
 
   function submitInPlace(action: ObservabilityInPlaceMutation): SubmitFunction {
@@ -498,77 +457,30 @@
 <svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-8">
-  <section class="space-y-8" aria-busy={isPending}>
-    <div class="flex flex-wrap items-end justify-between gap-4">
-      <div>
-        <h2 class="text-lg font-semibold tracking-tight text-fg-primary">Observability</h2>
-        <p class="mt-1 text-sm text-fg-secondary">
-          CI latency, queue wait, machine utilisation, failure split, flaky checks, and tracked
-          insights for <span class="font-mono text-fg-primary">{slug}</span>.
-        </p>
-      </div>
+  <DashboardHost
+    dependency={PROJECT_OBSERVABILITY_DEPENDENCY}
+    dataToken={data}
+    {windowDays}
+    state={hostState}
+    onSelectWindow={selectWindow}
+  >
+    {#snippet header({ statusIndicator, windowButtons })}
+      <div class="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h2 class="text-lg font-semibold tracking-tight text-fg-primary">Observability</h2>
+          <p class="mt-1 text-sm text-fg-secondary">
+            CI latency, queue wait, machine utilisation, failure split, flaky checks, and tracked
+            insights for <span class="font-mono text-fg-primary">{slug}</span>.
+          </p>
+        </div>
 
-      <div class="flex flex-wrap items-center gap-3">
-        <span
-          role="status"
-          aria-live="polite"
-          class={isPending ? "font-mono text-xs text-fg-muted" : "sr-only"}
-        >
-          {isPending ? "Updating…" : ""}
-        </span>
-
-        <div class="inline-flex gap-1" role="group" aria-label="Time window">
-          {#each windowOptions() as days (days)}
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onclick={() => selectWindow(days)}
-              aria-pressed={windowDays === days}
-              class="font-mono aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
-                     aria-pressed:font-semibold"
-            >
-              {days}d
-            </Button>
-          {/each}
+        <div class="flex flex-wrap items-center gap-3">
+          {@render statusIndicator()}
+          {@render windowButtons()}
         </div>
       </div>
-    </div>
-
-    {#if perfState.kind === "performance_error"}
-      {@const activeProblem =
-        retryFailure !== null && retryFailure.data === data
-          ? retryFailure.message
-          : perfState.problem}
-      <div
-        role="alert"
-        class="flex flex-col gap-3 rounded-card border border-status-error-border
-                 bg-status-error-bg px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-      >
-        <p class="text-sm text-status-error-text">
-          Could not load performance data: {activeProblem}
-        </p>
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          onclick={retry}
-          aria-disabled={isPending}
-          class="shrink-0 self-start aria-disabled:cursor-wait aria-disabled:opacity-70
-                 sm:self-auto"
-        >
-          {retrying ? "Retrying…" : "Retry"}
-        </Button>
-      </div>
-    {:else}
-      <PerformanceDashboard
-        performance={perfState.performance}
-        {activeCheck}
-        {isPending}
-        onSelectCheck={selectCheck}
-      />
-    {/if}
-  </section>
+    {/snippet}
+  </DashboardHost>
 
   <div class="space-y-6">
     {#if !canManage}
