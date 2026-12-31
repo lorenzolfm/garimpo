@@ -70,6 +70,14 @@ export const WEBHOOK_EVENT_OPTIONS: ReadonlyArray<string> = [
   "ping",
 ];
 
+export function resolveWebhookEventOptions(selectedEvent: string | null): ReadonlyArray<string> {
+  const trimmed = selectedEvent?.trim() ?? "";
+  if (!trimmed || WEBHOOK_EVENT_OPTIONS.includes(trimmed)) {
+    return WEBHOOK_EVENT_OPTIONS;
+  }
+  return [...WEBHOOK_EVENT_OPTIONS, trimmed];
+}
+
 const VALID_STATUS_SET = new Set<string>(WEBHOOK_STATUS_OPTIONS.map((o) => o.value));
 
 export function parseWebhookStatusFilter(raw: string | null): WebhookDeliveryStatusName | null {
