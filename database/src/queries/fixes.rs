@@ -578,23 +578,3 @@ pub async fn overrule(
     .execute_at_most_one(connection)
     .await
 }
-
-pub async fn count_finished_runs(
-    connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
-    since: time::OffsetDateTime,
-    until: time::OffsetDateTime,
-) -> Result<u32, crate::Error> {
-    let count: i64 = crate::schema::runs::table
-        .filter(crate::schema::runs::project_id.eq(project_id))
-        .filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
-        )
-        .filter(crate::schema::runs::created_at.ge(since))
-        .filter(crate::schema::runs::created_at.lt(until))
-        .count()
-        .load_one(connection)
-        .await?;
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
-}

@@ -1565,7 +1565,7 @@ pub async fn get_report(
             && run.trigger_event != database::types::RunTriggerEvent::PullRequest
             && let Some(snapshot) =
                 database::queries::runs::survivor_snapshot(connection, target).await?
-            && (snapshot.run_id, snapshot.job_id) <= (job.run_id, job.id)
+            && snapshot.job_id == job.id
             && let Ok(saved) = serde_json::from_value::<Vec<artifacts::mutants::SurvivingMutant>>(
                 snapshot.survivors,
             )

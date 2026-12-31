@@ -1870,6 +1870,7 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
         assert_eq!((report.missed, report.caught, report.timeout, report.unviable), (1, 1, 1, 1));
         assert_eq!(report.total, Some(if partial { 5 } else { 4 }));
         assert_eq!(report.previous_run_id, previous);
+        assert_eq!(report.survivors.len(), 1);
         assert_eq!(report.survivors[0].newly_missed, partial);
         assert_eq!(report.survivors[0].diff.as_deref(), partial.then_some("-a+b\n+a-b\n"));
         assert_eq!(report.next_offset, None);
