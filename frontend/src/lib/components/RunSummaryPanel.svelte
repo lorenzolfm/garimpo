@@ -1,13 +1,18 @@
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import {
+    nextEnabledOptionIndex,
+    type SegmentedToggleOption,
+  } from "$lib/components/ui/SegmentedToggle.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
   import { ssrOptionalViewers, type MarkdownSummaryComponent } from "$lib/runs-ssr-viewers";
   import { ANNOTATION_STYLES_BY_PRIORITY, type AnnotationStyle, type JobView } from "$lib/runs";
+  import { NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
 
   type StyleFilter = "all" | AnnotationStyle;
 
@@ -33,6 +38,8 @@
   let activeStyleFilter = $state<StyleFilter>("all");
   let collapsedCardIds = $state.raw<ReadonlySet<string>>(new Set());
   let bodyElement = $state<HTMLDivElement | null>(null);
+  let verticalFades = $state.raw(NO_SCROLL_FADES);
+  let styleFilterElements: Array<HTMLButtonElement | undefined> = [];
   const resolvedInitialMarkdownSummary = untrack(() =>
     initialMarkdownSummary !== undefined
       ? initialMarkdownSummary
@@ -75,6 +82,7 @@
       collapsed = false;
       activeStyleFilter = "all";
       collapsedCardIds = new Set();
+      verticalFades = NO_SCROLL_FADES;
       markdownSummaryLoader.resetFailed();
       scrollBodyToTop();
     };
@@ -98,6 +106,14 @@
   );
   const showStyleFilters = $derived(availableStyles.length > 1);
   const styleFilters = $derived<readonly StyleFilter[]>(["all", ...availableStyles]);
+  const styleFilterOptions = $derived<readonly SegmentedToggleOption<StyleFilter>[]>(
+    styleFilters.map((filter) => ({
+      value: filter,
+      label: `${STYLE_FILTER_LABELS[filter]} (${
+        filter === "all" ? items.length : styleCounts[filter]
+      })`,
+    })),
+  );
   const effectiveStyleFilter = $derived<StyleFilter>(
     showStyleFilters && styleFilters.includes(activeStyleFilter) ? activeStyleFilter : "all",
   );
@@ -108,9 +124,53 @@
   );
   const partitioned = $derived(partitionRunSummaryItems(filteredItems));
 
+  function updateScrollFades() {
+    if (collapsed || bodyElement === null || !bodyElement.isConnected) {
+      verticalFades = NO_SCROLL_FADES;
+      return;
+    }
+    verticalFades = verticalScrollFades(bodyElement);
+  }
+
+  $effect(() => {
+    const element = bodyElement;
+    if (collapsed || element === null) {
+      verticalFades = NO_SCROLL_FADES;
+      return;
+    }
+    updateScrollFades();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      updateScrollFades();
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      verticalFades = NO_SCROLL_FADES;
+    };
+  });
+
+  $effect(() => {
+    void runId;
+    void effectiveStyleFilter;
+    void filteredItems;
+    void collapsedCardIds;
+    void markdownSummaryState;
+    if (collapsed || bodyElement === null) {
+      verticalFades = NO_SCROLL_FADES;
+      return;
+    }
+    void tick().then(() => {
+      updateScrollFades();
+    });
+  });
+
   function scrollBodyToTop() {
     if (bodyElement !== null) {
       bodyElement.scrollTop = 0;
+      updateScrollFades();
     }
   }
 
@@ -118,6 +178,38 @@
     activeStyleFilter = filter;
     collapsed = false;
     scrollBodyToTop();
+  }
+
+  function handleStyleFilterKeydown(event: KeyboardEvent, currentIndex: number) {
+    if (
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey ||
+      event.isComposing
+    ) {
+      return;
+    }
+    const nextIndex = nextEnabledOptionIndex(styleFilterOptions, currentIndex, event.key);
+    if (nextIndex === null) {
+      return;
+    }
+    event.preventDefault();
+    const nextFilter = styleFilterOptions[nextIndex]?.value;
+    if (nextFilter === undefined) {
+      return;
+    }
+    selectStyleFilter(nextFilter);
+    if (nextIndex !== currentIndex) {
+      void tick().then(() => {
+        const targetIndex = styleFilters.indexOf(nextFilter);
+        const targetElement = targetIndex >= 0 ? styleFilterElements[targetIndex] : undefined;
+        if (targetElement && targetElement.isConnected && !targetElement.disabled) {
+          targetElement.focus();
+        }
+      });
+    }
   }
 
   function toggleCardCollapsed(id: string) {
@@ -208,10 +300,14 @@
         >
           {styleIconLabel(item.style)}
         </span>
-        <h3 class={`truncate text-sm font-semibold tracking-tight ${styleAccentText(item.style)}`}>
+        <h3
+          title={item.title}
+          class={`truncate text-sm font-semibold tracking-tight ${styleAccentText(item.style)}`}
+        >
           {item.title}
         </h3>
         <span
+          title={item.jobName}
           class={[
             "inline-block max-w-44 truncate rounded border border-border-subtle " +
               "bg-canvas/70 px-2 py-0.5 font-mono text-[11px]",
@@ -232,7 +328,7 @@
               aria-label={`Jump to job ${item.jobName}`}
               aria-current={isSelected ? "true" : undefined}
               class={[
-                "min-h-9 shrink-0 gap-1.5",
+                "shrink-0 gap-1.5",
                 isSelected && "border-fg-primary! hover:border-fg-primary!",
               ]}
             >
@@ -246,10 +342,10 @@
               variant="secondary"
               size="sm"
               aria-expanded={!isCardCollapsed}
-              aria-controls={cardBodyId}
+              aria-controls={!isCardCollapsed ? cardBodyId : undefined}
               aria-label={`${cardToggleLabel} ${item.title} for ${item.jobName}`}
               onclick={() => toggleCardCollapsed(item.id)}
-              class="min-h-9 shrink-0 gap-1 font-mono text-[11px]"
+              class="shrink-0 gap-1 font-mono text-[11px]"
             >
               <span>{cardToggleLabel}</span>
               <span aria-hidden="true">{isCardCollapsed ? "▾" : "▴"}</span>
@@ -319,15 +415,18 @@
             aria-label="Filter annotations by style"
             class="flex flex-wrap items-center gap-1"
           >
-            {#each styleFilters as filter (filter)}
+            {#each styleFilters as filter, index (filter)}
               <Button
+                bind:element={styleFilterElements[index]}
                 type="button"
                 variant="plain"
                 aria-pressed={effectiveStyleFilter === filter}
+                tabindex={effectiveStyleFilter === filter ? 0 : -1}
                 onclick={() => selectStyleFilter(filter)}
+                onkeydown={(event: KeyboardEvent) => handleStyleFilterKeydown(event, index)}
                 class={[
-                  "inline-flex min-h-9 items-center rounded-control border px-2.5 font-mono " +
-                    "text-[11px] font-medium tabular-nums",
+                  "inline-flex min-h-11 sm:min-h-9 items-center rounded-control border px-2.5 " +
+                    "font-mono text-[11px] font-medium tabular-nums",
                   effectiveStyleFilter === filter
                     ? "border-fg-primary bg-surface-elevated text-fg-primary"
                     : "border-border-control bg-canvas/70 text-fg-secondary " +
@@ -346,11 +445,11 @@
           variant="secondary"
           size="sm"
           aria-expanded={!collapsed}
-          aria-controls="run-summary-body"
+          aria-controls={!collapsed ? "run-summary-body" : undefined}
           onclick={() => {
             collapsed = !collapsed;
           }}
-          class="min-h-9 gap-1.5 font-mono text-[11px]"
+          class="gap-1.5 font-mono text-[11px]"
         >
           <span>{collapsed ? "Expand" : "Collapse"}</span>
           <span aria-hidden="true">{collapsed ? "▾" : "▴"}</span>
@@ -359,28 +458,52 @@
     </div>
 
     {#if !collapsed}
-      <div
-        bind:this={bodyElement}
-        id="run-summary-body"
-        class="max-h-[32rem] space-y-4 overflow-y-auto p-5"
-      >
-        {#if partitioned.banners.length > 0}
-          <div class="space-y-3">
-            {#each partitioned.banners as item (item.id)}
-              {@render renderItemCard(item)}
-            {/each}
-          </div>
-        {/if}
-        {#if partitioned.cards.length > 0}
+      <div class="relative">
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div
+          bind:this={bodyElement}
+          id="run-summary-body"
+          tabindex="0"
+          role="region"
+          aria-label="Run summary annotations"
+          onscroll={updateScrollFades}
+          class="max-h-[32rem] space-y-4 overflow-y-auto p-5 focus-visible:outline-2
+                 focus-visible:-outline-offset-2 focus-visible:outline-fg-primary"
+        >
+          {#if partitioned.banners.length > 0}
+            <div class="space-y-3">
+              {#each partitioned.banners as item (item.id)}
+                {@render renderItemCard(item)}
+              {/each}
+            </div>
+          {/if}
+          {#if partitioned.cards.length > 0}
+            <div
+              class={partitioned.cards.length === 1
+                ? "grid grid-cols-1 gap-4"
+                : "grid grid-cols-1 gap-4 lg:grid-cols-2"}
+            >
+              {#each partitioned.cards as item (item.id)}
+                {@render renderItemCard(item)}
+              {/each}
+            </div>
+          {/if}
+        </div>
+        {#if verticalFades.showStartFade}
           <div
-            class={partitioned.cards.length === 1
-              ? "grid grid-cols-1 gap-4"
-              : "grid grid-cols-1 gap-4 lg:grid-cols-2"}
-          >
-            {#each partitioned.cards as item (item.id)}
-              {@render renderItemCard(item)}
-            {/each}
-          </div>
+            aria-hidden="true"
+            data-run-summary-overflow-top="true"
+            class="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-linear-to-b
+                   from-surface to-transparent"
+          ></div>
+        {/if}
+        {#if verticalFades.showEndFade}
+          <div
+            aria-hidden="true"
+            data-run-summary-overflow-bottom="true"
+            class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-linear-to-t
+                   from-surface to-transparent"
+          ></div>
         {/if}
       </div>
     {/if}
