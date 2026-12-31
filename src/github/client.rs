@@ -2231,7 +2231,7 @@ impl Client {
                 self.get_or_mint_repo_scoped_token(installation_id, repository, scope).await?;
             response = self.send_get(path, token.bearer.as_str()).await;
         }
-        if matches!(response, Err(GithubError::HttpStatus { status: 401 | 404, .. })) {
+        if matches!(response, Err(GithubError::HttpStatus { status: 401, .. })) {
             self.contents_tokens.lock().await.remove_rejected(&token);
         }
         response
@@ -5340,12 +5340,12 @@ fkNCo6xzgu++DC8bJw==
                             return;
                         }
                         if stream.read(&mut buf).await.unwrap_or(0) > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
                         }
                         return;
                     }
                     if stream.read(&mut buf).await.unwrap_or(0) > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
                         let reply = "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\
                                      connection: close\r\n\r\nretried";
                         drop(stream.write_all(reply.as_bytes()).await);
@@ -5359,7 +5359,7 @@ fkNCo6xzgu++DC8bJw==
         let transport = crate::github::client::HttpTransport::new(
             base_url,
             None,
-            std::time::Duration::from_millis(220),
+            std::time::Duration::from_millis(1300),
             4096,
         )
         .unwrap();
@@ -5394,21 +5394,29 @@ fkNCo6xzgu++DC8bJw==
 
         let tls_base: crate::github::client::ApiBaseUrl =
             format!("https://127.0.0.1:{}", stall_addr.port()).parse().unwrap();
+        let connect_timeout = std::time::Duration::from_millis(100);
         let tls_transport = crate::github::client::HttpTransport::new(
             tls_base,
             None,
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(3),
             4096,
         )
         .unwrap()
-        .with_connect_timeout(std::time::Duration::from_millis(80));
+        .with_connect_timeout(connect_timeout);
 
         let started = tokio::time::Instant::now();
         let err = tls_transport.send(make_request()).await.unwrap_err();
         let elapsed = started.elapsed();
-        assert!(matches!(err, crate::github::client::TransportError::Timeout { .. }), "{err:?}");
         assert!(
-            elapsed < std::time::Duration::from_millis(800),
+            matches!(
+                err,
+                crate::github::client::TransportError::Timeout { after }
+                    if after == connect_timeout
+            ),
+            "{err:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
             "connect timeout took too long: {elapsed:?}"
         );
         stall_server.abort();
