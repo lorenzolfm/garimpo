@@ -75,7 +75,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   - `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
   - `deployScript` (x86_64 Linux): `nix/deploy.sh` and `nix/publish-batch-images.sh` against a fake
     homelab, registry and `image_deploy.py`, each with the secrets `ci.toml` gives it, and
-    `scripts/evaluate-first.sh` against a fake `nix`
+    `scripts/evaluate-first.sh` and `scripts/filters.sh` against a fake `nix`
   - `devLint`: `dev lint --without-base` (every rule of `dev lint` that needs no base commit)
   - `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`)
   - `fmtProto`: `dev fmt --check` (`buf format --diff --exit-code`)
@@ -97,9 +97,6 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
 - `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker deploy
   change detection and transitive crate coverage)
-- `sentinelProbes`: `nix build .#checks.<sys>.sentinelProbes` (each metric probe of
-  `examples/sentinel-homelab.toml` gives the answers that `sentinel/tests/probes.toml` expects, in
-  `promtool` and `logcli`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
   compiled without the `testing` feature)
 - `runnerEntrypoint`: `nix build .#checks.<sys>.runnerEntrypoint` (`garimpo-job-run`
@@ -145,7 +142,9 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   `nix flake check --no-build` can't do
 - CI `filters`: `scripts/filters.sh` builds what is too slow for every run, so only pull requests
   that change how the checks are built, nightly runs and manual runs have it. It runs on the desktop
-  (the label `big`), because garimpo doesn't count the memory of what a step builds:
+  (the label `big`), because garimpo doesn't count the memory of what a step builds. It evaluates
+  once, then runs one job for each CPU and each 8 GiB that the machine and the worker's cgroups have
+  free, from 2 to 8. `GARIMPO_FILTERS_MAX_JOBS` sets another number:
   - `.#lib.jobsIgnoreCommit.<sys>.vmTests.{quickstart,worker}`: the same comparison for the VM tests
   - `.#lib.oneJobPerBuild.<sys>`: no two jobs compile the same derivation of the repository's code
   - `.#lib.filters.<sys>.<check>-without-<part>`: a check fails without each part of its files

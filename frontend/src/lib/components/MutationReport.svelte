@@ -23,16 +23,19 @@
     type PriorityTierFilter,
   } from "$lib/mutants";
   import { formatShardLabel } from "$lib/shard-label";
+  import { formatMutationShareSummary, type ShareProject } from "$lib/share-summary";
   import type { MutationReportView } from "$lib/server/mutants";
   import { untrack } from "svelte";
 
   let {
     report,
     projectPage = false,
+    project,
     onCreateInsight,
   }: {
     report: MutationReportView;
     projectPage?: boolean;
+    project?: ShareProject;
     onCreateInsight?: (cluster: MutantClusterView, target: string) => void;
   } = $props();
 
@@ -46,6 +49,23 @@
   const tool = $derived(resolveMutationTool(details?.tool, report.tool));
   const isStryker = $derived(tool === "stryker");
   const shardLabel = $derived(formatShardLabel(report.shardIndex, report.shardCount));
+  const shareableSummary = $derived(
+    project && details
+      ? formatMutationShareSummary({
+          project,
+          target: report.target,
+          tool,
+          shardIndex: report.shardIndex,
+          shardCount: report.shardCount,
+          incomplete: report.incomplete,
+          caught: details.caught,
+          missed: details.missed,
+          timeout: details.timeout,
+          unviable: details.unviable,
+          total: details.total,
+        })
+      : null,
+  );
   const clustered = $derived(details ? resolveMutationClusters(details, tool) : null);
   const headingLevels = $derived(
     projectPage
@@ -310,37 +330,54 @@
   id={`mutants-${report.jobId}`}
   class="min-w-0 space-y-4 rounded-lg border border-border-default bg-canvas p-4 text-sm"
 >
-  <header class="flex flex-wrap items-center gap-3">
-    <svelte:element this={headingLevels.report} class="font-mono font-semibold text-fg-primary">
-      {report.target}
-    </svelte:element>
-    <span
-      class="rounded-control border border-border-default bg-surface-elevated px-2 py-0.5 font-mono
-             text-xs text-fg-secondary"
-    >
-      {mutationToolLabel(tool)}
-    </span>
-    {#if shardLabel}
+  <header class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex flex-wrap items-center gap-3">
+      <svelte:element this={headingLevels.report} class="font-mono font-semibold text-fg-primary">
+        {report.target}
+      </svelte:element>
       <span
-        class="rounded-full border border-category-border bg-category-bg px-2.5 py-0.5 font-mono
-               text-xs text-category-text"
+        class="rounded-control border border-border-default bg-surface-elevated px-2 py-0.5
+               font-mono text-xs text-fg-secondary"
       >
-        {shardLabel}
+        {mutationToolLabel(tool)}
       </span>
-    {/if}
-    {#if projectPage}
-      <a
-        class="text-fg-primary underline underline-offset-2 hover:decoration-2"
-        href={`/runs/${report.runId}?mutants=${report.jobId}#mutants-${report.jobId}`}
-      >
-        Run #{report.runId}
-      </a>
-    {/if}
-    {#if report.incomplete}
-      <span class="text-status-warning-text">Incomplete</span>
+      {#if shardLabel}
+        <span
+          class="rounded-full border border-category-border bg-category-bg px-2.5 py-0.5 font-mono
+                 text-xs text-category-text"
+        >
+          {shardLabel}
+        </span>
+      {/if}
+      {#if projectPage}
+        <a
+          class="text-fg-primary underline underline-offset-2 hover:decoration-2"
+          href={`/runs/${report.runId}?mutants=${report.jobId}#mutants-${report.jobId}`}
+        >
+          Run #{report.runId}
+        </a>
+      {/if}
+      {#if report.incomplete}
+        <span class="text-status-warning-text">Incomplete</span>
+      {/if}
+    </div>
+    {#if shareableSummary}
+      <CopyButton
+        value={shareableSummary}
+        label="Copy shareable summary"
+        ariaLabels={{
+          idle: `Copy shareable summary for ${report.target} mutation report`,
+          copied: `Copied shareable summary for ${report.target} mutation report`,
+          failed: `Copy failed for shareable summary for ${report.target} mutation report`,
+        }}
+        statusMessage="Copied shareable summary"
+        variant="secondary"
+        size="sm"
+      />
     {/if}
   </header>
   {#if details && clustered && filtered}
+    {@const surviving = clustered.actionableCount + clustered.cosmeticCount}
     {@const tested = details.caught + details.missed + details.timeout + details.unviable}
     <p class="font-mono text-fg-primary">{tested} / {details.total ?? "?"} tested</p>
     <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -358,7 +395,7 @@
         <svelte:element this={headingLevels.clusters} class="font-semibold text-fg-primary">
           Surviving mutant clusters
         </svelte:element>
-        {#if details.missed > 0n}
+        {#if surviving > 0}
           <span class="font-mono text-xs text-fg-secondary">
             {clustered.actionableCount} actionable · {clustered.cosmeticCount} likely cosmetic
           </span>
@@ -375,7 +412,17 @@
         <span class="text-fg-secondary">No previous report</span>
       {/if}
     </div>
-    {#if details.missed === 0n}
+    {#if BigInt(surviving) > details.missed}
+      <p class="text-fg-secondary">
+        The counts above cover this job. The clusters also include survivors from earlier shards.
+      </p>
+    {/if}
+    {#if details.survivorsTruncated}
+      <p class="text-status-warning-text">
+        Some survivors from earlier shards are missing because the report reached its limit.
+      </p>
+    {/if}
+    {#if surviving === 0}
       <p class="text-fg-secondary">No survivors among the tested mutants.</p>
     {:else}
       {#if filtered.totalClusterCount > 0}

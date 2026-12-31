@@ -207,6 +207,10 @@ export function hasConfigSyncError(configSyncError: string | null | undefined): 
   return configSyncError.trim().length > 0;
 }
 
+function singleLineConfigSyncError(configSyncError: string | null | undefined): string {
+  return configSyncError?.replace(/\s+/g, " ").trim() ?? "";
+}
+
 export function formatConfigSyncErrorPreview(
   configSyncError: string | null | undefined,
   maxChars = CONFIG_SYNC_ERROR_PREVIEW_MAX_CHARS,
@@ -214,8 +218,8 @@ export function formatConfigSyncErrorPreview(
   if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
     throw new RangeError("maxChars must be a positive integer");
   }
-  const singleLine = configSyncError?.replace(/\s+/g, " ").trim();
-  if (!singleLine) {
+  const singleLine = singleLineConfigSyncError(configSyncError);
+  if (singleLine.length === 0) {
     return null;
   }
   const characters = Array.from(singleLine);
@@ -227,6 +231,16 @@ export function formatConfigSyncErrorPreview(
     .join("")
     .trimEnd();
   return `${prefix}…`;
+}
+
+export function fullConfigSyncErrorIfTruncated(
+  configSyncError: string | null | undefined,
+): string | null {
+  const singleLine = singleLineConfigSyncError(configSyncError);
+  if (formatConfigSyncErrorPreview(configSyncError) === (singleLine || null)) {
+    return null;
+  }
+  return configSyncError?.trim() ?? null;
 }
 
 export function projectHeaderStatus(project: ProjectHeaderStatusInput): ProjectHeaderStatus {

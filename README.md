@@ -17,7 +17,7 @@ To run garimpo yourself, follow [docs/quickstart.md](docs/quickstart.md), or giv
    keeping the `nixos` workstation free during work hours.
 3. **Nightly batch jobs on `garimpo`:** Move heavy `libFuzzer` and full `cargo-mutants` sweeps off GitHub Actions into `garimpo`'s nightly scheduler.
 4. **Zero DoS / untrusted-code exposure on self-hosted machines:** Never execute fork PRs on self-hosted runners (same-repo PRs, including trusted repo bots, run on `homelab-2` while only `lorenzolfm` writes code here; #203 tracks a multi-contributor trust policy).
-5. **Single source of truth for Rust + Nix CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
+5. **Single source of truth for CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
 
 ## Onboarding a Repository
 
@@ -457,8 +457,9 @@ See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` re
 ## Build status badges
 
 `GET /badges/{slug}.svg` on `WEBHOOK_SOCKET` (port 8081) returns an SVG for a public
-project's latest run on its default branch. The badge shows `unknown` until that branch
-has a run. Pull requests and other refs do not count. Send no request body or query string.
+project's latest push run on its default branch. The badge shows `unknown` until that branch
+has one. Pull requests, other refs, and scheduled, idle and manual runs do not count. Send no
+request body or query string.
 The listener ignores all query parameters, including `branch` and `token`. Private projects,
 unknown projects and invalid slugs all return the same 404.
 
@@ -516,7 +517,7 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Product rename checklist](docs/rename-checklist.md)
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
-- [Inbox](docs/inbox.md) covers findings, CI insights, grades and checks after a deploy.
+- [Inbox](docs/inbox.md) covers CI insights, grades and checks after a merge.
 - [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
 - [Merge queue](docs/design/013-merge-queue.md) — a proposal, of which only the rules are built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
@@ -531,7 +532,7 @@ See GitHub Issues for active tracking:
    stop over-fragmenting VMs.
 3. **Move batch fuzzing & full mutants to `garimpo`** — immediately cut `scaffold` (~273 min/run fuzz) and `serialmint`/`garimpo`/`elo` (60–90m mutants).
 4. **Scale & harden `homelab-2` self-hosted runners** — persistent warm `/nix/store`, right-sized resources, multi-repo runner strategy (free GitHub Org vs. JIT webhook spawner), and strict fork-PR security guardrails.
-5. **Unify Rust + Nix CI across all repos** — evaluate reusable workflows + shared Nix CI flake vs. `buildbot-nix` vs. custom Nix-native GitHub Checks daemon.
+5. **Unify CI across all repos** — evaluate reusable workflows + shared Nix CI flake vs. `buildbot-nix` vs. custom Nix-native GitHub Checks daemon.
 6. **Optional desktop idle overflow & multi-arch (`lune`)** — keep workstation untouched during work hours; evaluate idle/off-hours `garimpo` capacity and MacBook remote builder for `aarch64-darwin`/`aarch64-linux`.
 
 ## License

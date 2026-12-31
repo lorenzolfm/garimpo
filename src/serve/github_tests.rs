@@ -744,19 +744,11 @@ impl WalkingHarness {
             accessible_repo_lister: Some(lister),
             repo_file_fetcher: Some(fetcher),
             issue_opener: Some(opener),
-            data_source_connector: std::sync::Arc::new(
-                garimpo::data_sources::GrafanaConnector::new(
-                    garimpo::github::client::SharedTls::default(),
-                ),
-            ),
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
@@ -783,7 +775,6 @@ impl WalkingHarness {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
             notifications: None,
-            sentinel: None,
         };
 
         let mut tasks = stop::Tasks::new();
@@ -953,6 +944,18 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
     )
     .await
     .unwrap();
+    for (id, trigger_event) in [(5, "idle"), (6, "schedule"), (7, "manual")] {
+        db.execute(
+            "INSERT INTO runs \
+             (public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version, \
+              created_at, started_at, finished_at, updated_at) \
+             VALUES ($1::text::uuid, $2, $3::text::run_trigger_event, 'refs/heads/stable', \
+                     repeat('a', 40), 'alice', 'failed', 1, now(), now(), now(), now())",
+            &[&format!("018f0000-0000-7000-8000-{id:012}"), &public.id, &trigger_event],
+        )
+        .await
+        .unwrap();
+    }
 
     for path in [
         "/badges/demo.svg",
@@ -1473,7 +1476,6 @@ async fn deliver_from_another_reporter(
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
         notifications: None,
-        sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
     Box::pin(database::within(
@@ -5805,6 +5807,12 @@ async fn spawn_test_worker(
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: nix_eval_jobs_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -6927,6 +6935,12 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: eval_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -8205,7 +8219,6 @@ async fn prepare_config_sync(
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
         notifications: None,
-        sentinel: None,
     };
     Box::pin(database::within(
         features::github::SyncProjectConfig::TRANSACTIONS,

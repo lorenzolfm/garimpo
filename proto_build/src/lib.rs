@@ -10,9 +10,6 @@ pub const GARIMPO_V1_FILES: &[&str] = &[
     "garimpo/v1/projects.proto",
     "garimpo/v1/runs.proto",
     "garimpo/v1/schedules.proto",
-    "garimpo/v1/sentinel.proto",
-    "garimpo/v1/data_sources.proto",
-    "garimpo/v1/observability.proto",
     "garimpo/v1/inbox.proto",
     "garimpo/v1/machine_cache.proto",
 ];

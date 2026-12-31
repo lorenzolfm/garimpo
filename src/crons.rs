@@ -144,61 +144,6 @@ async fn reflect_on_ci(context: &crate::cron::Context) -> Result<(), crate::cron
     Ok(())
 }
 
-const SENTINEL_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
-
-const SENTINEL_SWEEP_REMEMBERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
-
-const SENTINEL_SWEEP_TIMEOUT: std::time::Duration =
-    crate::sentinel::service::SWEEP_TIMEOUT.checked_add(SENTINEL_SWEEP_REMEMBERED_WITHIN).unwrap();
-
-const _: () = assert!(
-    SENTINEL_SWEEP_TIMEOUT.as_secs() < SENTINEL_SWEEP_EVERY.as_secs(),
-    "a sweep ends before the next one is due"
-);
-
-pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
-    "sentinel-sweep",
-    SENTINEL_SWEEP_EVERY,
-    SENTINEL_SWEEP_TIMEOUT,
-    database::Budget::of(8),
-    |context, _stop| {
-        Box::pin(async move {
-            let Some(runtime) = context.sentinel else {
-                return Ok(crate::cron::JobEnd::Finished);
-            };
-            let pool = context.database.pool();
-            let sweep = runtime.run_sweep(&pool, features::sentinel::Trigger::Schedule);
-            let summary = match sweep.await {
-                Ok(summary) => summary,
-                Err(features::sentinel::SweepError::AlreadyRunning) => {
-                    tracing::info!("skipping scheduled sentinel sweep because one is running");
-                    return Ok(crate::cron::JobEnd::Finished);
-                },
-                Err(features::sentinel::SweepError::Paused) => {
-                    tracing::info!("skipping scheduled sentinel sweep because sentinel is paused");
-                    return Ok(crate::cron::JobEnd::Finished);
-                },
-                Err(error) => return Err(error.into()),
-            };
-            tracing::info!(
-                findings_observed = summary.findings_observed,
-                probe_failures = summary.probe_failures,
-                slow = summary.slow,
-                refused_by_budget = summary.refusals.values().sum::<u32>(),
-                opened = summary.tally.opened,
-                commented = summary.tally.commented,
-                reopened = summary.tally.reopened,
-                quieted = summary.tally.quieted,
-                kept = summary.tally.kept,
-                held = summary.tally.held,
-                waiting = summary.tally.waiting,
-                "completed sentinel sweep"
-            );
-            Ok(crate::cron::JobEnd::Finished)
-        })
-    },
-);
-
 pub const PRUNE_WEBHOOK_PAYLOADS: crate::cron::Cron = crate::cron::Cron::new(
     "prune-webhook-payloads",
     std::time::Duration::from_hours(1),
@@ -282,16 +227,12 @@ pub const CHECK_FIXES: crate::cron::Cron = crate::cron::Cron::new(
     |context, stop| {
         Box::pin(async move {
             let pool = context.database.pool();
-            let runtime = context.sentinel.as_deref();
             let sources = features::fixes::Sources {
                 pool: &pool,
-                config: runtime.and_then(crate::sentinel::service::SentinelRuntime::config),
-                eyes: runtime.map(|runtime| -> &dyn features::fixes::Eyes { runtime }),
                 github: context
                     .github
                     .as_deref()
-                    .map(|client| -> &dyn features::fixes::GitHub { client }),
-                signals: runtime.map(|runtime| runtime.signals(&pool)),
+                    .map(|client| -> &dyn features::fixes::tracking::IssueTracker { client }),
             };
             let looked = features::fixes::watch::look_at_due(sources, || stop.is_closed()).await?;
             if looked.looked_at > 0 {
@@ -307,7 +248,7 @@ pub const CHECK_FIXES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 9] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -315,7 +256,6 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
         CI_SCHEDULE_TICK,
         ARTIFACT_RETENTION,
         REFLECT_INSIGHTS,
-        SENTINEL_SWEEP,
         PRUNE_WEBHOOK_PAYLOADS,
         FOLLOW_ISSUES,
         CHECK_FIXES,

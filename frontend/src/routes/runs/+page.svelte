@@ -1,9 +1,9 @@
 <script lang="ts">
   import { failureCauseDescription } from "$lib/failures";
-  import { enhance } from "$app/forms";
+  import { applyAction, enhance, type SubmitFunction } from "$app/forms";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { afterNavigate, goto, invalidate } from "$app/navigation";
+  import { afterNavigate, goto, invalidate, refreshAll } from "$app/navigation";
   import { navigating } from "$app/state";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
@@ -19,8 +19,12 @@
   import { createLivePoll } from "$lib/live-poll.svelte";
   import {
     RUN_TRIGGERS,
+    RUNS_FILTER_FALLBACK_ID,
+    RUNS_RELEASE_BANNER_LINK_ID,
     buildRunsFilterLinkUrl,
     buildRunsUrl,
+    captureHeldRunFocusNeighbors,
+    dismissReleaseBannerFocusCandidateIds,
     formatRunSeconds,
     isValidActorFilter,
     isValidBranchFilter,
@@ -30,6 +34,9 @@
     normalizeShaFilter,
     parseRunTriggerFilter,
     pendingTextFilterFields,
+    releaseRunButtonId,
+    releaseRunFocusCandidateIds,
+    runRowLinkId,
     runTimes,
     shortSha,
     stateTone,
@@ -37,6 +44,7 @@
     type RunStateFilter,
     type RunsFilters,
   } from "$lib/runs";
+  import { onDestroy, tick } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { ActionData, PageData } from "./$types";
 
@@ -81,6 +89,8 @@
   let applyingFilters = $state(false);
   const releasingRunIds = new SvelteSet<string>();
   let dismissedForm = $state.raw<ActionData>(null);
+  let navigationToken = 0;
+  let destroyed = false;
   let sentinel: HTMLElement | undefined = $state();
 
   const activeForm = $derived(form === dismissedForm ? null : form);
@@ -143,7 +153,7 @@
     loadOlderError = null;
     filterError = null;
     try {
-      await goto(buildRunsUrl({ ...currentFilters, ...next }), { reset: false });
+      await goto(filterLinkUrl(next), { reset: false });
     } catch (caught) {
       console.error("Filtering runs failed:", caught);
       filterError = "Could not apply filters. Try again.";
@@ -227,9 +237,103 @@
   });
 
   afterNavigate(() => {
+    navigationToken += 1;
     loadOlderError = null;
     filterError = null;
   });
+
+  onDestroy(() => {
+    destroyed = true;
+  });
+
+  function isKeyboardFocused(target: EventTarget | null): boolean {
+    return target instanceof HTMLElement && target.matches(":focus-visible");
+  }
+
+  function focusFirstAvailable(candidateIds: readonly string[], scroll: boolean): void {
+    for (const candidateId of candidateIds) {
+      const element = document.getElementById(candidateId);
+      if (element !== null && !element.matches(":disabled")) {
+        element.focus({ preventScroll: !scroll });
+        return;
+      }
+    }
+  }
+
+  function focusedElementExcept(elementId: string): HTMLElement | null {
+    const focused = document.activeElement;
+    return focused instanceof HTMLElement && focused !== document.body && focused.id !== elementId
+      ? focused
+      : null;
+  }
+
+  async function dismissReleaseBanner(event: MouseEvent) {
+    const token = navigationToken;
+    const scroll = isKeyboardFocused(event.currentTarget);
+    const release = activeForm?.release ?? null;
+    dismissedForm = form;
+    await tick();
+    if (destroyed || token !== navigationToken) {
+      return;
+    }
+    focusFirstAvailable(
+      dismissReleaseBannerFocusCandidateIds(release, data.runs[0]?.id ?? null),
+      scroll,
+    );
+  }
+
+  function submittingRelease(runId: string): SubmitFunction {
+    return ({ submitter }) => {
+      const token = navigationToken;
+      const scroll = isKeyboardFocused(submitter);
+      const neighbors = captureHeldRunFocusNeighbors(
+        data.runs.filter((run) => run.state === "held").map((run) => run.id),
+        runId,
+      );
+      releasingRunIds.add(runId);
+      dismissedForm = form;
+      return async ({ result }) => {
+        let focusedElsewhere: HTMLElement | null = null;
+        try {
+          if (result.type === "success" && !destroyed) {
+            await refreshAll();
+          }
+          if (destroyed) {
+            return;
+          }
+          focusedElsewhere = focusedElementExcept(releaseRunButtonId(runId));
+          await applyAction(result);
+        } finally {
+          releasingRunIds.delete(runId);
+        }
+        await tick();
+        if (destroyed) {
+          return;
+        }
+        if (focusedElsewhere !== null) {
+          focusedElsewhere.focus({ preventScroll: true });
+          return;
+        }
+        if (token !== navigationToken) {
+          return;
+        }
+        focusFirstAvailable(
+          releaseRunFocusCandidateIds(
+            neighbors,
+            result.type === "success" ? "deleted" : "retained",
+            data.runs.find((run) => run.state === "held")?.id ?? null,
+          ),
+          scroll,
+        );
+      };
+    };
+  }
+
+  function ignoreHeldEnter(event: KeyboardEvent) {
+    if (event.repeat && event.key === "Enter") {
+      event.preventDefault();
+    }
+  }
 
   const poll = createLivePoll({
     intervalMs: REFRESH_MS,
@@ -248,9 +352,7 @@
     variant="secondary"
     size="sm"
     aria-label={label}
-    onclick={() => {
-      dismissedForm = form;
-    }}
+    onclick={dismissReleaseBanner}
   >
     Dismiss
   </Button>
@@ -325,6 +427,7 @@
     {/if}
     <div class="flex flex-wrap items-end gap-3">
       <SelectInput
+        id={RUNS_FILTER_FALLBACK_ID}
         name="project"
         label="Project"
         aria-label="Filter by project"
@@ -470,6 +573,7 @@
         <span class="font-mono tabular-nums">#{release.runId}</span>.
       {/if}
       <a
+        id={RUNS_RELEASE_BANNER_LINK_ID}
         href={`/runs/${encodeURIComponent(startedRunId)}`}
         class="ml-1.5 font-medium text-fg-primary underline underline-offset-4 hover:decoration-2"
       >
@@ -527,6 +631,7 @@
         <tr class="transition-colors hover:bg-surface-subtle">
           <td class="px-4 py-3 font-mono text-xs">
             <a
+              id={runRowLinkId(run.id)}
               href={`/runs/${run.id}`}
               class="inline-flex min-h-7 min-w-7 items-center rounded-sm py-1 font-semibold
                      text-fg-primary underline-offset-2 hover:underline"
@@ -667,24 +772,17 @@
                 method="POST"
                 action="?/release"
                 class="inline-flex"
-                use:enhance={() => {
-                  releasingRunIds.add(run.id);
-                  dismissedForm = form;
-                  return async ({ update }) => {
-                    try {
-                      await update();
-                    } finally {
-                      releasingRunIds.delete(run.id);
-                    }
-                  };
-                }}
+                use:enhance={submittingRelease(run.id)}
               >
                 <HiddenInput name="runId" value={run.id} />
                 <Button
+                  id={releaseRunButtonId(run.id)}
                   type="submit"
                   variant="primary"
                   size="sm"
+                  aria-describedby={runRowLinkId(run.id)}
                   disabled={releasingRunIds.has(run.id)}
+                  onkeydown={ignoreHeldEnter}
                 >
                   {releasingRunIds.has(run.id) ? "Starting…" : "Run now"}
                 </Button>

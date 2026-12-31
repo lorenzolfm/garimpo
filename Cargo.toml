@@ -3,7 +3,7 @@ name = "garimpo"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
-description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform"
+description = "Self-hosted CI, fuzzing, and binary cache platform"
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
 
@@ -35,7 +35,6 @@ ring = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 seal = { workspace = true }
-sentinel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -122,7 +121,6 @@ members = [
   "runner",
   "scheduler",
   "seal",
-  "sentinel",
   "stop",
   "telemetry",
   "totp",
@@ -239,7 +237,6 @@ rustls = { version = "0.23.49", features = ["ring", "std", "tls12"], default-fea
 rustls-pki-types = { version = "1.16.0", features = ["std"], default-features = false }
 scheduler = { path = "scheduler" }
 seal = { path = "seal" }
-sentinel = { path = "sentinel" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = [
   "float_roundtrip",
@@ -247,6 +244,7 @@ serde_json = { version = "1.0.154", features = [
 ], default-features = false }
 sha1 = { version = "0.11.0", features = ["zeroize"], default-features = false }
 sha2 = { version = "0.11.1", features = ["zeroize"], default-features = false }
+socket2 = { version = "0.6.5", default-features = false }
 stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }

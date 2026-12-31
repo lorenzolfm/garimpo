@@ -1378,50 +1378,6 @@ pub async fn mutation_report_payload_if_within(
         .await
 }
 
-#[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs)]
-pub struct TargetOutcome {
-    pub run_id: crate::types::RunId,
-    pub state: crate::types::JobState,
-    #[diesel(select_expression = crate::schema::runs::public_id)]
-    pub run_public_id: crate::types::Uuidv7,
-    #[diesel(select_expression = crate::schema::runs::head_sha)]
-    pub head_sha: crate::types::Commit,
-}
-
-pub async fn has_crash_artifact(
-    connection: &mut crate::ReadConnection<'_>,
-    target_id: crate::types::TargetId,
-    run_ids: &[crate::types::RunId],
-) -> Result<bool, crate::Error> {
-    let crashes = crate::schema::job_artifacts::table
-        .inner_join(crate::schema::jobs::table)
-        .filter(crate::schema::jobs::target_id.eq(target_id))
-        .filter(crate::schema::jobs::run_id.eq_any(run_ids))
-        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::Crash));
-    diesel::select(diesel::dsl::exists(crashes)).load_one(connection).await
-}
-
-pub async fn recent_target_runs(
-    connection: &mut crate::ReadConnection<'_>,
-    target_id: crate::types::TargetId,
-    limit: std::num::NonZeroU16,
-) -> Result<Vec<TargetOutcome>, crate::Error> {
-    crate::schema::jobs::table
-        .inner_join(crate::schema::runs::table)
-        .filter(crate::schema::jobs::target_id.eq(target_id))
-        .filter(crate::schema::runs::finished_at.is_not_null())
-        .filter(crate::schema::jobs::finished_at.is_not_null())
-        .distinct_on(crate::schema::jobs::run_id)
-        .order((
-            crate::schema::jobs::run_id.desc(),
-            crate::schema::jobs::state.eq(crate::types::JobState::Failed).asc(),
-        ))
-        .select(TargetOutcome::as_select())
-        .load_up_to(connection, limit)
-        .await
-}
-
 type SummaryJsonField = database_schema::sql_functions::jsonb_extract_path_text<
     crate::schema::jobs::summary_json,
     &'static str,

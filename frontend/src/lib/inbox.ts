@@ -6,10 +6,7 @@ export const INBOX_TRAYS = [
 ] as const;
 export type InboxTrayName = (typeof INBOX_TRAYS)[number]["id"];
 
-export const INBOX_KINDS = [
-  { id: "finding", label: "Finding", plural: "Sentinel findings" },
-  { id: "insight", label: "CI insight", plural: "CI insights" },
-] as const;
+export const INBOX_KINDS = [{ id: "insight", label: "CI insight", plural: "CI insights" }] as const;
 export type InboxKindName = (typeof INBOX_KINDS)[number]["id"];
 
 export const INBOX_GRADES = [
@@ -47,15 +44,11 @@ export const INBOX_STATES = [
   { id: "check-now", label: "Check now", tray: "needs-you" },
   { id: "cant-tell", label: "Can't tell if it's fixed", tray: "needs-you" },
   { id: "suggested", label: "Suggested", tray: "needs-you" },
-  { id: "held", label: "Held", tray: "needs-you" },
-  { id: "filing", label: "Being filed", tray: "in-flight" },
   { id: "filed", label: "Issue open", tray: "in-flight" },
   { id: "measuring", label: "Measuring the fix", tray: "in-flight" },
   { id: "verifying", label: "Verifying", tray: "in-flight" },
   { id: "snoozed", label: "Snoozed", tray: "snoozed" },
-  { id: "muted", label: "Muted", tray: "done" },
   { id: "fixed", label: "Fixed", tray: "done" },
-  { id: "closed", label: "Closed", tray: "done" },
   { id: "stopped", label: "Stopped by itself", tray: "done" },
   { id: "resolved", label: "Resolved", tray: "done" },
   { id: "dismissed", label: "Dismissed", tray: "done" },
@@ -68,17 +61,13 @@ export const INBOX_GROUPINGS = [
 ] as const;
 export type InboxGroupingName = (typeof INBOX_GROUPINGS)[number]["id"];
 
-export const CHECKED_SOURCES = [
-  { id: "sentinel", label: "Sentinel" },
-  { id: "insights", label: "CI insights" },
-] as const;
+export const CHECKED_SOURCES = [{ id: "insights", label: "CI insights" }] as const;
 export type CheckedSourceName = (typeof CHECKED_SOURCES)[number]["id"];
 
 export const CHECKS_HREF = "/inbox/checks";
 export const GROUPING_COOKIE = "inbox-grouping";
 export const SEARCH_MAX_LENGTH = 200;
 export const ROWS_PER_PAGE = 50;
-export const COMEBACKS_WINDOW = "in the last 7 days";
 export const ACT_NOW_KEY = "garimpo:act-now";
 export const ACT_NOW_REFRESH_MS = 60_000;
 export const AWAY_AFTER_MS = 5 * 60_000;
@@ -87,8 +76,6 @@ export interface InboxMemberView {
   kind: InboxKindName;
   id: string;
   title: string;
-  subject: string | null;
-  probe: string | null;
   projectSlug: string | null;
   state: InboxStateName;
   note: string | null;
@@ -99,29 +86,24 @@ export interface InboxMemberView {
   startedAt: string | null;
   changedAt: string | null;
   stoppedAt: string | null;
-  comebacks: number;
   issueUrl: string | null;
   recommendedFix: string | null;
 }
 
 export interface InboxRowView {
   title: string;
-  sharesCause: boolean;
   grade: InboxGradeName;
   reason: string;
   startedAt: string | null;
   problems: number;
   members: InboxMemberView[];
   recommendedFix: string | null;
-  note: string | null;
-  isEvent: boolean;
 }
 
 export interface InboxGroupView {
   key: string;
   name: string;
   suggested: number;
-  held: number;
   inProgress: number;
   newByDay: number[];
   rowsTotal: number;
@@ -129,7 +111,6 @@ export interface InboxGroupView {
 }
 
 export interface InboxKindCountsView {
-  findings: number;
   insights: number;
 }
 
@@ -140,7 +121,6 @@ export interface InboxSummaryView {
   isPartial: boolean;
   missing: InboxKindName[];
   isCut: boolean;
-  sentinelPaused: boolean;
 }
 
 export interface SourceCheckView {
@@ -151,7 +131,7 @@ export interface SourceCheckView {
 
 export interface CheckResultView {
   source: CheckedSourceName;
-  outcome: "worked" | "skipped" | "failed";
+  outcome: "worked" | "failed";
   text: string;
 }
 
@@ -166,7 +146,6 @@ export interface InboxView {
   projectSlugs: string[];
   missing: InboxKindName[];
   isCut: boolean;
-  sentinelPaused: boolean;
 }
 
 export interface InboxQuery {
@@ -262,7 +241,7 @@ export function itemHref(item: Pick<InboxMemberView, "kind" | "id">): string {
 }
 
 export function startHref(item: Pick<InboxMemberView, "kind" | "id" | "state">): string | null {
-  const canStart = item.state === "suggested" || (item.kind === "finding" && item.state === "held");
+  const canStart = item.state === "suggested";
   return canStart ? `${itemHref(item)}#solutions` : null;
 }
 
@@ -271,13 +250,9 @@ export function stateText(item: Pick<InboxMemberView, "state" | "note">): string
   return item.note === null ? label : `${label}: ${item.note}`;
 }
 
-export function comebacksText(comebacks: number): string {
-  return comebacks === 1 ? "came back once" : `came back ${comebacks} times`;
-}
-
 export function placeText(row: Pick<InboxRowView, "members">): string {
   const places = new Set(
-    row.members.map((item) => item.projectSlug ?? item.subject).filter((place) => place !== null),
+    row.members.map((item) => item.projectSlug).filter((place) => place !== null),
   );
   if (places.size > 1) {
     return `${places.size} places`;
@@ -341,10 +316,6 @@ export function momentText(iso: string, now: number, zone: string): string {
     day: "numeric",
   }).format(date);
   return `${month}, ${clock}`;
-}
-
-export function sinceText(iso: string, now: number, zone: string): string {
-  return `since ${momentText(iso, now, zone)}`;
 }
 
 export interface WeekView {

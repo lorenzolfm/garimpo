@@ -26,6 +26,8 @@ let SlotOverflow;
 let shouldCloseOverflowOnFocusOut;
 /** @type {import("svelte").Component<any>} */
 let CiScheduleEntry;
+/** @type {import("svelte").Component<any>} */
+let WeekCalendar;
 
 before(async () => {
   vite = await createTestViteServer({ appType: "custom" });
@@ -44,6 +46,8 @@ before(async () => {
   CiScheduleEntry = (
     await vite.ssrLoadModule("/src/lib/components/schedule/CiScheduleEntry.svelte")
   ).default;
+  WeekCalendar = (await vite.ssrLoadModule("/src/lib/components/schedule/WeekCalendar.svelte"))
+    .default;
 });
 
 after(async () => {
@@ -376,10 +380,28 @@ describe("CiScheduleEntry metadata and non-link accessibility", () => {
     const compactAnchor = compact.match(/<a\b[^>]*>([\s\S]*?)<\/a>/);
     assert.ok(compactAnchor, "expected compact linked CI schedule entry to render an anchor");
     assert.match(compactAnchor[0], new RegExp(`aria-label="${escapeRegExp(expectedAriaLabel)}"`));
-    assert.ok(
-      !stripHtml(compactAnchor[1]).includes("0 1 * * *"),
-      "compact layout should not render extra cron row visibly",
+    assert.match(
+      compactAnchor[0],
+      /\bmin-h-11\b/,
+      "expected compact CI schedule entry to enforce 44px minimum touch target",
     );
+    assert.doesNotMatch(compactAnchor[0], /\btext-\[(?:10|11)px\]/);
+    const compactVisibleText = stripHtml(compactAnchor[1]);
+    assert.ok(
+      compactVisibleText.includes("0 1 * * *"),
+      "expected cron visible in compact layout without hover",
+    );
+    assert.ok(
+      compactVisibleText.includes(expectedTzText),
+      "expected cross-timezone scheduleTime visible in compact layout without hover",
+    );
+    for (const detail of ["0 1 * * *", expectedTzText]) {
+      assert.match(
+        compactAnchor[1],
+        new RegExp(`<span class="min-w-0 wrap-anywhere[^"]*">${escapeRegExp(detail)}</span>`),
+        "expected compact schedule details to wrap, because a day column cuts off one line",
+      );
+    }
   });
 
   it("gives non-link CI entries role='group' and aria-label with cron and timezone", () => {
@@ -456,6 +478,17 @@ describe("CiScheduleEntry metadata and non-link accessibility", () => {
     assert.equal(stripHtml(unnamed).split("30 2 * * *").length - 1, 1);
     assert.ok(stripHtml(unnamed).includes(expectedTzText));
 
+    const unnamedCompact = render(CiScheduleEntry, {
+      props: {
+        entry: unnamedCrossTz,
+        dayLabel: "Wed, Dec 16",
+        browserTimeZone: "UTC",
+        compact: true,
+      },
+    }).body;
+    assert.equal(stripHtml(unnamedCompact).split("30 2 * * *").length - 1, 1);
+    assert.ok(stripHtml(unnamedCompact).includes(expectedTzText));
+
     /** @type {import("../src/lib/schedule").CiCalendarRun} */
     const aliasSameTz = {
       ...unnamedCrossTz,
@@ -475,6 +508,17 @@ describe("CiScheduleEntry metadata and non-link accessibility", () => {
       /aria-label="CI schedule 30 2 \* \* \*, garimpo, 01:30 on Wed, Dec 16: Upcoming"/,
     );
     assert.ok(!stripHtml(aliasBody).includes("Etc/UTC"));
+
+    const aliasCompactBody = render(CiScheduleEntry, {
+      props: {
+        entry: aliasSameTz,
+        dayLabel: "Wed, Dec 16",
+        browserTimeZone: "UTC",
+        compact: true,
+      },
+    }).body;
+    assert.equal(stripHtml(aliasCompactBody).split("30 2 * * *").length - 1, 1);
+    assert.ok(!stripHtml(aliasCompactBody).includes("Etc/UTC"));
   });
 
   it("avoids duplicating cron in accessibleLabel for frequent schedules", () => {
@@ -506,5 +550,132 @@ describe("CiScheduleEntry metadata and non-link accessibility", () => {
       /aria-label="CI schedule heartbeat, elo, \*\/5 \* \* \* \* on Thu, Dec 17: 288 upcoming"/,
     );
     assert.ok(stripHtml(anchorMatch[1]).includes("*/5 * * * *"));
+  });
+});
+
+describe("WeekCalendar typography, visible CI note, and mobile touch targets", () => {
+  it("renders desktop text-xs slots, visible CI note, and min-h-11 mobile + Book buttons", () => {
+    const shortSlot = makeSlot({
+      publicId: SLOT_ACTIVE_ID,
+      projectSlug: "short-proj",
+      startsAt: "2026-12-22T09:00:00.000Z",
+      endsAt: "2026-12-22T09:30:00.000Z",
+      status: "active",
+      runState: "running",
+      shardIndex: 0,
+      shardCount: 2,
+    });
+    const longCrossTzSlot = makeSlot({
+      publicId: SLOT_COMPLETED_ID,
+      projectSlug: "long-proj",
+      scheduleTimeZone: "America/New_York",
+      startsAt: "2026-12-22T09:00:00.000Z",
+      endsAt: "2026-12-22T12:00:00.000Z",
+      status: "completed",
+      runState: "succeeded",
+      capacityUnit: "homelab-2",
+    });
+    /** @type {import("../src/lib/schedule").CiScheduleView[]} */
+    const ciSchedules = [
+      {
+        publicId: "01950000-0000-7000-8000-000000000501",
+        projectPublicId: PROJECT_ID,
+        projectSlug: "elo",
+        name: "batch-images",
+        cronExpression: "0 1 * * *",
+        refName: "refs/heads/main",
+        branch: "main",
+        timeZone: "America/New_York",
+        nextRunAt: "2026-12-22T06:00:00.000Z",
+        lastFiredAt: null,
+        lastRun: null,
+        readiness: "ready",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      },
+    ];
+    /** @type {import("../src/lib/schedule").CiScheduleRunsView[]} */
+    const ciScheduleRuns = [
+      {
+        schedulePublicId: "01950000-0000-7000-8000-000000000501",
+        projectPublicId: PROJECT_ID,
+        projectSlug: "elo",
+        name: "batch-images",
+        cronExpression: "0 1 * * *",
+        branch: "main",
+        timeZone: "America/New_York",
+        runs: {
+          kind: "each",
+          occurrences: [
+            {
+              scheduledAt: "2026-12-22T06:00:00.000Z",
+              outcome: { kind: "started", runId: "4711", state: "succeeded" },
+            },
+          ],
+        },
+      },
+    ];
+
+    const { body } = render(WeekCalendar, {
+      props: {
+        slots: [shortSlot, longCrossTzSlot],
+        ciSchedules,
+        ciScheduleRuns,
+        weekStart: "2026-12-21",
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-22T09:15:00.000Z"),
+        selectedSlotId: null,
+        slotHref: (/** @type {string} */ id) => `/schedule?slot=${id}`,
+        onSelectOpenSlot: () => {},
+      },
+    });
+
+    assert.doesNotMatch(
+      body,
+      /\btext-\[10px\]/,
+      "expected no text-[10px] metadata labels in WeekCalendar",
+    );
+    assert.match(
+      body,
+      /style="top: \d+\.\dpx; height: 36\.0px;/,
+      "expected short desktop slot to enforce 36px minimum block height",
+    );
+    assert.match(
+      body,
+      /style="top: 0px; height: 44px;"/,
+      "expected desktop hour cells to use 44px hour height",
+    );
+    assert.match(
+      body,
+      /text-xs font-medium uppercase leading-tight/,
+      "expected desktop slot kind metadata to use text-xs leading-tight",
+    );
+
+    assert.doesNotMatch(
+      body,
+      /title="CI schedules reserve no machine"/,
+      "expected CI reservation note not to be hidden in a hover-only title attribute",
+    );
+    assert.ok(
+      stripHtml(body).includes("CI schedules reserve no machine"),
+      "expected CI reservation note to be visible in desktop CI strip header",
+    );
+
+    const mobileBookButtons = [
+      ...body.matchAll(/<button\b[^>]*aria-label="Book slot on [^"]+"[^>]*>([\s\S]*?)<\/button>/g),
+    ].filter((match) => stripHtml(match[1]) === "+ Book");
+    assert.equal(mobileBookButtons.length, 7, "expected one mobile + Book button per weekday");
+    for (const [buttonHtml] of mobileBookButtons) {
+      assert.match(
+        buttonHtml,
+        /\bmin-h-11\b/,
+        "expected mobile + Book button to have min-h-11 touch target",
+      );
+      assert.doesNotMatch(
+        buttonHtml,
+        /\b(?:sm:)?min-h-9\b/,
+        "expected mobile + Book button not to shrink to min-h-9",
+      );
+    }
   });
 });

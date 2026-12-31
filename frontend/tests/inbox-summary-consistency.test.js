@@ -6,7 +6,7 @@ import { Server, ServerCredentials } from "@grpc/grpc-js";
 import { createTestViteServer } from "./vite-server.js";
 
 const token = "consistency-admin-token";
-const fingerprint = "b".repeat(16);
+const insightId = "b".repeat(16);
 const inFlightFingerprint = "c".repeat(16);
 const rpc = new Server();
 
@@ -28,7 +28,6 @@ let includeInFlightActNow = false;
  *   inFlight: number;
  *   snoozed: number;
  *   done: number;
- *   findings: number;
  *   insights: number;
  * }} */
 let summaryState = {
@@ -37,7 +36,6 @@ let summaryState = {
   inFlight: 4,
   snoozed: 2,
   done: 9,
-  findings: 20,
   insights: 2,
 };
 
@@ -95,7 +93,6 @@ before(async () => {
   const { ProjectsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/projects.ts");
   const { RunsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
   const { SchedulesService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/schedules.ts");
-  const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
   const inboxProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts");
 
   register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
@@ -104,13 +101,6 @@ before(async () => {
   register(ProjectsService, () => ({ projects: [] }), false);
   register(RunsService, () => ({ runs: [] }), false);
   register(SchedulesService, () => ({ slots: [] }), false);
-  register(
-    SentinelService,
-    (method) => {
-      throw new Error(`Unexpected SentinelService/${method} call from Home/Inbox/Nav`);
-    },
-    false,
-  );
   register(inboxProto.LoopsService, (method) => {
     if (method === "GetInboxSummary") {
       return {
@@ -120,30 +110,26 @@ before(async () => {
         snoozed: summaryState.snoozed,
         done: summaryState.done,
         pendingByKind: {
-          findings: summaryState.findings,
           insights: summaryState.insights,
         },
         isPartial: false,
         missing: [],
         isCut: false,
-        sentinelPaused: false,
       };
     }
     if (method === "ListInbox") {
       const actNowRows = includeInFlightActNow
         ? [
             {
-              title: "Critical in-flight finding",
-              sharesCause: false,
+              title: "Critical in-flight insight",
               grade: inboxProto.InboxGrade.CRITICAL,
               reason: "already filed",
               startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
               problems: 1,
               members: [
                 {
-                  item: { kind: inboxProto.InboxKind.FINDING, id: inFlightFingerprint },
-                  title: "Critical in-flight finding",
-                  subject: "api",
+                  item: { kind: inboxProto.InboxKind.INSIGHT, id: inFlightFingerprint },
+                  title: "Critical in-flight insight",
                   probe: "http-errors",
                   projectSlug: "garimpo",
                   state: inboxProto.InboxState.FILED,
@@ -155,13 +141,11 @@ before(async () => {
                   startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
                   changedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 60), nanos: 0 },
                   issueUrl: "",
-                  comebacks: 0,
                   recommendedFix: "",
                 },
               ],
               recommendedFix: "",
               note: "",
-              isEvent: false,
             },
           ]
         : [];
@@ -179,41 +163,36 @@ before(async () => {
             key: "reliability",
             name: "Reliability",
             suggested: 2,
-            held: 18,
             inProgress: 0,
             newByDay: new Array(14).fill(0),
             rowsTotal: 20,
             rows: [
               {
-                title: "Held finding waiting for review",
-                sharesCause: false,
+                title: "Held insight waiting for review",
                 grade: inboxProto.InboxGrade.MEDIUM,
-                reason: "held by policy",
+                reason: "frequent failures",
                 startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
                 problems: 1,
                 members: [
                   {
-                    item: { kind: inboxProto.InboxKind.FINDING, id: fingerprint },
-                    title: "Held finding waiting for review",
-                    subject: "api",
+                    item: { kind: inboxProto.InboxKind.INSIGHT, id: insightId },
+                    title: "Held insight waiting for review",
                     probe: "http-errors",
                     projectSlug: "garimpo",
-                    state: inboxProto.InboxState.HELD,
+                    state: inboxProto.InboxState.SUGGESTED,
                     note: "",
                     grade: inboxProto.InboxGrade.MEDIUM,
-                    reason: "held by policy",
+                    reason: "frequent failures",
                     ruledGrade: inboxProto.InboxGrade.MEDIUM,
                     chosenGrade: inboxProto.InboxGrade.UNSPECIFIED,
                     startedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 600), nanos: 0 },
                     changedAt: { seconds: BigInt(Math.floor(Date.now() / 1000) - 60), nanos: 0 },
                     issueUrl: "",
-                    comebacks: 0,
                     recommendedFix: "",
                   },
                 ],
                 recommendedFix: "",
                 note: "",
-                isEvent: false,
               },
             ],
           },
@@ -221,7 +200,6 @@ before(async () => {
         projectSlugs: ["garimpo"],
         missing: [],
         isCut: false,
-        sentinelPaused: false,
         checks: [],
       };
     }
@@ -269,22 +247,6 @@ describe("GetInboxSummary consistency across Home, Inbox, and nav badge", () => 
       },
     });
     const briefing = await homeResult.briefing;
-    assert.equal(briefing.alerts.findings.status, "ok");
-    assert.equal(
-      briefing.alerts.findings.data.openCount,
-      summaryState.findings,
-      "Home pending findings count must match GetInboxSummary.pendingByKind.findings",
-    );
-    assert.equal(
-      briefing.alerts.findings.data.hasMore,
-      false,
-      "Home must not append '+' when summary.isCut is false",
-    );
-    assert.equal(
-      briefing.alerts.findings.data.items[0]?.href,
-      `/inbox/finding/${fingerprint}`,
-      "Home finding link must point to /inbox/finding/<fingerprint>",
-    );
 
     rpcCalls = [];
     const inboxPage = await visit("/inbox");
@@ -304,11 +266,6 @@ describe("GetInboxSummary consistency across Home, Inbox, and nav badge", () => 
       inboxPage.body,
       new RegExp(`Needs you[\\s\\S]{0,120}>${summaryState.needsYou}<`),
       "Inbox Needs you tray must match GetInboxSummary.needsYou",
-    );
-    assert.match(
-      inboxPage.body,
-      /Held\s*<b[^>]*>18<\/b>/,
-      "Inbox card header must surface held count",
     );
     assert.doesNotMatch(
       inboxPage.body,
@@ -337,49 +294,5 @@ describe("GetInboxSummary consistency across Home, Inbox, and nav badge", () => 
       !rpcCalls.includes("garimpo.v1.LoopsService/CountActNow"),
       "CountActNow must not be called by layout/home/inbox",
     );
-    assert.ok(
-      !rpcCalls.includes("garimpo.v1.SentinelService/ListFindings"),
-      "ListFindings must not be called by Home",
-    );
-  });
-
-  it("ignores in-flight critical actNow findings on Home", async () => {
-    const previous = { ...summaryState };
-    includeInFlightActNow = true;
-    summaryState = {
-      ...summaryState,
-      actNow: 1,
-      needsYou: 1,
-      inFlight: 1,
-      findings: 1,
-      insights: 0,
-    };
-    try {
-      const { load: loadHome } = await vite.ssrLoadModule("/src/routes/+page.server.ts");
-      const homeResult = loadHome({
-        depends: () => {},
-        locals: {
-          session: {
-            status: "authenticated",
-            token,
-            publicId: "admin",
-            totpEnabled: true,
-            withoutLogin: false,
-          },
-        },
-      });
-      const briefing = await homeResult.briefing;
-      assert.equal(briefing.alerts.findings.status, "ok");
-      assert.equal(briefing.alerts.findings.data.openCount, 1);
-      assert.deepEqual(
-        briefing.alerts.findings.data.items.map(
-          (/** @type {{ fingerprint: string }} */ item) => item.fingerprint,
-        ),
-        [fingerprint],
-      );
-    } finally {
-      includeInFlightActNow = false;
-      summaryState = previous;
-    }
   });
 });

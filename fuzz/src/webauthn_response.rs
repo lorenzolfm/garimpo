@@ -183,7 +183,7 @@ pub enum Key<'bytes> {
 }
 
 impl Key<'_> {
-    fn cose(&self) -> Vec<u8> {
+    pub(crate) fn cose(&self) -> Vec<u8> {
         match self {
             Self::Of(algorithm) => algorithm.cose().to_vec(),
             Self::Ec2 { algorithm, curve, x, y } => {

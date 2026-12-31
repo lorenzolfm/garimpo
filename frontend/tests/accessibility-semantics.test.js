@@ -206,6 +206,27 @@ describe("DataTable semantics", () => {
     assert.match(body, /<th[^>]*scope="col"[^>]*class="[^"]*\btext-right\b[^"]*"[^>]*>\s*Count/);
   });
 
+  it("holds a column for each machine that the server reports, and no more", () => {
+    const machinesMax = 256;
+    const machines = Array.from({ length: machinesMax }, (_, index) => ({
+      label: `machine-${index}`,
+    }));
+    const columns = [{ label: "Date" }, ...machines, { label: "Tracked change" }];
+    const children = createRawSnippet(() => ({ render: () => "<tr><td>2026-12-12</td></tr>" }));
+    const caption = "Worker utilisation per machine daily values";
+
+    const { body } = render(dataTable, { props: { caption, columns, children } });
+    assert.equal((body.match(/<th /g) ?? []).length, machinesMax + 2);
+
+    assert.throws(
+      () =>
+        render(dataTable, {
+          props: { caption, columns: [...columns, { label: "Extra" }], children },
+        }).body,
+      /column count 259 exceeds 258/,
+    );
+  });
+
   it("rejects empty captions, empty columns, and blank column labels", () => {
     const emptyRows = createRawSnippet(() => ({ render: () => "" }));
 

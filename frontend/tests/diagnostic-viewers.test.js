@@ -385,7 +385,7 @@ describe("Unified diagnostic viewers SSR", () => {
     assert.match(body, /48\.20s/);
     assert.match(body, /14\.82s/);
     assert.match(body, /aria-label="Duration unavailable">—/);
-    assert.match(body, /2 suites/);
+    assert.match(body, /1m 14\.2s total/);
     assert.match(body, /<section\b[^>]*class="[^"]*\bspace-y-4\b[^"]*"/);
     assert.doesNotMatch(body, /<section\b[^>]*class="[^"]*\bspace-y-3\b[^"]*"/);
     const tabularMatches = body.match(/\btabular-nums\b/g) ?? [];

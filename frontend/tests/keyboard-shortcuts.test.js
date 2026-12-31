@@ -86,7 +86,6 @@ describe("keyboard shortcut router", () => {
       ["r", "/runs"],
       ["s", "/schedule"],
       ["f", "/performance"],
-      ["d", "/data-sources"],
       ["a", "/admin"],
     ];
 
@@ -246,7 +245,7 @@ describe("keyboard shortcut router", () => {
       shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, "workers").map((s) => s.href),
       ["/machines"],
     );
-    for (const word of ["sentinel", "insights"]) {
+    for (const word of ["insights"]) {
       assert.deepEqual(
         shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, word).map((s) => s.href),
         ["/inbox"],
@@ -435,7 +434,7 @@ describe("keyboard shortcut router", () => {
     );
     assert.deepEqual(
       shortcuts.SECONDARY_NAV_SECTIONS.map((s) => s.href),
-      ["/performance", "/data-sources", "/admin"],
+      ["/performance", "/admin"],
     );
     assert.equal(
       shortcuts.PRIMARY_NAV_SECTIONS.length + shortcuts.SECONDARY_NAV_SECTIONS.length,
