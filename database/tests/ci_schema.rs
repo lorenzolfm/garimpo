@@ -774,7 +774,7 @@ async fn the_firings_migration_names_earlier_runs_only_when_one_schedule_can_hav
                public_id, project_id, kind, capacity_unit, starts_at, ends_at, status, run_id,
                created_at, updated_at
              )
-             SELECT uuidv7(), project_id, 'fuzz', 'homelab-1', created_at,
+             SELECT uuidv7(), project_id, 'fuzz', 'builder-1', created_at,
                created_at + INTERVAL '1 hour', 'active', id, created_at, created_at
              FROM runs WHERE head_sha = repeat('3', 40)",
         )

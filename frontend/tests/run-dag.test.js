@@ -763,7 +763,7 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
           run: sampleRun,
           jobs,
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 7: "homelab-01" },
+          workerNames: { 7: "builder-01" },
           mcpActions: [],
         },
         form: null,

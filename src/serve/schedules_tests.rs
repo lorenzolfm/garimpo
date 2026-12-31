@@ -986,8 +986,8 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
         .await
         .unwrap()
         .into_inner();
-    let homelab = listed_workers.workers.iter().find(|item| item.name == "ci-server").unwrap();
-    let lane = homelab.capabilities.as_ref().unwrap().batch_lane.unwrap();
+    let cluster = listed_workers.workers.iter().find(|item| item.name == "ci-server").unwrap();
+    let lane = cluster.capabilities.as_ref().unwrap().batch_lane.unwrap();
     assert_eq!(lane.max_cpu_millicores, 2_000);
     assert_eq!(lane.max_memory_mib, 2_048);
 
@@ -1268,7 +1268,7 @@ memory_mib = 1536
         Some("workers_batch_lane_requires_fuzz"),
     );
 
-    let legacy_token = pair_batch_worker(&served, "homelab-legacy", None).await;
+    let legacy_token = pair_batch_worker(&served, "builder-legacy", None).await;
     assert_ne!(legacy_token, "");
     let mixed_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {

@@ -2010,7 +2010,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
     let paired = worker_client
         .pair(crate::proto::PairRequest {
             pairing_token: issued.token,
-            name: "homelab-isolated".to_owned(),
+            name: "builder-isolated".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -3045,7 +3045,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab".to_owned()],
+            labels: vec!["builder".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -3136,7 +3136,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             installation_id: 7,
             visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
             trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: vec!["homelab".to_owned()],
+            default_labels: vec!["builder".to_owned()],
             config_override_toml: None,
             enabled: true,
             cache_name: None,
@@ -3171,7 +3171,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: r#"{"target":"garimpo-mutants","memory_mib":4096}"#.to_owned(),
                 max_attempts: Some(1),
                 reuse_key: None,
@@ -3214,7 +3214,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             required_arch: Some(crate::proto::WorkerArchInput {
                 arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
             }),
-            required_labels: vec!["homelab".to_owned()],
+            required_labels: vec!["builder".to_owned()],
             spec_json: r#"{"run":"true"}"#.to_owned(),
             max_attempts: Some(1),
             reuse_key: None,
@@ -3359,7 +3359,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: r#"{"target":"retried","memory_mib":4096}"#.to_owned(),
                 max_attempts: Some(2),
                 reuse_key: None,
@@ -4630,11 +4630,11 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     };
 
     let (_macbook, macbook_bearer) = pair_worker("macbook", vec!["nix".to_owned()]).await;
-    let (homelab, homelab_bearer) = pair_worker("homelab", vec!["nix".to_owned()]).await;
+    let (cluster, cluster_bearer) = pair_worker("cluster", vec!["nix".to_owned()]).await;
 
     control
         .update_worker(crate::proto::UpdateWorkerRequest {
-            worker_id: homelab.id,
+            worker_id: cluster.id,
             max_concurrency: None,
             labels: None,
             paused: Some(true),
@@ -5046,7 +5046,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
 
     control
         .update_worker(crate::proto::UpdateWorkerRequest {
-            worker_id: homelab.id,
+            worker_id: cluster.id,
             max_concurrency: None,
             labels: None,
             paused: Some(false),
@@ -5062,7 +5062,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let other_worker_leased = worker_client
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
-            &homelab_bearer,
+            &cluster_bearer,
         ))
         .await
         .unwrap()

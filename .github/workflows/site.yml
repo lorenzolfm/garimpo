@@ -214,18 +214,18 @@ jobs:
           fi
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout homelab
+      - name: Checkout infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
           ref: main
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
-          path: homelab
+          path: infra
           persist-credentials: false
 
       - name: Compare with the deployed commit
         id: compare
-        working-directory: homelab
+        working-directory: infra
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -250,9 +250,9 @@ jobs:
           esac
           echo "newer=$newer" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy to homelab
+      - name: Deploy to infra
         if: ${{ steps.compare.outputs.newer == 'true' }}
-        working-directory: homelab
+        working-directory: infra
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
           HOMELAB_DEPLOY_KEY: ${{ secrets.HOMELAB_DEPLOY_KEY }}

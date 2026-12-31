@@ -4267,8 +4267,8 @@ mod tests {
         assert_eq!(crate::github::check_run_name(&job("fuzz")), "garimpo / fuzz");
         let run_id = database::types::RunId::try_from(42).unwrap();
         assert_eq!(
-            crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
-            "https://garimpo.tail174781.ts.net/runs/42"
+            crate::github::details_url("https://garimpo.example.ts.net/", run_id),
+            "https://garimpo.example.ts.net/runs/42"
         );
     }
 

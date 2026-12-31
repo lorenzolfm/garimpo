@@ -2,8 +2,8 @@
 : "${HOMELAB_REPO_TOKEN:?}" "${HOMELAB_DEPLOY_KEY:?}"
 cachix_token="$CACHIX_AUTH_TOKEN"
 ghcr_login="$GHCR_USERNAME:$GHCR_TOKEN"
-homelab_token="$HOMELAB_REPO_TOKEN"
-homelab_deploy_key="$HOMELAB_DEPLOY_KEY"
+infra_token="$HOMELAB_REPO_TOKEN"
+infra_deploy_key="$HOMELAB_DEPLOY_KEY"
 unset CACHIX_AUTH_TOKEN GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN HOMELAB_DEPLOY_KEY
 
 doing=deploying
@@ -16,8 +16,8 @@ observer_manifest=apps/garimpo/nix-daemon.yaml
 declare -A pinned=()
 moves=()
 
-with_homelab_token() {
-  GH_TOKEN="$homelab_token" \
+with_infra_token() {
+  GH_TOKEN="$infra_token" \
     GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0=credential.https://github.com.helper \
     GIT_CONFIG_VALUE_0='!gh auth git-credential' \
@@ -32,25 +32,25 @@ read_pins() {
   local -A found=()
   pinned=()
   lines="$(
-    cd "$homelab"
+    cd "$infra"
     grep --recursive --extended-regexp --include='*.yaml' --include='*.yml' \
       "^[^#]*${registry//./\\.}/garimpo(-web|-worker)?([^a-z0-9._-]|\$)" apps
   )" || status=$?
   if [ "$status" -ne 0 ]; then
-    stop "homelab pins no garimpo image"
+    stop "infra pins no garimpo image"
   fi
   while IFS= read -r line; do
     if [[ ! "$line" =~ $pattern ]]; then
-      stop "homelab has a pin that is not <commit>@<digest>: $line"
+      stop "infra has a pin that is not <commit>@<digest>: $line"
     fi
     name="${BASH_REMATCH[4]}"
     if [ "$name" = garimpo-worker ] && [ "${BASH_REMATCH[1]}" = "$observer_manifest" ]; then
       name=observer
     elif [ "${BASH_REMATCH[1]}" != "${manifests[$name]:-}" ]; then
-      stop "homelab pins $name outside ${manifests[$name]:-its manifests}: $line"
+      stop "infra pins $name outside ${manifests[$name]:-its manifests}: $line"
     fi
     if [ "${found[$name]:-${BASH_REMATCH[6]}}" != "${BASH_REMATCH[6]}" ]; then
-      stop "homelab's pins of $name disagree: ${found[$name]} and ${BASH_REMATCH[6]}"
+      stop "infra's pins of $name disagree: ${found[$name]} and ${BASH_REMATCH[6]}"
     fi
     found[$name]="${BASH_REMATCH[6]}"
     pinned[$name]="${BASH_REMATCH[6]%%@*}"
@@ -58,11 +58,11 @@ read_pins() {
 
   for name in "${!manifests[@]}"; do
     if [ -z "${pinned[$name]:-}" ]; then
-      stop "${manifests[$name]} in homelab does not pin $name"
+      stop "${manifests[$name]} in infra does not pin $name"
     fi
   done
   if [ "${pinned[garimpo]}" != "${pinned[garimpo-web]}" ]; then
-    stop "homelab pins garimpo at ${pinned[garimpo]} and garimpo-web at ${pinned[garimpo-web]}"
+    stop "infra pins garimpo at ${pinned[garimpo]} and garimpo-web at ${pinned[garimpo-web]}"
   fi
 }
 
@@ -77,11 +77,11 @@ changed_since() {
   esac
 }
 
-check_homelab() {
+check_infra() {
   local deployed name
-  rm -rf -- "$homelab"
-  with_homelab_token timeout 2m git clone --quiet --depth 1 --branch main \
-    https://github.com/lorenzolfm/homelab.git "$homelab"
+  rm -rf -- "$infra"
+  with_infra_token timeout 2m git clone --quiet --depth 1 --branch main \
+    https://github.com/lorenzolfm/homelab.git "$infra"
   fetch_main
   if ! is_ancestor "$sha" FETCH_HEAD; then
     stop "it is not on main"
@@ -91,12 +91,12 @@ check_homelab() {
   deployed="${pinned[garimpo]}"
   if [ "$deployed" != "$sha" ] &&
     is_ancestor "$sha" "$deployed" && is_ancestor "$deployed" FETCH_HEAD; then
-    echo "homelab already pins $deployed, which is newer than $sha"
+    echo "infra already pins $deployed, which is newer than $sha"
     exit 0
   fi
   for name in "${!pinned[@]}"; do
     if ! is_ancestor "${pinned[$name]}" "$sha"; then
-      stop "homelab pins $name at ${pinned[$name]}, which is not in its history"
+      stop "infra pins $name at ${pinned[$name]}, which is not in its history"
     fi
   done
 
@@ -108,11 +108,11 @@ check_homelab() {
     moves+=(garimpo-worker)
   fi
   if [ "${#moves[@]}" -eq 0 ]; then
-    echo "homelab pins $sha: it is deployed"
+    echo "infra pins $sha: it is deployed"
     exit 0
   fi
   if ! migrations-only-grow "$deployed"; then
-    stop "its migrations don't only grow from $deployed, which homelab pins"
+    stop "its migrations don't only grow from $deployed, which infra pins"
   fi
 }
 
@@ -130,10 +130,10 @@ deploy() {
     touch "$GARIMPO_REPLACES_WORKER"
   fi
   echo "moving ${moves[*]} to $sha. The merge restarts garimpo and may stop this step:" \
-    "homelab's pins then say whether it deployed, and a rerun is safe."
+    "infra's pins then say whether it deployed, and a rerun is safe."
   (
-    cd "$homelab"
-    HOMELAB_DEPLOY_KEY="$homelab_deploy_key" with_homelab_token \
+    cd "$infra"
+    HOMELAB_DEPLOY_KEY="$infra_deploy_key" with_infra_token \
       python3 .github/scripts/image_deploy.py \
       --app garimpo --source lorenzolfm/garimpo --sha "$sha" --wait 900 "${pins[@]}"
   )
@@ -161,14 +161,14 @@ publish_packages() {
 }
 
 enter
-homelab="$work/homelab"
-check_homelab
+infra="$work/infra"
+check_infra
 push_images
 keep_builds
 publish_packages
 for _ in 1 2; do
-  check_homelab
+  check_infra
   deploy
 done
-check_homelab
-stop "homelab still doesn't pin it after two tries"
+check_infra
+stop "infra still doesn't pin it after two tries"

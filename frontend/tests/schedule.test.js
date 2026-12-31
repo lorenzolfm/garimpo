@@ -169,7 +169,7 @@ before(async () => {
       workers: [
         {
           id: 1n,
-          name: "homelab-1",
+          name: "builder-1",
           status: 1,
           os: 1,
           arch: 1,
@@ -633,7 +633,7 @@ describe("schedule pure logic", () => {
         scheduleDate: null,
         scheduleTimeZone: "UTC",
         kind: /** @type {"fuzz"} */ ("fuzz"),
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         startsAt: "2026-12-16T22:00:00.000Z",
         endsAt: "2026-12-17T02:00:00.000Z",
         status: /** @type {"scheduled"} */ ("scheduled"),
@@ -696,7 +696,7 @@ describe("schedule pure logic", () => {
         scheduleDate: "2026-12-17",
         scheduleTimeZone: "UTC",
         kind: /** @type {"fuzz"} */ ("fuzz"),
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         startsAt: "2026-12-17T01:00:00.000Z",
         endsAt: "2026-12-17T05:00:00.000Z",
         status: /** @type {"scheduled"} */ ("scheduled"),
@@ -714,7 +714,7 @@ describe("schedule pure logic", () => {
 
     const overlap = scheduleLib.checkBookingConflicts(
       {
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         repeat: "every_night",
         startDate: "2026-12-17",
         startTime: "03:00",
@@ -729,7 +729,7 @@ describe("schedule pure logic", () => {
     assert.equal(overlap.ok, false);
     if (!overlap.ok) {
       assert.equal(overlap.reason, "conflict");
-      assert.match(overlap.message, /Conflicts with elo fuzz on homelab-1/);
+      assert.match(overlap.message, /Conflicts with elo fuzz on builder-1/);
     }
 
     const otherMachine = scheduleLib.checkBookingConflicts(
@@ -750,7 +750,7 @@ describe("schedule pure logic", () => {
 
     const editingSelf = scheduleLib.checkBookingConflicts(
       {
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         repeat: "every_night",
         startDate: "2026-12-17",
         startTime: "02:00",
@@ -777,7 +777,7 @@ describe("schedule pure logic", () => {
         scheduleDate: null,
         scheduleTimeZone: null,
         kind: /** @type {"fuzz"} */ ("fuzz"),
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         startsAt: "2026-12-16T01:00:00.000Z",
         endsAt: "2026-12-16T05:00:00.000Z",
         status: /** @type {"completed"} */ ("completed"),
@@ -799,7 +799,7 @@ describe("schedule pure logic", () => {
         scheduleDate: "2026-12-17",
         scheduleTimeZone: "America/Sao_Paulo",
         kind: /** @type {"fuzz"} */ ("fuzz"),
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         startsAt: "2026-12-17T04:00:00.000Z",
         endsAt: "2026-12-17T08:00:00.000Z",
         status: /** @type {"scheduled"} */ ("scheduled"),
@@ -822,14 +822,14 @@ describe("schedule pure logic", () => {
   });
 
   it("matches backend validation for capacity units, IANA time zones, and date keys", () => {
-    assert.equal(scheduleLib.isValidCapacityUnit("homelab-1"), true);
+    assert.equal(scheduleLib.isValidCapacityUnit("builder-1"), true);
     assert.equal(scheduleLib.isValidCapacityUnit("a"), true);
     assert.equal(scheduleLib.isValidCapacityUnit("gpu_0"), true);
-    assert.equal(scheduleLib.isValidCapacityUnit("Homelab-1"), false);
-    assert.equal(scheduleLib.isValidCapacityUnit("homelab.local"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("Cluster-1"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("cluster.local"), false);
     assert.equal(scheduleLib.isValidCapacityUnit("gpu:0"), false);
-    assert.equal(scheduleLib.isValidCapacityUnit("-homelab"), false);
-    assert.equal(scheduleLib.isValidCapacityUnit("homelab-"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("-cluster"), false);
+    assert.equal(scheduleLib.isValidCapacityUnit("cluster-"), false);
 
     assert.equal(scheduleLib.isValidIanaTimeZone("America/Sao_Paulo"), true);
     assert.equal(scheduleLib.isValidIanaTimeZone("+03:00"), false);
@@ -852,7 +852,7 @@ describe("schedule pure logic", () => {
         scheduleDate: null,
         scheduleTimeZone: null,
         kind: /** @type {"fuzz"} */ ("fuzz"),
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         startsAt: "2026-12-16T00:00:00.000Z",
         endsAt: "2026-12-16T04:00:00.000Z",
         status: /** @type {"completed"} */ ("completed"),
@@ -869,7 +869,7 @@ describe("schedule pure logic", () => {
     ];
     const completedConflict = scheduleLib.checkBookingConflicts(
       {
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         repeat: "every_night",
         startDate: "2026-12-16",
         startTime: "22:00",
@@ -888,7 +888,7 @@ describe("schedule pure logic", () => {
 
     const dstSelfOverlap = scheduleLib.checkBookingConflicts(
       {
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         repeat: "every_night",
         startDate: "2026-03-01",
         startTime: "01:00",
@@ -969,13 +969,13 @@ describe("schedule pure logic", () => {
     assert.equal(scheduleLib.nextGridCell(3, 8, "ArrowDown", 0.5, 24), null);
 
     assert.deepEqual(
-      scheduleLib.buildGridBookingPrefill("2026-12-17", 180, "America/Sao_Paulo", "homelab-1"),
+      scheduleLib.buildGridBookingPrefill("2026-12-17", 180, "America/Sao_Paulo", "builder-1"),
       {
         repeat: "once",
         startDate: "2026-12-17",
         startTime: "03:00",
         timeZone: "America/Sao_Paulo",
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
       },
     );
     assert.deepEqual(scheduleLib.buildGridBookingPrefill("2026-12-17", 60, "UTC", null), {
@@ -1041,7 +1041,7 @@ describe("schedule pure logic", () => {
 
   it("formats worker metadata labels, badges, and booking warnings", () => {
     const onlineFuzz = /** @type {const} */ ({
-      name: "homelab-1",
+      name: "builder-1",
       status: "online",
       arch: "x86_64",
       fuzzCapable: true,
@@ -1069,11 +1069,11 @@ describe("schedule pure logic", () => {
     assert.equal(choices.length, 3);
     assert.equal(choices[0].kind, "paired");
     assert.equal(choices[2].kind, "unpaired");
-    assert.equal(scheduleLib.findWorkerByName([onlineFuzz], "  homelab-1  "), onlineFuzz);
+    assert.equal(scheduleLib.findWorkerByName([onlineFuzz], "  builder-1  "), onlineFuzz);
     assert.equal(scheduleLib.findWorkerByName([onlineFuzz], "   "), null);
     assert.equal(
       scheduleLib.formatWorkerOptionLabel(choices[0]),
-      "homelab-1 · online · x86-64 · fuzz",
+      "builder-1 · online · x86-64 · fuzz",
     );
     assert.equal(
       scheduleLib.formatWorkerOptionLabel(choices[1]),
@@ -1577,7 +1577,7 @@ describe("schedule SSR and accessibility", () => {
         scheduleDate: "2026-12-17",
         scheduleTimeZone: "UTC",
         kind: "fuzz",
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         startsAt: "2026-12-17T01:00:00.000Z",
         endsAt: "2026-12-17T05:00:00.000Z",
         status: "scheduled",
@@ -1628,7 +1628,7 @@ describe("schedule SSR and accessibility", () => {
         ],
         workers: [
           {
-            name: "homelab-1",
+            name: "builder-1",
             status: "online",
             arch: "x86_64",
             fuzzCapable: true,
@@ -1643,7 +1643,7 @@ describe("schedule SSR and accessibility", () => {
         initialValues: {
           projectPublicId: ELO_PROJECT_ID,
           kind: "fuzz",
-          capacityUnit: "homelab-1",
+          capacityUnit: "builder-1",
           repeat: "every_night",
           startDate: "2026-12-17",
           startTime: "01:00",
@@ -1660,7 +1660,7 @@ describe("schedule SSR and accessibility", () => {
     assert.match(body, />parser</);
     assert.match(body, />evaluator</);
     assert.match(body, />2h</);
-    assert.match(body, /role="alert"[^>]*>[\s\S]*Conflicts with elo fuzz on homelab-1/);
+    assert.match(body, /role="alert"[^>]*>[\s\S]*Conflicts with elo fuzz on builder-1/);
     assert.match(body, /<button[^>]*type="submit"[^>]*disabled/);
   });
 
@@ -1848,7 +1848,7 @@ describe("schedule SSR and accessibility", () => {
       projects: [unsyncedProject, syncedFuzzOnlyProject],
       workers: [
         {
-          name: "homelab-1",
+          name: "builder-1",
           status: "online",
           arch: "x86_64",
           fuzzCapable: true,
@@ -1870,7 +1870,7 @@ describe("schedule SSR and accessibility", () => {
         initialValues: {
           projectPublicId: OTHER_PROJECT_ID,
           kind: "fuzz",
-          capacityUnit: "homelab-1",
+          capacityUnit: "builder-1",
           repeat: "every_night",
           startDate: "2026-12-17",
           startTime: "01:00",
@@ -1889,7 +1889,7 @@ describe("schedule SSR and accessibility", () => {
         initialValues: {
           projectPublicId: ELO_PROJECT_ID,
           kind: "mutation",
-          capacityUnit: "homelab-1",
+          capacityUnit: "builder-1",
           repeat: "every_night",
           startDate: "2026-12-17",
           startTime: "01:00",
@@ -1913,7 +1913,7 @@ describe("schedule SSR and accessibility", () => {
             scheduleDate: null,
             scheduleTimeZone: null,
             kind: "fuzz",
-            capacityUnit: "homelab-1",
+            capacityUnit: "builder-1",
             startsAt: "2026-12-17T01:00:00.000Z",
             endsAt: "2026-12-17T05:00:00.000Z",
             status: "scheduled",
@@ -1952,7 +1952,7 @@ describe("schedule SSR and accessibility", () => {
       scheduleDate: "2026-12-17",
       scheduleTimeZone: "America/Sao_Paulo",
       kind: "fuzz",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       startsAt: "2026-12-17T04:00:00.000Z",
       endsAt: "2026-12-17T08:00:00.000Z",
       status: "active",
@@ -1971,7 +1971,7 @@ describe("schedule SSR and accessibility", () => {
       projectPublicId: ELO_PROJECT_ID,
       projectSlug: "elo",
       kind: "fuzz",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       daysOfWeek: scheduleLib.everyNightDays(),
       startMinuteOfDay: 60,
       timeZone: "America/Sao_Paulo",
@@ -2063,7 +2063,7 @@ describe("schedule SSR and accessibility", () => {
       scheduleDate: "2026-12-17",
       scheduleTimeZone: "UTC",
       kind: "mutation",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       startsAt: "2026-12-17T04:00:00.000Z",
       endsAt: "2026-12-17T06:00:00.000Z",
       status: "active",
@@ -2082,7 +2082,7 @@ describe("schedule SSR and accessibility", () => {
       projectPublicId: ELO_PROJECT_ID,
       projectSlug: "elo",
       kind: "mutation",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       daysOfWeek: scheduleLib.everyNightDays(),
       startMinuteOfDay: 240,
       timeZone: "UTC",
@@ -2220,7 +2220,7 @@ describe("schedule SSR and accessibility", () => {
           ciScheduleRunsProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
-          machineFilter: "homelab-1",
+          machineFilter: "builder-1",
           selectedSlotId: null,
           selectedSlotState: { kind: "none" },
           queryPrefill: {
@@ -2244,7 +2244,7 @@ describe("schedule SSR and accessibility", () => {
           ],
           workers: [
             {
-              name: "homelab-1",
+              name: "builder-1",
               status: "online",
               arch: "x86_64",
               fuzzCapable: true,
@@ -2270,7 +2270,7 @@ describe("schedule SSR and accessibility", () => {
       /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*(?:<!--[^>]*-->\s*)*\+ Book/,
     );
     assert.match(body, /aria-label="Selected machine status"/);
-    assert.match(body, /homelab-1 · online · x86-64 · fuzz/);
+    assert.match(body, /builder-1 · online · x86-64 · fuzz/);
   });
 
   it("renders cross-route links across detail, recurring, and booking UI", () => {
@@ -2744,7 +2744,7 @@ describe("schedule SSR and accessibility", () => {
         scheduleDate: null,
         scheduleTimeZone: "UTC",
         kind: "fuzz",
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         status: "scheduled",
         runId: null,
         runPublicId: null,
@@ -2786,7 +2786,7 @@ describe("schedule SSR and accessibility", () => {
         publicId: "slot-thu-3",
         projectSlug: "hohoyou",
         kind: "mutation",
-        capacityUnit: "homelab-3",
+        capacityUnit: "builder-3",
         startsAt: "2026-12-24T14:00:00.000Z",
         endsAt: "2026-12-24T17:00:00.000Z",
         status: "completed",
@@ -2998,7 +2998,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const bookRes = await postAction("/schedule?/book", {
       projectPublicId: ELO_PROJECT_ID,
       kind: "fuzz",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       repeat: "every_night",
       startTime: "01:00",
       durationMinutes: "240",
@@ -3017,7 +3017,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const conflictRes = await postAction("/schedule?/book", {
       projectPublicId: ELO_PROJECT_ID,
       kind: "fuzz",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       repeat: "every_night",
       startTime: "02:00",
       durationMinutes: "120",
@@ -3083,7 +3083,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const badUnitRes = await postAction("/schedule?/book", {
       projectPublicId: ELO_PROJECT_ID,
       kind: "fuzz",
-      capacityUnit: "Homelab.1",
+      capacityUnit: "Cluster.1",
       repeat: "every_night",
       startTime: "01:00",
       durationMinutes: "60",
@@ -3096,7 +3096,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const missingTzRes = await postAction("/schedule?/book", {
       projectPublicId: ELO_PROJECT_ID,
       kind: "fuzz",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       repeat: "every_night",
       startTime: "01:00",
       durationMinutes: "60",
@@ -3109,7 +3109,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const badEnabledRes = await postAction("/schedule?/updateSchedule", {
       schedulePublicId: SCHEDULE_ID,
       kind: "fuzz",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       repeat: "every_night",
       startTime: "01:00",
       durationMinutes: "60",
@@ -3123,7 +3123,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const badShardRes = await postAction("/schedule?/book", {
       projectPublicId: ELO_PROJECT_ID,
       kind: "mutation",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       repeat: "every_night",
       startTime: "01:00",
       durationMinutes: "60",
@@ -3137,7 +3137,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const emptyShardRes = await postAction("/schedule?/updateSchedule", {
       schedulePublicId: SCHEDULE_ID,
       kind: "mutation",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       repeat: "every_night",
       startTime: "01:00",
       durationMinutes: "60",
@@ -3152,7 +3152,7 @@ describe("schedule end-to-end HTTP flow", () => {
     const mutBookRes = await postAction("/schedule?/book", {
       projectPublicId: ELO_PROJECT_ID,
       kind: "mutation",
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       repeat: "every_night",
       startTime: "01:00",
       durationMinutes: "120",
@@ -3169,7 +3169,7 @@ describe("schedule end-to-end HTTP flow", () => {
       projectPublicId: ELO_PROJECT_ID,
       projectSlug: "elo",
       kind: 2,
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       daysOfWeek: scheduleLib.everyNightDays(),
       startMinuteOfDay: 60,
       timeZone: "UTC",
@@ -3227,7 +3227,7 @@ describe("schedule end-to-end HTTP flow", () => {
       projectPublicId: ELO_PROJECT_ID,
       projectSlug: "elo",
       kind: 2,
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       startsAt: { seconds: 1_700_000_000n, nanos: 0 },
       endsAt: { seconds: 1_700_003_600n, nanos: 0 },
       status: 2,
@@ -3315,17 +3315,17 @@ describe("schedule end-to-end HTTP flow", () => {
 
   it("parses machine, project, and kind query params for week links", async () => {
     const res = await fetch(
-      `${origin}/schedule?week=2026-12-14&machine=homelab-1&project=elo&kind=mutation&book=0`,
+      `${origin}/schedule?week=2026-12-14&machine=builder-1&project=elo&kind=mutation&book=0`,
       { headers: { cookie: COOKIE } },
     );
     const html = await res.text();
     assert.equal(res.status, 200);
-    assert.match(html, /Filtered: homelab-1 · elo · Mutation/);
+    assert.match(html, /Filtered: builder-1 · elo · Mutation/);
     for (const week of ["2026-12-07", "2026-12-21"]) {
       const href = html.match(new RegExp(`href="(/schedule\\?week=${week}[^"]*)"`))?.[1];
       assert.ok(href);
       const link = new URL(href.replaceAll("&amp;", "&"), origin);
-      assert.equal(link.searchParams.get("machine"), "homelab-1");
+      assert.equal(link.searchParams.get("machine"), "builder-1");
       assert.equal(link.searchParams.get("project"), "elo");
       assert.equal(link.searchParams.get("kind"), "mutation");
       const page = await fetch(link, { headers: { cookie: COOKIE } });
@@ -3352,7 +3352,7 @@ describe("schedule end-to-end HTTP flow", () => {
       projectPublicId: ELO_PROJECT_ID,
       projectSlug: "elo",
       kind: 2,
-      capacityUnit: "homelab-1",
+      capacityUnit: "builder-1",
       daysOfWeek: scheduleLib.everyNightDays(),
       startMinuteOfDay: 120,
       timeZone: "UTC",
@@ -3437,14 +3437,14 @@ describe("schedule end-to-end HTTP flow", () => {
 
   it("shows a failed slot with the reason of its own run on the schedule page", async () => {
     const endsAt = new Date(Date.now() - 3_600_000);
-    const reason = "batch admission denied: 4 CPU exceeds the 1 CPU quota of homelab-1";
+    const reason = "batch admission denied: 4 CPU exceeds the 1 CPU quota of builder-1";
     mockSlots = [
       {
         publicId: SLOT_ID,
         projectPublicId: ELO_PROJECT_ID,
         projectSlug: "elo",
         kind: 1,
-        capacityUnit: "homelab-1",
+        capacityUnit: "builder-1",
         startsAt: protoTs(new Date(endsAt.getTime() - 3_600_000)),
         endsAt: protoTs(endsAt),
         status: 3,

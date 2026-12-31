@@ -341,7 +341,7 @@ describe("run detail master-detail SSR layout", () => {
           run: sampleRun,
           jobs,
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 7: "homelab-nix-01" },
+          workerNames: { 7: "builder-nix-01" },
           mcpActions: [],
           mutations: [],
           fuzzSummaries: {},

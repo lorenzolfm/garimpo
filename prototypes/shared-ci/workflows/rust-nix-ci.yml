@@ -1,7 +1,7 @@
 # Reusable Rust + Nix PR/push CI workflow (candidate for public `lorenzolfm/nix-ci`).
 #
 # Design constraints:
-# - ZERO private homelab hostnames, Tailscale OAuth IDs, or secrets hardcoded.
+# - ZERO private cluster hostnames, Tailscale OAuth IDs, or secrets hardcoded.
 # - Read-only permissions (`contents: read` only); OCI publishing lives in
 #   `rust-nix-publish.yml` so non-publishing repos never grant `packages: write`.
 # - Self-hosted routing uses an explicit event allowlist (`push`, `workflow_dispatch`,

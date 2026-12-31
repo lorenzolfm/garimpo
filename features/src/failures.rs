@@ -124,11 +124,7 @@ const ROOTS: &[Pattern] = &[
         &[],
     ),
     anywhere(database::types::FailureCause::Network, &["curl: ("], UNREACHABLE),
-    by_the_job(
-        database::types::FailureCause::Deploy,
-        &["homelab#", "not merged after", "merge state"],
-        &[],
-    ),
+    by_the_job(database::types::FailureCause::Deploy, &["not merged after", "merge state"], &[]),
     by_the_job(
         database::types::FailureCause::Deploy,
         &["cannot update pr branch due to conflicts"],
@@ -504,7 +500,7 @@ mod tests {
         (NETWORK, "source> curl: (6) Could not resolve host: static.crates.io"),
         (
             DEPLOY,
-            "::error::homelab#2116 not merged after 900s (merge state BLOCKED); auto-merge stays \
+            "::error::infra#2116 not merged after 900s (merge state BLOCKED); auto-merge stays \
              on, so check the pull request",
         ),
         (DEPLOY, "X Cannot update PR branch due to conflicts"),
@@ -598,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_deploy_step_that_lost_github_failed_on_the_network() {
-        let log = "homelab#2079: auto-merge on\n\
+        let log = "infra#2079: auto-merge on\n\
                    Post \"https://api.github.com/graphql\": dial tcp [REDACTED]:443: i/o timeout\n\
                    ::error::`gh pr view ...` exited 1\n\
                    [garimpo-worker] failed: `step deploy` exited with code 1 after 21m 08s.";
@@ -614,10 +610,10 @@ mod tests {
                    was reached (28) Connection timed out after 15000 milliseconds\n\
                    time=\"2026-12-24T01:33:59Z\" level=warning msg=\"Failed, retrying in 1s ... \
                    (1/3). Error: pinging container registry ghcr.io: i/o timeout\"\n\
-                   homelab#2116: auto-merge on\n\
-                   ::error::homelab#2116 not merged after 900s (merge state BLOCKED)";
+                   infra#2116: auto-merge on\n\
+                   ::error::infra#2116 not merged after 900s (merge state BLOCKED)";
         assert_eq!(cause(log), DEPLOY);
-        let (recovered, _) = log.split_once("homelab#").unwrap_or_else(|| unreachable!());
+        let (recovered, _) = log.split_once("infra#").unwrap_or_else(|| unreachable!());
         assert_eq!(cause(recovered), UNKNOWN);
     }
 

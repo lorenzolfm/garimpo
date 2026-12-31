@@ -1841,7 +1841,7 @@ mod tests {
     fn build_terminal_events_maps_workers_projects_and_fields() {
         let worker_a = database::types::WorkerId::try_from(1).unwrap();
         let worker_b = database::types::WorkerId::try_from(2).unwrap();
-        let name_a: database::types::WorkerName = "homelab-1".parse().unwrap();
+        let name_a: database::types::WorkerName = "builder-1".parse().unwrap();
         let name_b: database::types::WorkerName = "desktop".parse().unwrap();
         let worker_names = database::queries::metrics::WorkerNameById::from([
             (worker_a, name_a.clone()),

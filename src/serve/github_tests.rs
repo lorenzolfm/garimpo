@@ -16,7 +16,7 @@ const WEBHOOK_SECRET: &str = "test-github-webhook-secret-value";
 const REPO_ID: i64 = 424_242;
 const INSTALLATION_ID: i64 = 777_888;
 const APP_ID: i64 = 123_456;
-const DETAILS_BASE: &str = "https://garimpo.tail174781.ts.net";
+const DETAILS_BASE: &str = "https://garimpo.example.ts.net";
 
 const TEST_PKCS1_BODY: &str = concat!(
     "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
@@ -6525,7 +6525,7 @@ async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-refused",
+        "builder-refused",
         &state_dir,
         &git_root,
         &pass_script,
@@ -6699,7 +6699,7 @@ async fn nix_daemon_disconnect_mid_job_requeues_and_passes_on_next_attempt() {
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-drop",
+        "builder-drop",
         &state_dir,
         &git_root,
         &flaky_daemon_script,
@@ -6770,7 +6770,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-exhaust",
+        "builder-exhaust",
         &state_dir,
         &git_root,
         &always_drop_script,
@@ -6799,7 +6799,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
         .collect();
     assert_eq!(earlier, [(1, automatic, infrastructure), (2, automatic, infrastructure)]);
     for earlier in &final_run.jobs[0].earlier_attempts {
-        assert_eq!(earlier.worker_name, "homelab-exhaust");
+        assert_eq!(earlier.worker_name, "builder-exhaust");
         let line = earlier.line.as_deref().unwrap();
         assert!(line.contains("Nix daemon disconnected"), "{line}");
         assert!(earlier.retried_at.is_some());
@@ -6855,7 +6855,7 @@ async fn failing_derivation_still_reports_failure_on_first_attempt() {
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-drvfail",
+        "builder-drvfail",
         &state_dir,
         &git_root,
         &fail_drv_script,
@@ -6941,7 +6941,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
     let (worker1_stop, worker1_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-restart",
+        "builder-restart",
         &state_dir,
         &git_root,
         &eval_script,
@@ -6994,7 +6994,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: harness.grpc_url.clone(),
-        name: "homelab-restart".to_owned(),
+        name: "builder-restart".to_owned(),
         state_dir: state_dir.clone(),
         token_file: None,
         github_token_file: None,
@@ -7042,7 +7042,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
                     == Some("garimpo / check: passed (attempt 2/2)")
                 && req.body["output"]["summary"].as_str().is_some_and(|summary| {
                     summary.contains(
-                        "- Attempt 1 on `homelab-restart` (infrastructure, given back by the \
+                        "- Attempt 1 on `builder-restart` (infrastructure, given back by the \
                          worker): `The worker stopped this step before it ended.`",
                     )
                 })

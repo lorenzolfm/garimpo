@@ -509,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_target_admissibility_admissible_when_fitting_homelab_lane() {
+    fn evaluate_target_admissibility_admissible_when_fitting_cluster_lane() {
         let workers = fleet(vec![worker("ci-server", 2000, 1536)]);
         let result = super::evaluate_target_admissibility(
             target("fuzz_parser", database::types::BatchKind::Fuzz, 2000, 1536),

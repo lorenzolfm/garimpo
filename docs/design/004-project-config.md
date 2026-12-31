@@ -83,7 +83,7 @@ CI pipeline (for example, `lorenzolfm/elo` builds `.#elo-fuzz-image` via `nix bu
 3. **Optional webhook / push trigger opt-in (`[triggers]`):** Projects may optionally include a
    `[triggers]` table (`on_push`, `on_pull_request`, `on_draft_pull_request`, `branches`) that
    defaults to disabled (`on_push = false`, `on_pull_request = false`,
-   `on_draft_pull_request = false`). Automated push or PR triggers are strictly opt-in so homelab
+   `on_draft_pull_request = false`). Automated push or PR triggers are strictly opt-in so cluster
    capacity stays predictable. These flags control starting runs only; pushing to `default_branch`
    still syncs `garimpo.toml` even when `on_push = false`.
 

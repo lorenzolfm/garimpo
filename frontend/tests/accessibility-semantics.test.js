@@ -938,7 +938,7 @@ describe("machines route accessibility", () => {
   it("exposes machine-specific labels for Undrain, Drain confirm, and Revoke confirm", () => {
     const worker = {
       id: "7",
-      name: "homelab-3",
+      name: "builder-3",
       status: "online",
       os: "linux",
       arch: "x86_64",
@@ -946,7 +946,7 @@ describe("machines route accessibility", () => {
       memoryMib: 32768,
       diskFreeMib: "204800",
       capabilities: ["nix"],
-      labels: ["homelab"],
+      labels: ["builder"],
       maxConcurrency: 4,
       paused: false,
       acceptingWork: true,
@@ -964,7 +964,7 @@ describe("machines route accessibility", () => {
         },
       },
     }).body;
-    assertSingleButton(drainingHtml, { "aria-label": "Undrain homelab-3" }, "Undrain");
+    assertSingleButton(drainingHtml, { "aria-label": "Undrain builder-3" }, "Undrain");
 
     const confirmDrainHtml = render(machinesPage, {
       props: {
@@ -979,10 +979,10 @@ describe("machines route accessibility", () => {
     }).body;
     assertSingleButton(
       confirmDrainHtml,
-      { id: "confirm-drain-7", "aria-label": "Confirm drain homelab-3" },
+      { id: "confirm-drain-7", "aria-label": "Confirm drain builder-3" },
       "Confirm drain",
     );
-    assertSingleButton(confirmDrainHtml, { "aria-label": "Cancel drain homelab-3" }, "Cancel");
+    assertSingleButton(confirmDrainHtml, { "aria-label": "Cancel drain builder-3" }, "Cancel");
 
     const confirmRevokeHtml = render(machinesPage, {
       props: {
@@ -997,10 +997,10 @@ describe("machines route accessibility", () => {
     }).body;
     assertSingleButton(
       confirmRevokeHtml,
-      { id: "confirm-revoke-7", "aria-label": "Confirm revoke homelab-3" },
+      { id: "confirm-revoke-7", "aria-label": "Confirm revoke builder-3" },
       "Confirm revoke",
     );
-    assertSingleButton(confirmRevokeHtml, { "aria-label": "Cancel revoke homelab-3" }, "Cancel");
+    assertSingleButton(confirmRevokeHtml, { "aria-label": "Cancel revoke builder-3" }, "Cancel");
   });
 });
 

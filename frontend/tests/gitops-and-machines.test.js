@@ -142,7 +142,7 @@ describe("projects page", () => {
     );
     assert.match(body, /aria-label="Run elo"[^>]*>(?:<!--[^>]*-->)*Run…/);
     assert.match(body, /disabled=""[^>]*aria-label="Run paused-repo"/);
-    assert.doesNotMatch(body, /lorenzolfm\/homelab/);
+    assert.doesNotMatch(body, /lorenzolfm\/cluster/);
     assert.doesNotMatch(body, /trusted: lorenzolfm/);
     assert.doesNotMatch(body, /labels: nix, ci-server/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
@@ -263,7 +263,7 @@ describe("projects page", () => {
       },
     });
     assert.match(body, /Undeclared repositories/);
-    assert.doesNotMatch(body, /lorenzolfm\/homelab/);
+    assert.doesNotMatch(body, /lorenzolfm\/cluster/);
     assert.match(body, /Paste an\s+entry into the[\s\S]*projects\.toml[\s\S]*repository/);
     assert.match(body, /lorenzolfm\/serialmint/);
     assert.match(body, /\[\[projects\]\]/);
@@ -742,7 +742,7 @@ describe("machines page", () => {
               memoryMib: 65536,
               diskFreeMib: "422400",
               capabilities: ["nix"],
-              labels: ["homelab", "nix"],
+              labels: ["builder", "nix"],
               maxConcurrency: 4,
               paused: false,
               acceptingWork: true,
@@ -793,7 +793,7 @@ describe("machines page", () => {
               memoryMib: 8192,
               diskFreeMib: "22528",
               capabilities: [],
-              labels: ["homelab"],
+              labels: ["builder"],
               maxConcurrency: 1,
               paused: false,
               acceptingWork: false,
@@ -845,7 +845,7 @@ describe("machines page", () => {
               memoryMib: 65536,
               diskFreeMib: "422400",
               capabilities: ["nix"],
-              labels: ["homelab"],
+              labels: ["builder"],
               maxConcurrency: 4,
               paused: false,
               acceptingWork: true,
@@ -875,7 +875,7 @@ describe("machines page", () => {
       memoryMib: 65536,
       diskFreeMib: "422400",
       capabilities: ["nix"],
-      labels: ["homelab"],
+      labels: ["builder"],
       maxConcurrency: 4,
       paused: false,
       acceptingWork: true,
@@ -971,7 +971,7 @@ describe("machines page", () => {
           cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
           workers: [],
         },
         form: {
@@ -981,7 +981,7 @@ describe("machines page", () => {
             tokenId: "42",
             token: "grp_pair_test_token_12345",
             expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
-            machineName: "homelab-3",
+            machineName: "builder-3",
             labels: [],
           },
         },
@@ -993,7 +993,7 @@ describe("machines page", () => {
     assert.match(body, />CLI</);
     assert.match(body, />NixOS</);
     assert.match(body, />nix-darwin</);
-    assert.match(body, /value="http:\/\/garimpo\.tail174781\.ts\.net:50051"/);
+    assert.match(body, /value="http:\/\/garimpo\.example\.ts\.net:50051"/);
     assert.match(body, /nixosModules\.garimpo-worker/);
     assert.match(body, /darwinModules\.garimpo-worker/);
     assert.match(body, /sops --set/);
@@ -1004,7 +1004,7 @@ describe("machines page", () => {
     assert.match(body, /sudo pmset -a disablesleep 1/);
     assert.match(body, /pmset -g assertions/);
     assert.match(body, /sudo launchctl print system\/org\.garimpo\.worker/);
-    assert.match(body, /garimpo-worker run --name homelab-3/);
+    assert.match(body, /garimpo-worker run --name builder-3/);
     assert.match(body, /--token-file/);
     assert.match(body, /Copy token/);
     assert.match(body, /Copy NixOS config/);
@@ -1019,8 +1019,8 @@ describe("machines page", () => {
     assert.equal(machinesLib.isHttpsServerUrl("http://garimpo.example.com:50051"), false);
 
     const nixDedicated = machinesLib.buildWorkerNixosSnippet(
-      "homelab-3",
-      "http://garimpo.tail174781.ts.net:50051",
+      "builder-3",
+      "http://garimpo.example.ts.net:50051",
       "dedicated",
     );
     assert.match(nixDedicated, /preset = "dedicated";/);
@@ -1029,7 +1029,7 @@ describe("machines page", () => {
 
     const nixWorkstation = machinesLib.buildWorkerNixosSnippet(
       "nixos-desk",
-      "http://garimpo.tail174781.ts.net:50051",
+      "http://garimpo.example.ts.net:50051",
       "workstation",
     );
     assert.match(nixWorkstation, /preset = "workstation";/);
@@ -1037,7 +1037,7 @@ describe("machines page", () => {
 
     const macDedicated = machinesLib.buildWorkerDarwinSnippet(
       "macbook-m3",
-      "http://garimpo.tail174781.ts.net:50051",
+      "http://garimpo.example.ts.net:50051",
       "dedicated",
     );
     assert.match(macDedicated, /preset = "dedicated";/);
@@ -1045,7 +1045,7 @@ describe("machines page", () => {
 
     const macWorkstation = machinesLib.buildWorkerDarwinSnippet(
       "macbook-air",
-      "http://garimpo.tail174781.ts.net:50051",
+      "http://garimpo.example.ts.net:50051",
       "workstation",
     );
     assert.match(macWorkstation, /preset = "workstation";/);
@@ -1053,8 +1053,8 @@ describe("machines page", () => {
     assert.doesNotMatch(macWorkstation, /user =/);
 
     assert.equal(
-      machinesLib.buildSopsTokenCommand("homelab-3"),
-      `sops --set '["garimpo_worker_token"] "<paste-token>"' secrets/homelab-3.yaml`,
+      machinesLib.buildSopsTokenCommand("builder-3"),
+      `sops --set '["garimpo_worker_token"] "<paste-token>"' secrets/builder-3.yaml`,
     );
     assert.throws(
       () => machinesLib.buildSopsTokenCommand("../evil;id"),
@@ -1063,8 +1063,8 @@ describe("machines page", () => {
     assert.throws(
       () =>
         machinesLib.buildWorkerNixosSnippet(
-          "homelab-3",
-          "http://garimpo.tail174781.ts.net:50051",
+          "builder-3",
+          "http://garimpo.example.ts.net:50051",
           /** @type {any} */ ("custom"),
         ),
       /Invariant violation: unexpected OnboardingPreset/,
@@ -1526,9 +1526,9 @@ describe("machines page", () => {
 
     const baseWorker = {
       id: "7",
-      name: "homelab-3",
+      name: "builder-3",
       maxConcurrency: 2,
-      labels: ["homelab"],
+      labels: ["builder"],
       os: "linux",
       arch: "x86_64",
       capabilities: [],
@@ -1593,13 +1593,13 @@ describe("machines page", () => {
     };
     assert.equal(
       runsLib.hasCodeRuleWaitReason([
-        { ...baseJob, waitReason: "homelab-3 does not accept this commit: it accepts nothing yet" },
+        { ...baseJob, waitReason: "builder-3 does not accept this commit: it accepts nothing yet" },
       ]),
       true,
     );
     assert.equal(
       runsLib.hasCodeRuleWaitReason([
-        { ...baseJob, waitReason: "homelab-3 does not accept this commit: a bot pushed it" },
+        { ...baseJob, waitReason: "builder-3 does not accept this commit: a bot pushed it" },
       ]),
       true,
     );
@@ -1608,14 +1608,14 @@ describe("machines page", () => {
         {
           ...baseJob,
           state: "running",
-          waitReason: "homelab-3 does not accept this commit: it accepts nothing yet",
+          waitReason: "builder-3 does not accept this commit: it accepts nothing yet",
         },
       ]),
       false,
     );
     assert.equal(
       runsLib.hasCodeRuleWaitReason([
-        { ...baseJob, waitReason: "homelab-3 is offline since 2026-12-15 00:00 UTC" },
+        { ...baseJob, waitReason: "builder-3 is offline since 2026-12-15 00:00 UTC" },
       ]),
       false,
     );
@@ -1648,12 +1648,12 @@ describe("machines page", () => {
       }).body;
 
     const refusedHtml = renderWaitingRun(
-      "homelab-3 does not accept this commit: it accepts nothing yet",
+      "builder-3 does not accept this commit: it accepts nothing yet",
     );
     assert.match(refusedHtml, /href="\/machines"/);
     assert.match(refusedHtml, /Manage machines/);
 
-    const offlineHtml = renderWaitingRun("homelab-3 is offline since 2026-12-15 00:00 UTC");
+    const offlineHtml = renderWaitingRun("builder-3 is offline since 2026-12-15 00:00 UTC");
     assert.doesNotMatch(offlineHtml, /Manage machines/);
   });
 
@@ -1730,14 +1730,14 @@ describe("machines page", () => {
   });
 
   it("validates machine names, labels, slots, and TTLs matching backend rules", () => {
-    assert.deepEqual(machinesLib.parseMachineName("homelab-3"), { ok: true, value: "homelab-3" });
+    assert.deepEqual(machinesLib.parseMachineName("builder-3"), { ok: true, value: "builder-3" });
     assert.equal(machinesLib.parseMachineName("").ok, false);
     assert.equal(machinesLib.parseMachineName("BAD_NAME").ok, false);
 
     assert.deepEqual(machinesLib.parseLabelsInput(""), { ok: true, value: [] });
-    assert.deepEqual(machinesLib.parseLabelsInput("homelab, nix, gpu_0.1"), {
+    assert.deepEqual(machinesLib.parseLabelsInput("cluster, nix, gpu_0.1"), {
       ok: true,
-      value: ["homelab", "nix", "gpu_0.1"],
+      value: ["cluster", "nix", "gpu_0.1"],
     });
     assert.equal(machinesLib.parseLabelsInput("nix, nix").ok, false);
     assert.equal(machinesLib.parseLabelsInput("BAD LABEL").ok, false);
@@ -1806,13 +1806,13 @@ describe("machines page", () => {
   });
 
   it("resolves workerServerUrl from http:// env or falls back to request hostname:50051", () => {
-    const requestUrl = new URL("https://garimpo.tail174781.ts.net/machines");
+    const requestUrl = new URL("https://garimpo.example.ts.net/machines");
     assert.equal(
       machinesLib.resolveWorkerServerUrlWithStatus(
-        "http://garimpo.tail174781.ts.net:50051",
+        "http://garimpo.example.ts.net:50051",
         requestUrl,
       ).url,
-      "http://garimpo.tail174781.ts.net:50051",
+      "http://garimpo.example.ts.net:50051",
     );
     assert.equal(
       machinesLib.resolveWorkerServerUrlWithStatus("  http://garimpo.internal:50051/  ", requestUrl)
@@ -1821,12 +1821,12 @@ describe("machines page", () => {
     );
     assert.equal(
       machinesLib.resolveWorkerServerUrlWithStatus(undefined, requestUrl).url,
-      "http://garimpo.tail174781.ts.net:50051",
+      "http://garimpo.example.ts.net:50051",
     );
     for (const invalid of [
       "",
       "   ",
-      "https://garimpo.tail174781.ts.net:50051",
+      "https://garimpo.example.ts.net:50051",
       "https://garimpo.example.com",
       "http://",
       "http://user:pass@garimpo:50051",
@@ -1846,7 +1846,7 @@ describe("machines page", () => {
     ]) {
       assert.equal(
         machinesLib.resolveWorkerServerUrlWithStatus(invalid, requestUrl).url,
-        "http://garimpo.tail174781.ts.net:50051",
+        "http://garimpo.example.ts.net:50051",
         `expected fallback for ${JSON.stringify(invalid)}`,
       );
     }
@@ -1871,17 +1871,17 @@ describe("machines page", () => {
     );
     assert.deepEqual(
       machinesLib.resolveWorkerServerUrlWithStatus(
-        "https://garimpo.tail174781.ts.net:50051",
+        "https://garimpo.example.ts.net:50051",
         requestUrl,
       ),
       {
-        url: "http://garimpo.tail174781.ts.net:50051",
+        url: "http://garimpo.example.ts.net:50051",
         source: "fallback",
         rejectedReason: "Worker server URL must use plain http://.",
       },
     );
     assert.deepEqual(machinesLib.resolveWorkerServerUrlWithStatus(undefined, requestUrl), {
-      url: "http://garimpo.tail174781.ts.net:50051",
+      url: "http://garimpo.example.ts.net:50051",
       source: "fallback",
       rejectedReason: null,
     });
@@ -1936,50 +1936,50 @@ describe("machines page", () => {
       }
     });
 
-    const fallbackResult = await runLoad(undefined, "https://garimpo.tail174781.ts.net/machines");
-    assert.equal(fallbackResult.workerServerUrl, "http://garimpo.tail174781.ts.net:50051");
+    const fallbackResult = await runLoad(undefined, "https://garimpo.example.ts.net/machines");
+    assert.equal(fallbackResult.workerServerUrl, "http://garimpo.example.ts.net:50051");
     assert.equal(warnings.length, 0);
 
     const configuredResult = await runLoad(
       "http://control.tailnet.ts.net:50051/",
-      "https://garimpo.tail174781.ts.net/machines",
+      "https://garimpo.example.ts.net/machines",
     );
     assert.equal(configuredResult.workerServerUrl, "http://control.tailnet.ts.net:50051");
     assert.equal(warnings.length, 0);
 
     const rejectedHttpsResult = await runLoad(
       "https://control.tailnet.ts.net:50051",
-      "https://garimpo.tail174781.ts.net/machines",
+      "https://garimpo.example.ts.net/machines",
     );
-    assert.equal(rejectedHttpsResult.workerServerUrl, "http://garimpo.tail174781.ts.net:50051");
+    assert.equal(rejectedHttpsResult.workerServerUrl, "http://garimpo.example.ts.net:50051");
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /GARIMPO_WORKER_SERVER_URL/);
     assert.match(warnings[0], /plain http:\/\//);
   });
 
   it("builds pre-filled CLI, NixOS, and nix-darwin snippets without unfilled placeholders", () => {
-    const serverUrl = "http://garimpo.tail174781.ts.net:50051";
-    const snippets = machinesLib.buildWorkerSetupSnippets("homelab-3", serverUrl);
+    const serverUrl = "http://garimpo.example.ts.net:50051";
+    const snippets = machinesLib.buildWorkerSetupSnippets("builder-3", serverUrl);
 
     assert.equal(
       snippets.cli,
-      "garimpo-worker run --name homelab-3 --server http://garimpo.tail174781.ts.net:50051 " +
+      "garimpo-worker run --name builder-3 --server http://garimpo.example.ts.net:50051 " +
         "--state-dir /var/lib/garimpo-worker --token-file /etc/garimpo-worker/token",
     );
 
     assert.match(snippets.nixos, /services\.garimpo-worker = \{/);
     assert.match(snippets.nixos, /enable = true;/);
-    assert.match(snippets.nixos, /name = "homelab-3";/);
+    assert.match(snippets.nixos, /name = "builder-3";/);
     assert.match(snippets.nixos, /preset = "dedicated";/);
-    assert.match(snippets.nixos, /serverUrl = "http:\/\/garimpo\.tail174781\.ts\.net:50051";/);
+    assert.match(snippets.nixos, /serverUrl = "http:\/\/garimpo\.example\.ts\.net:50051";/);
     assert.match(snippets.nixos, /tokenFile = config\.sops\.secrets\.garimpo_worker_token\.path;/);
 
     assert.match(snippets.darwin, /services\.garimpo-worker = \{/);
     assert.match(snippets.darwin, /enable = true;/);
-    assert.match(snippets.darwin, /name = "homelab-3";/);
+    assert.match(snippets.darwin, /name = "builder-3";/);
     assert.match(snippets.darwin, /preset = "dedicated";/);
     assert.match(snippets.darwin, /user = config\.system\.primaryUser;/);
-    assert.match(snippets.darwin, /serverUrl = "http:\/\/garimpo\.tail174781\.ts\.net:50051";/);
+    assert.match(snippets.darwin, /serverUrl = "http:\/\/garimpo\.example\.ts\.net:50051";/);
     assert.match(snippets.darwin, /tokenFile = "\/etc\/garimpo-worker\/token";/);
 
     for (const snippet of Object.values(snippets)) {
@@ -1987,10 +1987,10 @@ describe("machines page", () => {
       assert.doesNotMatch(snippet, /https:\/\//);
     }
 
-    const ipv6Snippets = machinesLib.buildWorkerSetupSnippets("homelab-3", "http://[::1]:50051");
+    const ipv6Snippets = machinesLib.buildWorkerSetupSnippets("builder-3", "http://[::1]:50051");
     assert.equal(
       ipv6Snippets.cli,
-      "garimpo-worker run --name homelab-3 --server 'http://[::1]:50051' " +
+      "garimpo-worker run --name builder-3 --server 'http://[::1]:50051' " +
         "--state-dir /var/lib/garimpo-worker --token-file /etc/garimpo-worker/token",
     );
     assert.match(ipv6Snippets.nixos, /serverUrl = "http:\/\/\[::1\]:50051";/);
@@ -2000,11 +2000,11 @@ describe("machines page", () => {
       /Invariant violation: machineName/,
     );
     assert.throws(
-      () => machinesLib.buildWorkerSetupSnippets("homelab-3", "https://garimpo:50051"),
+      () => machinesLib.buildWorkerSetupSnippets("builder-3", "https://garimpo:50051"),
       /Invariant violation: workerServerUrl/,
     );
     assert.throws(
-      () => machinesLib.buildWorkerCliSnippet("homelab-3", "http://a$(id):50051"),
+      () => machinesLib.buildWorkerCliSnippet("builder-3", "http://a$(id):50051"),
       /Invariant violation: workerServerUrl/,
     );
   });
@@ -2040,7 +2040,7 @@ describe("machines page", () => {
           pageTitle: "Machines",
           problem: null,
           workers: [],
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
         },
         form: {
           action: "pair",
@@ -2049,7 +2049,7 @@ describe("machines page", () => {
             tokenId: "99",
             token: "grp_pair_prefilled_token",
             expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
-            machineName: "homelab-3",
+            machineName: "builder-3",
             labels: [],
           },
         },
@@ -2099,8 +2099,8 @@ describe("machines page", () => {
     );
     assert.ok(
       body.includes(
-        "garimpo-worker run --name homelab-3 " +
-          "--server http://garimpo.tail174781.ts.net:50051 " +
+        "garimpo-worker run --name builder-3 " +
+          "--server http://garimpo.example.ts.net:50051 " +
           "--state-dir /var/lib/garimpo-worker " +
           "--token-file /etc/garimpo-worker/token",
       ),
@@ -2146,7 +2146,7 @@ describe("machines page", () => {
           workers: [gatedWorker],
           problem: null,
           controls: null,
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
         },
         form: null,
       },
@@ -2263,7 +2263,7 @@ describe("machines page", () => {
           pageTitle: "Machines",
           problem: null,
           controls: { pair: true, preset: "deploy", edit: null, drain: null, revoke: null },
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
           workers: [],
         },
         form: null,
@@ -2281,7 +2281,7 @@ describe("machines page", () => {
           pageTitle: "Machines",
           problem: null,
           controls: { pair: true, preset: "standard", edit: null, drain: null, revoke: null },
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
           workers: [],
         },
         form: {
@@ -2378,7 +2378,7 @@ describe("machines page", () => {
             tokenId: "100",
             token: "grp_pair_active_token",
             expiresAt: activeAt,
-            machineName: "homelab-3",
+            machineName: "builder-3",
             labels: [],
           },
         },
@@ -2408,7 +2408,7 @@ describe("machines page", () => {
             tokenId: "101",
             token: "grp_pair_expired_token",
             expiresAt: expiredAt,
-            machineName: "homelab-3",
+            machineName: "builder-3",
             labels: [],
           },
         },
@@ -2465,7 +2465,7 @@ describe("machines page", () => {
       "toggle-pairing-btn",
     );
 
-    assert.equal(machinesLib.workerScheduleHref("homelab-1"), "/schedule?machine=homelab-1");
+    assert.equal(machinesLib.workerScheduleHref("builder-1"), "/schedule?machine=builder-1");
     assert.equal(
       machinesLib.workerScheduleHref("box/1 & 2"),
       "/schedule?machine=box%2F1%20%26%202",
@@ -2506,7 +2506,7 @@ describe("machines page", () => {
     ]);
     assert.deepEqual(summary, { active: 1, revoked: 1 });
 
-    const serverUrl = "http://garimpo.tail174781.ts.net:50051";
+    const serverUrl = "http://garimpo.example.ts.net:50051";
     assert.equal(
       machinesLib.buildPublisherPublishCommand("desktop-linux", serverUrl),
       `garimpo-worker publish --server ${serverUrl} --machine desktop-linux`,
@@ -2627,7 +2627,7 @@ describe("machines page", () => {
 
     const okResult = await load({
       depends: () => {},
-      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+      url: new URL("https://garimpo.example.ts.net/machines"),
     });
     assert.equal(okResult.problem, null);
     assert.equal(okResult.workers.length, 1);
@@ -2675,7 +2675,7 @@ describe("machines page", () => {
 
     const degraded = await load({
       depends: () => {},
-      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+      url: new URL("https://garimpo.example.ts.net/machines"),
     });
     assert.equal(degraded.problem, null);
     assert.equal(degraded.workers.length, 1);
@@ -2706,7 +2706,7 @@ describe("machines page", () => {
       );
       const malformed = await load({
         depends: () => {},
-        url: new URL("https://garimpo.tail174781.ts.net/machines"),
+        url: new URL("https://garimpo.example.ts.net/machines"),
       });
       assert.equal(malformed.problem, null);
       assert.equal(malformed.workers.length, 1);
@@ -2727,7 +2727,7 @@ describe("machines page", () => {
     );
     const unreadableWorker = await load({
       depends: () => {},
-      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+      url: new URL("https://garimpo.example.ts.net/machines"),
     });
     assert.deepEqual(unreadableWorker.workers, []);
     assert.ok(unreadableWorker.problem);
@@ -2758,7 +2758,7 @@ describe("machines page", () => {
           pageTitle: "Machines",
           problem: null,
           workers: [worker],
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
           cacheMachinesState: {
             kind: "loaded",
             inventory: {
@@ -2802,7 +2802,7 @@ describe("machines page", () => {
     assert.match(populated.body, /secret-key-files = \/etc\/nix\/desktop-1\.secret/);
     assert.match(
       populated.body,
-      /publish --server http:\/\/garimpo\.tail174781\.ts\.net:50051 --machine desktop-linux/,
+      /publish --server http:\/\/garimpo\.example\.ts\.net:50051 --machine desktop-linux/,
     );
 
     const empty = render(machinesPage, {
@@ -2811,7 +2811,7 @@ describe("machines page", () => {
           pageTitle: "Machines",
           problem: null,
           workers: [worker],
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
           cacheMachinesState: {
             kind: "loaded",
             inventory: {
@@ -2834,7 +2834,7 @@ describe("machines page", () => {
           pageTitle: "Machines",
           problem: null,
           workers: [worker],
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
           cacheMachinesState: { kind: "error", problem: "control service unavailable" },
         },
         form: null,
@@ -2997,7 +2997,7 @@ describe("machines page", () => {
       memoryMib: 32768,
       diskFreeMib: "180000",
       capabilities: ["nix"],
-      labels: ["homelab", "nix"],
+      labels: ["builder", "nix"],
       maxConcurrency: 4,
       paused: false,
       acceptingWork: true,
@@ -3024,7 +3024,7 @@ describe("machines page", () => {
       {
         ...baseWorker,
         id: "13",
-        name: "homelab-arm",
+        name: "builder-arm",
         headroom: {
           coresFreeMillicores: null,
           memoryAvailableMib: null,
@@ -3402,11 +3402,11 @@ describe("machines page", () => {
     );
     const mapped = workerView({
       id: 19n,
-      name: "homelab-fallback",
+      name: "builder-fallback",
       status: WorkerStatus.ONLINE,
       os: WorkerOs.LINUX,
       arch: WorkerArch.X86_64,
-      labels: ["homelab"],
+      labels: ["builder"],
       maxConcurrency: 4,
       paused: false,
       acceptingWork: true,
@@ -3463,7 +3463,7 @@ describe("machines page", () => {
           fuzz: true,
           batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
         },
-        labels: ["homelab"],
+        labels: ["builder"],
         maxConcurrency: 2,
         paused: false,
         acceptingWork: true,
@@ -3539,14 +3539,14 @@ describe("machines page", () => {
           labels: "nix",
           ttl: "1h",
           codeRule: "named-projects",
-          codeProjects: " garimpo , homelab ",
+          codeProjects: " garimpo , cluster ",
         }),
       }),
     });
     assert.equal(paired.ok, true);
     assert.deepEqual(paired.pairing.codeRule, {
       kind: "named-projects",
-      projects: ["garimpo", "homelab"],
+      projects: ["garimpo", "cluster"],
     });
     assert.equal(paired.pairing.ttlSeconds, 3600);
 
@@ -3556,7 +3556,7 @@ describe("machines page", () => {
           cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
-          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workerServerUrl: "http://garimpo.example.ts.net:50051",
           workers: [
             {
               id: "77",
@@ -3581,7 +3581,7 @@ describe("machines page", () => {
       },
     });
 
-    assert.match(body, /Accepts: only garimpo, homelab/);
+    assert.match(body, /Accepts: only garimpo, cluster/);
 
     const tablistIdx = body.indexOf('role="tablist"');
     const serverUrlIdx = body.indexOf('id="onboarding-server-url"');

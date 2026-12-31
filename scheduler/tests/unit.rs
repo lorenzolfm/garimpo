@@ -79,8 +79,8 @@ fn capacity_unit_id_validation_and_serde() {
 
 #[test]
 fn capacity_unit_bounds_and_serde() {
-    let valid = scheduler::CapacityUnit::new(unit("homelab-1"), 4_000, 8_192).unwrap();
-    assert_eq!(valid.id().as_str(), "homelab-1");
+    let valid = scheduler::CapacityUnit::new(unit("builder-1"), 4_000, 8_192).unwrap();
+    assert_eq!(valid.id().as_str(), "builder-1");
     assert_eq!(valid.cpu_millicores(), 4_000);
     assert_eq!(valid.memory_mib(), 8_192);
 
@@ -89,23 +89,23 @@ fn capacity_unit_bounds_and_serde() {
     assert_eq!(back, valid);
 
     assert_eq!(
-        scheduler::CapacityUnit::new(unit("homelab-1"), 0, 1_024),
+        scheduler::CapacityUnit::new(unit("builder-1"), 0, 1_024),
         Err(scheduler::CapacityUnitError::CpuMillicoresOutOfBounds)
     );
     assert_eq!(
-        scheduler::CapacityUnit::new(unit("homelab-1"), scheduler::CPU_MILLICORES_MAX + 1, 1_024,),
+        scheduler::CapacityUnit::new(unit("builder-1"), scheduler::CPU_MILLICORES_MAX + 1, 1_024,),
         Err(scheduler::CapacityUnitError::CpuMillicoresOutOfBounds)
     );
     assert_eq!(
-        scheduler::CapacityUnit::new(unit("homelab-1"), 1_000, 0),
+        scheduler::CapacityUnit::new(unit("builder-1"), 1_000, 0),
         Err(scheduler::CapacityUnitError::MemoryMibOutOfBounds)
     );
     assert_eq!(
-        scheduler::CapacityUnit::new(unit("homelab-1"), 1_000, scheduler::MEMORY_MIB_MAX + 1),
+        scheduler::CapacityUnit::new(unit("builder-1"), 1_000, scheduler::MEMORY_MIB_MAX + 1),
         Err(scheduler::CapacityUnitError::MemoryMibOutOfBounds)
     );
 
-    let bad_json = r#"{"id":"homelab-1","cpu_millicores":0,"memory_mib":1024}"#;
+    let bad_json = r#"{"id":"builder-1","cpu_millicores":0,"memory_mib":1024}"#;
     assert!(serde_json::from_str::<scheduler::CapacityUnit>(bad_json).is_err());
 }
 

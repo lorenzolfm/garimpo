@@ -2067,7 +2067,7 @@ mod tests {
         let workers = vec![
             database::queries::performance::PerformanceWorker {
                 id: active_id,
-                name: database::types::WorkerName::try_from("homelab-1").unwrap(),
+                name: database::types::WorkerName::try_from("builder-1").unwrap(),
                 status: database::types::WorkerStatus::Online,
                 max_concurrency: database::types::ci::MaxConcurrency::try_new(2).unwrap(),
                 created_at: window_start - time::Duration::days(10),
@@ -2075,7 +2075,7 @@ mod tests {
             },
             database::queries::performance::PerformanceWorker {
                 id: revoked_id,
-                name: database::types::WorkerName::try_from("homelab-old").unwrap(),
+                name: database::types::WorkerName::try_from("builder-old").unwrap(),
                 status: database::types::WorkerStatus::Revoked,
                 max_concurrency: database::types::ci::MaxConcurrency::try_new(1).unwrap(),
                 created_at: window_start - time::Duration::days(10),

@@ -81,7 +81,7 @@ function makeWorker(overrides = {}) {
     memoryMib: 16384,
     diskFreeMib: "204800",
     capabilities: ["nix"],
-    labels: ["homelab"],
+    labels: ["builder"],
     maxConcurrency: 4,
     paused: false,
     acceptingWork: true,
@@ -108,8 +108,8 @@ function makeFailedUpdateForm(overrides = {}) {
   const baseValues = {
     maxConcurrency: "4",
     originalSlots: "4",
-    labels: "homelab, deploy",
-    originalLabels: "homelab",
+    labels: "builder, deploy",
+    originalLabels: "builder",
     codeRule: "named-projects",
     codeProjects: "garimpo",
     originalCodeRule: "named-projects",
@@ -153,7 +153,7 @@ describe("machines inline editor deploy scheduling", () => {
           workers: [worker],
         },
         form: makeFailedUpdateForm({
-          values: { labels: "homelab, deploy", schedulingMode: "budget" },
+          values: { labels: "builder, deploy", schedulingMode: "budget" },
         }),
       },
     });
@@ -262,7 +262,7 @@ describe("machines inline editor deploy scheduling", () => {
 
 describe("machines inline editor accessibility", () => {
   it("links all seven aria-invalid inputs to deterministic error ids inside role=alert", () => {
-    const worker = makeWorker({ labels: ["homelab"] });
+    const worker = makeWorker({ labels: ["builder"] });
     const fieldErrors = {
       maxConcurrency: "Enter a whole number between 1 and 64.",
       labels: "Labels must be lowercase letters, numbers, or dashes.",
@@ -478,7 +478,7 @@ describe("machines inline editor accessibility", () => {
           pairing: {
             token: "tok_test_123",
             machineName: "builder-01",
-            labels: ["homelab"],
+            labels: ["builder"],
             codeRule: { kind: "any-run", projects: [] },
             expiresAt: "2027-01-01T00:00:00.000Z",
           },

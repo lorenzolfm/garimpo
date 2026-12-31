@@ -1057,7 +1057,7 @@ The `nix` client binary itself is not baked into the image; it comes from the sh
 
 ## Kubernetes pod shape (`ci-server`)
 
-Example Deployment for `lorenzolfm/homelab#562` running over the shared `github-runner-nix-daemon` store on `ci-server`.
+Example Deployment running over the shared `github-runner-nix-daemon` store on `ci-server`.
 
 Prerequisites on `ci-server`:
 
@@ -1080,8 +1080,8 @@ metadata:
   annotations:
     ignore-check.kube-linter.io/no-readiness-probe: "outbound gRPC poller with no listening port"
     ignore-check.kube-linter.io/no-liveness-probe: "a probe restart would abandon an in-flight CI job"
-    probe-exempt.homelab/no-readiness-probe: "worker"
-    probe-exempt.homelab/no-liveness-probe: "worker"
+    probe-exempt.cluster/no-readiness-probe: "worker"
+    probe-exempt.cluster/no-liveness-probe: "worker"
 spec:
   replicas: 1
   strategy:

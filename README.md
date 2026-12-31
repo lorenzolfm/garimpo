@@ -533,10 +533,9 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 
 ## Documents
 
-- [2026-12-12 Merged CI Audit & Architecture Findings](docs/audit-2026-12-12.md) — empirical data across active repos, root causes (merged from both Antigravity and Claude Code analyses), option comparison, and execution roadmap.
 - [Product rename checklist](docs/rename-checklist.md)
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
-- [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
+- [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling Kubernetes/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
 - [Inbox](docs/inbox.md) covers CI insights, grades and checks after a merge.
 - [Prepare commands](docs/design/012-prepare-commands.md) — how the deploy worker builds what a step deploys while the checks still run, without its secrets.
 - [Merge queue](docs/design/013-merge-queue.md) — a proposal, of which only the rules are built: one line per project, up to 4 pull requests tested with one CI run, three ways to land them, and the steps to build it.

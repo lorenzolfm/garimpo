@@ -11359,10 +11359,10 @@ mod budget_selector_tests {
     #[test]
     fn compute_job_wait_reasons_covers_retry_backoff_and_lost_lease() {
         let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
-        let lost_one = crate::types::ci::LostWorkers::parse(vec!["homelab-02".to_owned()]).unwrap();
+        let lost_one = crate::types::ci::LostWorkers::parse(vec!["builder-02".to_owned()]).unwrap();
         let lost_two = crate::types::ci::LostWorkers::parse(vec![
-            "homelab-01".to_owned(),
-            "homelab-02".to_owned(),
+            "builder-01".to_owned(),
+            "builder-02".to_owned(),
         ])
         .unwrap();
         let targets = [
@@ -11423,7 +11423,7 @@ mod budget_selector_tests {
             reasons.get(&job_id(3)).map(String::as_str),
             Some(
                 "retry backoff — next attempt in 2m 05s \
-                 (lost lease on homelab-01, homelab-02 — requeued 2/2, preferring fallback worker)"
+                 (lost lease on builder-01, builder-02 — requeued 2/2, preferring fallback worker)"
             ),
         );
         assert!(!reasons.contains_key(&job_id(4)));

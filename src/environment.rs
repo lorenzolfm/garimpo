@@ -1622,17 +1622,17 @@ D=postgres://host/db?options=-c%20x=y
 
         let explicit = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: base_files(),
-            process: process(&[db, ("GARIMPO_CONSOLE_URL", "https://garimpo.tail174781.ts.net/")]),
+            process: process(&[db, ("GARIMPO_CONSOLE_URL", "https://garimpo.example.ts.net/")]),
         })
         .unwrap();
-        assert_eq!(explicit.console_url.as_str(), "https://garimpo.tail174781.ts.net");
+        assert_eq!(explicit.console_url.as_str(), "https://garimpo.example.ts.net");
         assert_eq!(explicit.console_probe, crate::environment::ConsoleProbe::Verify);
 
         let skipped = crate::environment::Settings::from_sources(crate::environment::Sources {
             files: base_files(),
             process: process(&[
                 db,
-                ("GARIMPO_CONSOLE_URL", "https://garimpo.tail174781.ts.net"),
+                ("GARIMPO_CONSOLE_URL", "https://garimpo.example.ts.net"),
                 ("GARIMPO_SKIP_CONSOLE_PROBE", "1"),
             ]),
         })

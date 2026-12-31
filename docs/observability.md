@@ -42,7 +42,7 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 ### Delivery Gauges
 
 The leader reads these from Postgres once a minute, and they stop when it stops leading. The
-Grafana alerts in the homelab read them.
+Grafana alerts can read them.
 
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Value |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ A worker's build is a hash of the sources that it was built from (`nix/worker-bu
 platform. Only the crates that the worker is made of count, without their tests. A worker built
 without Nix reports none.
 
-The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
+Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 `garimpo_job_queued_oldest_seconds` there.
 
 #### Label Reference

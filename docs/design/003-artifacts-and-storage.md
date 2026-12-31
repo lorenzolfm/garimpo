@@ -9,7 +9,7 @@ repositories (addresses issue #2; implemented alongside the `artifacts` crate in
 ## 1. Storage Backend
 
 `garimpo` stores raw run artifacts on a local PersistentVolume on `ci-server` mounted at
-`/mnt/data/garimpo` (matching `homelab/apps/elo-fuzz`), while indexing artifact metadata, digests,
+`/mnt/data/garimpo`, while indexing artifact metadata, digests,
 acknowledgment state, and parsed run summaries in Postgres (`run_artifacts` and
 `runs.summary_json`).
 

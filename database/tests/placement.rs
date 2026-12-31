@@ -980,10 +980,10 @@ async fn a_warm_store_wins_a_near_tie_and_loses_to_a_much_emptier_worker() -> Te
 async fn a_refused_commit_never_reaches_the_restricted_worker() -> TestResult {
     let fleet = Fleet::new().await?;
     let desktop = fleet.pair("desktop", &database::types::ci::CodeRule::PersonPushed).await?;
-    let homelab = fleet.pair_any("ci-server").await?;
+    let builder = fleet.pair_any("ci-server").await?;
     fleet
         .update(
-            homelab,
+            builder,
             database::queries::ci_workers::WorkerUpdate {
                 paused: Some(true),
                 ..Default::default()
@@ -1197,13 +1197,13 @@ async fn unknown_and_stale_headroom_never_make_another_worker_wait() -> TestResu
 #[tokio::test]
 async fn an_owner_at_the_workstation_halves_its_headroom() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.pair_any("ci-server").await?;
+    let builder = fleet.pair_any("ci-server").await?;
     let desktop = fleet.pair_any("desktop").await?;
-    fleet.heartbeat(homelab, Some(free(14, 14))).await?;
+    fleet.heartbeat(builder, Some(free(14, 14))).await?;
     fleet.heartbeat(desktop, Some(Free { owner_active: true, ..free(22, 22) })).await?;
     fleet.run(1, vec![build("test")?]).await?;
     assert_eq!(fleet.ask(desktop).await?, None);
-    let (_, placement) = fleet.ask(homelab).await?.ok_or("the owner keeps the desktop")?;
+    let (_, placement) = fleet.ask(builder).await?.ok_or("the owner keeps the desktop")?;
     assert_eq!(
         placement,
         "best score: 6.0 job slots; next is desktop with 5.0 job slots, halved for its owner"
@@ -1630,20 +1630,20 @@ async fn a_budget_still_bounds_the_cores_while_the_headroom_is_unknown() -> Test
 #[tokio::test]
 async fn a_worker_with_a_limited_nix_daemon_runs_out_of_cores_or_of_memory() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+    let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
     for (seed, name, size) in [(90, "first", (6, 20)), (91, "wide", (1, 16)), (92, "large", (5, 4))]
     {
-        fleet.succeeded_on(homelab, seed, name, size).await?;
+        fleet.succeeded_on(builder, seed, name, size).await?;
     }
     let leased = |asked: Option<(String, String)>| asked.map(|(name, _)| name);
     fleet.run(1, vec![build("first")?]).await?;
-    assert_eq!(leased(fleet.ask(homelab).await?).as_deref(), Some("first"));
-    assert_eq!(fleet.leased_mib(homelab).await?, 6 * GIB);
-    assert_eq!(fleet.reserved_cores(homelab).await?, [("first".to_owned(), Some(20_000))]);
+    assert_eq!(leased(fleet.ask(builder).await?).as_deref(), Some("first"));
+    assert_eq!(fleet.leased_mib(builder).await?, 6 * GIB);
+    assert_eq!(fleet.reserved_cores(builder).await?, [("first".to_owned(), Some(20_000))]);
 
     let wide = fleet.run(2, vec![build("wide")?]).await?;
     fleet.run(3, vec![job("mutants", database::types::JobKind::Mutation, Vec::new())?]).await?;
-    assert_eq!(leased(fleet.ask(homelab).await?), None, "20 + 16 cores are more than 32");
+    assert_eq!(leased(fleet.ask(builder).await?), None, "20 + 16 cores are more than 32");
     assert_eq!(
         fleet.waits(wide).await?,
         [Some("no able worker has 16.0 cores that no other job has reserved".to_owned())]
@@ -1652,11 +1652,11 @@ async fn a_worker_with_a_limited_nix_daemon_runs_out_of_cores_or_of_memory() -> 
 
     let large = fleet.run(4, vec![build("large")?]).await?;
     assert_eq!(
-        leased(fleet.ask(homelab).await?).as_deref(),
+        leased(fleet.ask(builder).await?).as_deref(),
         Some("mutants"),
         "a batch job doesn't use the Nix daemon's memory"
     );
-    assert_eq!(leased(fleet.ask(homelab).await?), None, "6 + 5 GiB are more than 9");
+    assert_eq!(leased(fleet.ask(builder).await?), None, "6 + 5 GiB are more than 9");
     assert_eq!(
         fleet.waits(large).await?,
         [Some("waiting for 5.0 GiB of the Nix daemon's memory on ci-server".to_owned())]
@@ -1826,9 +1826,9 @@ async fn a_shed_job_keeps_its_attempts_and_stays_away_from_its_worker_for_a_whil
         assert_eq!(fleet.shed(desktop).await?, retries, "a shed job keeps its retries");
     }
 
-    let homelab = fleet.pair_any("ci-server").await?;
-    fleet.heartbeat(homelab, Some(free(8, 4))).await?;
-    let (name, _) = fleet.ask(homelab).await?.ok_or("any other worker takes it at once")?;
+    let builder = fleet.pair_any("ci-server").await?;
+    fleet.heartbeat(builder, Some(free(8, 4))).await?;
+    let (name, _) = fleet.ask(builder).await?.ok_or("any other worker takes it at once")?;
     assert_eq!(name, "test");
     Ok(())
 }
@@ -2171,12 +2171,12 @@ async fn multi_candidate_placement_round_and_multi_offer_use_constant_queries() 
 async fn no_plan_gives_the_nix_daemon_more_memory_than_it_has() -> TestResult {
     for by_budget in [false, true] {
         let fleet = Fleet::new().await?;
-        let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+        let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
         if by_budget {
-            fleet.set_budget(homelab, 12, 12).await?;
+            fleet.set_budget(builder, 12, 12).await?;
         }
         for (seed, (name, memory_mib)) in (100..).zip(SIZES_OF_A_RUN) {
-            fleet.measured(homelab, seed, name, on_main(memory_mib, 60)).await?;
+            fleet.measured(builder, seed, name, on_main(memory_mib, 60)).await?;
         }
         let orders = [
             ["test", "clippy", "quickstartFlags", "server", "lint", "fmtRust"],
@@ -2192,20 +2192,20 @@ async fn no_plan_gives_the_nix_daemon_more_memory_than_it_has() -> TestResult {
             let mut running = std::collections::VecDeque::new();
             let mut started = std::collections::BTreeSet::new();
             loop {
-                let used = fleet.leased_mib(homelab).await?;
+                let used = fleet.leased_mib(builder).await?;
                 let left = Free { memory_mib: NIX_DAEMON_LIMIT_MIB - used, ..free(0, 12) };
                 fleet
-                    .heartbeat_beside_daemon(homelab, left, limited(NIX_DAEMON_LIMIT_MIB)?)
+                    .heartbeat_beside_daemon(builder, left, limited(NIX_DAEMON_LIMIT_MIB)?)
                     .await?;
                 let lane = database::queries::ci_runs::LeaseRequestLane::Build;
-                if let Some(leased) = fleet.ask_lane(homelab, lane).await? {
-                    let used = fleet.leased_mib(homelab).await?;
+                if let Some(leased) = fleet.ask_lane(builder, lane).await? {
+                    let used = fleet.leased_mib(builder).await?;
                     assert!(used <= NIX_DAEMON_ROOM_MIB, "{order:?} leased {used} MiB at once");
                     assert!(started.insert(leased.job.name.as_str().to_owned()));
                     running.push_back(leased);
                 } else if let Some(oldest) = running.pop_front() {
                     fleet.advance(1);
-                    fleet.finish(homelab, &oldest).await?;
+                    fleet.finish(builder, &oldest).await?;
                 } else {
                     break;
                 }
@@ -2229,21 +2229,21 @@ async fn no_plan_gives_the_nix_daemon_more_memory_than_it_has() -> TestResult {
 #[tokio::test]
 async fn a_job_that_ci_server_cannot_hold_goes_to_the_desktop() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+    let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
     let desktop = fleet.pair_any("desktop").await?;
     fleet.heartbeat(desktop, Some(free(12, 12))).await?;
-    fleet.measured(homelab, 100, "test", on_main(10_292, 60)).await?;
-    fleet.measured(homelab, 101, "clippy", on_main(7_644, 60)).await?;
-    fleet.measured(homelab, 102, "quickstartFlags", on_main(6_645, 60)).await?;
+    fleet.measured(builder, 100, "test", on_main(10_292, 60)).await?;
+    fleet.measured(builder, 101, "clippy", on_main(7_644, 60)).await?;
+    fleet.measured(builder, 102, "quickstartFlags", on_main(6_645, 60)).await?;
     let names = ["test", "clippy", "quickstartFlags"];
     let run = fleet.run(1, names.iter().map(|name| build(name)).collect::<Result<_, _>>()?).await?;
 
-    let (name, _) = fleet.ask(homelab).await?.ok_or("ci-server has room for clippy")?;
+    let (name, _) = fleet.ask(builder).await?.ok_or("ci-server has room for clippy")?;
     assert_eq!(name, "clippy");
-    assert_eq!(fleet.leased_mib(homelab).await?, 7_644);
+    assert_eq!(fleet.leased_mib(builder).await?, 7_644);
     let (name, _) = fleet.ask(desktop).await?.ok_or("the desktop has room for test")?;
     assert_eq!(name, "test");
-    assert_eq!(fleet.ask(homelab).await?, None, "quickstartFlags waits for clippy's memory");
+    assert_eq!(fleet.ask(builder).await?, None, "quickstartFlags waits for clippy's memory");
     let waits = fleet.waits(run).await?;
     assert_eq!(waits[..2], [None, None]);
     Ok(())
@@ -2253,11 +2253,11 @@ async fn a_job_that_ci_server_cannot_hold_goes_to_the_desktop() -> TestResult {
 async fn jobs_that_ci_server_can_never_hold_do_not_block_what_it_can_run() -> TestResult {
     for by_budget in [false, true] {
         let fleet = Fleet::new().await?;
-        let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+        let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
         if by_budget {
-            fleet.set_budget(homelab, 12, 12).await?;
+            fleet.set_budget(builder, 12, 12).await?;
         }
-        fleet.measured(homelab, 100, "test", on_main(10_292, 60)).await?;
+        fleet.measured(builder, 100, "test", on_main(10_292, 60)).await?;
         for seed in 0..u32::from(database::queries::ci_runs::BUDGET_CANDIDATE_SCAN_MAX) {
             fleet.run(200 + seed, vec![build("test")?]).await?;
         }
@@ -2266,12 +2266,12 @@ async fn jobs_that_ci_server_can_never_hold_do_not_block_what_it_can_run() -> Te
             .run(301, vec![job("mutants", database::types::JobKind::Mutation, Vec::new())?])
             .await?;
 
-        let (name, _) = fleet.ask(homelab).await?.ok_or("lint is behind 64 jobs named test")?;
+        let (name, _) = fleet.ask(builder).await?.ok_or("lint is behind 64 jobs named test")?;
         assert_eq!(name, "lint", "by budget: {by_budget}");
         fleet.cancel(lint).await?;
         fleet.lose_leases().await?;
-        fleet.heartbeat_beside_daemon(homelab, free(10, 8), limited(NIX_DAEMON_LIMIT_MIB)?).await?;
-        let (name, _) = fleet.ask(homelab).await?.ok_or("no job is left that it must run first")?;
+        fleet.heartbeat_beside_daemon(builder, free(10, 8), limited(NIX_DAEMON_LIMIT_MIB)?).await?;
+        let (name, _) = fleet.ask(builder).await?.ok_or("no job is left that it must run first")?;
         assert_eq!(name, "mutants", "by budget: {by_budget}");
     }
     Ok(())
@@ -2280,23 +2280,23 @@ async fn jobs_that_ci_server_can_never_hold_do_not_block_what_it_can_run() -> Te
 #[tokio::test]
 async fn a_job_waits_for_the_memory_of_the_nix_daemon_and_says_so() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
-    fleet.measured(homelab, 100, "clippy", on_main(7_644, 60)).await?;
-    fleet.measured(homelab, 101, "quickstartFlags", on_main(6_645, 60)).await?;
-    fleet.measured(homelab, 102, "fmtRust", on_main(300, 60)).await?;
+    let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+    fleet.measured(builder, 100, "clippy", on_main(7_644, 60)).await?;
+    fleet.measured(builder, 101, "quickstartFlags", on_main(6_645, 60)).await?;
+    fleet.measured(builder, 102, "fmtRust", on_main(300, 60)).await?;
     let names = ["clippy", "quickstartFlags", "fmtRust"];
     let run = fleet.run(1, names.iter().map(|name| build(name)).collect::<Result<_, _>>()?).await?;
     let lane = database::queries::ci_runs::LeaseRequestLane::Build;
-    let clippy = fleet.ask_lane(homelab, lane).await?.ok_or("ci-server has room for clippy")?;
+    let clippy = fleet.ask_lane(builder, lane).await?.ok_or("ci-server has room for clippy")?;
     assert_eq!(clippy.budget_footprint, None, "fixed slots leave the cores to nix.conf");
 
-    assert_eq!(fleet.ask(homelab).await?, None, "fmtRust does not pass quickstartFlags");
+    assert_eq!(fleet.ask(builder).await?, None, "fmtRust does not pass quickstartFlags");
     assert_eq!(
         fleet.waits(run).await?[1].as_deref(),
         Some("waiting for 6.5 GiB of the Nix daemon's memory on ci-server"),
     );
-    fleet.finish(homelab, &clippy).await?;
-    let started = [fleet.ask(homelab).await?, fleet.ask(homelab).await?]
+    fleet.finish(builder, &clippy).await?;
+    let started = [fleet.ask(builder).await?, fleet.ask(builder).await?]
         .map(|leased| leased.map(|(name, _)| name));
     assert_eq!(started, [Some("quickstartFlags".to_owned()), Some("fmtRust".to_owned())]);
     Ok(())
@@ -2305,27 +2305,27 @@ async fn a_job_waits_for_the_memory_of_the_nix_daemon_and_says_so() -> TestResul
 #[tokio::test]
 async fn jobs_without_a_measured_size_share_the_memory_of_the_nix_daemon() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.ci_server(4 * GIB).await?;
+    let builder = fleet.ci_server(4 * GIB).await?;
     let names = ["a", "b", "c"];
     fleet.run(1, names.iter().map(|name| build(name)).collect::<Result<_, _>>()?).await?;
-    assert!(fleet.ask(homelab).await?.is_some());
-    assert_eq!(fleet.leased_mib(homelab).await?, 1_536);
-    assert!(fleet.ask(homelab).await?.is_some());
-    assert_eq!(fleet.leased_mib(homelab).await?, 3 * GIB);
-    assert_eq!(fleet.ask(homelab).await?, None);
+    assert!(fleet.ask(builder).await?.is_some());
+    assert_eq!(fleet.leased_mib(builder).await?, 1_536);
+    assert!(fleet.ask(builder).await?.is_some());
+    assert_eq!(fleet.leased_mib(builder).await?, 3 * GIB);
+    assert_eq!(fleet.ask(builder).await?, None);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_lost_job_does_not_wait_for_a_fallback_that_cannot_hold_it() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+    let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
     let desktop = fleet.pair_any("desktop").await?;
-    fleet.measured(homelab, 100, "test", on_main(10_292, 60)).await?;
-    fleet.measured(homelab, 101, "clippy", on_main(7_644, 60)).await?;
+    fleet.measured(builder, 100, "test", on_main(10_292, 60)).await?;
+    fleet.measured(builder, 101, "clippy", on_main(7_644, 60)).await?;
     let heartbeats = async || -> TestResult {
         fleet.heartbeat(desktop, Some(free(60, 32))).await?;
-        fleet.heartbeat_beside_daemon(homelab, free(10, 8), limited(NIX_DAEMON_LIMIT_MIB)?).await?;
+        fleet.heartbeat_beside_daemon(builder, free(10, 8), limited(NIX_DAEMON_LIMIT_MIB)?).await?;
         Ok(())
     };
     let lose_on_desktop = async |seed: u32, name: &str| -> Result<_, Box<dyn std::error::Error>> {
@@ -2338,14 +2338,14 @@ async fn a_lost_job_does_not_wait_for_a_fallback_that_cannot_hold_it() -> TestRe
     };
 
     let run = lose_on_desktop(1, "test").await?;
-    assert_eq!(fleet.ask(homelab).await?, None);
+    assert_eq!(fleet.ask(builder).await?, None);
     assert_eq!(fleet.ask(desktop).await?.map(|(name, _)| name).as_deref(), Some("test"));
     fleet.cancel(run).await?;
     fleet.lose_leases().await?;
 
     lose_on_desktop(2, "clippy").await?;
     assert_eq!(fleet.ask(desktop).await?, None, "ci-server can hold it, so it retries there");
-    assert_eq!(fleet.ask(homelab).await?.map(|(name, _)| name).as_deref(), Some("clippy"));
+    assert_eq!(fleet.ask(builder).await?.map(|(name, _)| name).as_deref(), Some("clippy"));
     Ok(())
 }
 
@@ -2463,7 +2463,7 @@ async fn a_shared_daemon_kill_only_redirects_the_same_job() -> TestResult {
     assert_eq!(fleet.ask(home).await?, None);
     assert_eq!(fleet.expected_size("small").await?.0, 2 * GIB);
     let next = fleet.run(3, vec![build("small")?]).await?;
-    let leased = fleet.ask_lane(home, lane).await?.ok_or("a different run can use homelab")?;
+    let leased = fleet.ask_lane(home, lane).await?.ok_or("a different run can use builder")?;
     assert_eq!(leased.job.run_id, next);
     let desktop = fleet.pair_any("desktop").await?;
     fleet.heartbeat(desktop, Some(free(16, 12))).await?;
@@ -2515,9 +2515,9 @@ async fn only_a_memory_failure_redirects_a_retry_by_setting() -> TestResult {
 #[tokio::test]
 async fn a_restart_of_the_nix_daemon_does_not_lift_its_limit() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+    let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
     let memory = async |report| -> Result<Option<(u32, u32)>, Box<dyn std::error::Error>> {
-        let worker = fleet.heartbeat_beside_daemon(homelab, free(10, 8), report).await?;
+        let worker = fleet.heartbeat_beside_daemon(builder, free(10, 8), report).await?;
         Ok(worker.nix_daemon_memory.map(|daemon| (daemon.limit_mib(), daemon.room_mib())))
     };
     let unreadable = database::queries::ci_workers::NixDaemonMemoryReport::Unreadable;
@@ -2573,8 +2573,8 @@ async fn a_build_that_compiled_nothing_does_not_make_a_job_small() -> TestResult
 #[tokio::test]
 async fn ci_server_downloads_a_job_that_it_could_never_build() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
-    fleet.measured(homelab, 100, "test", on_main(10_292, 60)).await?;
+    let builder = fleet.ci_server(NIX_DAEMON_LIMIT_MIB).await?;
+    fleet.measured(builder, 100, "test", on_main(10_292, 60)).await?;
     let spec = serde_json::json!({ "cache_status": "cached" });
     let cached = database::queries::ci_runs::NewJobSpec {
         spec_json: database::types::ci::JobSpecJson::try_new(spec)?,
@@ -2587,7 +2587,7 @@ async fn ci_server_downloads_a_job_that_it_could_never_build() -> TestResult {
     );
 
     let lane = database::queries::ci_runs::LeaseRequestLane::CachedBuild;
-    let leased = fleet.ask_lane(homelab, lane).await?.ok_or("a download needs no memory")?;
+    let leased = fleet.ask_lane(builder, lane).await?.ok_or("a download needs no memory")?;
     assert_eq!(leased.job.name.as_str(), "test");
     Ok(())
 }
@@ -2605,7 +2605,7 @@ fn sized_fuzz(
 #[tokio::test]
 async fn a_ready_job_counts_only_the_jobs_of_its_own_queue() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.pair_any("ci-server").await?;
+    let builder = fleet.pair_any("ci-server").await?;
     let spec = serde_json::json!({ "cache_status": "cached" });
     let cached = database::queries::ci_runs::NewJobSpec {
         spec_json: database::types::ci::JobSpecJson::try_new(spec)?,
@@ -2622,7 +2622,7 @@ async fn a_ready_job_counts_only_the_jobs_of_its_own_queue() -> TestResult {
     assert_eq!(fleet.waits(mixed).await?, [poll.clone(), shared.clone()]);
     assert_eq!(fleet.waits(other).await?, [shared]);
 
-    assert!(fleet.ask(homelab).await?.is_some());
+    assert!(fleet.ask(builder).await?.is_some());
     let waits = [fleet.waits(mixed).await?, fleet.waits(other).await?].concat();
     assert_eq!(waits.iter().filter(|wait| **wait == poll).count(), 2);
     assert_eq!(waits.iter().filter(|wait| wait.is_none()).count(), 1);
@@ -2632,7 +2632,7 @@ async fn a_ready_job_counts_only_the_jobs_of_its_own_queue() -> TestResult {
 #[tokio::test]
 async fn a_batch_job_waits_behind_ci_and_for_the_batch_slot_but_not_for_a_ci_slot() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.pair_any("ci-server").await?;
+    let builder = fleet.pair_any("ci-server").await?;
     let builds = ["one", "two", "three", "four"].map(build);
     let builds = builds.into_iter().collect::<Result<Vec<_>, _>>()?;
     fleet.run(1, builds).await?;
@@ -2642,7 +2642,7 @@ async fn a_batch_job_waits_behind_ci_and_for_the_batch_slot_but_not_for_a_ci_slo
         [Some("waiting behind 4 ready CI jobs for ci-server".to_owned())]
     );
     for _ in 0..4 {
-        let (name, _) = fleet.ask(homelab).await?.ok_or("a build goes first")?;
+        let (name, _) = fleet.ask(builder).await?.ok_or("a build goes first")?;
         assert!(!name.starts_with("fuzz:"), "CI goes before batch jobs: {name}");
     }
 
@@ -2651,11 +2651,11 @@ async fn a_batch_job_waits_behind_ci_and_for_the_batch_slot_but_not_for_a_ci_slo
         [Some("waiting for next worker poll on ci-server".to_owned())],
         "a batch job has a slot of its own beside the full CI slots",
     );
-    let (name, _) = fleet.ask(homelab).await?.ok_or("the batch slot is free")?;
+    let (name, _) = fleet.ask(builder).await?.ok_or("the batch slot is free")?;
     assert_eq!(name, "fuzz:first");
 
     let next = fleet.run(3, vec![sized_fuzz("fuzz:second")?]).await?;
-    assert_eq!(fleet.ask(homelab).await?, None);
+    assert_eq!(fleet.ask(builder).await?, None);
     assert_eq!(fleet.waits(next).await?, [Some("no free batch slot on ci-server".to_owned())]);
     Ok(())
 }
@@ -2691,7 +2691,7 @@ async fn an_owner_budget_without_fresh_headroom_or_a_size_keeps_batch_jobs_waiti
 #[tokio::test]
 async fn a_worker_never_leases_a_batch_job_larger_than_its_batch_lane() -> TestResult {
     let fleet = Fleet::new().await?;
-    let homelab = fleet.pair_any("ci-server").await?;
+    let builder = fleet.pair_any("ci-server").await?;
     let desktop = fleet.pair_any("desktop").await?;
     let set_lane = |worker: database::types::WorkerId, max_cpu: i32, max_mem: i32| {
         let pool = fleet.pool.clone();
@@ -2719,7 +2719,7 @@ async fn a_worker_never_leases_a_batch_job_larger_than_its_batch_lane() -> TestR
             Ok::<_, Box<dyn std::error::Error>>(())
         }
     };
-    set_lane(homelab, 2_000, 1_536).await?;
+    set_lane(builder, 2_000, 1_536).await?;
     set_lane(desktop, 24_000, 40_960).await?;
 
     let mut mutants = job("mutation:garimpo-mutants", database::types::JobKind::Mutation, vec![])?;
@@ -2734,14 +2734,14 @@ async fn a_worker_never_leases_a_batch_job_larger_than_its_batch_lane() -> TestR
     let mutation_run = fleet.run(1, vec![mutants]).await?;
     let _fuzz_run = fleet.run(2, vec![fuzz]).await?;
 
-    let homelab_first = fleet.ask(homelab).await?.map(|(name, _)| name);
+    let builder_first = fleet.ask(builder).await?.map(|(name, _)| name);
     assert_eq!(
-        homelab_first.as_deref(),
+        builder_first.as_deref(),
         Some("fuzz:parser"),
         "ci-server skips the 4096 MiB mutation job and leases the smaller fuzz job",
     );
     assert_eq!(
-        fleet.ask(homelab).await?,
+        fleet.ask(builder).await?,
         None,
         "ci-server must never lease a batch job exceeding its batch lane",
     );
@@ -2759,7 +2759,7 @@ async fn a_worker_never_leases_a_batch_job_larger_than_its_batch_lane() -> TestR
     assert_eq!(waits, [Some("desktop is paused by an operator".to_owned())]);
 
     let mut pinned = job(
-        "mutation:pinned-homelab",
+        "mutation:pinned-builder",
         database::types::JobKind::Mutation,
         vec!["ci-server".to_owned()],
     )?;
@@ -2821,7 +2821,7 @@ async fn a_worker_never_leases_a_batch_job_larger_than_its_batch_lane() -> TestR
     )?)?;
     let _huge_run = fleet.run(6, vec![huge]).await?;
     assert_eq!(
-        fleet.ask(homelab).await?,
+        fleet.ask(builder).await?,
         None,
         "overflowing numeric memory_mib must fail closed against batch lane limits",
     );

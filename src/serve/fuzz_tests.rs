@@ -119,7 +119,7 @@ async fn setup_fuzz_project(
             trust_policy: Some(crate::proto::TrustPolicyChoice {
                 policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
             }),
-            default_labels: vec!["homelab".to_owned()],
+            default_labels: vec!["builder".to_owned()],
             config_override_toml: None,
             enabled: true,
         })
@@ -161,7 +161,7 @@ async fn start_worker(
 ) {
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab".to_owned()],
+            labels: vec!["builder".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some(name.to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -247,7 +247,7 @@ async fn trigger_fuzz_run(
                 required_arch: Some(crate::proto::WorkerArchChoice {
                     arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: spec_json.to_string(),
                 max_attempts: Some(1),
             }],
@@ -844,7 +844,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                     required_arch: Some(crate::proto::WorkerArchInput {
                         arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                     }),
-                    required_labels: vec!["homelab".to_owned()],
+                    required_labels: vec!["builder".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
                     reuse_key: None,
@@ -858,7 +858,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                     required_arch: Some(crate::proto::WorkerArchInput {
                         arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                     }),
-                    required_labels: vec!["homelab".to_owned()],
+                    required_labels: vec!["builder".to_owned()],
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
                     reuse_key: None,
@@ -872,7 +872,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
 
     let priority_token = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab".to_owned()],
+            labels: vec!["builder".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("priority-probe".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -1018,7 +1018,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
                 reuse_key: None,
@@ -1104,7 +1104,7 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
 
     let token = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab".to_owned()],
+            labels: vec!["builder".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("bounds-probe".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -2069,7 +2069,7 @@ async fn trigger_mutation_diff_pr(
                 kind: Some(crate::proto::job_kind_choice::Kind::NixEval(())),
             }),
             required_arch: Some(mutation_worker_arch()),
-            required_labels: vec!["homelab".to_owned()],
+            required_labels: vec!["builder".to_owned()],
             spec_json: "{}".to_owned(),
             ..Default::default()
         }],
@@ -2243,7 +2243,7 @@ esac
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab".to_owned()],
+            labels: vec!["builder".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("mut-diff-worker".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -2444,7 +2444,7 @@ esac
                     kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
                 }),
                 required_arch: Some(mutation_worker_arch()),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: serde_json::json!({
                     "mode": "diff",
                     "target": "demo-mutants",
@@ -2887,7 +2887,7 @@ async fn heavy_batch_job_blocks_ci_slots_until_it_ends_and_reports_via_heartbeat
             trust_policy: Some(crate::proto::TrustPolicyChoice {
                 policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
             }),
-            default_labels: vec!["homelab".to_owned()],
+            default_labels: vec!["builder".to_owned()],
             config_override_toml: None,
             enabled: true,
         })
@@ -2941,7 +2941,7 @@ ci_slot_weight = 3
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab".to_owned()],
+            labels: vec!["builder".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("slot-weight-worker".to_owned()),
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -3022,7 +3022,7 @@ ci_slot_weight = 3
                 required_arch: Some(crate::proto::WorkerArchChoice {
                     arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: serde_json::json!({
                     "command": [batch_script.to_string_lossy()],
                     "env": env,
@@ -3083,7 +3083,7 @@ ci_slot_weight = 3
                 required_arch: Some(crate::proto::WorkerArchChoice {
                     arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: serde_json::json!({ "command": ["sh", "-c", cmd] }).to_string(),
                 ..Default::default()
             }
@@ -3175,7 +3175,7 @@ ci_slot_weight = 3
                 required_arch: Some(crate::proto::WorkerArchChoice {
                     arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: serde_json::json!({ "command": ["sh", "-c", cmd] }).to_string(),
                 ..Default::default()
             }
@@ -3325,7 +3325,7 @@ async fn get_project_fuzz_summary_matches_get_project_fuzzing_across_crash_state
                 required_arch: Some(crate::proto::WorkerArchChoice {
                     arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: serde_json::json!({ "target": "cbor_reader" }).to_string(),
                 max_attempts: None,
             }],
@@ -3543,7 +3543,7 @@ async fn get_crash_report_total_occurrence_count_exceeds_occurrences_cap() {
                     required_arch: Some(crate::proto::WorkerArchChoice {
                         arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
                     }),
-                    required_labels: vec!["homelab".to_owned()],
+                    required_labels: vec!["builder".to_owned()],
                     spec_json: serde_json::json!({ "target": "cbor_reader" }).to_string(),
                     max_attempts: None,
                 },
@@ -3557,7 +3557,7 @@ async fn get_crash_report_total_occurrence_count_exceeds_occurrences_cap() {
                     required_arch: Some(crate::proto::WorkerArchChoice {
                         arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
                     }),
-                    required_labels: vec!["homelab".to_owned()],
+                    required_labels: vec!["builder".to_owned()],
                     spec_json: serde_json::json!({ "target": "cbor_reader" }).to_string(),
                     max_attempts: None,
                 },
@@ -3709,7 +3709,7 @@ async fn worker_recovers_interrupted_merge_and_preserves_results_over_corpus_sca
                 target_public_id: Some(target.public_id.clone()),
                 depends_on: Vec::new(),
                 required_arch: Some(crate::proto::WorkerArchChoice { arch: Some(required_arch) }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: spec_json.to_string(),
                 max_attempts: Some(1),
             }],
@@ -3831,7 +3831,7 @@ esac
     let (shutdown, task) = start_worker(
         &mut control,
         &served.grpc_url,
-        "homelab-oom",
+        "builder-oom",
         &temp.path().join("state"),
         temp.path(),
         Some(garimpo_worker::options::BatchConfig {
@@ -3856,7 +3856,7 @@ esac
             .unwrap()
             .into_inner()
             .workers;
-        if workers.iter().any(|worker| worker.name == "homelab-oom") {
+        if workers.iter().any(|worker| worker.name == "builder-oom") {
             break;
         }
         assert!(tokio::time::Instant::now() < paired_deadline, "worker did not pair in time");
@@ -3916,7 +3916,7 @@ esac
                 kind: Some(crate::proto::BatchKindChoice {
                     kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
                 }),
-                capacity_unit: "homelab-oom".to_owned(),
+                capacity_unit: "builder-oom".to_owned(),
                 starts_at: Some(prost_types::Timestamp { seconds: now + 3600, nanos: 0 }),
                 ends_at: Some(prost_types::Timestamp { seconds: now + 7200, nanos: 0 }),
             },
@@ -4011,7 +4011,7 @@ esac
                 target_public_id: Some(target.public_id.clone()),
                 depends_on: Vec::new(),
                 required_arch: Some(crate::proto::WorkerArchChoice { arch: Some(required_arch) }),
-                required_labels: vec!["homelab".to_owned()],
+                required_labels: vec!["builder".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
             }],

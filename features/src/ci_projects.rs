@@ -885,7 +885,7 @@ enabled = false
         let parse = |default: &str, first: &str| {
             let raw = format!(
                 "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n{default}\n\
-                 [[projects]]\nrepo = \"lorenzolfm/homelab\"\ngithub_repo_id = 1\n{first}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/infra\"\ngithub_repo_id = 1\n{first}\n\
                  [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 2\n"
             );
             crate::ci_projects::parse_projects_toml(&raw)
@@ -908,7 +908,7 @@ enabled = false
         let parse = |default: &str, first: &str| {
             let raw = format!(
                 "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n{default}\n\
-                 [[projects]]\nrepo = \"lorenzolfm/homelab\"\ngithub_repo_id = 1\n{first}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/infra\"\ngithub_repo_id = 1\n{first}\n\
                  [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 2\n"
             );
             crate::ci_projects::parse_projects_toml(&raw).map(|declared| {

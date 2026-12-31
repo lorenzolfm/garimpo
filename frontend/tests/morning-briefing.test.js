@@ -46,7 +46,7 @@ after(async () => {
 function makeWorker(overrides = {}) {
   return {
     id: "1",
-    name: "homelab-1",
+    name: "builder-1",
     status: "online",
     os: "linux",
     arch: "x86_64",
@@ -54,7 +54,7 @@ function makeWorker(overrides = {}) {
     memoryMib: 32768,
     diskFreeMib: "204800",
     capabilities: ["nix"],
-    labels: ["homelab-1"],
+    labels: ["builder-1"],
     maxConcurrency: 4,
     paused: false,
     acceptingWork: true,
@@ -118,7 +118,7 @@ function makeSlot(overrides = {}) {
     scheduleDate: "2026-12-17",
     scheduleTimeZone: "UTC",
     kind: "fuzz",
-    capacityUnit: "homelab-1",
+    capacityUnit: "builder-1",
     startsAt: "2026-12-17T09:00:00.000Z",
     endsAt: "2026-12-17T11:00:00.000Z",
     status: "scheduled",
@@ -485,7 +485,7 @@ describe("deriveMorningBriefing", () => {
           status: "ok",
           data: [
             { id: "1", slug: "garimpo", defaultBranch: "main", enabled: true },
-            { id: "2", slug: "homelab", defaultBranch: "trunk", enabled: true },
+            { id: "2", slug: "cluster", defaultBranch: "trunk", enabled: true },
           ],
         },
         runs: {
@@ -514,7 +514,7 @@ describe("deriveMorningBriefing", () => {
       })),
       [
         { id: "205", slug: "garimpo", branch: "main", href: "/runs/205" },
-        { id: "203", slug: "homelab", branch: "trunk", href: "/runs/203" },
+        { id: "203", slug: "cluster", branch: "trunk", href: "/runs/203" },
       ],
     );
   });

@@ -232,7 +232,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
 
     let replay_input = database::queries::ci_workers::PairWorkerInput {
         worker_token_digest: database::types::ci::CiTokenDigest::from_token_bytes(b"bearer-2"),
-        name: database::types::WorkerName::try_from("homelab-3").unwrap(),
+        name: database::types::WorkerName::try_from("builder-3").unwrap(),
         ..pair_input
     };
     let replay = setup
@@ -14950,7 +14950,7 @@ struct RaisedProjects {
 async fn raised_projects(
     pool: &database::Pool,
 ) -> Result<RaisedProjects, Box<dyn std::error::Error>> {
-    let mut raised = declared_project("homelab", "lorenzolfm", "homelab", 682)?;
+    let mut raised = declared_project("cluster", "lorenzolfm", "cluster", 682)?;
     raised.raise_pull_requests = true;
     raised.hold_bot_pull_requests = true;
     let normal = declared_project("elo", "lorenzolfm", "elo", 683)?;
@@ -15125,7 +15125,7 @@ async fn the_setting_decides_when_a_person_starts_a_held_run_and_a_rerun_keeps_t
     let setup = Setup::new().await;
     let pool = &setup.database;
     let declare = async |raise| -> Result<_, Box<dyn std::error::Error>> {
-        let mut declared = declared_project("homelab", "lorenzolfm", "homelab", 682)?;
+        let mut declared = declared_project("cluster", "lorenzolfm", "cluster", 682)?;
         declared.hold_bot_pull_requests = true;
         declared.raise_pull_requests = raise;
         Ok(reconcile_projects(pool, vec![declared]).await?[0].id)

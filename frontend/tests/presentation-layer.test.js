@@ -420,7 +420,7 @@ describe("SSR rendering of unified labels and alerts", () => {
             },
           ],
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
-          workerNames: { 7: "homelab-nix-01", 8: "homelab-nix-02" },
+          workerNames: { 7: "builder-nix-01", 8: "builder-nix-02" },
         },
         form: null,
       },

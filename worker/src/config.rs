@@ -3232,7 +3232,7 @@ artifacts = ["report.txt"]
 junit_reports = ["junit.xml"]
 sandbox = {{ mode = 'container', image = 'alpine:3' }}
 timeout_secs = 90
-env = {{ TARGET = "homelab", GARIMPO_PREPARE = {prepare} }}
+env = {{ TARGET = "cluster", GARIMPO_PREPARE = {prepare} }}
 "#
             ))
         };

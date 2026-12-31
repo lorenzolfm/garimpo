@@ -1367,7 +1367,7 @@ mod tests {
                             podman: true,
                             docker: false,
                         },
-                        labels: vec!["homelab".to_owned()],
+                        labels: vec!["builder".to_owned()],
                         max_concurrency: 4,
                         paused: false,
                         accepting_work: true,

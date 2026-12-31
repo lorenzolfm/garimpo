@@ -374,7 +374,7 @@ describe("/projects/[slug]/notifications route", () => {
       trustedAuthorsOnly: false,
       trustedAuthors: [],
       allowForks: false,
-      defaultLabels: ["homelab"],
+      defaultLabels: ["builder"],
       enabled: true,
       createdAt: { seconds: 1_700_000_000n, nanos: 0 },
       updatedAt: { seconds: 1_700_000_000n, nanos: 0 },

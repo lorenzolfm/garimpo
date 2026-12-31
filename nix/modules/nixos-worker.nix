@@ -366,7 +366,7 @@ in
       };
 
       rootlessPodman = {
-        enable = lib.mkEnableOption "rootless Podman job isolation (ADR-002)";
+        enable = lib.mkEnableOption "rootless Podman job isolation";
 
         subUidStart = lib.mkOption {
           type = lib.types.ints.unsigned;
@@ -705,7 +705,7 @@ in
         };
 
       schedule = {
-        enable = lib.mkEnableOption "timer-driven off-hours scheduling (ADR-002)";
+        enable = lib.mkEnableOption "timer-driven off-hours scheduling";
 
         onCalendar = lib.mkOption {
           type = lib.types.listOf lib.types.str;

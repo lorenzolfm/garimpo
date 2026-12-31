@@ -23,9 +23,9 @@ the following order of precedence:
 Example `~/.config/garimpo/cli.toml`:
 
 ```toml
-default_profile = "homelab"
+default_profile = "cluster"
 
-[profiles.homelab]
+[profiles.cluster]
 server = "https://garimpo.internal:50051"
 token_file = "/home/user/.config/garimpo/token"
 

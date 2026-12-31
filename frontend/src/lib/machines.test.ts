@@ -79,11 +79,11 @@ describe("deploy worker labels and fleet readiness", () => {
   it("toggles deploy label in comma-separated label strings", () => {
     assert.equal(DEPLOY_WORKER_LABEL, "deploy");
     assert.equal(applyDeployLabel("", true), "deploy");
-    assert.equal(applyDeployLabel("nix, homelab", true), "deploy, nix, homelab");
+    assert.equal(applyDeployLabel("nix, builder", true), "deploy, nix, builder");
     assert.equal(applyDeployLabel("nix, deploy", true), "nix, deploy");
     assert.equal(applyDeployLabel("deploy", false), "");
     assert.equal(applyDeployLabel("deploy, nix", false), "nix");
-    assert.equal(applyDeployLabel("nix, deploy, homelab", false), "nix, homelab");
+    assert.equal(applyDeployLabel("nix, deploy, builder", false), "nix, builder");
     assert.equal(hasDeployLabel(["nix", "deploy"]), true);
     assert.equal(hasDeployLabel(["nix"]), false);
     assert.equal(pairingWorkerMode("nix, deploy"), "deploy");
@@ -93,13 +93,13 @@ describe("deploy worker labels and fleet readiness", () => {
 });
 
 describe("worker setup snippet label serialization", () => {
-  const serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  const serverUrl = "http://garimpo.example.ts.net:50051";
 
   it("emits repeated --label flags in CLI snippets", () => {
     const cli = buildWorkerCliSnippet("deploy-linux-1", serverUrl, ["deploy", "nix"]);
     assert.equal(
       cli,
-      "garimpo-worker run --name deploy-linux-1 --server http://garimpo.tail174781.ts.net:50051 " +
+      "garimpo-worker run --name deploy-linux-1 --server http://garimpo.example.ts.net:50051 " +
         "--label deploy --label nix --state-dir /var/lib/garimpo-worker " +
         "--token-file /etc/garimpo-worker/token",
     );
@@ -223,7 +223,7 @@ describe("worker setup snippet label serialization", () => {
     );
     assert.throws(
       () =>
-        buildWorkerNixosSnippet("homelab-1", serverUrl, "dedicated", [], {
+        buildWorkerNixosSnippet("builder-1", serverUrl, "dedicated", [], {
           owner,
           budgetMode: "budgets",
         }),
@@ -272,14 +272,14 @@ describe("pairing token TTL options and expired token draft recovery", () => {
     const recoveredProjects = buildPairingRecoveryDraft({
       machineName: "desktop-1",
       labels: ["nix", "workstation"],
-      codeRule: { kind: "named-projects", projects: ["garimpo", "homelab"] },
+      codeRule: { kind: "named-projects", projects: ["garimpo", "cluster"] },
       ttlSeconds: 3600,
     });
     assert.deepEqual(recoveredProjects, {
       machineName: "desktop-1",
       labels: "nix, workstation",
       codeRule: "named-projects",
-      codeProjects: "garimpo, homelab",
+      codeProjects: "garimpo, cluster",
       ttl: "1h",
     });
 

@@ -637,7 +637,7 @@ lease order, aging, and budget reservations.
 - Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as
   `code_rule` and `code_projects` in MCP `list_workers`.
 
-### 6. Unpinning Projects (for `lorenzolfm/homelab`)
+### 6. Unpinning Projects (for `example/infra`)
 
 `apps/garimpo/projects.yaml` pins every project except `lune` through `[defaults]`
 `default_labels = ["ci-server"]`. A project loses its pin when its own `[[projects]]` entry says

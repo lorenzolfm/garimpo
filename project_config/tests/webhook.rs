@@ -975,7 +975,7 @@ fn evaluates_draft_pull_request_triggers_with_default_skip_and_opt_in() {
 #[test]
 fn verifies_end_to_end_webhook_flow_against_elo_example_config() {
     let elo_config = project_config::parse(ELO_CONFIG).unwrap();
-    let secret = b"homelab-elo-webhook-secret";
+    let secret = b"cluster-elo-webhook-secret";
 
     let elo_push_bytes = push_json(
         "refs/heads/main",

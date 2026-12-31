@@ -2208,20 +2208,20 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
 
     #[test]
     fn eval_target_budget_stays_within_memory_ceiling() {
-        let homelab =
+        let cluster =
             crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(8).unwrap()).unwrap();
-        assert_eq!(homelab.workers().get(), 3);
+        assert_eq!(cluster.workers().get(), 3);
 
-        let (p1, l1) = crate::nix::eval_target_budget(homelab, 1);
+        let (p1, l1) = crate::nix::eval_target_budget(cluster, 1);
         assert_eq!(p1.get(), 1);
         assert_eq!(l1.workers().get(), 3);
 
-        let (p2, l2) = crate::nix::eval_target_budget(homelab, 2);
+        let (p2, l2) = crate::nix::eval_target_budget(cluster, 2);
         assert_eq!(p2.get(), 2);
         assert_eq!(l2.workers().get(), 1);
         assert!(u64::try_from(p2.get()).unwrap() * l2.total_eval_budget_mib() <= 8_192);
 
-        let (p4, l4) = crate::nix::eval_target_budget(homelab, 4);
+        let (p4, l4) = crate::nix::eval_target_budget(cluster, 4);
         assert_eq!(p4.get(), 3);
         assert_eq!(l4.workers().get(), 1);
         assert!(u64::try_from(p4.get()).unwrap() * l4.total_eval_budget_mib() <= 8_192);

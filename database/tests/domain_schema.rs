@@ -20,7 +20,7 @@ async fn seed_project_and_worker(
              ) VALUES (
                uuidv7(), 'elo', 'lorenzolfm', 'elo', 1001, 2001,
                'main', 'private', true, ARRAY['lorenzolfm'], false,
-               ARRAY['homelab'], NULL, NULL, true,
+               ARRAY['builder'], NULL, NULL, true,
                now(), now()
              ) RETURNING id",
             &[],
@@ -61,7 +61,7 @@ async fn seed_project_and_worker(
             "INSERT INTO pairing_tokens (
                code_rule, token_sha256, labels, created_at, expires_at, consumed_at
              ) VALUES (
-               'any_run', decode(repeat('aa', 32), 'hex'), ARRAY['homelab'],
+               'any_run', decode(repeat('aa', 32), 'hex'), ARRAY['builder'],
                now(), now() + INTERVAL '1 hour', now()
              ) RETURNING id",
             &[],
@@ -80,7 +80,7 @@ async fn seed_project_and_worker(
                'any_run', 'ci-server', $1, decode(repeat('bb', 32), 'hex'), 'online', 'linux',
                'x86_64',
                8, 16384, 100000, true, true,
-               true, false, ARRAY['homelab'], 2, false,
+               true, false, ARRAY['builder'], 2, false,
                true, now(), now(), NULL
              ) RETURNING id",
             &[&token_id],
@@ -124,7 +124,7 @@ async fn extended_batch_job_states_and_kind_invariants_are_enforced_in_postgres(
                finished_at, updated_at
              ) VALUES (
                uuidv7(), $1, $2, 'fuzz:cbor_reader', 'fuzz', ARRAY[]::text[], 'x86_64',
-               ARRAY['homelab'], '{}'::jsonb, 'queued', 0, 3, NULL,
+               ARRAY['builder'], '{}'::jsonb, 'queued', 0, 3, NULL,
                0, NULL, NULL, NULL,
                '{}'::jsonb, NULL, now(), NULL, NULL,
                NULL, now()
@@ -199,7 +199,7 @@ async fn extended_batch_job_states_and_kind_invariants_are_enforced_in_postgres(
                finished_at, updated_at
              ) VALUES (
                uuidv7(), $1, $2, 'mutants:core', 'mutation', ARRAY[]::text[], 'x86_64',
-               ARRAY['homelab'], '{}'::jsonb, 'queued', 0, 3, NULL,
+               ARRAY['builder'], '{}'::jsonb, 'queued', 0, 3, NULL,
                0, NULL, NULL, NULL,
                '{}'::jsonb, NULL, now(), NULL, NULL,
                NULL, now()
@@ -262,7 +262,7 @@ async fn extended_batch_job_states_and_kind_invariants_are_enforced_in_postgres(
                finished_at, updated_at
              ) VALUES (
                uuidv7(), $1, $2, 'fuzz:preempted', 'fuzz', ARRAY[]::text[], 'x86_64',
-               ARRAY['homelab'], '{}'::jsonb, 'queued', 0, 2, NULL,
+               ARRAY['builder'], '{}'::jsonb, 'queued', 0, 2, NULL,
                0, NULL, NULL, NULL,
                '{}'::jsonb, NULL, now(), NULL, NULL,
                NULL, now()

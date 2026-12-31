@@ -13323,7 +13323,7 @@ command = \"true\"
             kind: i32::from(crate::proto::JobKind::Fuzz),
             state: i32::from(crate::proto::JobState::Leased),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab".to_owned()],
+            required_labels: vec!["builder".to_owned()],
             spec_json,
             attempt: 1,
             max_attempts: 1,
