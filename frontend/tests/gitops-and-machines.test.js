@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const NO_PUBLISHERS = {
   kind: /** @type {const} */ ("loaded"),
@@ -42,11 +42,7 @@ let workerView;
 let ProjectMode;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   machinesLib = /** @type {typeof import("../src/lib/machines")} */ (
     await vite.ssrLoadModule("/src/lib/machines.ts")
@@ -600,11 +596,7 @@ describe("projects loader", () => {
     previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
     process.env.GARIMPO_GRPC_URL = `127.0.0.1:${controlPort}`;
 
-    loaderVite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    loaderVite = await createTestViteServer({ appType: "custom" });
     ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
       "/src/routes/projects/+page.server.ts",
     ));
@@ -1816,15 +1808,19 @@ describe("machines page", () => {
   it("resolves workerServerUrl from http:// env or falls back to request hostname:50051", () => {
     const requestUrl = new URL("https://garimpo.tail174781.ts.net/machines");
     assert.equal(
-      machinesLib.resolveWorkerServerUrl("http://garimpo.tail174781.ts.net:50051", requestUrl),
+      machinesLib.resolveWorkerServerUrlWithStatus(
+        "http://garimpo.tail174781.ts.net:50051",
+        requestUrl,
+      ).url,
       "http://garimpo.tail174781.ts.net:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl("  http://garimpo.internal:50051/  ", requestUrl),
+      machinesLib.resolveWorkerServerUrlWithStatus("  http://garimpo.internal:50051/  ", requestUrl)
+        .url,
       "http://garimpo.internal:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, requestUrl),
+      machinesLib.resolveWorkerServerUrlWithStatus(undefined, requestUrl).url,
       "http://garimpo.tail174781.ts.net:50051",
     );
     for (const invalid of [
@@ -1849,21 +1845,28 @@ describe("machines page", () => {
       "garimpo:50051",
     ]) {
       assert.equal(
-        machinesLib.resolveWorkerServerUrl(invalid, requestUrl),
+        machinesLib.resolveWorkerServerUrlWithStatus(invalid, requestUrl).url,
         "http://garimpo.tail174781.ts.net:50051",
         `expected fallback for ${JSON.stringify(invalid)}`,
       );
     }
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://[::1]:5173/machines")),
+      machinesLib.resolveWorkerServerUrlWithStatus(undefined, new URL("http://[::1]:5173/machines"))
+        .url,
       "http://[::1]:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://a$(id):5173/machines")),
+      machinesLib.resolveWorkerServerUrlWithStatus(
+        undefined,
+        new URL("http://a$(id):5173/machines"),
+      ).url,
       "http://localhost:50051",
     );
     assert.equal(
-      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://a;whoami:5173/machines")),
+      machinesLib.resolveWorkerServerUrlWithStatus(
+        undefined,
+        new URL("http://a;whoami:5173/machines"),
+      ).url,
       "http://localhost:50051",
     );
     assert.deepEqual(
@@ -1904,11 +1907,7 @@ describe("machines page", () => {
       } else {
         process.env.GARIMPO_WORKER_SERVER_URL = configured;
       }
-      const server = await createServer({
-        logLevel: "error",
-        server: { middlewareMode: true, hmr: false, ws: false },
-        appType: "custom",
-      });
+      const server = await createTestViteServer({ appType: "custom" });
       try {
         const { control: serverControl } = await server.ssrLoadModule("/src/lib/server/grpc.ts");
         /**
@@ -2223,11 +2222,7 @@ describe("machines page", () => {
   });
 
   it("supports ?preset=deploy, deploy snippets, and macOS deploy warning", async (t) => {
-    const server = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    const server = await createTestViteServer({ appType: "custom" });
     try {
       const { control: serverControl } = await server.ssrLoadModule("/src/lib/server/grpc.ts");
       /**
@@ -2561,11 +2556,7 @@ describe("machines page", () => {
   });
 
   it("loads cache machines independently so publisher errors preserve CI workers", async (t) => {
-    const server = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    const server = await createTestViteServer({ appType: "custom" });
     t.after(() => server.close());
 
     const { control: serverControl } = await server.ssrLoadModule("/src/lib/server/grpc.ts");

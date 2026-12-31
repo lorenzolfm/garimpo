@@ -2,7 +2,6 @@ use axum::extract::FromRequest as _;
 
 pub(crate) mod badges;
 pub mod cache;
-mod grafana;
 pub mod webhook;
 
 const BODY_MAX: usize = 64 * 1024;
@@ -89,10 +88,7 @@ impl<C: InService + Clone> Served<C> {
     }
 }
 
-fn app_routes(
-    draining: stop::Draining,
-    state: &crate::state::AppState,
-) -> budgeted::BudgetedRouter<crate::state::AppState> {
+fn app_routes(draining: stop::Draining) -> budgeted::BudgetedRouter<crate::state::AppState> {
     let readyz = move || {
         std::future::ready(if draining.has_begun() {
             Err(Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "the server is stopping"))
@@ -100,21 +96,13 @@ fn app_routes(
             Ok(axum::http::StatusCode::OK)
         })
     };
-    let routes = budgeted::BudgetedRouter::new(
+    budgeted::BudgetedRouter::new(
         database::Budget::of(0),
         axum::Router::new()
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
     )
-    .merge(badges::routes());
-    match (&state.sentinel_config, &state.grafana_webhook_secret) {
-        (Some(config), Some(secret)) => routes.merge(grafana::routes(
-            state.database.clone(),
-            std::sync::Arc::clone(config),
-            std::sync::Arc::clone(secret),
-        )),
-        _ => routes,
-    }
+    .merge(badges::routes())
 }
 
 fn with_fallbacks<S: Clone + Send + Sync + 'static>(
@@ -142,7 +130,7 @@ fn outer_layers_with_limit<S: Clone + Send + Sync + 'static>(
 }
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
-    router_from(app_routes(draining, &state), state)
+    router_from(app_routes(draining), state)
         .layer(axum::middleware::from_fn(badges::prevent_caching))
 }
 
@@ -158,7 +146,7 @@ pub fn router_with<C: InService + Clone>(
     state: crate::state::AppState,
     draining: stop::Draining,
 ) -> Served<C> {
-    let mut served = served::<_, C>(app_routes(draining, &state)).with_state(state);
+    let mut served = served::<_, C>(app_routes(draining)).with_state(state);
     served.router = served.router.layer(axum::middleware::from_fn(badges::prevent_caching));
     served
 }
@@ -285,25 +273,6 @@ mod tests {
 
     const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-    struct Unconnected;
-
-    impl features::data_sources::Connector for Unconnected {
-        fn inspect<'a>(
-            &'a self,
-            _: features::data_sources::Target<'a>,
-        ) -> features::data_sources::Answer<'a, features::data_sources::Inspection> {
-            unreachable!("no REST route reads a data source")
-        }
-
-        fn label_values<'a>(
-            &'a self,
-            _: features::data_sources::Target<'a>,
-            _: features::data_sources::LabelQuery<'a>,
-        ) -> features::data_sources::Answer<'a, Vec<String>> {
-            unreachable!("no REST route reads a data source")
-        }
-    }
-
     fn refused(kind: diesel::result::DatabaseErrorKind) -> diesel::result::Error {
         diesel::result::Error::DatabaseError(kind, Box::new("refused on table crons".to_owned()))
     }
@@ -405,19 +374,12 @@ mod tests {
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,
-            context_file_reader: None,
             issue_opener: None,
-            data_source_connector: std::sync::Arc::new(Unconnected),
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),

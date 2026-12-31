@@ -210,8 +210,8 @@ nothing. Its base is `main`, so `when.paths` sees the changes of all entries. Th
   Otherwise the run could count as a push, with other steps.
 
 garimpo writes the title and text of the batch's pull request and of its commit: the numbers and
-titles, and the `Closes #…` of each entry, so that issues close and [loops](009-loops.md#lifecycle)
-see the merge. It takes out `[skip ci]` and similar markers, because one of them would skip the
+titles, and the `Closes #…` of each entry, so that GitHub closes the issues.
+ It takes out `[skip ci]` and similar markers, because one of them would skip the
 deploy of the whole batch.
 
 ## When the Combined Run Fails

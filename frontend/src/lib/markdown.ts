@@ -23,6 +23,11 @@ export type MarkdownBlock =
       rows: MarkdownInline[][][];
     };
 
+type RegionBlock = Extract<MarkdownBlock, { type: "table" | "code_block" }>;
+
+export type LabeledMarkdownBlock =
+  Exclude<MarkdownBlock, RegionBlock> | (RegionBlock & { label: string });
+
 const HEADING_PATTERN = /^(#{1,6})\s+(.*)$/;
 const LIST_ITEM_PATTERN = /^[-*]\s+(.*)$/;
 const BACKTICK_FENCE_OPEN_PATTERN = /^(`{3,})([^`\n]*)$/;
@@ -426,4 +431,49 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
   }
 
   return blocks;
+}
+
+function inlineText(nodes: MarkdownInline[]): string {
+  return nodes
+    .flatMap((node) => (node.type === "strong" || node.type === "link" ? node.children : [node]))
+    .map((leaf) => leaf.text)
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function labelRegions(blocks: MarkdownBlock[], tableLabel: string): LabeledMarkdownBlock[] {
+  assertInvariant(tableLabel.trim() !== "", "table label must be non-empty");
+  let heading = "";
+  const labelCounts = new Map<string, number>();
+  const withLabel = (block: RegionBlock, label: string): LabeledMarkdownBlock => {
+    labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+    return { ...block, label };
+  };
+  const labeled = blocks.map((block): LabeledMarkdownBlock => {
+    if (block.type === "heading") {
+      heading = inlineText(block.children);
+    } else if (block.type === "table") {
+      return withLabel(block, heading || tableLabel);
+    } else if (block.type === "code_block") {
+      return withLabel(block, block.language ? `${block.language} code block` : "Code block");
+    }
+    return block;
+  });
+
+  const ordinals = new Map<string, number>();
+  const distinct = labeled.map((block): LabeledMarkdownBlock => {
+    if (!("label" in block) || labelCounts.get(block.label) === 1) {
+      return block;
+    }
+    let ordinal = (ordinals.get(block.label) ?? 0) + 1;
+    while (labelCounts.has(`${block.label} ${ordinal}`)) {
+      ordinal += 1;
+    }
+    ordinals.set(block.label, ordinal);
+    return { ...block, label: `${block.label} ${ordinal}` };
+  });
+  const labels = distinct.flatMap((block) => ("label" in block ? [block.label] : []));
+  assertInvariant(new Set(labels).size === labels.length, "region labels must be distinct");
+  return distinct;
 }

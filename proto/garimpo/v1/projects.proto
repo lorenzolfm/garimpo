@@ -153,6 +153,18 @@ message DomainProject {
   bool hold_bot_pull_requests = 24;
 }
 
+enum TargetAdmissibilityStatus {
+  TARGET_ADMISSIBILITY_STATUS_UNSPECIFIED = 0;
+  TARGET_ADMISSIBILITY_STATUS_ADMISSIBLE = 1;
+  TARGET_ADMISSIBILITY_STATUS_INADMISSIBLE = 2;
+  TARGET_ADMISSIBILITY_STATUS_UNKNOWN = 3;
+}
+
+message TargetAdmissibility {
+  TargetAdmissibilityStatus status = 1;
+  optional string reason = 2;
+}
+
 message Target {
   string public_id = 1;
   string project_public_id = 2;
@@ -165,6 +177,7 @@ message Target {
   bool enabled = 9;
   google.protobuf.Timestamp created_at = 10;
   google.protobuf.Timestamp updated_at = 11;
+  optional TargetAdmissibility admissibility = 12;
 }
 
 message ProjectWithTargets {

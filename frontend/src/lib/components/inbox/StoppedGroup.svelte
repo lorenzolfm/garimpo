@@ -1,6 +1,5 @@
 <script lang="ts">
   import {
-    comebacksText,
     itemHref,
     momentText,
     placeText,
@@ -67,7 +66,6 @@
         </a>
         <span class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-fg-secondary">
           <span class="font-mono wrap-anywhere empty:hidden">{placeText(row)}</span>
-          {#if head.comebacks > 0}<span>{comebacksText(head.comebacks)}</span>{/if}
           {@render moment("started", row.startedAt)}
           {@render moment("stopped", head.stoppedAt)}
         </span>

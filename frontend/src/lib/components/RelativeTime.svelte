@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { clock } from "$lib/clock";
+  import { clock } from "$lib/clock.svelte";
   import { exactTime } from "$lib/format";
   import { activityText } from "$lib/inbox";
 
@@ -13,7 +13,7 @@
 </script>
 
 {#if iso && Number.isFinite(Date.parse(iso))}
-  <time datetime={iso} title={exactTime(iso)}>{text(iso, now ?? $clock)}</time>
+  <time datetime={iso} title={exactTime(iso)}>{text(iso, now ?? clock.current)}</time>
 {:else}
   —
 {/if}
