@@ -19,6 +19,8 @@ let matchDefaultBranchRuns;
 let normalizeDefaultBranch;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
+/** @type {typeof import("../src/lib/projects").projectHeaderStatus} */
+let projectHeaderStatus;
 /** @type {typeof import("../src/lib/projects").formatConfigSyncErrorPreview} */
 let formatConfigSyncErrorPreview;
 /** @type {typeof import("../src/lib/projects").STARTER_CI_TEMPLATES} */
@@ -49,6 +51,7 @@ before(async () => {
     matchDefaultBranchRuns,
     normalizeDefaultBranch,
     projectStatus,
+    projectHeaderStatus,
     formatConfigSyncErrorPreview,
     STARTER_CI_TEMPLATES,
     starterCiTemplate,
@@ -166,6 +169,41 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     );
     assert.equal(normalizeDefaultBranch("  trunk  "), "trunk");
     assert.equal(normalizeDefaultBranch("   "), "main");
+  });
+
+  it("derives projectHeaderStatus across all readiness states and rejects non-booleans", () => {
+    assert.deepEqual(projectHeaderStatus({ enabled: true, appVisible: true }), {
+      kind: "enabled",
+      label: "Enabled",
+      tone: "ok",
+      canDispatch: true,
+    });
+    assert.deepEqual(projectHeaderStatus({ enabled: true, appVisible: false }), {
+      kind: "app_access_needed",
+      label: "App access needed",
+      tone: "error",
+      canDispatch: false,
+    });
+    assert.deepEqual(projectHeaderStatus({ enabled: false, appVisible: true }), {
+      kind: "disabled",
+      label: "Disabled",
+      tone: "neutral",
+      canDispatch: false,
+    });
+    assert.deepEqual(projectHeaderStatus({ enabled: false, appVisible: false }), {
+      kind: "disabled",
+      label: "Disabled",
+      tone: "neutral",
+      canDispatch: false,
+    });
+    assert.throws(
+      () => projectHeaderStatus(/** @type {any} */ ({ enabled: true })),
+      /project\.appVisible must be a boolean/,
+    );
+    assert.throws(
+      () => projectHeaderStatus(/** @type {any} */ ({ enabled: "yes", appVisible: true })),
+      /project\.enabled must be a boolean/,
+    );
   });
 
   it("prioritizes config_sync_error over ready/unchecked and truncates multiline previews", () => {
@@ -1160,6 +1198,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
   it("renders /projects/[slug] header Run now button with readiness states", () => {
     const child = createRawSnippet(() => ({ render: () => "<div>child</div>" }));
     const context = new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]);
+    const escapedSettingsUrl = GITHUB_APP_SETTINGS_URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const settingsUrlPattern = new RegExp(escapedSettingsUrl);
 
     const ready = render(projectLayout, {
       context,
@@ -1188,9 +1228,16 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
     assert.match(
       ready.body,
-      /<button[^>]*aria-label="Run now for garimpo"[^>]*>(?:<!--.*?-->|\s)*Run now/,
+      new RegExp(
+        '<button[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for garimpo"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Run now",
+      ),
     );
     assert.doesNotMatch(ready.body, /<button[^>]*disabled[^>]*aria-label="Run now for garimpo"/);
+    assert.match(ready.body, />Enabled</);
+    assert.doesNotMatch(ready.body, />App access needed</);
+    assert.doesNotMatch(ready.body, /GitHub App access needed/);
+    assert.doesNotMatch(ready.body, settingsUrlPattern);
 
     const disabledProject = render(projectLayout, {
       context,
@@ -1217,7 +1264,51 @@ describe("projects page default-branch health and GitOps sync UI", () => {
         children: child,
       },
     });
-    assert.match(disabledProject.body, /<button[^>]*disabled[^>]*aria-label="Run now for paused"/);
+    assert.match(
+      disabledProject.body,
+      /<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for paused"/,
+    );
+    assert.match(disabledProject.body, />Disabled</);
+    assert.doesNotMatch(disabledProject.body, />App access needed</);
+    assert.doesNotMatch(disabledProject.body, /GitHub App access needed/);
+    assert.doesNotMatch(disabledProject.body, settingsUrlPattern);
+
+    const disabledInvisible = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "4",
+            publicId: "prj_04",
+            slug: "paused-invisible",
+            repository: "lorenzolfm/paused-invisible",
+            defaultBranch: "main",
+            visibility: "private",
+            mode: "gate",
+            enabled: false,
+            appVisible: false,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(
+      disabledInvisible.body,
+      new RegExp(
+        '<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*' +
+          'aria-label="Run now for paused-invisible"',
+      ),
+    );
+    assert.match(disabledInvisible.body, />Disabled</);
+    assert.doesNotMatch(disabledInvisible.body, />App access needed</);
+    assert.doesNotMatch(disabledInvisible.body, /GitHub App access needed/);
+    assert.doesNotMatch(disabledInvisible.body, settingsUrlPattern);
 
     const invisibleProject = render(projectLayout, {
       context,
@@ -1234,8 +1325,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
             enabled: true,
             appVisible: false,
             managedInGit: true,
-            configSyncError: null,
-            configSyncErrorAt: null,
+            configSyncError: "garimpo.toml parse error",
+            configSyncErrorAt: "2026-12-20T00:00:00.000Z",
             badgeToken: null,
           },
           fuzzTargetCount: 0,
@@ -1246,7 +1337,82 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
     assert.match(
       invisibleProject.body,
-      /<button[^>]*disabled[^>]*aria-label="Run now for invisible"/,
+      /<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for invisible"/,
+    );
+    assert.match(invisibleProject.body, />App access needed</);
+    assert.doesNotMatch(invisibleProject.body, />Enabled</);
+    assert.match(invisibleProject.body, /GitHub App access needed/);
+    assert.match(invisibleProject.body, /lorenzolfm\/invisible/);
+    assert.match(
+      invisibleProject.body,
+      new RegExp(
+        `<a[^>]*href="${escapedSettingsUrl}"` +
+          `[^>]*rel="noreferrer"[^>]*target="_blank"[^>]*>` +
+          `(?:<!--.*?-->|\\s)*Open GitHub App settings`,
+      ),
+    );
+    assert.match(invisibleProject.body, /garimpo\.toml sync failed/);
+  });
+
+  it("aligns overview Fuzzing variant and Scheduled CI Button links", () => {
+    const healthy = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo" },
+          fuzzTargetCount: 2,
+          unacknowledgedCrashCount: 0,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+        },
+      },
+    });
+    assert.match(
+      healthy.body,
+      new RegExp(
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-9\\b[^"]*"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
+      ),
+    );
+    assert.doesNotMatch(healthy.body, /bg-status-warning-bg/);
+
+    for (const [href, label] of [
+      ["/runs?project=garimpo&amp;trigger=schedule", "Scheduled runs"],
+      ["/schedule?project=garimpo&amp;book=0", "View schedule"],
+    ]) {
+      const escapedHref = href.replaceAll("/", "\\/").replaceAll("?", "\\?");
+      assert.match(
+        healthy.body,
+        new RegExp(
+          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\brounded-control\\b` +
+            `[^"]*\\bbg-surface-subtle\\b[^"]*\\bpx-3\\.5\\b[^"]*\\bpy-1\\.5\\b` +
+            `[^"]*\\bmin-h-9\\b[^"]*"[^>]*>(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
+        ),
+      );
+    }
+
+    const withCrashes = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo" },
+          fuzzTargetCount: 2,
+          unacknowledgedCrashCount: 3,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+        },
+      },
+    });
+    assert.match(
+      withCrashes.body,
+      new RegExp(
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-status-warning-bg\\b[^"]*\\bmin-h-9\\b[^"]*"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
+      ),
     );
   });
 });

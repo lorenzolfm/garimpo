@@ -1134,6 +1134,7 @@ describe("project observability route and layout", () => {
             defaultBranch: "main",
             visibility: "public",
             enabled: true,
+            appVisible: true,
             mode: "gate",
           },
           fuzzTargetCount: 0,
