@@ -1129,18 +1129,7 @@
     if (event.defaultPrevented) {
       return;
     }
-    if (insightDraft !== null) {
-      if (event.key === "Escape" && createInsightDrawerLoader.state.kind !== "loaded") {
-        event.preventDefault();
-        closeInsightDrawer();
-      }
-      return;
-    }
-    if (dispatchModalOpen) {
-      if (event.key === "Escape" && dispatchRunModalLoader.state.kind !== "loaded") {
-        event.preventDefault();
-        closeDispatchModal();
-      }
+    if (insightDraft !== null || dispatchModalOpen) {
       return;
     }
     if (event.key === "Escape") {

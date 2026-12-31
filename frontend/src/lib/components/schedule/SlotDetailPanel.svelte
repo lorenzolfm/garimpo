@@ -6,6 +6,7 @@
   import Button from "$lib/components/ui/Button.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { formatDuration as formatRunDuration } from "$lib/runs";
@@ -43,9 +44,9 @@
     browserTimeZone: string;
     now: Date;
     closeHref: string;
-    embedded?: boolean;
+    surface?: "card" | "drawer";
+    panelElement?: HTMLElement | null;
     onClose?: () => void;
-    confirmingCancel?: boolean;
     onEditSchedule: (schedule: ScheduleView) => void;
     onEditSlot: (slot: SlotView) => void;
     onActionCompleted: () => void;
@@ -58,9 +59,9 @@
     browserTimeZone,
     now,
     closeHref,
-    embedded = false,
+    surface = "card",
+    panelElement = $bindable<HTMLElement | null>(null),
     onClose,
-    confirmingCancel = $bindable(false),
     onEditSchedule,
     onEditSlot,
     onActionCompleted,
@@ -132,8 +133,12 @@
   const logLinkLabel = $derived(slot.status === "active" ? "Live log" : "View log");
 
   let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
+  let confirmingCancel = $state(false);
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepSlotButton = $state<HTMLButtonElement | undefined>(undefined);
+
+  const drawerTitle = $derived(`${slot.projectSlug} · ${batchKindLabel(slot.kind)}`);
+  const isBusy = $derived(pendingAction !== null);
 
   $effect(() => {
     void slot.publicId;
@@ -146,7 +151,7 @@
     keepSlotButton?.focus();
   }
 
-  export async function dismissCancelConfirmation() {
+  async function dismissCancelConfirmation() {
     if (!confirmingCancel || pendingAction === "cancel") {
       return;
     }
@@ -155,8 +160,20 @@
     cancelTriggerButton?.focus();
   }
 
+  function handleDrawerEscape(): boolean {
+    if (confirmingCancel && pendingAction !== "cancel") {
+      void dismissCancelConfirmation();
+      return true;
+    }
+    return false;
+  }
+
+  function handleDrawerClose() {
+    onClose?.();
+  }
+
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (onClose !== undefined) {
+    if (surface === "drawer" || onClose !== undefined) {
       return;
     }
     if (event.key === "Escape" && confirmingCancel && pendingAction !== "cancel") {
@@ -173,13 +190,13 @@
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="min-w-0 space-y-1.5">
       <div class="flex flex-wrap items-center gap-2.5">
-        {#if !embedded}
+        {#if surface !== "drawer"}
           <h2
             id="slot-detail-heading"
             tabindex="-1"
             class="text-lg font-semibold tracking-tight text-fg-primary"
           >
-            {slot.projectSlug} · {batchKindLabel(slot.kind)}
+            {drawerTitle}
           </h2>
         {/if}
         <StatusBadge tone={visual.tone} label={visual.label} size="sm" live={false} />
@@ -229,7 +246,7 @@
       {/if}
     </div>
 
-    {#if !embedded}
+    {#if surface !== "drawer"}
       <a
         href={closeHref}
         data-sveltekit-reset="false"
@@ -424,15 +441,17 @@
     {/if}
 
     {#if schedule && scheduleToggle}
-      <Button
-        variant="secondary"
-        size="sm"
-        disabled={pendingAction !== null}
-        onclick={() => onEditSchedule(schedule)}
-        class="min-h-10 bg-surface-elevated"
-      >
-        Edit schedule
-      </Button>
+      {#if surface !== "drawer"}
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={isBusy}
+          onclick={() => onEditSchedule(schedule)}
+          class="min-h-10 bg-surface-elevated"
+        >
+          Edit schedule
+        </Button>
+      {/if}
 
       <form
         method="POST"
@@ -457,7 +476,7 @@
           type="submit"
           variant="secondary"
           size="sm"
-          disabled={pendingAction !== null || scheduleToggle.blocked}
+          disabled={isBusy || scheduleToggle.blocked}
           title={scheduleToggle.title}
           aria-label={scheduleToggle.ariaLabel}
           class="min-h-10 bg-surface-elevated"
@@ -469,11 +488,11 @@
           {/if}
         </Button>
       </form>
-    {:else if canEditSlot}
+    {:else if canEditSlot && surface !== "drawer"}
       <Button
         variant="secondary"
         size="sm"
-        disabled={pendingAction !== null}
+        disabled={isBusy}
         onclick={() => onEditSlot(slot)}
         class="min-h-10 bg-surface-elevated"
       >
@@ -599,10 +618,61 @@
   {/if}
 {/snippet}
 
-{#if embedded}
-  <div class="space-y-5">
-    {@render panelContent()}
-  </div>
+{#if surface === "drawer"}
+  <OverlaySurface
+    open={true}
+    variant="drawer"
+    size="wide"
+    title={drawerTitle}
+    titleId="slot-detail-heading"
+    closeLabel="Close slot details"
+    submitting={isBusy}
+    restoreFocus={false}
+    bodyClass="overflow-y-auto p-5 sm:p-6"
+    bind:panelElement
+    onEscape={handleDrawerEscape}
+    onClose={handleDrawerClose}
+  >
+    <div class="space-y-5">
+      {@render panelContent()}
+    </div>
+
+    {#snippet footer()}
+      <Button
+        type="button"
+        variant="secondary"
+        size="md"
+        class="min-h-11"
+        disabled={isBusy}
+        onclick={handleDrawerClose}
+      >
+        Close
+      </Button>
+      {#if schedule && scheduleToggle}
+        <Button
+          type="button"
+          variant="secondary"
+          size="md"
+          class="min-h-11"
+          disabled={isBusy}
+          onclick={() => onEditSchedule(schedule)}
+        >
+          Edit schedule
+        </Button>
+      {:else if canEditSlot}
+        <Button
+          type="button"
+          variant="secondary"
+          size="md"
+          class="min-h-11"
+          disabled={isBusy}
+          onclick={() => onEditSlot(slot)}
+        >
+          Edit slot
+        </Button>
+      {/if}
+    {/snippet}
+  </OverlaySurface>
 {:else}
   <SurfaceCard as="section" ariaLabelledby="slot-detail-heading" class="space-y-5">
     {@render panelContent()}

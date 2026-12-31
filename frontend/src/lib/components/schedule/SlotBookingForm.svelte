@@ -6,6 +6,7 @@
   import ChoiceInput from "$lib/components/ui/ChoiceInput.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
@@ -85,11 +86,8 @@
     serverProblem: string | null;
     initialValues?: Partial<BookingFormValues> | null;
     resetKey?: string;
-    embedded?: boolean;
-    formId?: string;
-    submitting?: boolean;
-    canSubmitState?: boolean;
-    submitLabelState?: string;
+    surface?: "card" | "drawer";
+    panelElement?: HTMLElement | null;
     onClose: () => void;
     onSuccess: (info: BookingSuccessInfo) => void;
   }
@@ -104,14 +102,13 @@
     serverProblem,
     initialValues = null,
     resetKey = "",
-    embedded = false,
-    formId = "slot-booking-form",
-    submitting = $bindable(false),
-    canSubmitState = $bindable(false),
-    submitLabelState = $bindable("Book slot"),
+    surface = "card",
+    panelElement = $bindable<HTMLElement | null>(null),
     onClose,
     onSuccess,
   }: Props = $props();
+
+  const formId = "slot-booking-form";
 
   const targetColumns: DataTableColumns = [
     { label: "Target" },
@@ -235,6 +232,7 @@
   let daysOfWeek = $state<DaysOfWeekValue>(initial.daysOfWeek);
   let scheduleEnabled = $state(initial.scheduleEnabled);
   let shardCount = $state(initial.shardCount);
+  let submitting = $state(false);
   let customMachineMode = $state(initial.customMachineMode);
   let userEditedTimeZone = $state(initial.userEditedTimeZone);
   let userEditedStartDate = $state(initial.userEditedStartDate);
@@ -369,6 +367,8 @@
 
   const showShardConfig = $derived(batchKind === "mutation" && repeat !== "once");
 
+  const showSubmitAction = $derived(!(mode.kind === "new" && projects.length === 0));
+
   const canSubmit = $derived(
     !submitting &&
       projectPublicId.trim().length > 0 &&
@@ -378,11 +378,6 @@
       durationSeconds <= 86_400 &&
       (!showShardConfig || isValidMutationShardCount(shardCount)),
   );
-
-  $effect(() => {
-    canSubmitState = canSubmit;
-    submitLabelState = submitLabel;
-  });
 
   const durationHours = $derived(Math.floor(Math.max(0, durationMinutes) / 60));
   const durationRemMinutes = $derived(Math.max(0, durationMinutes) % 60);
@@ -400,7 +395,11 @@
   }
 
   const controlClass = "min-h-10 border-border-control bg-surface-elevated";
-  const submitBooking: SubmitFunction<BookingSuccessInfo> = () => {
+  const submitBooking: SubmitFunction<BookingSuccessInfo> = ({ cancel }) => {
+    if (submitting || !canSubmit) {
+      cancel();
+      return;
+    }
     submitting = true;
     return async ({ result, update }) => {
       try {
@@ -832,7 +831,7 @@
         </p>
       {/if}
 
-      {#if !embedded}
+      {#if surface !== "drawer"}
         <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
           <Button
             variant="secondary"
@@ -852,10 +851,49 @@
   {/if}
 {/snippet}
 
-{#if embedded}
-  <div class="space-y-5">
-    {@render formBody()}
-  </div>
+{#if surface === "drawer"}
+  <OverlaySurface
+    open={true}
+    variant="drawer"
+    size="wide"
+    title={headingTitle}
+    titleId="booking-form-heading"
+    closeLabel="Close booking drawer"
+    {submitting}
+    restoreFocus={false}
+    bodyClass="overflow-y-auto p-5 sm:p-6"
+    bind:panelElement
+    {onClose}
+  >
+    <div class="space-y-5">
+      {@render formBody()}
+    </div>
+
+    {#snippet footer()}
+      <Button
+        type="button"
+        variant="secondary"
+        size="md"
+        class="min-h-11"
+        disabled={submitting}
+        onclick={onClose}
+      >
+        Cancel
+      </Button>
+      {#if showSubmitAction}
+        <Button
+          type="submit"
+          form={formId}
+          variant="primary"
+          size="md"
+          class="min-h-11"
+          disabled={!canSubmit}
+        >
+          {submitting ? "Saving…" : submitLabel}
+        </Button>
+      {/if}
+    {/snippet}
+  </OverlaySurface>
 {:else}
   <SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
