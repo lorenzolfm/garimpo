@@ -37,6 +37,7 @@ const JOB_RETRY_LABELS: Record<JobRetryName, string> = {
   automatic: "Retried automatically",
   setting: "Retried by its own setting",
   manual: "Rerun by hand",
+  given_back: "Given back by the worker",
 };
 
 const JOB_STATE_LABELS: EnumLabels<typeof JobState> = {

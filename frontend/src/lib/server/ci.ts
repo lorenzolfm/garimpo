@@ -254,6 +254,8 @@ function jobRetryName(retry: JobRetryKind): JobRetryName {
       return "setting";
     case JobRetryKind.MANUAL:
       return "manual";
+    case JobRetryKind.GIVEN_BACK:
+      return "given_back";
     default:
       throw new InvalidResponseError(`Unknown JobRetryKind: ${String(retry)}`);
   }

@@ -6967,7 +6967,14 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         let check_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
                 && req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("success")
-                && req.body["output"]["title"].as_str() == Some("garimpo / check: passed")
+                && req.body["output"]["title"].as_str()
+                    == Some("garimpo / check: passed (attempt 2/2)")
+                && req.body["output"]["summary"].as_str().is_some_and(|summary| {
+                    summary.contains(
+                        "- Attempt 1 on `homelab-restart` (infrastructure, given back by the \
+                         worker): `The worker stopped this step before it ended.`",
+                    )
+                })
         });
         let run_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")

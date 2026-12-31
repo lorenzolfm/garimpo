@@ -451,7 +451,7 @@ export type JobExpectedSizeView = {
   coresSource: JobExpectedSizeSourceName;
 };
 
-export type JobRetryName = "automatic" | "setting" | "manual";
+export type JobRetryName = "automatic" | "setting" | "manual" | "given_back";
 
 export type JobEarlierAttemptView = {
   attempt: number;
