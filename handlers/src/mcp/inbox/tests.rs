@@ -2,30 +2,25 @@ const AT: time::OffsetDateTime = time::macros::datetime!(2026-12-24 12:00 UTC);
 const BASE: Option<&str> = Some("https://garimpo.test/");
 
 fn item(number: i64, title: &str) -> features::inbox::item::Item {
-    let grade = sentinel::grade::Grade::High;
+    let grade = features::grade::Grade::High;
     features::inbox::item::Item {
         id: features::inbox::item::ItemId::Insight(number.try_into().unwrap()),
         title: title.to_owned(),
-        subject: None,
-        probe: None,
         project: Some("elo".to_owned()),
         goal: features::inbox::item::Goal::Tests,
-        state: features::inbox::item::State::Held,
-        note: Some("today's suggestions are used up".to_owned()),
+        state: features::inbox::item::State::Suggested,
+        note: None,
         grade,
         reason: "why.".to_owned(),
-        ruled: sentinel::grade::Graded::new(grade, "why."),
+        ruled: features::grade::Graded::new(grade, "why."),
         choice: None,
         weight: 0.0,
         started_at: AT,
         raised_at: AT,
         changed_at: AT,
         stopped_at: None,
-        comebacks: 0,
         issue_url: None,
         pull_request_url: None,
-        signal: None,
-        repeats: None,
         fix: None,
     }
 }
@@ -39,9 +34,7 @@ fn offer(option: usize, body: String) -> features::inbox::detail::Offer {
         impact: unrated(),
         scope: unrated(),
         risk: unrated(),
-        is_runbook: false,
         draft: features::brief::Draft { title: "Do it".to_owned(), body },
-        checks: Vec::new(),
     }
 }
 
@@ -57,17 +50,14 @@ fn detail() -> features::inbox::detail::Detail {
         offers: vec![offer(0, "Look here.".to_owned())],
         recommended: 0,
         chosen: None,
-        origin: features::inbox::detail::Origin::Model,
-        start: features::inbox::detail::Start::Queued,
+        origin: features::inbox::detail::Origin::Rules,
+        start: features::inbox::detail::Start::Blocked("No repository"),
         plan: None,
         fix: None,
         chart: None,
         activity: String::new(),
         events: Vec::new(),
         is_hearted: false,
-        can_unmute: false,
-        same_problem: Vec::new(),
-        covered_by: None,
     }
 }
 
@@ -94,7 +84,7 @@ fn cut(
 #[test]
 fn every_state_of_the_page_can_be_asked_for_by_its_own_name() {
     let mut states = Vec::new();
-    for raw in (1..=i32::MAX).filter(|raw| !matches!(raw, 1 | 4 | 7)) {
+    for raw in (1..=i32::MAX).filter(|raw| !matches!(raw, 1 | 3..=5 | 7 | 10 | 11)) {
         let Ok(state) = crate::proto::InboxState::try_from(raw) else { break };
         states.push(state.as_str_name().trim_start_matches("INBOX_STATE_").to_lowercase());
     }
@@ -151,7 +141,6 @@ fn both_results_start_with_the_notice() {
         ),
         missing: Vec::new(),
         is_cut: false,
-        paused: false,
         checks: Vec::new(),
     };
     let listed = crate::mcp::inbox::map_inbox(listed, features::inbox::item::Tray::NeedsYou, BASE);
@@ -170,14 +159,11 @@ fn a_row_shows_the_problems_it_groups_up_to_a_limit() {
     let row = features::inbox::view::Row {
         title: "30 services restarting".to_owned(),
         problems: 30,
-        shares_cause: true,
-        grade: sentinel::grade::Grade::Critical,
+        grade: features::grade::Grade::Critical,
         reason: "why.".to_owned(),
         started_at: AT,
         members,
         fix: Some("Roll back the last deploy".to_owned()),
-        note: None,
-        is_event: false,
     };
     let shown = crate::mcp::inbox::map_row(row.clone(), BASE);
     assert_eq!((shown.item.title.as_str(), shown.item.grade), (row.title.as_str(), "critical"));
@@ -188,13 +174,6 @@ fn a_row_shows_the_problems_it_groups_up_to_a_limit() {
     );
     let title = &shown.problems[0].title;
     assert_eq!(*title, format!("{}…", "é".repeat(crate::mcp::inbox::SHORT_TEXT_BYTES_MAX / 2)));
-    let copied = features::inbox::view::Row {
-        problems: 1,
-        members: row.members[..2].to_vec(),
-        ..row.clone()
-    };
-    let shown = crate::mcp::inbox::map_row(copied, BASE);
-    assert_eq!((shown.problems_total, shown.problems.len()), (1, 2), "a finding and its copy");
     let alone = features::inbox::view::Row {
         problems: 1,
         members: row.members[..1].to_vec(),
@@ -263,28 +242,25 @@ fn a_long_part_is_cut_at_its_limit_and_the_answer_says_so() {
 #[test]
 fn each_cut_text_of_a_fix_is_named() {
     let long = || "w".repeat(5_000);
-    let check = sentinel::check::Check {
+    let check = features::check::Check {
         title: long(),
-        role: sentinel::check::Role::Problem,
-        place: sentinel::check::Place::Ledger,
-        query: "findings".to_owned(),
-        labels: Vec::new(),
+        role: features::check::Role::Problem,
+        place: features::check::Place::Insight,
         window_minutes: 60,
-        comparison: sentinel::config::Comparison::Above,
+        comparison: features::check::Comparison::Above,
         threshold: 0.0,
         before: None,
     };
     let unreadable = || features::fixes::view::Cell {
-        reading: sentinel::check::Reading::Unreadable(long()),
+        reading: features::check::Reading::Unreadable(long()),
         at: AT,
     };
     let fix = features::fixes::view::Fix {
         stage: features::fixes::view::Stage::Judged,
-        plan: sentinel::check::Plan {
+        plan: features::check::Plan {
             checks: Vec::new(),
             watch_hours: 24,
-            deploy: sentinel::check::Deploy::Merge,
-            scope: None,
+            deploy: features::check::Deploy::Merge,
             notes: Vec::new(),
         },
         solution: None,
@@ -293,7 +269,7 @@ fn each_cut_text_of_a_fix_is_named() {
         issue_number: None,
         tried: vec![features::fixes::view::Tried {
             solution: Some(long()),
-            verdict: sentinel::check::Verdict::NotFixed,
+            verdict: features::check::Verdict::NotFixed,
             reason: long(),
             at: AT,
         }],
@@ -333,29 +309,6 @@ fn each_cut_text_of_a_fix_is_named() {
 }
 
 #[test]
-fn an_item_that_stopped_gives_the_note_that_the_page_shows_in_place_of_its_prompts() {
-    let starts = |fixed_text: Option<&str>| features::inbox::detail::Detail {
-        start: features::inbox::detail::Start::Ready(Box::new(features::inbox::detail::Ready {
-            verb: features::sentinel::filing::Verb::Quiet { closes: true },
-            repository: "acme/elo".to_owned(),
-            issue_number: Some(7),
-            labels: Vec::new(),
-            ending: String::new(),
-            digest: None,
-            fixed_text: fixed_text.map(str::to_owned),
-            warning: None,
-        })),
-        ..detail()
-    };
-    let shown = crate::mcp::inbox::map_detail(starts(Some("It stopped.")), BASE);
-    assert_eq!(shown.stopped_note.as_deref(), Some("It stopped."));
-    let shown = crate::mcp::inbox::map_detail(starts(None), BASE);
-    assert_eq!(shown.stopped_note, None);
-    let shown = crate::mcp::inbox::map_detail(detail(), BASE);
-    assert_eq!(shown.stopped_note, None);
-}
-
-#[test]
 fn an_item_without_solutions_says_so_and_gives_the_evidence_prompt() {
     let evidence = features::inbox::detail::Detail {
         origin: features::inbox::detail::Origin::Evidence,
@@ -374,21 +327,4 @@ fn an_item_without_solutions_says_so_and_gives_the_evidence_prompt() {
     assert_eq!(shown.why_it_matters.as_deref(), Some("Each pull request waits for it."));
     let unexplained = features::inbox::detail::Detail { matters: None, ..detail() };
     assert_eq!(crate::mcp::inbox::map_detail(unexplained, BASE).why_it_matters, None);
-}
-
-#[test]
-fn the_runbook_of_an_alert_is_a_solution_that_says_where_it_is_from() {
-    let steps =
-        features::inbox::detail::Offer { is_runbook: true, ..offer(0, "Restart it.".to_owned()) };
-    let runbook = features::inbox::detail::Detail {
-        origin: features::inbox::detail::Origin::Runbook,
-        offers: vec![steps, offer(1, "Raise the limit.".to_owned())],
-        ..detail()
-    };
-    let shown = crate::mcp::inbox::map_detail(runbook, BASE);
-    assert_eq!((shown.solutions_from, shown.no_solutions), ("runbook", None));
-    let marks: Vec<_> =
-        shown.solutions.iter().map(|shown| (shown.recommended, shown.from_runbook)).collect();
-    assert_eq!(marks, [(true, true), (false, false)]);
-    assert!(shown.evidence_prompt.is_none());
 }

@@ -744,19 +744,11 @@ impl WalkingHarness {
             accessible_repo_lister: Some(lister),
             repo_file_fetcher: Some(fetcher),
             issue_opener: Some(opener),
-            data_source_connector: std::sync::Arc::new(
-                garimpo::data_sources::GrafanaConnector::new(
-                    garimpo::github::client::SharedTls::default(),
-                ),
-            ),
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
@@ -783,7 +775,6 @@ impl WalkingHarness {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
             notifications: None,
-            sentinel: None,
         };
 
         let mut tasks = stop::Tasks::new();
@@ -1473,7 +1464,6 @@ async fn deliver_from_another_reporter(
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
         notifications: None,
-        sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
     Box::pin(database::within(
@@ -8205,7 +8195,6 @@ async fn prepare_config_sync(
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
         notifications: None,
-        sentinel: None,
     };
     Box::pin(database::within(
         features::github::SyncProjectConfig::TRANSACTIONS,

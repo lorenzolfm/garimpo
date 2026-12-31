@@ -1,7 +1,4 @@
-mod finding;
 mod insight;
-
-pub(crate) const PAUSED: &str = "Sentinel is paused. Resume it before you start.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
@@ -14,22 +11,22 @@ pub struct Source {
 }
 
 impl Source {
-    fn at(source: sentinel::solution::Source, at: time::OffsetDateTime) -> Self {
-        let sentinel::solution::Source { id, label, text, detail, url } = source.folded();
+    fn at(source: crate::solution::Source, at: time::OffsetDateTime) -> Self {
+        let crate::solution::Source { id, label, text, detail, url } = source;
         Self { id, label, text, detail, url, at: Some(at) }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rating {
-    pub level: Option<sentinel::solution::Level>,
+    pub level: Option<crate::solution::Level>,
     pub note: Option<String>,
 }
 
 impl Rating {
     const UNRATED: Self = Self { level: None, note: None };
 
-    const fn of(level: sentinel::solution::Level) -> Self {
+    const fn of(level: crate::solution::Level) -> Self {
         Self { level: Some(level), note: None }
     }
 }
@@ -42,35 +39,25 @@ pub struct Offer {
     pub impact: Rating,
     pub scope: Rating,
     pub risk: Rating,
-    pub is_runbook: bool,
     pub draft: crate::brief::Draft,
-    pub checks: Vec<sentinel::check::Proposal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    Model,
-    Runbook,
     Evidence,
     Rules,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
-    pub verb: crate::sentinel::filing::Verb,
     pub repository: String,
     pub issue_number: Option<u64>,
     pub labels: Vec<String>,
-    pub ending: String,
-    pub digest: Option<crate::sentinel::suggestions::TextDigest>,
-    pub fixed_text: Option<String>,
-    pub warning: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Start {
     Ready(Box<Ready>),
-    Queued,
     Blocked(&'static str),
 }
 
@@ -141,7 +128,7 @@ struct Found {
     wrong: String,
     matters: Option<String>,
     no_recommendation: Option<String>,
-    claims: Vec<sentinel::solution::Claim>,
+    claims: Vec<crate::solution::Claim>,
     sources: Vec<Source>,
     offers: Vec<Offer>,
     recommended: usize,
@@ -152,7 +139,6 @@ struct Found {
     activity: String,
     events: Vec<Event>,
     issue: Option<Issue>,
-    can_unmute: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,22 +161,19 @@ pub struct Detail {
     pub wrong: String,
     pub matters: Option<String>,
     pub no_recommendation: Option<String>,
-    pub claims: Vec<sentinel::solution::Claim>,
+    pub claims: Vec<crate::solution::Claim>,
     pub sources: Vec<Source>,
     pub offers: Vec<Offer>,
     pub recommended: usize,
     pub chosen: Option<usize>,
     pub origin: Origin,
     pub start: Start,
-    pub plan: Option<sentinel::check::Plan>,
+    pub plan: Option<crate::check::Plan>,
     pub fix: Option<crate::fixes::view::Fix>,
     pub chart: Option<Chart>,
     pub activity: String,
     pub events: Vec<Event>,
     pub is_hearted: bool,
-    pub can_unmute: bool,
-    pub same_problem: Vec<crate::inbox::problem::Other>,
-    pub covered_by: Option<database::types::sentinel::SentinelFingerprint>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,14 +186,12 @@ pub struct Page {
 
 #[derive(Clone, Copy)]
 pub struct Around<'a> {
-    pub config: Option<&'a std::sync::Arc<sentinel::config::Config>>,
     pub base_url: Option<&'a str>,
     pub can_file: bool,
 }
 
 #[derive(Clone, Default)]
 pub struct Surroundings {
-    pub config: Option<std::sync::Arc<sentinel::config::Config>>,
     pub base_url: Option<String>,
     pub can_file: bool,
 }
@@ -218,19 +199,11 @@ pub struct Surroundings {
 impl Surroundings {
     #[must_use]
     pub fn around(&self) -> Around<'_> {
-        Around {
-            config: self.config.as_ref(),
-            base_url: self.base_url.as_deref(),
-            can_file: self.can_file,
-        }
+        Around { base_url: self.base_url.as_deref(), can_file: self.can_file }
     }
 
     fn of(around: Around<'_>) -> Self {
-        Self {
-            config: around.config.cloned(),
-            base_url: around.base_url.map(str::to_owned),
-            can_file: around.can_file,
-        }
+        Self { base_url: around.base_url.map(str::to_owned), can_file: around.can_file }
     }
 }
 
@@ -299,21 +272,16 @@ fn starts_again(
     }
     let (repository, issue_number) = (fix.repository.clone()?, fix.issue_number?);
     Some(Start::Ready(Box::new(Ready {
-        verb: crate::sentinel::filing::Verb::Reopen,
         repository,
         issue_number: Some(u64::from(issue_number.unsigned_abs())),
         labels: Vec::new(),
-        ending: String::new(),
-        digest: None,
-        fixed_text: None,
-        warning: None,
     })))
 }
 
 fn leave_out(found: &mut Found, tried: &[crate::fixes::view::Tried]) {
     let is_new = |offer: &Offer| {
         !tried.iter().any(|tried| {
-            tried.verdict != sentinel::check::Verdict::CantTell
+            tried.verdict != crate::check::Verdict::CantTell
                 && tried.solution.as_deref() == Some(offer.title.as_str())
         })
     };
@@ -324,23 +292,6 @@ fn leave_out(found: &mut Found, tried: &[crate::fixes::view::Tried]) {
     if let Some(first) = found.offers.first().filter(|_| !is_offered) {
         found.recommended = first.option;
     }
-}
-
-fn starts_work(start: &Start) -> bool {
-    matches!(
-        start,
-        Start::Ready(ready) if matches!(
-            ready.verb,
-            crate::sentinel::filing::Verb::Open | crate::sentinel::filing::Verb::Reopen
-        )
-    )
-}
-
-fn is_quiet(start: &Start) -> bool {
-    matches!(
-        start,
-        Start::Ready(ready) if matches!(ready.verb, crate::sentinel::filing::Verb::Quiet { .. })
-    )
 }
 
 fn pull_request(
@@ -369,15 +320,10 @@ async fn read(
     let Some((stored, items)) = crate::inbox::find(connection, id).await? else {
         return Ok(None);
     };
-    let same_problem = crate::inbox::problem::others_among(connection, &items, id).await?;
-    let covered_by = crate::inbox::problem::covered_by(&items, id);
     let Some(crate::inbox::Picked { item, .. }) = crate::inbox::pick(items, id) else {
         return Ok(None);
     };
     let found = match id {
-        crate::inbox::item::ItemId::Finding(fingerprint) => {
-            finding::read(connection, fingerprint, around).await?
-        },
         crate::inbox::item::ItemId::Insight(id) => insight::read(connection, *id, around).await?,
     };
     let Some(mut found) = found else {
@@ -395,8 +341,7 @@ async fn read(
         found.events.extend(closing.iter().flat_map(|closing| pull_request(closing, repository)));
     }
     let link = crate::fixes::view::link(around.base_url, id);
-    let history =
-        crate::fixes::view::history(connection, &stored, link.as_deref(), around.config).await?;
+    let history = crate::fixes::view::history(connection, &stored, link.as_deref()).await?;
     let merged: Vec<String> = history.events.iter().filter_map(|event| event.url.clone()).collect();
     found.events.retain(|event| {
         let is_merge = event.title.ends_with("was merged");
@@ -410,24 +355,13 @@ async fn read(
         }
     }
     let again = starts_again(&found, history.fix.as_ref(), around);
-    let is_paused = again.is_some() && crate::fixes::is_paused(connection, &stored).await?;
-    let again = again.map(|again| if is_paused { Start::Blocked(PAUSED) } else { again });
-    let mut is_again = again.is_some() && !is_paused;
+    let is_again = again.is_some();
     if let Some(again) = again {
         found.start = again;
     }
-    let is_started_elsewhere = same_problem.iter().any(|other| other.is_under_way);
-    if starts_work(&found.start) && is_started_elsewhere {
-        found.start = Start::Blocked(crate::inbox::problem::STARTED);
-        is_again = false;
-    }
-    let fix = history.fix.map(|fix| crate::fixes::view::Fix {
-        can_reopen: fix.can_reopen && !is_started_elsewhere,
-        ..fix
-    });
-    let plan = if matches!(found.start, Start::Ready(_)) && !is_quiet(&found.start) {
-        let config = around.config.map(std::sync::Arc::as_ref);
-        crate::fixes::plan::default_plan(connection, config, &stored).await?
+    let fix = history.fix;
+    let plan = if matches!(found.start, Start::Ready(_)) {
+        crate::fixes::plan::default_plan(connection, &stored).await?
     } else {
         None
     };
@@ -457,9 +391,6 @@ async fn read(
         activity: found.activity,
         events: found.events,
         is_hearted,
-        can_unmute: found.can_unmute,
-        same_problem,
-        covered_by,
     });
     Ok(Some(Read { detail, is_again, emails }))
 }
@@ -477,7 +408,7 @@ pub(crate) async fn plan_of(
     pool: &database::Pool,
     around: Around<'_>,
     id: crate::inbox::item::ItemId,
-) -> Result<Option<(Option<sentinel::check::Plan>, bool)>, database::Error> {
+) -> Result<Option<(Option<crate::check::Plan>, bool)>, database::Error> {
     let read = read_in(pool, around, id).await?;
     Ok(read.map(|read| (read.detail.plan, read.is_again)))
 }

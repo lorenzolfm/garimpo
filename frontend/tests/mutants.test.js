@@ -458,6 +458,18 @@ describe("parseCreateInsightForm", () => {
 });
 
 describe("MutationReport and project mutants page SSR", () => {
+  it("shows survivors from earlier shards even if this job missed none", () => {
+    const report = sampleReportView();
+    report.details.missed = 0n;
+    report.details.newlyMissed = 0n;
+    report.details.total = 124n;
+    const { body } = render(mutationReportComponent, { props: { report, projectPage: true } });
+    assert.match(body, /124 \/ 124 tested/);
+    assert.match(body, /survivors from earlier shards/);
+    assert.match(body, /verify_token/);
+    assert.doesNotMatch(body, /No survivors/);
+  });
+
   it("renders inline diffs, flat disclosures, header copy actions, and filters", () => {
     const report = sampleReportView();
     const { body } = render(mutationReportComponent, {

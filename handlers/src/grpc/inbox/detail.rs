@@ -35,31 +35,17 @@ pub(in crate::grpc) fn parse_note(
 
 const fn proto_origin(origin: features::inbox::detail::Origin) -> crate::proto::InboxOrigin {
     match origin {
-        features::inbox::detail::Origin::Model => crate::proto::InboxOrigin::Model,
-        features::inbox::detail::Origin::Runbook => crate::proto::InboxOrigin::Runbook,
         features::inbox::detail::Origin::Rules => crate::proto::InboxOrigin::Rules,
         features::inbox::detail::Origin::Evidence => crate::proto::InboxOrigin::Evidence,
-    }
-}
-
-const fn proto_verb(verb: features::sentinel::filing::Verb) -> crate::proto::InboxVerb {
-    match verb {
-        features::sentinel::filing::Verb::Open => crate::proto::InboxVerb::Open,
-        features::sentinel::filing::Verb::Comment => crate::proto::InboxVerb::Comment,
-        features::sentinel::filing::Verb::Reopen => crate::proto::InboxVerb::Reopen,
-        features::sentinel::filing::Verb::Quiet { closes: false } => crate::proto::InboxVerb::Note,
-        features::sentinel::filing::Verb::Quiet { closes: true } => {
-            crate::proto::InboxVerb::NoteAndClose
-        },
     }
 }
 
 fn proto_rating(rating: features::inbox::detail::Rating) -> crate::proto::InboxRating {
     let level = match rating.level {
         None => crate::proto::SolutionLevel::Unspecified,
-        Some(sentinel::solution::Level::Low) => crate::proto::SolutionLevel::Low,
-        Some(sentinel::solution::Level::Medium) => crate::proto::SolutionLevel::Medium,
-        Some(sentinel::solution::Level::High) => crate::proto::SolutionLevel::High,
+        Some(features::solution::Level::Low) => crate::proto::SolutionLevel::Low,
+        Some(features::solution::Level::Medium) => crate::proto::SolutionLevel::Medium,
+        Some(features::solution::Level::High) => crate::proto::SolutionLevel::High,
     };
     crate::proto::InboxRating { level: level.into(), note: rating.note.unwrap_or_default() }
 }
@@ -77,21 +63,20 @@ fn proto_solution(offer: features::inbox::detail::Offer) -> crate::proto::InboxS
         scope: Some(proto_rating(offer.scope)),
         risk: Some(proto_rating(offer.risk)),
         text: Some(crate::proto::InboxText { title: offer.draft.title, body: offer.draft.body }),
-        checks: offer.checks.into_iter().map(crate::grpc::inbox::fix::proto_proposal).collect(),
-        is_runbook: offer.is_runbook,
     }
 }
 
 fn proto_ready(ready: features::inbox::detail::Ready) -> crate::proto::InboxReady {
     crate::proto::InboxReady {
-        verb: proto_verb(ready.verb).into(),
+        verb: (if ready.issue_number.is_some() {
+            crate::proto::InboxVerb::Reopen
+        } else {
+            crate::proto::InboxVerb::Open
+        })
+        .into(),
         repository: ready.repository,
         issue_number: ready.issue_number,
         labels: ready.labels,
-        ending: ready.ending,
-        digest: ready.digest.map(|digest| digest.to_string()),
-        fixed_text: ready.fixed_text,
-        warning: ready.warning.unwrap_or_default().to_owned(),
     }
 }
 
@@ -146,14 +131,6 @@ fn proto_neighbour(neighbour: features::inbox::detail::Neighbour) -> crate::prot
     }
 }
 
-fn proto_same_problem(other: features::inbox::problem::Other) -> crate::proto::InboxSameProblem {
-    crate::proto::InboxSameProblem {
-        item: Some(crate::grpc::inbox::proto_ref(&other.id)),
-        title: other.title,
-        is_under_way: other.is_under_way,
-    }
-}
-
 pub(in crate::grpc) fn proto_detail(
     page: features::inbox::detail::Page,
 ) -> crate::proto::GetInboxItemResponse {
@@ -161,9 +138,6 @@ pub(in crate::grpc) fn proto_detail(
     let start = match detail.start {
         features::inbox::detail::Start::Ready(ready) => {
             crate::proto::get_inbox_item_response::Start::Ready(proto_ready(*ready))
-        },
-        features::inbox::detail::Start::Queued => {
-            crate::proto::get_inbox_item_response::Start::Queued(())
         },
         features::inbox::detail::Start::Blocked(why) => {
             crate::proto::get_inbox_item_response::Start::BlockedReason(why.to_owned())
@@ -191,11 +165,6 @@ pub(in crate::grpc) fn proto_detail(
         next: next.map(proto_neighbour),
         plan: detail.plan.map(crate::grpc::inbox::fix::proto_plan),
         fix: detail.fix.map(crate::grpc::inbox::fix::proto_fix),
-        can_unmute: detail.can_unmute,
-        same_problem: detail.same_problem.into_iter().map(proto_same_problem).collect(),
-        covering_fingerprint: detail
-            .covered_by
-            .map(database::types::sentinel::SentinelFingerprint::into_string),
         what_is_wrong: detail.wrong,
         why_it_matters: detail.matters.unwrap_or_default(),
         no_recommendation: detail.no_recommendation.unwrap_or_default(),

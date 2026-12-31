@@ -1340,7 +1340,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
         let mut next_offset = None;
         let start = usize::try_from(req.offset)
             .map_err(|_| tonic::Status::invalid_argument("invalid offset"))?;
-        for mutant in report.current.missed_mutants.iter().skip(start) {
+        for mutant in report.survivors.iter().skip(start) {
             let file = mutant.file.to_string();
             let package = features::mutants::infer_package(mutant.package.as_deref(), &file);
             let kind = features::mutants::infer_mutant_kind(mutant);
@@ -1401,10 +1401,10 @@ impl crate::grpc::whole::public::RunsService for Runs {
             (Vec::new(), Vec::new())
         };
         Ok(tonic::Response::new(crate::proto::GetMutationReportResponse {
-            caught: report.current.caught,
-            missed: report.current.missed(),
-            timeout: report.current.timeout,
-            unviable: report.current.unviable,
+            caught: report.caught,
+            missed: report.missed,
+            timeout: report.timeout,
+            unviable: report.unviable,
             total: report.total,
             previous_run_id: report.comparison.as_ref().map(|comparison| *comparison.run_id),
             newly_missed: report.comparison.map_or(0, |comparison| {

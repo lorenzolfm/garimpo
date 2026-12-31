@@ -304,13 +304,6 @@ Until [#667](https://github.com/lorenzolfm/garimpo/issues/667), each target had 
 stagnant corpus and for a drop in speed. The next sweep closes the ones that nobody started, which
 isn't a dismissal. Started cards keep their issue, their history and their follow-up.
 
-## Findings of Sentinel
-
-The sweep makes no card from a Sentinel finding, because the finding is already in the inbox. It used
-to, and it closes the old cards that nobody started: they expire, so they don't count as dismissed.
-Cards that someone started keep their issue and their follow-up. See
-[One Problem, One Item](inbox.md#one-problem-one-item).
-
 ## History and ownership
 
 A full sweep combines queue samples across up to 256 enabled projects. A larger fleet

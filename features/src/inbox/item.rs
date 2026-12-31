@@ -1,16 +1,14 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
-    Finding,
     Insight,
 }
 
 impl Kind {
-    pub const ALL: [Self; 2] = [Self::Finding, Self::Insight];
+    pub const ALL: [Self; 1] = [Self::Insight];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ItemId {
-    Finding(database::types::sentinel::SentinelFingerprint),
     Insight(database::types::InsightId),
 }
 
@@ -18,7 +16,6 @@ impl ItemId {
     #[must_use]
     pub const fn kind(&self) -> Kind {
         match self {
-            Self::Finding(_) => Kind::Finding,
             Self::Insight(_) => Kind::Insight,
         }
     }
@@ -26,7 +23,6 @@ impl ItemId {
     #[must_use]
     pub fn text(&self) -> String {
         match self {
-            Self::Finding(fingerprint) => fingerprint.as_str().to_owned(),
             Self::Insight(id) => (**id).to_string(),
         }
     }
@@ -34,7 +30,6 @@ impl ItemId {
     #[must_use]
     pub fn path(&self) -> String {
         let kind = match self.kind() {
-            Kind::Finding => "finding",
             Kind::Insight => "insight",
         };
         format!("/inbox/{kind}/{}", self.text())
@@ -43,7 +38,6 @@ impl ItemId {
     #[must_use]
     pub fn parse(kind: Kind, raw: &str) -> Option<Self> {
         match kind {
-            Kind::Finding => raw.parse().ok().map(Self::Finding),
             Kind::Insight => raw.parse::<i64>().ok()?.try_into().ok().map(Self::Insight),
         }
     }
@@ -68,36 +62,28 @@ pub enum State {
     CheckNow,
     CantTell,
     Suggested,
-    Held,
-    Filing,
     Filed,
     Measuring,
     Verifying,
     Fixed,
     Snoozed,
-    Muted,
-    Closed,
     Stopped,
     Resolved,
     Dismissed,
 }
 
 impl State {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 13] = [
         Self::GotWorse,
         Self::NotFixed,
         Self::CheckNow,
         Self::CantTell,
         Self::Suggested,
-        Self::Held,
-        Self::Filing,
         Self::Filed,
         Self::Measuring,
         Self::Verifying,
         Self::Fixed,
         Self::Snoozed,
-        Self::Muted,
-        Self::Closed,
         Self::Stopped,
         Self::Resolved,
         Self::Dismissed,
@@ -106,20 +92,12 @@ impl State {
     #[must_use]
     pub const fn tray(self) -> Tray {
         match self {
-            Self::GotWorse
-            | Self::NotFixed
-            | Self::CheckNow
-            | Self::CantTell
-            | Self::Suggested
-            | Self::Held => Tray::NeedsYou,
-            Self::Filing | Self::Filed | Self::Measuring | Self::Verifying => Tray::InFlight,
+            Self::GotWorse | Self::NotFixed | Self::CheckNow | Self::CantTell | Self::Suggested => {
+                Tray::NeedsYou
+            },
+            Self::Filed | Self::Measuring | Self::Verifying => Tray::InFlight,
             Self::Snoozed => Tray::Snoozed,
-            Self::Fixed
-            | Self::Muted
-            | Self::Closed
-            | Self::Stopped
-            | Self::Resolved
-            | Self::Dismissed => Tray::Done,
+            Self::Fixed | Self::Stopped | Self::Resolved | Self::Dismissed => Tray::Done,
         }
     }
 
@@ -130,15 +108,11 @@ impl State {
             Self::CheckNow => 3,
             Self::CantTell => 4,
             Self::Suggested => 5,
-            Self::Held => 6,
-            Self::Filing
-            | Self::Filed
+            Self::Filed
             | Self::Measuring
             | Self::Verifying
             | Self::Fixed
             | Self::Snoozed
-            | Self::Muted
-            | Self::Closed
             | Self::Stopped
             | Self::Resolved
             | Self::Dismissed => 8,
@@ -154,20 +128,11 @@ pub enum Goal {
     Performance,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Signal {
-    pub finding: sentinel::finding::Finding,
-    pub started_at: time::OffsetDateTime,
-    pub active_since: time::OffsetDateTime,
-    pub is_now: bool,
-    pub filed_in: Option<sentinel::config::Repo>,
-}
-
 #[must_use]
 pub(super) fn choice_of(
     regrade: &database::queries::inbox::Regrade,
-) -> Option<sentinel::grade::Choice> {
-    Some(sentinel::grade::Choice {
+) -> Option<crate::grade::Choice> {
+    Some(crate::grade::Choice {
         grade: from_db(regrade.chosen?),
         ruled_then: from_db(regrade.ruled),
     })
@@ -176,7 +141,7 @@ pub(super) fn choice_of(
 pub(super) fn choice_in(
     regrades: &[database::queries::inbox::Regrade],
     item: &database::queries::inbox::Item,
-) -> Option<sentinel::grade::Choice> {
+) -> Option<crate::grade::Choice> {
     choice_of(regrades.iter().find(|regrade| regrade.item == *item)?)
 }
 
@@ -184,42 +149,31 @@ pub(super) fn choice_in(
 pub struct Item {
     pub id: ItemId,
     pub title: String,
-    pub subject: Option<String>,
-    pub probe: Option<String>,
     pub project: Option<String>,
     pub goal: Goal,
     pub state: State,
     pub note: Option<String>,
-    pub grade: sentinel::grade::Grade,
+    pub grade: crate::grade::Grade,
     pub reason: String,
-    pub ruled: sentinel::grade::Graded,
-    pub choice: Option<sentinel::grade::Choice>,
+    pub ruled: crate::grade::Graded,
+    pub choice: Option<crate::grade::Choice>,
     pub weight: f64,
     pub started_at: time::OffsetDateTime,
     pub raised_at: time::OffsetDateTime,
     pub changed_at: time::OffsetDateTime,
     pub stopped_at: Option<time::OffsetDateTime>,
-    pub comebacks: u32,
     pub issue_url: Option<String>,
     pub pull_request_url: Option<String>,
-    pub signal: Option<Signal>,
-    pub repeats: Option<database::types::sentinel::SentinelFingerprint>,
     pub fix: Option<String>,
 }
 
 impl Item {
     #[must_use]
     pub fn problem(&self) -> ItemId {
-        let finding = self.repeats.clone().map(ItemId::Finding);
-        finding.unwrap_or_else(|| self.id.clone())
+        self.id.clone()
     }
 
-    #[must_use]
-    pub fn is_started_copy(&self) -> bool {
-        self.repeats.is_some() && self.issue_url.is_some() && self.state.tray() != Tray::Done
-    }
-
-    pub(crate) fn grade_by(&mut self, ruled: sentinel::grade::Graded) {
+    pub(crate) fn grade_by(&mut self, ruled: crate::grade::Graded) {
         let graded = self.choice.map_or_else(|| ruled.clone(), |choice| choice.apply(&ruled));
         self.grade = graded.grade;
         self.reason = graded.reason;
@@ -228,20 +182,20 @@ impl Item {
 }
 
 #[must_use]
-pub const fn from_db(grade: database::types::inbox::InboxGrade) -> sentinel::grade::Grade {
+pub const fn from_db(grade: database::types::inbox::InboxGrade) -> crate::grade::Grade {
     match grade {
-        database::types::inbox::InboxGrade::Low => sentinel::grade::Grade::Low,
-        database::types::inbox::InboxGrade::Medium => sentinel::grade::Grade::Medium,
-        database::types::inbox::InboxGrade::High => sentinel::grade::Grade::High,
-        database::types::inbox::InboxGrade::Critical => sentinel::grade::Grade::Critical,
+        database::types::inbox::InboxGrade::Low => crate::grade::Grade::Low,
+        database::types::inbox::InboxGrade::Medium => crate::grade::Grade::Medium,
+        database::types::inbox::InboxGrade::High => crate::grade::Grade::High,
+        database::types::inbox::InboxGrade::Critical => crate::grade::Grade::Critical,
     }
 }
 
-pub(crate) const fn to_db(grade: sentinel::grade::Grade) -> database::types::inbox::InboxGrade {
+pub(crate) const fn to_db(grade: crate::grade::Grade) -> database::types::inbox::InboxGrade {
     match grade {
-        sentinel::grade::Grade::Low => database::types::inbox::InboxGrade::Low,
-        sentinel::grade::Grade::Medium => database::types::inbox::InboxGrade::Medium,
-        sentinel::grade::Grade::High => database::types::inbox::InboxGrade::High,
-        sentinel::grade::Grade::Critical => database::types::inbox::InboxGrade::Critical,
+        crate::grade::Grade::Low => database::types::inbox::InboxGrade::Low,
+        crate::grade::Grade::Medium => database::types::inbox::InboxGrade::Medium,
+        crate::grade::Grade::High => database::types::inbox::InboxGrade::High,
+        crate::grade::Grade::Critical => database::types::inbox::InboxGrade::Critical,
     }
 }

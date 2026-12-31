@@ -623,7 +623,7 @@ fn escape_markdown_link_label(label: &str) -> String {
 fn format_evidence_reference(link: &str, label: &str, details_base_url: Option<&str>) -> String {
     let resolved = if link.starts_with('/') {
         let Some(console) =
-            details_base_url.and_then(|raw| sentinel::config::ConsoleUrl::parse(raw).ok())
+            details_base_url.and_then(|raw| crate::console::ConsoleUrl::parse(raw).ok())
         else {
             return format!("- Reference: `{link}`");
         };
@@ -657,7 +657,7 @@ pub(crate) fn useful_options(
     let chosen =
         insight.chosen_option.as_ref().map(database::types::insights::InsightTitle::as_str);
     let is_useful = |option: &database::types::insights::InsightOption| {
-        chosen == Some(option.title()) || !sentinel::solution::vague::says_nothing(option.title())
+        chosen == Some(option.title()) || !crate::vague::says_nothing(option.title())
     };
     let options = insight.options.as_slice().iter().enumerate();
     options.filter(|(_, option)| is_useful(option)).collect()
@@ -673,18 +673,6 @@ pub(crate) fn recommended_option(
 
 pub(crate) fn issue_labels(insight: &database::queries::insights::Insight) -> Vec<String> {
     vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())]
-}
-
-pub(crate) fn audience(
-    repository: &str,
-    visibilities: &crate::sentinel::suggestions::Visibilities,
-) -> sentinel::render::Audience {
-    let visibility =
-        sentinel::config::Repo::parse(repository).ok().and_then(|repo| visibilities.of(&repo));
-    match visibility {
-        Some(sentinel::config::RepoVisibility::Private) => sentinel::render::Audience::Private,
-        Some(sentinel::config::RepoVisibility::Public) | None => sentinel::render::Audience::Public,
-    }
 }
 
 #[must_use]
@@ -852,9 +840,6 @@ pub async fn handoff(
             ) {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             }
-            if loaded.insight.is_copy() {
-                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
-            }
             let has_offers = !useful_options(&loaded.insight).is_empty();
             let option_index = option_index.filter(|idx| *idx > 0 || !is_written || has_offers);
             if option_index.is_some_and(|idx| idx >= loaded.insight.options.as_slice().len()) {
@@ -922,9 +907,8 @@ pub async fn handoff(
             if matches!(linked, database::queries::insights::LinkIssueOutcome::Linked(_)) {
                 let item = database::queries::inbox::Item::Insight(insight_id);
                 let deed = database::queries::inbox::Deed::Start;
-                let note = chosen_title
-                    .as_ref()
-                    .and_then(|title| crate::sentinel::non_empty(title.as_str()));
+                let note =
+                    chosen_title.as_ref().and_then(|title| crate::text::non_empty(title.as_str()));
                 crate::inbox::deeds::record(connection, &item, &deed, note.as_ref(), by).await?;
             }
             Ok(linked)
@@ -1288,6 +1272,19 @@ impl PendingEvaluation {
         assert!(evaluation.evaluated_at() > previous_evaluated_at);
         Self { insight_id, expected, outcome, evaluation }
     }
+}
+
+pub(crate) async fn audience(
+    connection: &mut database::ReadConnection<'_>,
+    id: Option<database::types::ProjectId>,
+) -> Result<crate::solution::Audience, database::Error> {
+    if let Some(id) = id
+        && let Some(project) = database::queries::projects::get_by_id(connection, id).await?
+        && project.visibility == database::types::ProjectVisibility::Private
+    {
+        return Ok(crate::solution::Audience::Private);
+    }
+    Ok(crate::solution::Audience::Public)
 }
 
 #[cfg(test)]

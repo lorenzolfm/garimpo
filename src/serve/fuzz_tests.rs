@@ -1273,39 +1273,6 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
     assert_eq!(summary_err.code(), tonic::Code::InvalidArgument);
 }
 
-async fn sentinel_findings(served: &crate::testing::Served) -> Vec<sentinel::finding::Finding> {
-    let (database, closer) = database_runtime::Database::build(
-        served.test_database.database_url(),
-        crate::databases::COMMAND,
-    );
-    let config = sentinel::config::parse(
-        r#"
-[sentinel]
-default_repo = "acme/ops"
-
-[[test_probe]]
-name = "tests"
-project = "fuzzdemo"
-consecutive_failures = 1
-"#,
-    )
-    .unwrap();
-    let tests = database::within(
-        database::Budget::of(1),
-        features::sentinel::signals::load(
-            &database.pool(),
-            Some(&config),
-            features::sentinel::signals::Scope::All,
-        ),
-    )
-    .await
-    .unwrap();
-    closer.close();
-    assert_eq!(tests.failures, []);
-    assert_eq!(tests.repos, [sentinel::config::Repo::parse("lorenzolfm/fuzzdemo").unwrap()]);
-    tests.findings
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowledge() {
     let served = crate::testing::Served::start().await.unwrap();
@@ -1489,19 +1456,6 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
     assert!(report.inline_reproducer_script.is_some());
     assert!(report.regression_test.starts_with("#[test]\nfn regression_cbor_reader_panic_"));
 
-    let findings = sentinel_findings(&served).await;
-    assert_eq!(findings.len(), 1);
-    let sentinel::finding::Evidence::Test {
-        signal: sentinel::finding::TestSignal::Crash { signature, reproducer, regression_test, .. },
-        ..
-    } = findings[0].evidence()
-    else {
-        panic!("expected a crash")
-    };
-    assert_eq!(signature, &grouped.signature);
-    assert_eq!(reproducer, report.inline_reproducer_script.as_ref().unwrap());
-    assert_eq!(regression_test, &report.regression_test);
-
     let (_, downloaded) =
         read_artifact_payload(&mut runs, &grouped.latest_artifact_public_id).await;
     assert_eq!(downloaded, night_two_bytes);
@@ -1522,7 +1476,6 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(sentinel_findings(&served).await.len(), 0);
     assert_eq!(after_ack.unacknowledged_crashes.len(), 0);
     assert_eq!(after_ack.acknowledged_crashes.len(), 1);
     assert_eq!(after_ack.acknowledged_crashes[0].occurrence_count, 2);
@@ -1731,19 +1684,20 @@ async fn mutation_shards_keep_survivors_until_caught_or_removed() {
         let run = done.run.unwrap();
         assert_eq!(run.state, i32::from(crate::proto::RunState::Succeeded));
         release_test_window(&served, run.id).await;
-        let findings = sentinel_findings(&served).await;
-        assert_eq!(findings.len(), usize::from(!expected.is_empty()), "night {night}");
-        if !expected.is_empty() {
-            let sentinel::finding::Evidence::Test {
-                signal: sentinel::finding::TestSignal::Mutants { function, survivors, .. },
-                ..
-            } = findings[0].evidence()
-            else {
-                panic!("expected survivors")
-            };
-            assert_eq!(function, "add");
-            assert_eq!(survivors, expected);
-        }
+        let report = runs
+            .get_mutation_report(crate::proto::GetMutationReportRequest {
+                job_id: done.jobs[0].id,
+                offset: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let actual: Vec<_> = report
+            .survivors
+            .iter()
+            .map(|m| format!("{}:{} {}", m.line, m.column, m.replacement))
+            .collect();
+        assert_eq!(actual, expected, "night {night}");
     }
     shutdown.cancel();
     task.await.unwrap().unwrap();
@@ -1917,17 +1871,6 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
         assert_eq!(report.total, Some(if partial { 5 } else { 4 }));
         assert_eq!(report.previous_run_id, previous);
         assert_eq!(report.survivors[0].newly_missed, partial);
-        let findings = sentinel_findings(&served).await;
-        assert_eq!(findings.len(), 1);
-        let sentinel::finding::Evidence::Test {
-            signal: sentinel::finding::TestSignal::Mutants { function, survivors, .. },
-            ..
-        } = findings[0].evidence()
-        else {
-            panic!("expected survivors")
-        };
-        assert_eq!(function, "add");
-        assert_eq!(survivors, &["1:2 *"]);
         assert_eq!(report.survivors[0].diff.as_deref(), partial.then_some("-a+b\n+a-b\n"));
         assert_eq!(report.next_offset, None);
         assert_eq!(report.actionable_survivors, 1);
@@ -2007,8 +1950,6 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
     std::fs::write(temp.path().join("inventory"), "[{},{},{},{},{}]").unwrap();
     drop(std::fs::remove_file(temp.path().join("ready")));
     drop(std::fs::remove_file(temp.path().join("stopped")));
-    let before_stop = sentinel_findings(&served).await;
-    assert_eq!(before_stop.len(), 1);
     let sharded_sched = schedules
         .create_schedule(bearer_request(
             crate::proto::CreateScheduleRequest {
@@ -2074,7 +2015,6 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
     )
     .await;
     assert_eq!(sharded_done.jobs[0].state, i32::from(crate::proto::JobState::Incomplete));
-    assert_eq!(sentinel_findings(&served).await, before_stop);
     let sharded_args = std::fs::read_to_string(temp.path().join("args")).unwrap();
     let mutants = "elo-mutants:main cargo mutants --package elo";
     assert!(
@@ -2436,7 +2376,6 @@ esac
     let (_, adv_summary) =
         features::github::check_run_output_header("https://ci.example", &adv_ctx);
     assert!(adv_summary.contains("src/lib.rs:1:37"), "{adv_summary}");
-    assert_eq!(sentinel_findings(&served).await.len(), 0);
     let project_mutations = runs
         .list_mutation_jobs(crate::proto::ListMutationJobsRequest {
             scope: Some(crate::proto::list_mutation_jobs_request::Scope::ProjectId(project.id)),
@@ -3943,7 +3882,7 @@ esac
             {
                 "scenario": {
                     "Mutant": {
-                        "file": "sentinel/src/lib.rs",
+                        "file": "features/src/lib.rs",
                         "replacement": "false",
                         "function": "check",
                         "span": {
@@ -3958,7 +3897,7 @@ esac
             {
                 "scenario": {
                     "Mutant": {
-                        "file": "sentinel/src/lib.rs",
+                        "file": "features/src/lib.rs",
                         "replacement": "true",
                         "function": "other",
                         "span": {
@@ -4058,7 +3997,7 @@ esac
     assert_eq!((report.missed, report.caught, report.timeout, report.unviable), (1, 1, 0, 0));
     assert_eq!(report.total, Some(5));
     assert_eq!(report.survivors.len(), 1);
-    assert_eq!(report.survivors[0].file, "sentinel/src/lib.rs");
+    assert_eq!(report.survivors[0].file, "features/src/lib.rs");
     assert_eq!(report.survivors[0].diff.as_deref(), Some("-a+b\n+a-b\n"));
 
     std::fs::remove_file(temp.path().join("write_partial")).unwrap();

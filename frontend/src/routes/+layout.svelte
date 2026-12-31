@@ -588,10 +588,6 @@
       <line x1="3" x2="21" y1="10" y2="10" />
     {:else if icon === "performance"}
       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-    {:else if icon === "data-sources"}
-      <ellipse cx="12" cy="5" rx="9" ry="3" />
-      <path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5" />
-      <path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3" />
     {:else if icon === "admin"}
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     {:else}

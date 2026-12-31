@@ -913,7 +913,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
 
     assert.match(body, /garimpo\.toml sync failed for 1 project/);
-    assert.match(body, /CI schedules, fuzzing, mutation, and observability settings may be stale/);
+    assert.match(body, /CI schedules, fuzzing, and mutation settings may be stale/);
     assert.match(body, /Inspect garimpo/);
     assert.match(body, />Config sync failed</);
     assert.doesNotMatch(body, />Ready</);

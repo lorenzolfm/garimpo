@@ -1605,7 +1605,6 @@ fn the_response_oneofs_match_the_service_descriptors() {
                 "fix.rows.at_start.outcome".to_owned()
             ),
             ("/garimpo.v1.LoopsService/StartInboxItem".to_owned(), "outcome".to_owned()),
-            ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
             ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),
         ]
     );
@@ -1788,7 +1787,7 @@ async fn the_only_admin_grants_themselves_the_cron_permissions_then_switches_a_c
     let mut client = client(&served.admin_url).await;
     let only = changed_as(&served, &mut client, EMAIL).await;
     let only_id = who_am_i(&mut client, &only).await.unwrap();
-    let key = "sentinel-sweep";
+    let key = "reflect-insights";
 
     let before = crons(&mut client, &only).await;
     for name in ["ListPermissions", "ListCrons", "SetCronEnabled"] {
@@ -1998,9 +1997,8 @@ async fn a_server_that_asks_for_a_login_opens_no_session_without_one() {
 
 #[tokio::test]
 async fn without_a_login_a_session_acts_as_the_named_admin_on_both_listeners_and_in_the_log() {
-    type Sources = crate::proto::data_sources_service_client::DataSourcesServiceClient<
-        tonic::transport::Channel,
-    >;
+    type Sources =
+        crate::proto::loops_service_client::LoopsServiceClient<tonic::transport::Channel>;
 
     let served = crate::testing::Served::start().await.unwrap();
     let password = admin_of(&served, EMAIL).await;
@@ -2012,9 +2010,9 @@ async fn without_a_login_a_session_acts_as_the_named_admin_on_both_listeners_and
     assert_eq!(who_am_i(&mut admin, &token).await.unwrap(), named.to_string());
     let channel = tonic::transport::Channel::from_shared(served.grpc_url.clone()).unwrap();
     let mut sources = Sources::new(channel.connect().await.unwrap());
-    let list = || crate::proto::DataSourcesServiceListRequest {};
-    sources.list(with_token(list(), &token)).await.unwrap();
-    let refused = sources.list(list()).await;
+    let list = || crate::proto::ListSourceChecksRequest {};
+    sources.list_source_checks(with_token(list(), &token)).await.unwrap();
+    let refused = sources.list_source_checks(list()).await;
     let no_session = handlers::grpc::admin::NO_SESSION;
     assert_status(refused, tonic::Code::Unauthenticated, no_session, &[]);
 

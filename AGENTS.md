@@ -97,9 +97,6 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
 - `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker deploy
   change detection and transitive crate coverage)
-- `sentinelProbes`: `nix build .#checks.<sys>.sentinelProbes` (each metric probe of
-  `examples/sentinel-homelab.toml` gives the answers that `sentinel/tests/probes.toml` expects, in
-  `promtool` and `logcli`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
   compiled without the `testing` feature)
 - `runnerEntrypoint`: `nix build .#checks.<sys>.runnerEntrypoint` (`garimpo-job-run`

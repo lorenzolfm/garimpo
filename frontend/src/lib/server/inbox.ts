@@ -1,6 +1,5 @@
 import type {
   CheckRoleName,
-  CheckSourceName,
   CheckView,
   ComparisonName,
   FixStageName,
@@ -8,7 +7,6 @@ import type {
   OutcomeView,
   PlanEdit,
   PlanView,
-  ProposalView,
   ReadingView,
   VerdictName,
 } from "$lib/fix-check";
@@ -32,7 +30,6 @@ import type {
   LevelName,
   OriginName,
   RatingView,
-  SameProblemView,
   SourceView,
   StartView,
   VerbName,
@@ -41,7 +38,6 @@ import {
   FixAnswer,
   FixComparison,
   FixRole,
-  FixSource,
   FixStage,
   FixVerdict,
   InboxArchiveReason,
@@ -56,7 +52,6 @@ import {
   InboxVerb,
   type FixCheck,
   type FixPlan,
-  type FixProposal,
   type FixReading,
   type GetInboxItemResponse,
   type InboxCheck,
@@ -66,7 +61,6 @@ import {
   type InboxRating,
   type InboxReady,
   type InboxRow,
-  type InboxSameProblem,
   type InboxSource,
 } from "$lib/proto/garimpo/v1/inbox";
 import {
@@ -90,7 +84,6 @@ const TRAYS: Record<InboxTrayName, InboxTray> = {
 };
 
 const KINDS: Record<InboxKindName, InboxKind> = {
-  finding: InboxKind.FINDING,
   insight: InboxKind.INSIGHT,
 };
 
@@ -103,13 +96,9 @@ const GRADES: Record<InboxGradeName, InboxGrade> = {
 
 const STATES: Record<InboxStateName, InboxState> = {
   suggested: InboxState.SUGGESTED,
-  held: InboxState.HELD,
-  filing: InboxState.FILING,
   filed: InboxState.FILED,
   measuring: InboxState.MEASURING,
   snoozed: InboxState.SNOOZED,
-  muted: InboxState.MUTED,
-  closed: InboxState.CLOSED,
   stopped: InboxState.STOPPED,
   resolved: InboxState.RESOLVED,
   dismissed: InboxState.DISMISSED,
@@ -127,18 +116,13 @@ const GROUPINGS: Record<InboxGroupingName, InboxGrouping> = {
 };
 
 const ORIGINS: Record<OriginName, InboxOrigin> = {
-  model: InboxOrigin.MODEL,
-  runbook: InboxOrigin.RUNBOOK,
   rules: InboxOrigin.RULES,
   evidence: InboxOrigin.EVIDENCE,
 };
 
 const VERBS: Record<VerbName, InboxVerb> = {
   open: InboxVerb.OPEN,
-  comment: InboxVerb.COMMENT,
   reopen: InboxVerb.REOPEN,
-  note: InboxVerb.NOTE,
-  "note-and-close": InboxVerb.NOTE_AND_CLOSE,
 };
 
 const LEVELS: Record<LevelName, SolutionLevel> = {
@@ -170,8 +154,6 @@ const STAGES: Record<FixStageName, FixStage> = {
 
 const ROLES: Record<CheckRoleName, FixRole> = {
   problem: FixRole.PROBLEM,
-  guard: FixRole.GUARD,
-  traffic: FixRole.TRAFFIC,
 };
 
 const COMPARISONS: Record<ComparisonName, FixComparison> = {
@@ -181,13 +163,7 @@ const COMPARISONS: Record<ComparisonName, FixComparison> = {
   "at-most": FixComparison.AT_MOST,
 };
 
-const CHECK_SOURCES: Record<CheckSourceName, FixSource> = {
-  metrics: FixSource.METRICS,
-  logs: FixSource.LOGS,
-};
-
 const CHECKED: Record<CheckedSourceName, InboxCheckSource> = {
-  sentinel: InboxCheckSource.SENTINEL,
   insights: InboxCheckSource.INSIGHTS,
 };
 
@@ -222,8 +198,6 @@ function memberView(member: InboxMember): InboxMemberView {
     kind: nameOf(KINDS, member.item.kind),
     id: member.item.id,
     title: member.title,
-    subject: member.subject || null,
-    probe: member.probe || null,
     projectSlug: member.projectSlug || null,
     state: nameOf(STATES, member.state),
     note: member.note || null,
@@ -234,7 +208,6 @@ function memberView(member: InboxMember): InboxMemberView {
     startedAt: timestampToIso(member.startedAt),
     changedAt: timestampToIso(member.changedAt),
     stoppedAt: timestampToIso(member.stoppedAt),
-    comebacks: member.comebacks,
     issueUrl: webUrl(member.issueUrl),
     recommendedFix: textOrNull(member.recommendedFix),
   };
@@ -246,15 +219,12 @@ function rowView(row: InboxRow): InboxRowView {
   }
   return {
     title: row.title,
-    sharesCause: row.sharesCause,
     grade: nameOf(GRADES, row.grade),
     reason: row.reason,
     startedAt: timestampToIso(row.startedAt),
     problems: row.problems,
     members: row.members.map(memberView),
     recommendedFix: textOrNull(row.recommendedFix),
-    note: textOrNull(row.note),
-    isEvent: row.isEvent,
   };
 }
 
@@ -332,7 +302,6 @@ export async function listInbox(
       key: group.key,
       name: group.name,
       suggested: group.suggested,
-      held: group.held,
       inProgress: group.inProgress,
       newByDay: group.newByDay,
       rowsTotal: group.rowsTotal,
@@ -341,7 +310,6 @@ export async function listInbox(
     projectSlugs: response.projectSlugs,
     missing: response.missing.map((kind) => nameOf(KINDS, kind)),
     isCut: response.isCut,
-    sentinelPaused: response.sentinelPaused,
   };
 }
 
@@ -379,13 +347,11 @@ export async function getInboxSummary(
       done: response.done,
     },
     pendingByKind: {
-      findings: response.pendingByKind.findings,
       insights: response.pendingByKind.insights,
     },
     isPartial: response.isPartial,
     missing: response.missing.map((kind) => nameOf(KINDS, kind)),
     isCut: response.isCut,
-    sentinelPaused: response.sentinelPaused,
   };
 }
 
@@ -454,10 +420,6 @@ function readyView(ready: InboxReady) {
     repository: ready.repository,
     issueNumber: ready.issueNumber === undefined ? null : String(ready.issueNumber),
     labels: ready.labels,
-    ending: ready.ending,
-    digest: ready.digest ?? null,
-    fixedText: ready.fixedText ?? null,
-    warning: ready.warning || null,
   };
 }
 
@@ -465,23 +427,11 @@ function startView(start: GetInboxItemResponse["start"]): StartView {
   switch (start.oneofKind) {
     case "ready":
       return { kind: "ready", ready: readyView(start.ready) };
-    case "queued":
-      return { kind: "queued" };
     case "blockedReason":
       return { kind: "blocked", reason: start.blockedReason };
     default:
       throw new InvalidResponseError("An inbox item doesn't say whether it can be started");
   }
-}
-
-function proposalView(proposal: FixProposal): ProposalView {
-  return {
-    title: proposal.title,
-    source: nameOf(CHECK_SOURCES, proposal.source),
-    query: proposal.query,
-    comparison: nameOf(COMPARISONS, proposal.comparison),
-    threshold: proposal.threshold,
-  };
 }
 
 function checkView(check: FixCheck | undefined): CheckView {
@@ -492,7 +442,6 @@ function checkView(check: FixCheck | undefined): CheckView {
     title: check.title,
     role: nameOf(ROLES, check.role),
     source: check.source,
-    query: check.query,
     comparison: nameOf(COMPARISONS, check.comparison),
     threshold: check.threshold,
     windowMinutes: check.windowMinutes,
@@ -568,7 +517,7 @@ function fixView(fix: InboxFix): FixView {
   };
 }
 
-function toPlanEdit({ digest, watchHours, kept, added }: PlanEdit) {
+function toPlanEdit({ digest, watchHours, kept }: PlanEdit) {
   return {
     digest,
     watchHours,
@@ -577,18 +526,6 @@ function toPlanEdit({ digest, watchHours, kept, added }: PlanEdit) {
         check: {
           oneofKind: "kept" as const,
           kept: { position, comparison: COMPARISONS[comparison], threshold },
-        },
-      })),
-      ...added.map(({ title, source, query, comparison, threshold }) => ({
-        check: {
-          oneofKind: "added" as const,
-          added: {
-            title,
-            source: CHECK_SOURCES[source],
-            query,
-            comparison: COMPARISONS[comparison],
-            threshold,
-          },
         },
       })),
     ],
@@ -601,13 +538,6 @@ function neighbourView(neighbour: InboxNeighbour | undefined) {
   }
   const { kind, id } = neighbour.item;
   return { kind: nameOf(KINDS, kind), id, title: neighbour.title };
-}
-
-function sameProblemView({ item, title, isUnderWay }: InboxSameProblem): SameProblemView {
-  if (!item) {
-    throw new InvalidResponseError("An item with the same problem has no reference");
-  }
-  return { kind: nameOf(KINDS, item.kind), id: item.id, title, isUnderWay };
 }
 
 export async function getInboxItem(token: string, item: ItemRef): Promise<ItemView> {
@@ -633,13 +563,11 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
       option: solution.option,
       title: solution.title,
       summary: solution.summary,
-      isRunbook: solution.isRunbook,
       impact: ratingView(solution.impact),
       scope: ratingView(solution.scope),
       risk: ratingView(solution.risk),
       issueTitle: solution.text?.title ?? "",
       issueBody: solution.text?.body ?? "",
-      checks: solution.checks.map(proposalView),
     })),
     recommended: found.recommendedOption,
     chosen: found.chosenOption ?? null,
@@ -668,9 +596,6 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
       return { at, title, text, points, url: linkOf(event.url), isByPerson, email };
     }),
     isHearted: found.isHearted,
-    canUnmute: found.canUnmute,
-    sameProblem: found.sameProblem.map(sameProblemView),
-    coveringFinding: found.coveringFingerprint ?? null,
     previous: neighbourView(found.previous),
     next: neighbourView(found.next),
   };
@@ -680,13 +605,12 @@ export interface ItemStart {
   option: number;
   solutionTitle: string;
   text: { title: string; body: string } | null;
-  digest: string | null;
   plan: PlanEdit | null;
 }
 
 export async function startInboxItem(token: string, item: ItemRef, start: ItemStart) {
   const client = inbox();
-  const { outcome } = await unary(
+  await unary(
     client,
     client.startInboxItem,
     {
@@ -694,14 +618,10 @@ export async function startInboxItem(token: string, item: ItemRef, start: ItemSt
       option: start.option,
       solutionTitle: start.solutionTitle,
       text: start.text ?? undefined,
-      digest: start.digest ?? undefined,
       plan: start.plan === null ? undefined : toPlanEdit(start.plan),
     },
     { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
   );
-  return {
-    actionId: outcome.oneofKind === "queuedActionId" ? String(outcome.queuedActionId) : null,
-  };
 }
 
 export async function archiveInboxItem(
@@ -735,16 +655,6 @@ export async function snoozeInboxItem(token: string, item: ItemRef, hours: numbe
     client,
     client.snoozeInboxItem,
     { item: toRef(item), hours },
-    { metadata: authMetadata(token) },
-  );
-}
-
-export async function unmuteInboxItem(token: string, item: ItemRef) {
-  const client = inbox();
-  await unary(
-    client,
-    client.unmuteInboxItem,
-    { item: toRef(item) },
     { metadata: authMetadata(token) },
   );
 }

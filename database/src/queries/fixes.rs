@@ -1,8 +1,8 @@
 use crate::Run as _;
 use diesel::PgExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
-use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const READINGS_PER_STAGE_MAX: usize = 32;
@@ -19,8 +19,12 @@ const _: () = assert!(ROUNDS_MAX == 20 && READINGS_PER_STAGE_MAX * (1 + 20 * 6) 
 struct WatchRow {
     id: crate::types::FixWatchId,
     public_id: crate::types::Uuidv7,
-    finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
-    insight_id: Option<crate::types::InsightId>,
+    #[diesel(
+        select_expression = crate::schema::fix_watches::insight_id.assume_not_null(),
+        select_expression_type =
+            diesel::dsl::AssumeNotNull<crate::schema::fix_watches::insight_id>,
+    )]
+    insight_id: crate::types::InsightId,
     solution: Option<crate::types::NonEmptyText>,
     plan_json: serde_json::Value,
     started_at: time::OffsetDateTime,
@@ -122,10 +126,7 @@ impl Watch {
         Self {
             id: row.id,
             public_id: row.public_id,
-            item: crate::queries::inbox::Item::from_columns(
-                row.finding_fingerprint,
-                row.insight_id,
-            ),
+            item: crate::queries::inbox::Item::Insight(row.insight_id),
             solution: row.solution,
             plan: row.plan_json,
             started_at: row.started_at,
@@ -182,13 +183,12 @@ pub async fn open(
     new: &NewWatch,
 ) -> Result<Option<crate::types::FixWatchId>, crate::Error> {
     let now = connection.now();
-    let (fingerprint, insight) = new.item.columns();
+    let crate::queries::inbox::Item::Insight(insight) = new.item;
     let first = crate::types::NonNegativeSmallint::try_from(0)
         .unwrap_or_else(|_| unreachable!("zero is not negative"));
     diesel::insert_into(crate::schema::fix_watches::table)
         .values((
             crate::schema::fix_watches::public_id.eq(crate::types::Uuidv7::new(now)),
-            crate::schema::fix_watches::finding_fingerprint.eq(fingerprint),
             crate::schema::fix_watches::insight_id.eq(insight),
             crate::schema::fix_watches::solution.eq(new.solution.as_ref()),
             crate::schema::fix_watches::plan_json.eq(&new.plan),
@@ -210,11 +210,7 @@ pub async fn due(
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<crate::types::FixWatchId>, crate::Error> {
     crate::schema::fix_watches::table
-        .filter(
-            crate::schema::fix_watches::finding_fingerprint
-                .is_not_null()
-                .or(crate::schema::fix_watches::insight_id.is_not_null()),
-        )
+        .filter(crate::schema::fix_watches::insight_id.is_not_null())
         .filter(crate::schema::fix_watches::state.ne(crate::types::fixes::FixWatchState::Judged))
         .filter(crate::schema::fix_watches::next_look_at.le(now))
         .order((
@@ -231,11 +227,7 @@ pub async fn watch(
     id: crate::types::FixWatchId,
 ) -> Result<Option<Watch>, crate::Error> {
     let row = crate::schema::fix_watches::table
-        .filter(
-            crate::schema::fix_watches::finding_fingerprint
-                .is_not_null()
-                .or(crate::schema::fix_watches::insight_id.is_not_null()),
-        )
+        .filter(crate::schema::fix_watches::insight_id.is_not_null())
         .filter(crate::schema::fix_watches::id.eq(id))
         .select(WatchRow::as_select())
         .load_at_most_one(connection)
@@ -251,12 +243,6 @@ pub async fn watches_of(
         .select(WatchRow::as_select())
         .order(crate::schema::fix_watches::id.desc());
     let rows = match item {
-        crate::queries::inbox::Item::Finding(fingerprint) => {
-            watches
-                .filter(crate::schema::fix_watches::finding_fingerprint.eq(fingerprint))
-                .load_up_to(connection, WATCHES_PER_ITEM_MAX)
-                .await?
-        },
         crate::queries::inbox::Item::Insight(id) => {
             watches
                 .filter(crate::schema::fix_watches::insight_id.eq(id))
@@ -274,14 +260,6 @@ pub async fn latest(
     let watches = crate::schema::fix_watches::table.select(WatchRow::as_select());
     let newest = crate::schema::fix_watches::id.desc();
     let rows = match kind {
-        crate::queries::inbox::Kind::Finding => {
-            watches
-                .filter(crate::schema::fix_watches::finding_fingerprint.is_not_null())
-                .distinct_on(crate::schema::fix_watches::finding_fingerprint)
-                .order((crate::schema::fix_watches::finding_fingerprint.asc(), newest))
-                .load_up_to(connection, LATEST_MAX)
-                .await?
-        },
         crate::queries::inbox::Kind::Insight => {
             watches
                 .filter(crate::schema::fix_watches::insight_id.is_not_null())

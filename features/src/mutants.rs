@@ -753,7 +753,6 @@ fn is_core_segment(segment: &str) -> bool {
         "handlers",
         "scheduler",
         "runner",
-        "sentinel",
         "worker",
         "artifacts",
         "project_config",
@@ -1403,7 +1402,11 @@ pub async fn list_jobs(
 
 pub struct Report {
     pub tool: project_config::MutationTool,
-    pub current: artifacts::mutants::MutationReport,
+    pub caught: u64,
+    pub missed: u64,
+    pub timeout: u64,
+    pub unviable: u64,
+    pub survivors: Vec<artifacts::mutants::SurvivingMutant>,
     pub total: Option<u64>,
     pub comparison: Option<Comparison>,
     pub clusters: ClusteredSurvivors,
@@ -1493,6 +1496,16 @@ pub enum GetReportOutcome {
     Unavailable,
 }
 
+fn include_earlier_shards(
+    survivors: &mut Vec<artifacts::mutants::SurvivingMutant>,
+    saved: Vec<artifacts::mutants::SurvivingMutant>,
+) {
+    let current_sites: std::collections::BTreeSet<_> =
+        survivors.iter().map(artifacts::mutants::SurvivingMutant::site).collect();
+    survivors.extend(saved.into_iter().filter(|m| !current_sites.contains(&m.site())));
+    survivors.sort_by_key(artifacts::mutants::SurvivingMutant::site);
+}
+
 pub async fn get_report(
     pool: &database::Pool,
     job_id: database::types::JobId,
@@ -1538,13 +1551,32 @@ pub async fn get_report(
         let empty_new = std::collections::BTreeSet::new();
         let newly_missed_ref = comparison.as_ref().map_or(&empty_new, |cmp| &cmp.newly_missed);
         let tool = job_tool(&job);
-        let clusters = cluster_survivors_for_tool(
+        let missed = current.missed();
+        let mut survivors = current.missed_mutants;
+        if let Some(target) = job.target_id
+            && run.trigger_event != database::types::RunTriggerEvent::PullRequest
+            && let Some(snapshot) =
+                database::queries::runs::survivor_snapshot(connection, target).await?
+            && (snapshot.run_id, snapshot.job_id) <= (job.run_id, job.id)
+            && let Ok(saved) = serde_json::from_value::<Vec<artifacts::mutants::SurvivingMutant>>(
+                snapshot.survivors,
+            )
+        {
+            include_earlier_shards(&mut survivors, saved);
+        }
+        let clusters =
+            cluster_survivors_for_tool(tool, &survivors, newly_missed_ref, &priority_config);
+        Ok(GetReportOutcome::Found(Report {
             tool,
-            &current.missed_mutants,
-            newly_missed_ref,
-            &priority_config,
-        );
-        Ok(GetReportOutcome::Found(Report { tool, current, total, comparison, clusters }))
+            caught: current.caught,
+            missed,
+            timeout: current.timeout,
+            unviable: current.unviable,
+            survivors,
+            total,
+            comparison,
+            clusters,
+        }))
     })
     .await
 }
@@ -1572,6 +1604,21 @@ mod tests {
             diff_path: None,
             diff: diff.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn the_latest_shard_keeps_earlier_survivors_and_its_own_diffs() {
+        let first = mutant(None, "lib.rs", 1, 1, Some("add"), "-", None, None);
+        let second = mutant(None, "lib.rs", 2, 1, Some("add"), "-", None, None);
+        let mut none = Vec::new();
+        super::include_earlier_shards(&mut none, vec![first.clone()]);
+        assert_eq!(none, std::slice::from_ref(&first));
+
+        let mut current = second.clone();
+        current.diff = Some("- x + y\n+ x - y".to_owned());
+        let mut survivors = vec![current.clone()];
+        super::include_earlier_shards(&mut survivors, vec![first.clone(), second]);
+        assert_eq!(survivors, [first, current]);
     }
 
     #[test]

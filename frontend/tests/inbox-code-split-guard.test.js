@@ -17,26 +17,21 @@ const ADMIN_PERMISSIONS_PAGE = path.join(SRC_DIR, "routes", "admin", "permission
 const MATCHES_PER_FILE_MAX = 64;
 
 const INBOX_SPLIT_SPECIFIERS = [
-  "$lib/components/StepUpModal.svelte",
   "$lib/components/inbox/FixPlan.svelte",
   "$lib/components/inbox/FixResult.svelte",
   "$lib/components/inbox/ItemActivity.svelte",
   "$lib/components/inbox/ItemEvidence.svelte",
-  "$lib/components/inbox/Runbook.svelte",
   "./FixPlan.svelte",
   "./FixResult.svelte",
   "./ItemActivity.svelte",
   "./ItemEvidence.svelte",
-  "./Runbook.svelte",
 ];
 
 const ITEM_DETAIL_DYNAMIC_IMPORTS = [
-  "$lib/components/StepUpModal.svelte",
   "./FixPlan.svelte",
   "./FixResult.svelte",
   "./ItemActivity.svelte",
   "./ItemEvidence.svelte",
-  "./Runbook.svelte",
 ];
 
 /**
@@ -98,10 +93,9 @@ function createDeferred() {
 function makeBaseItem(overrides = {}) {
   return {
     member: {
-      kind: "finding",
-      id: "1234567890abcdef",
+      kind: "insight",
+      id: "13",
       title: "Pool exhausted",
-      subject: "payroll",
       probe: "db-pool",
       projectSlug: null,
       state: "suggested",
@@ -113,7 +107,6 @@ function makeBaseItem(overrides = {}) {
       startedAt: "2026-12-28T00:00:00.000Z",
       changedAt: "2026-12-28T00:00:00.000Z",
       stoppedAt: null,
-      comebacks: 0,
       issueUrl: null,
       recommendedFix: null,
     },
@@ -128,7 +121,6 @@ function makeBaseItem(overrides = {}) {
         option: 0,
         title: "Increase pool size",
         summary: "Add 10 connections.",
-        isRunbook: false,
         impact: { level: "high", note: "" },
         scope: { level: "low", note: "" },
         risk: { level: "low", note: "" },
@@ -139,18 +131,15 @@ function makeBaseItem(overrides = {}) {
     ],
     chosen: null,
     recommended: 0,
-    origin: "model",
+    origin: "rules",
     start: {
       kind: "ready",
       ready: {
         verb: "open",
         repository: "acme/ops",
         issueNumber: null,
-        labels: ["sentinel"],
-        ending: "Filed by garimpo.",
+        labels: ["garimpo-insight"],
         digest: "5e1ec7ed",
-        warning: null,
-        fixedText: null,
       },
     },
     sameProblem: [],
@@ -163,7 +152,6 @@ function makeBaseItem(overrides = {}) {
     canUnmute: false,
     previous: null,
     next: null,
-    coveringFinding: null,
     ...overrides,
   };
 }
@@ -232,11 +220,6 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
     }
     assert.match(
       itemDetailContent,
-      /import\s*\{[^}]*\bStepUpActionError\b[^}]*\}\s*from\s*["']\$lib\/step-up["']/,
-      "ItemDetail.svelte must import StepUpActionError from $lib/step-up",
-    );
-    assert.match(
-      itemDetailContent,
       /onDestroy\s*\([\s\S]*?\.dispose\s*\(\s*\)/,
       "ItemDetail.svelte must dispose lazy loaders on unmount",
     );
@@ -245,7 +228,7 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
     assert.deepEqual(
       findStaticValueImports(solutionCardContent, INBOX_SPLIT_SPECIFIERS),
       [],
-      "SolutionCard.svelte must not statically import Runbook or other split components",
+      "SolutionCard.svelte must not statically import split components",
     );
 
     const inboxPageContent = await readFile(INBOX_DETAIL_PAGE, "utf8");
@@ -334,7 +317,7 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
       /** @type {any} */ ({
         data: {
           item: {
-            member: { kind: "finding", id: "1234567890abcdef" },
+            member: { kind: "insight", id: "13" },
             plan: null,
             fix: null,
             sources: [],
@@ -346,32 +329,28 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
     assert.deepEqual(plainResult.preloadedPanels, {
       fixPlan: null,
       fixResult: null,
-      runbook: null,
     });
 
-    const findingWithPanels = await inboxDetailLoadModule.load(
+    const insightWithPanels = await inboxDetailLoadModule.load(
       /** @type {any} */ ({
         data: {
           item: {
-            member: { kind: "finding", id: "1234567890abcdef" },
+            member: { kind: "insight", id: "13" },
             plan: { digest: "abc", checks: [] },
             fix: { stage: "watching", rows: [], tried: [] },
-            sources: [{ id: "runbook", label: "Runbook", text: "1. Check logs." }],
           },
         },
       }),
     );
-    assert.ok(findingWithPanels && "preloadedPanels" in findingWithPanels);
-    assert.equal(typeof findingWithPanels.preloadedPanels.fixPlan, "function");
-    assert.equal(typeof findingWithPanels.preloadedPanels.fixResult, "function");
-    assert.equal(typeof findingWithPanels.preloadedPanels.runbook, "function");
+    assert.ok(insightWithPanels && "preloadedPanels" in insightWithPanels);
+    assert.equal(typeof insightWithPanels.preloadedPanels.fixPlan, "function");
+    assert.equal(typeof insightWithPanels.preloadedPanels.fixResult, "function");
   });
 
   it("renders initial SSR without StepUpModal and preloads visible panels", async () => {
     const emptyPanels = {
       fixPlan: null,
       fixResult: null,
-      runbook: null,
     };
 
     const { body: inboxBody } = render(ItemDetail, {
@@ -389,30 +368,17 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
     assert.doesNotMatch(inboxBody, /role="dialog"/);
     assert.doesNotMatch(inboxBody, /Verify your identity/);
 
-    const itemWithRunbookAndPlan = makeBaseItem({
-      sources: [
-        {
-          id: "runbook",
-          label: "Runbook",
-          text: "1. Check pool metrics.",
-          technicalDetail: null,
-          url: null,
-          at: null,
-        },
-      ],
+    const itemWithPlan = makeBaseItem({
       plan: {
         digest: "plan-1",
         starts: "After the merge.",
         watchHours: 24,
         watchHoursMin: 1,
         watchHoursMax: 168,
-        checksMax: 5,
         checks: [
           {
             title: "Pool saturation",
             role: "problem",
-            source: "metrics",
-            query: "pool_wait > 5",
             comparison: "above",
             threshold: 5,
             windowMinutes: 15,
@@ -424,25 +390,21 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
     });
     const preloaded = await inboxDetailLoadModule.load(
       /** @type {any} */ ({
-        data: { item: itemWithRunbookAndPlan },
+        data: { item: itemWithPlan },
       }),
     );
     assert.ok(preloaded && "preloadedPanels" in preloaded);
     const { body: preloadedBody } = render(ItemDetail, {
       props: {
-        item: itemWithRunbookAndPlan,
+        item: itemWithPlan,
         hasFailed: false,
         now: Date.parse("2026-12-28T01:00:00.000Z"),
-        passkeyEnrollment: "registered",
-        totpEnabled: true,
         preloadedPanels: preloaded.preloadedPanels,
       },
     });
 
     assert.match(preloadedBody, /How garimpo checks the fix/);
-    assert.match(preloadedBody, /Check pool metrics\./);
     assert.doesNotMatch(preloadedBody, /Loading fix plan/);
-    assert.doesNotMatch(preloadedBody, /Loading runbook/);
 
     const { body: adminBody } = render(AdminPermissionsPage, {
       props: {
@@ -507,8 +469,6 @@ describe("inbox/[kind]/[id] and admin/permissions code-splitting guards", () => 
       itemDetailContent,
       /if\s*\(\s*itemEvidenceLoader\.state\.kind\s*!==\s*"loaded"\s*\)\s*\{\s*return;\s*\}/,
     );
-    assert.match(itemDetailContent, /onRetry=\{stepUpModalLoader\.retry\}/);
-    assert.match(itemDetailContent, /stepUpModalLoader\.resetFailed\(\)/);
 
     const adminPageContent = await readFile(ADMIN_PERMISSIONS_PAGE, "utf8");
     assert.match(adminPageContent, /onRetry=\{stepUpModalLoader\.retry\}/);

@@ -39,7 +39,7 @@
   const columns = [
     { label: "Check" },
     { label: "Before" },
-    { label: "After the deploy" },
+    { label: "After the merge" },
     { label: "Verdict" },
   ] as const;
 
@@ -132,7 +132,7 @@
       {#if fix.mergedAt}<li>Merged <RelativeTime iso={fix.mergedAt} /></li>{/if}
       {#if fix.deployedAt}
         <li>
-          Deployed <RelativeTime iso={fix.deployedAt} />{fix.version
+          Measurement started <RelativeTime iso={fix.deployedAt} />{fix.version
             ? `, version ${fix.version.slice(0, 10)}`
             : ""}
         </li>
