@@ -8,21 +8,24 @@ Site: https://garimpo.lorenzo.sh · Docs: https://garimpo.lorenzo.sh/docs/ · Qu
 
 ## Try it locally
 
-Run `ci.toml` steps on a local checkout with no server, database, or GitHub App:
+With Nix installed, run the `ci.toml` steps and Nix flake checks of a local checkout, with no server, database, or GitHub App:
 
 ```sh
-garimpo-worker run-local .
+nix shell nixpkgs#nix-eval-jobs github:lorenzolfm/garimpo#garimpo-worker \
+  -c garimpo-worker run-local .
 ```
+
+The [quick start](docs/quickstart.md#try-locally-in-60-seconds) has a minimal `ci.toml` and says how to download a prebuilt worker instead of compiling it.
 
 To deploy the full server and workers, follow [docs/quickstart.md](docs/quickstart.md) or point your AI agent to [llms.txt](llms.txt).
 
 ## Running on garimpo itself
 
-Measured on this public repository (30-day window as of 2026-12-30):
+Measured on this public repository from 2026-12-14, when it started to run on garimpo, to 2026-12-30:
 
-- **~44,867 succeeded jobs** with a **0.70s median** (4.1m p95) succeeded job duration over a 24-hour window.
-- **74.2% Nix build cache hit rate** (~39,668 cached vs. ~13,816 built) and **70.0% eval cache hit rate** before build.
-- **18 `libFuzzer` targets** and **1 `cargo-mutants` target** covering 17 workspace crates in `garimpo.toml`.
+- **About 45,300 succeeded jobs**, with a **median duration of 0.7 s** and a p95 of 3.6 min.
+- **74% of Nix builds came from a cache** (about 40,200 cached and 13,900 built), and evaluation found **70% of derivations** already built.
+- **18 `libFuzzer` targets**, and **1 `cargo-mutants` target** for 16 workspace crates, all in [`garimpo.toml`](garimpo.toml).
 
 ## Goals
 
@@ -36,7 +39,7 @@ Measured on this public repository (30-day window as of 2026-12-30):
 Adding a repository to `garimpo` takes two steps — and configuration always stays in git (`garimpo` never enrolls a repository on its own):
 
 1. **Give the GitHub App access once.** In GitHub (`Settings → Applications → Installed GitHub Apps → garimpo → Configure`), grant repository access to **All repositories** (recommended, so you never repeat this step — `garimpo` still refuses any repository not declared in `projects.toml`) or add the specific repository.
-2. **Add one entry in `projects.toml` in git** (in your own GitOps `projects.toml` repository):
+2. **Add one entry in `projects.toml` in git** (in the repository that holds your server's configuration):
 
    ```toml
    [[projects]]
