@@ -28,6 +28,14 @@ let
         echo "refused: $target" >&2
         exit 1
       fi
+      if [[ "$target" =~ ''${LAG_TAG:-^$} ]]; then
+        tries="$FAKES/tries-''${target//[^a-z0-9]/-}"
+        echo try >>"$tries"
+        if [ "$(wc -l <"$tries")" -le "$LAG_TRIES" ]; then
+          echo "reading manifest ''${source##*@}: manifest unknown" >&2
+          exit 1
+        fi
+      fi
       case "$source" in
         docker-archive:*) digest="$(sha256sum <"''${source#docker-archive:}" | cut -d ' ' -f 1)" ;;
         *) digest="''${source##*:}" ;;
@@ -39,6 +47,13 @@ let
         shift
       done
       echo "''${target#docker://ghcr.io/lorenzolfm/} $digest" >>"$FAKES/registry"
+    '';
+  };
+
+  sleep = pkgs.writeShellApplication {
+    name = "sleep";
+    text = ''
+      echo "$1" >>"$FAKES/sleeps"
     '';
   };
 
@@ -149,6 +164,7 @@ let
 in
 {
   tools = [
+    sleep
     cachix
     migrationsOnlyGrow
     pkgs.bash

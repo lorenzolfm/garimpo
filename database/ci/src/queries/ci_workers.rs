@@ -1918,6 +1918,7 @@ pub async fn list_idle_batch_workers(
         .filter(crate::schema::workers::paused.eq(false))
         .filter(crate::schema::workers::accepting_work.eq(true))
         .filter(crate::schema::workers::cap_fuzz.eq(Some(true)))
+        .filter(crate::schema::workers::owner_budget.is_null())
         .filter(diesel::dsl::not(
             crate::schema::workers::labels.contains(vec![Some(crate::types::ci::DEPLOY_LABEL)]),
         ))

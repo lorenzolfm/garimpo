@@ -76,7 +76,8 @@ CI pipeline (for example, `lorenzolfm/elo` builds `.#elo-fuzz-image` via `nix bu
 2. **Idle-fill fuzzing eligibility (`idle_eligible`):** Each fuzz target declares
    `idle_eligible = true` or `false` (default `false`). When no booked slot occupies the cluster,
    the background scheduler may dispatch `idle_eligible` targets in preemptible runs that yield
-   immediately when a booked slot begins.
+   immediately when a booked slot begins. It never picks a workstation (a worker with
+   `ownerBudgets`), which runs batch jobs only from a schedule or a booked slot.
 3. **Optional webhook / push trigger opt-in (`[triggers]`):** Projects may optionally include a
    `[triggers]` table (`on_push`, `on_pull_request`, `on_draft_pull_request`, `branches`) that
    defaults to disabled (`on_push = false`, `on_pull_request = false`,
