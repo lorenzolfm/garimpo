@@ -3893,6 +3893,20 @@ impl features::mcp::RefResolver for Client {
 
 #[cfg(test)]
 mod tests {
+    const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBiTCCAS6gAwIBAgITZQQ10SPj41DQzv+LgUPHyoIXTzAKBggqhkjOPQQDAjAa
+MRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwHhcNMjYxMjE1MDAzNDM5WhcNMzYx
+MjEyMDAzNDM5WjAaMRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwWTATBgcqhkjO
+PQIBBggqhkjOPQMBBwNCAARt+6tW7KhiQc1ntNT1igaYrp3YW7ZMNjreg+TQBjOq
+Ufs6oABKc2uZU8CV6KdFmPgbnAvMlwFo/HeZLvt678Xuo1MwUTAdBgNVHQ4EFgQU
+dC4w9MOOb7ZoFfnVCZb1DTUPZAYwHwYDVR0jBBgwFoAUdC4w9MOOb7ZoFfnVCZb1
+DTUPZAYwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA3MLq7BJs
+69KwCZ1g+GBf8AdD7WP8RmdtGLP28gHnbfsCIQCZdodrhMue2b9hfKlR6LZEGgCk
+fkNCo6xzgu++DC8bJw==
+-----END CERTIFICATE-----
+";
+
     #[test]
     fn api_base_url_rejects_whitespace_control_and_invalid_tls_host() {
         assert!("https://api.github.com".parse::<crate::github::client::ApiBaseUrl>().is_ok());
@@ -4730,19 +4744,6 @@ mod tests {
 
     #[test]
     fn shared_tls_loads_ca_bundle_once_and_reuses_arc_across_https_transports() {
-        const TEST_CA_PEM: &str = "\
------BEGIN CERTIFICATE-----
-MIIBiTCCAS6gAwIBAgITZQQ10SPj41DQzv+LgUPHyoIXTzAKBggqhkjOPQQDAjAa
-MRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwHhcNMjYxMjE1MDAzNDM5WhcNMzYx
-MjEyMDAzNDM5WjAaMRgwFgYDVQQDDA9nYXJpbXBvLXRlc3QtY2EwWTATBgcqhkjO
-PQIBBggqhkjOPQMBBwNCAARt+6tW7KhiQc1ntNT1igaYrp3YW7ZMNjreg+TQBjOq
-Ufs6oABKc2uZU8CV6KdFmPgbnAvMlwFo/HeZLvt678Xuo1MwUTAdBgNVHQ4EFgQU
-dC4w9MOOb7ZoFfnVCZb1DTUPZAYwHwYDVR0jBBgwFoAUdC4w9MOOb7ZoFfnVCZb1
-DTUPZAYwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEA3MLq7BJs
-69KwCZ1g+GBf8AdD7WP8RmdtGLP28gHnbfsCIQCZdodrhMue2b9hfKlR6LZEGgCk
-fkNCo6xzgu++DC8bJw==
------END CERTIFICATE-----
-";
         let path = std::env::temp_dir()
             .join(format!("garimpo-shared-tls-test-{}.pem", std::process::id()));
         std::fs::write(&path, TEST_CA_PEM).unwrap();
@@ -5392,17 +5393,21 @@ fkNCo6xzgu++DC8bJw==
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         });
 
+        let ca_path = std::env::temp_dir()
+            .join(format!("garimpo-connect-timeout-test-{}.pem", std::process::id()));
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
         let tls_base: crate::github::client::ApiBaseUrl =
             format!("https://127.0.0.1:{}", stall_addr.port()).parse().unwrap();
         let connect_timeout = std::time::Duration::from_millis(100);
         let tls_transport = crate::github::client::HttpTransport::new(
             tls_base,
-            None,
+            Some(&ca_path),
             std::time::Duration::from_secs(3),
             4096,
         )
         .unwrap()
         .with_connect_timeout(connect_timeout);
+        std::fs::remove_file(&ca_path).unwrap();
 
         let started = tokio::time::Instant::now();
         let err = tls_transport.send(make_request()).await.unwrap_err();
