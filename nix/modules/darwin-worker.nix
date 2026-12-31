@@ -231,10 +231,19 @@ let
       "$caffeinate_bin" -s -i -w "$$" </dev/null >/dev/null &
     '';
     inherit pauseFileExpr;
-    extraWorkerArgs = lib.optionals cfg.caffeinatePerJob [
-      "--caffeinate-per-job"
-      cfg.caffeinatePath
-    ];
+    extraWorkerArgs =
+      lib.optionals (res.nixCores != null) [
+        "--nix-cores"
+        (toString res.nixCores)
+      ]
+      ++ lib.optionals (res.nixMaxJobs != null) [
+        "--nix-max-jobs"
+        (toString res.nixMaxJobs)
+      ]
+      ++ lib.optionals cfg.caffeinatePerJob [
+        "--caffeinate-per-job"
+        cfg.caffeinatePath
+      ];
     extraExports =
       lib.optionalAttrs (res.nixCores != null) {
         GARIMPO_WORKER_NIX_CORES = toString res.nixCores;
@@ -397,8 +406,9 @@ in
         type = lib.types.bool;
         default = false;
         description = ''
-          Prevent macOS idle and AC system sleep only while a job is executing
-          by running caffeinate -i -s (or -i on battery) scoped to each active
+          Prevent macOS idle and AC system sleep only while a job is running,
+          until its result is reported, by running caffeinate -i -s -w <worker
+          pid> on AC power (or -i -w <worker pid> on battery) for each active
           job. Defaults to true when preset = "workstation"; leaves alwaysOn
           unchanged.
         '';
@@ -461,20 +471,23 @@ in
         };
 
         nixCores = lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.positive;
+          type = lib.types.nullOr (lib.types.ints.between 1 256);
           default = if workstationMode then 4 else null;
           defaultText = lib.literalExpression "if workstationMode then 4 else null";
           description = ''
-            Explicit Nix builder cores exported via NIX_CONFIG (required because
-            macOS multi-user nix-daemon ignores client nice/ProcessType).
+            Upper limit for Nix builder cores enforced by garimpo-worker in job
+            NIX_CONFIG and nix build --cores (required because macOS multi-user
+            nix-daemon ignores client nice/ProcessType).
           '';
         };
 
         nixMaxJobs = lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.positive;
+          type = lib.types.nullOr (lib.types.ints.between 1 256);
           default = if workstationMode then 1 else null;
           defaultText = lib.literalExpression "if workstationMode then 1 else null";
-          description = "Explicit Nix max-jobs exported via NIX_CONFIG.";
+          description = ''
+            Explicit Nix max-jobs enforced by garimpo-worker in job NIX_CONFIG.
+          '';
         };
       };
 

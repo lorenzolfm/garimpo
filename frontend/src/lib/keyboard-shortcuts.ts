@@ -1,26 +1,10 @@
 import { assertInvariant } from "$lib/invariant";
 
 export type NavSectionIcon =
-  | "overview"
-  | "inbox"
-  | "projects"
-  | "machines"
-  | "runs"
-  | "schedule"
-  | "performance"
-  | "data-sources"
-  | "admin";
+  "overview" | "inbox" | "projects" | "machines" | "runs" | "schedule" | "performance" | "admin";
 
 export type NavSectionHref =
-  | "/"
-  | "/inbox"
-  | "/projects"
-  | "/machines"
-  | "/runs"
-  | "/schedule"
-  | "/performance"
-  | "/data-sources"
-  | "/admin";
+  "/" | "/inbox" | "/projects" | "/machines" | "/runs" | "/schedule" | "/performance" | "/admin";
 
 export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "d" | "a";
 
@@ -60,16 +44,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     icon: "inbox",
     tier: "primary",
     chordKey: "b",
-    keywords: [
-      "loops",
-      "suggestions",
-      "review",
-      "sentinel",
-      "findings",
-      "insights",
-      "alerts",
-      "act now",
-    ],
+    keywords: ["review", "insights", "act now"],
     owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
   },
   {
@@ -116,15 +91,6 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     chordKey: "f",
     keywords: ["benchmarks", "trends", "metrics"],
     owns: (id: string) => id === "/performance",
-  },
-  {
-    href: "/data-sources",
-    label: "Data sources",
-    icon: "data-sources",
-    tier: "secondary",
-    chordKey: "d",
-    keywords: ["grafana", "loki", "prometheus", "tempo", "observability"],
-    owns: (id: string) => id === "/data-sources",
   },
   {
     href: "/admin",

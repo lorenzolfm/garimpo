@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -26,11 +26,7 @@ let InboxRow;
 let StatusBadge;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   visualSystem = /** @type {typeof visualSystem} */ (
@@ -64,13 +60,6 @@ describe("visual-system constants", () => {
     assert.equal(visualSystem.isLifecycleState("in-progress"), true);
     assert.equal(visualSystem.isLifecycleState("running"), true);
     assert.equal(visualSystem.isLifecycleState("expand"), false);
-    assert.equal(visualSystem.runLifecycleState("succeeded"), "succeeded");
-    assert.equal(visualSystem.runLifecycleState("failed"), "failed");
-    assert.equal(visualSystem.runLifecycleState("running"), "running");
-    assert.equal(visualSystem.runLifecycleState("queued"), "queued");
-    assert.equal(visualSystem.runLifecycleState("stopping"), "stopping");
-    assert.equal(visualSystem.runLifecycleState("incomplete"), "incomplete");
-    assert.equal(visualSystem.runLifecycleState("unknown_state"), null);
     assert.throws(
       () => visualSystem.lifecycleVisual(/** @type {any} */ ("unknown_state")),
       /unknown LifecycleState/,
@@ -79,13 +68,12 @@ describe("visual-system constants", () => {
 });
 
 describe("StateIcon and InboxIcon delegation", () => {
-  const familyStates = ["suggested", "in-progress", "ready-for-review", "done", "failed"];
+  const familyStates = ["suggested", "in-progress", "fixed", "done", "failed"];
   const inboxStates = [
     "suggested",
-    "in-progress",
+    "measuring",
     "filed",
     "snoozed",
-    "muted",
     "fixed",
     "dismissed",
     "stopped",
@@ -272,14 +260,11 @@ describe("InboxRow compact layout and expandable details", () => {
     grade: "high",
     reason: "Disk is almost full",
     problems: 1,
-    sharesCause: false,
-    isEvent: false,
     startedAt: "2023-11-14T20:00:00.000Z",
     recommendedFix: "Prune old container images",
-    note: "Started right after backup job ran.",
     members: [
       {
-        kind: "finding",
+        kind: "insight",
         id: "a".repeat(64),
         title: "Disk usage at 94% on media",
         state: "suggested",
@@ -287,10 +272,7 @@ describe("InboxRow compact layout and expandable details", () => {
         ruledGrade: "high",
         chosenGrade: null,
         reason: "Disk is almost full",
-        subject: "media",
         projectSlug: null,
-        loopName: null,
-        comebacks: 0,
         changedAt: "2023-11-14T21:00:00.000Z",
         stoppedAt: null,
         issueUrl: null,
@@ -311,10 +293,9 @@ describe("InboxRow compact layout and expandable details", () => {
     assert.match(body, /bg-accent\b/);
     assert.match(body, /aria-label="Start: Disk usage at 94% on media"/);
     assert.doesNotMatch(body, /Prune old container images/);
-    assert.doesNotMatch(body, /Started right after backup job ran/);
   });
 
-  it("reveals recommended fix and correlation note inside the expanded details panel", () => {
+  it("reveals recommended fix inside the expanded details panel", () => {
     const { body } = render(InboxRow, {
       props: {
         row: sampleRow,
@@ -325,30 +306,5 @@ describe("InboxRow compact layout and expandable details", () => {
     });
     assert.match(body, /<dt[^>]*>Fix<\/dt>/);
     assert.match(body, /Prune old container images/);
-    assert.match(body, /Started right after backup job ran\./);
-
-    const multiMemberRow = {
-      ...sampleRow,
-      recommendedFix: null,
-      members: [
-        sampleRow.members[0],
-        {
-          ...sampleRow.members[0],
-          kind: "insight",
-          id: "12",
-          title: "Clean the disk",
-          recommendedFix: null,
-        },
-      ],
-    };
-    const multi = render(InboxRow, {
-      props: {
-        row: multiMemberRow,
-        now: Date.parse("2023-11-14T22:13:20.000Z"),
-        gradeAction: "?/grade",
-        open: true,
-      },
-    });
-    assert.equal(multi.body.match(/Prune old container images/g)?.length, 1);
   });
 });

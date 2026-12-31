@@ -7,23 +7,19 @@
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import StateIcon from "$lib/components/ui/StateIcon.svelte";
   import {
-    COMEBACKS_WINDOW,
     INBOX_GRADES,
     INBOX_KINDS,
     activityText,
     ageText,
-    comebacksText,
     itemHref,
     labelIn,
     openForText,
     placeText,
-    sinceText,
     startHref,
     stateText,
     type InboxMemberView,
     type InboxRowView,
   } from "$lib/inbox";
-  import { EXACT_ZONE } from "$lib/format";
   import { assertInvariant } from "$lib/invariant";
   import GradeLabel from "./GradeLabel.svelte";
   import InboxIcon from "./InboxIcon.svelte";
@@ -68,15 +64,10 @@
   }
 
   const head = $derived(row.members[0]);
-  const start = $derived(row.sharesCause ? null : startHref(head));
-  const fix = $derived(row.recommendedFix ?? (row.sharesCause ? null : head.recommendedFix));
-  const since = $derived(
-    row.startedAt && !row.isEvent ? ` ${sinceText(row.startedAt, now, EXACT_ZONE)}` : "",
-  );
-  const place = $derived(row.sharesCause ? "" : placeText(row));
-  const kindLabel = $derived(
-    row.problems > 1 ? `${row.problems} together` : labelIn(INBOX_KINDS, head.kind),
-  );
+  const start = $derived(startHref(head));
+  const fix = $derived(row.recommendedFix ?? head.recommendedFix);
+  const place = $derived(placeText(row));
+  const kindLabel = $derived(labelIn(INBOX_KINDS, head.kind));
   const primaryChip = $derived(place || kindLabel);
   const titleClass =
     "block w-full py-2.5 text-left text-sm font-medium text-fg-primary " +
@@ -116,28 +107,18 @@
       <dt class="text-fg-muted">Stopped</dt>
       <dd><RelativeTime iso={item.stoppedAt} {now} text={activityText} /></dd>
     {/if}
-    {#if item.comebacks > 0}
-      <dt class="text-fg-muted">Recurrence</dt>
-      <dd>It {comebacksText(item.comebacks)} {COMEBACKS_WINDOW}</dd>
-    {/if}
     <dt class="text-fg-muted">{labelIn(INBOX_GRADES, item.grade)} because</dt>
     <dd class="wrap-anywhere">{item.reason}</dd>
     <dt class="text-fg-muted">Found by</dt>
     <dd class="wrap-anywhere">
       {labelIn(INBOX_KINDS, item.kind)}
-      {#if item.loopName}
-        of the loop {item.loopName}
-      {/if}
-      {#if item.projectSlug ?? item.subject}
-        on <span class="font-mono text-xs">{item.projectSlug ?? item.subject}</span>
+      {#if item.projectSlug}
+        on <span class="font-mono text-xs">{item.projectSlug}</span>
       {/if}
     </dd>
-    {#if row.members.length === 1 && fix}
+    {#if fix}
       <dt class="text-fg-muted">Fix</dt>
       <dd class="wrap-anywhere">{fix}</dd>
-    {:else if row.members.length > 1 && item.recommendedFix}
-      <dt class="text-fg-muted">Fix</dt>
-      <dd class="wrap-anywhere">{item.recommendedFix}</dd>
     {/if}
   </dl>
   <form
@@ -180,34 +161,14 @@
   >
     {@render stateIcon(head)}
     <div class="min-w-0 flex-1">
-      {#if row.sharesCause}
-        <Button
-          variant="plain"
-          data-row
-          aria-expanded={open}
-          aria-controls={open ? uid : undefined}
-          onclick={() => (open = !open)}
-          class={titleClass}
-        >
-          <span class={clamp}>
-            {row.title}{since}
-          </span>
-        </Button>
-      {:else}
-        <a data-row href={itemHref(head)} title={row.title} class={titleClass}>
-          <span class={clamp}>{row.title}</span>
-        </a>
-      {/if}
+      <a data-row href={itemHref(head)} title={row.title} class={titleClass}>
+        <span class={clamp}>{row.title}</span>
+      </a>
     </div>
     <span
       class="order-last flex basis-full items-center gap-2 pb-2 pl-6 text-xs text-fg-secondary
              sm:order-none sm:basis-auto sm:pb-0 sm:pl-0"
     >
-      {#if !row.sharesCause && head.comebacks > 0}
-        <span class="whitespace-nowrap text-fg-muted" title={COMEBACKS_WINDOW}>
-          {comebacksText(head.comebacks)}
-        </span>
-      {/if}
       {#if place}
         <span class="sr-only">{kindLabel}</span>
       {/if}
@@ -272,49 +233,7 @@
       id={uid}
       class="space-y-3 border-t border-border-subtle bg-surface-subtle px-4 py-3 sm:pl-10"
     >
-      {#if row.note}
-        <p class="max-w-3xl text-xs wrap-anywhere text-fg-secondary">{row.note}</p>
-      {/if}
-      {#if row.members.length > 1 && row.recommendedFix}
-        <p class="text-xs wrap-anywhere text-fg-secondary">
-          <span class="font-medium text-fg-primary">Fix:</span>
-          {row.recommendedFix}
-        </p>
-      {/if}
-      {#if row.members.length === 1}
-        {@render details(head, 0)}
-      {:else}
-        <ul aria-label="What this row holds" class="divide-y divide-border-subtle">
-          {#each row.members as item, index (memberKey(item))}
-            {@const memberStart = startHref(item)}
-            <li class="space-y-3 py-3 first:pt-0 last:pb-0">
-              <div class="flex items-center gap-3">
-                {@render stateIcon(item)}
-                <a
-                  data-row
-                  href={itemHref(item)}
-                  class="min-w-0 flex-1 text-sm font-medium wrap-anywhere text-fg-primary
-                         underline-offset-2 hover:underline"
-                >
-                  {item.title}
-                </a>
-                {#if memberStart}
-                  <Button
-                    href={memberStart}
-                    variant="primary"
-                    size="sm"
-                    aria-label={`Start: ${item.title}`}
-                    class="min-h-11 sm:min-h-7"
-                  >
-                    Start
-                  </Button>
-                {/if}
-              </div>
-              {@render details(item, index)}
-            </li>
-          {/each}
-        </ul>
-      {/if}
+      {@render details(head, 0)}
     </div>
   {/if}
 </li>

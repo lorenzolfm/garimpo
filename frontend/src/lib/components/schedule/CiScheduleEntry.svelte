@@ -70,8 +70,8 @@
       .join(" · "),
   );
   const boxClass = $derived([
-    "block rounded-md border border-dashed border-border-control text-fg-primary",
-    compact ? "px-1.5 py-1" : "min-h-11 px-3 py-2",
+    "block min-h-11 rounded-md border border-dashed border-border-control text-fg-primary",
+    compact ? "px-2 py-1.5" : "px-3 py-2",
     href !== null && "transition-colors hover:border-fg-primary hover:bg-surface-elevated",
   ]);
 </script>
@@ -79,21 +79,18 @@
 {#snippet content()}
   <span class="flex min-w-0 items-baseline gap-1.5">
     {#if time !== null}
-      <span class={["shrink-0 font-mono font-semibold", compact ? "text-[11px]" : "text-xs"]}>
+      <span class="shrink-0 font-mono text-xs font-semibold">
         {time}
       </span>
     {:else}
-      <span aria-hidden="true" class="shrink-0 font-mono text-[11px] text-fg-muted">↻</span>
+      <span aria-hidden="true" class="shrink-0 font-mono text-xs text-fg-muted">↻</span>
     {/if}
-    <span class={["truncate font-medium", compact ? "text-[11px]" : "text-sm"]}>
+    <span class={["truncate font-medium", compact ? "text-xs" : "text-sm"]}>
       {entry.label}
     </span>
   </span>
   <span
-    class={[
-      "mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 font-mono text-fg-secondary",
-      compact ? "text-[10px]" : "text-xs",
-    ]}
+    class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 font-mono text-xs text-fg-secondary"
   >
     <span class="max-w-full truncate">{entry.projectSlug}</span>
     <span class="min-w-0">
@@ -107,16 +104,19 @@
       <span>{status.label}</span>
     </span>
   </span>
-  {#if !compact && (cron !== null || scheduleTime !== null)}
+  {#if cron !== null || scheduleTime !== null}
     <span
-      class="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]
-             text-fg-secondary"
+      class={[
+        "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs",
+        "text-fg-secondary",
+        compact ? "mt-0.5" : "mt-1",
+      ]}
     >
       {#if cron !== null}
-        <span>{cron}</span>
+        <span class="min-w-0 wrap-anywhere">{cron}</span>
       {/if}
       {#if scheduleTime !== null}
-        <span>{scheduleTime}</span>
+        <span class="min-w-0 wrap-anywhere">{scheduleTime}</span>
       {/if}
     </span>
   {/if}

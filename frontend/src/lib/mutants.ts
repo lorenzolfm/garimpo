@@ -6,6 +6,17 @@ import type {
   SurvivingMutantCluster,
 } from "./proto/garimpo/v1/runs.ts";
 import type { StatusTone } from "./components/ui/StatusBadge.svelte";
+import type { TargetAdmissibilityView } from "./fuzz.ts";
+
+export type MutationTargetView = {
+  publicId: string;
+  name: string;
+  enabled: boolean;
+  cpuMillicores: number;
+  memoryMib: number;
+  defaultDurationSeconds: number;
+  admissibility: TargetAdmissibilityView | null;
+};
 
 export type PriorityTierName = "configured" | "security" | "core" | "standard";
 

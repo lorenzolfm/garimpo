@@ -3,7 +3,6 @@ systems = ["x86_64-linux"]
 eval_workers = 1
 max_memory_size_mib = 6144
 extra_outputs = [
-  "packages.{system}.axe-core",
   "packages.{system}.runnerEntrypoint",
 ]
 
@@ -196,7 +195,6 @@ needs = [
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
   "runnerEntrypoint",
-  "sentinelProbes",
   "server",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
@@ -209,7 +207,6 @@ needs = [
   "testPostgres",
   "webCheck",
   "workerDeploy",
-  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
 ]
 secrets = [
@@ -246,7 +243,6 @@ needs = [
   "nixosWorkstationSteps",
   "nixosWorkstationStops",
   "runnerEntrypoint",
-  "sentinelProbes",
   "server",
   "shared-ci-actionlint",
   "shared-ci-checked-image-valid",
@@ -259,7 +255,6 @@ needs = [
   "testPostgres",
   "webCheck",
   "workerDeploy",
-  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.runnerEntrypoint",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]

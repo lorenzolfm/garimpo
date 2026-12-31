@@ -7,37 +7,23 @@ pub mod admin_user_passwords;
 pub mod admin_user_permissions;
 pub mod admin_user_totps;
 pub mod admin_users;
-pub mod analyses;
-pub mod analysts;
 pub mod before_merge;
 pub mod cron_runs;
 pub mod crons;
-pub mod data_sources;
-pub mod designs;
 pub mod fixes;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod inbox;
 pub mod insights;
-pub mod integration_reads;
-pub mod job_log_reads;
 pub mod key_checks;
-pub mod loops;
 pub mod mcp_actions;
 pub mod mcp_read;
 pub mod mcp_tokens;
 pub mod notifications;
-pub mod observability;
 pub mod outbox;
 pub mod projects;
 pub mod pull_requests;
-pub mod reviews;
-pub mod sentinel;
-pub mod sentinel_learning;
-pub mod signal_queries;
 pub mod source_checks;
-pub mod suggestions;
-pub mod tours;
 
 pub use database_ci::queries::ci_projects;
 pub use database_ci::queries::ci_runs;
@@ -55,21 +41,6 @@ pub use database_ci::queries::placement;
 pub use database_ci::queries::retries;
 pub use database_ci::queries::runs;
 pub use database_ci::queries::schedules;
-
-fn retried_on(error: crate::Error, constraints: &[&str]) -> crate::Error {
-    match error {
-        crate::Error::Query(diesel::result::Error::DatabaseError(
-            diesel::result::DatabaseErrorKind::UniqueViolation,
-            info,
-        )) if info.constraint_name().is_some_and(|name| constraints.contains(&name)) => {
-            crate::Error::Query(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::SerializationFailure,
-                info,
-            ))
-        },
-        other => other,
-    }
-}
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {
     database_runtime::is_words(text, size_max)

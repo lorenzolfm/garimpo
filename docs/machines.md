@@ -213,6 +213,51 @@ services.garimpo-worker = {
 only the AC power check. Builds go through a second `nix-daemon` that launchd runs at background
 priority. macOS can't cap the memory of builds, so keep the budgets well below the Mac's memory.
 
+### Off-cluster workstation options
+
+Workstations running outside the Kubernetes cluster can configure Nix build caps, an external
+binary cache origin, fail-closed gRPC socket binding, and per-job sleep inhibition declaratively
+without patching `garimpo-worker`:
+
+```nix
+services.garimpo-worker = {
+  enable = true;
+  preset = "workstation";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  cacheUrl = "https://cache.tail174781.ts.net";
+  tokenFile = "/etc/garimpo-worker/token";
+  caffeinatePerJob = true;
+  resources = {
+    nixCores = 4;
+    nixMaxJobs = 1;
+  };
+};
+```
+
+- **Nix build limits (`resources.nixCores`, `resources.nixMaxJobs`)**: Passed as `--nix-cores` and
+  `--nix-max-jobs` (and read from `GARIMPO_WORKER_NIX_CORES` / `GARIMPO_WORKER_NIX_MAX_JOBS`).
+  `garimpo-worker` injects `cores` and `max-jobs` into each non-deploy job's `NIX_CONFIG` whether
+  or not a binary cache is leased, without forwarding the host's `NIX_CONFIG`. `nixCores` acts as
+  an upper bound: server-assigned `assigned_cores` can lower `cores` for both `NIX_CONFIG` and
+  `nix build --cores`, never raise it.
+- **External binary cache origin (`cacheUrl`)**: Passed as `--cache-url` (or
+  `GARIMPO_WORKER_CACHE_URL`). Must be an `http://` or `https://` origin without credentials, path,
+  query, or fragment. Rewrites the scheme and authority of both leased `cache_substituter.url` and
+  served machine cache URLs while preserving `/cache/<name>`, `/machines/<machine>`, trusted public
+  keys, and `require-sigs = true`. If the worker's user isn't in the daemon's `trusted-users`,
+  use the same origin for the `url` of each entry in `caches`.
+- **Fail-closed bound gRPC (`bindInterface`, `bindAddress`)**: Passed as `--bind-interface` and
+  `--bind-address` (or at runtime via `GARIMPO_WORKER_BIND_INTERFACE` and
+  `GARIMPO_WORKER_BIND_ADDRESS`, so wrapper launchers can resolve dynamic tunnel interfaces such as
+  `utun4` at start time). Every gRPC connect and reconnect binds outbound sockets via `IP_BOUND_IF`
+  (macOS) or `SO_BINDTODEVICE` (Linux) and the configured local IP, failing closed without falling
+  back to the default route if the interface or address is unavailable. A variable that is set but
+  empty stops the worker at start, so a launcher that finds no tunnel can't connect outside it.
+- **Per-job idle sleep inhibition (`caffeinatePerJob`)**: macOS-only, off by default. When enabled,
+  the worker spawns `caffeinate -i` (`--caffeinate-per-job <caffeinatePath>`) only while a job is
+  running, until its logs and result are reported, so battery-powered laptops can sleep between
+  jobs. It ends with the worker if the worker is killed, and leaves `alwaysOn` unchanged.
+
 Rebuild with `sudo darwin-rebuild switch` and confirm the host appears on `/machines`.
 
 ## Always-On MacBook Checklist

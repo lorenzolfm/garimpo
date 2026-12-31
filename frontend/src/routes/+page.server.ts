@@ -1,13 +1,10 @@
 import { INBOX_STATES, type InboxStateName } from "$lib/inbox";
 import {
-  BRIEFING_FINDINGS_MAX_INPUT,
   BRIEFING_INSIGHTS_LIMIT,
   BRIEFING_PROJECTS_MAX,
   BRIEFING_RUNS_LIMIT,
   BRIEFING_WORKERS_MAX,
   deriveMorningBriefing,
-  type BriefingFinding,
-  type BriefingFindingsPayload,
   type BriefingHeldRuns,
   type BriefingProject,
   type BriefingSource,
@@ -38,7 +35,6 @@ import {
 } from "$lib/server/grpc";
 import { getInboxSummary, listInbox } from "$lib/server/inbox";
 import { listUpcomingSlots, scheduleProblem } from "$lib/server/schedule";
-import { sentinelProblem } from "$lib/server/sentinel";
 import type { PageServerLoad } from "./$types";
 
 export interface MorningBriefingLoaderDeps {
@@ -49,7 +45,6 @@ export interface MorningBriefingLoaderDeps {
   readonly listHeldRuns: () => Promise<BriefingHeldRuns>;
   readonly listInsights: () => Promise<ListedInsightView[]>;
   readonly listSlots: (now: Date) => Promise<SlotView[]>;
-  readonly listOpenFindings: () => Promise<BriefingFindingsPayload>;
 }
 
 const NEEDS_YOU_STATES: ReadonlySet<InboxStateName> = new Set(
@@ -113,63 +108,6 @@ function defaultBriefingDeps(token: string): MorningBriefingLoaderDeps {
       return insights;
     },
     listSlots: (now) => listUpcomingSlots(now),
-    listOpenFindings: async () => {
-      const [summary, inbox] = await Promise.all([
-        getInboxSummary(token),
-        listInbox(
-          token,
-          {
-            tray: "needs-you",
-            search: "",
-            project: null,
-            kind: "finding",
-            grade: null,
-            state: null,
-            group: null,
-            skip: 0,
-          },
-          "goal",
-        ),
-      ]);
-      if (summary.missing.includes("finding") || inbox.missing.includes("finding")) {
-        throw new Error("Sentinel findings didn't load.");
-      }
-      const seen = new Set<string>();
-      const findings: BriefingFinding[] = [];
-      const rows = [...inbox.actNow, ...inbox.groups.flatMap((group) => group.rows)];
-      for (const row of rows) {
-        for (const member of row.members) {
-          if (
-            member.kind !== "finding" ||
-            !NEEDS_YOU_STATES.has(member.state) ||
-            seen.has(member.id)
-          ) {
-            continue;
-          }
-          seen.add(member.id);
-          findings.push({
-            fingerprint: member.id,
-            title: member.title,
-            subject: member.subject ?? member.projectSlug ?? "sentinel",
-            grade: member.grade,
-            state: member.state === "held" ? "held" : "open",
-            lastSeen: member.changedAt ?? member.startedAt,
-          });
-          if (findings.length >= BRIEFING_FINDINGS_MAX_INPUT) {
-            break;
-          }
-        }
-        if (findings.length >= BRIEFING_FINDINGS_MAX_INPUT) {
-          break;
-        }
-      }
-      const pendingCount = summary.pendingByKind.findings;
-      return {
-        findings,
-        pendingCount,
-        hasMore: summary.isCut,
-      };
-    },
   };
 }
 
@@ -191,14 +129,13 @@ export async function _loadMorningBriefing(
   const now = deps.now();
   invariant(Number.isFinite(now.getTime()), "Morning briefing loader clock returned invalid Date");
 
-  const [workers, projects, runs, heldRuns, insights, slots, findings] = await Promise.allSettled([
+  const [workers, projects, runs, heldRuns, insights, slots] = await Promise.allSettled([
     deps.listWorkers(),
     deps.listProjects(),
     deps.listRecentRuns(),
     deps.listHeldRuns(),
     deps.listInsights(),
     deps.listSlots(now),
-    deps.listOpenFindings(),
   ]);
 
   return deriveMorningBriefing(
@@ -209,7 +146,6 @@ export async function _loadMorningBriefing(
       heldRuns: settleSource(heldRuns, "held runs", grpcProblem),
       insights: settleSource(insights, "insights", grpcProblem),
       slots: settleSource(slots, "schedule", (caught) => scheduleProblem(caught).message),
-      findings: settleSource(findings, "sentinel", (caught) => sentinelProblem(caught).message),
     },
     now.toISOString(),
   );

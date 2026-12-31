@@ -5584,7 +5584,7 @@ async fn check_aging_case(
 }
 
 fn check_aging_cases(batch: bool) -> Result<AgingCoverage, Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let config = proptest::test_runner::Config {
         cases: proptest::test_runner::Config::default().cases.div_ceil(16),
         failure_persistence: None,
@@ -10716,6 +10716,11 @@ async fn steps_with_secrets_go_only_to_deploy_workers_and_wait_for_one() {
     .unwrap();
     let deploy_id = run.jobs.iter().find(|job| job.name.as_str() == "deploy").unwrap().id;
     assert!(run.deploy_waits.is_empty(), "a step waits for its needs first");
+    let wait = async || {
+        let found = read_run(pool, run.run.id).await.unwrap();
+        found.wait_reasons.get(&deploy_id).cloned()
+    };
+    assert_eq!(wait().await.as_deref(), Some("waiting for job build"));
 
     let build = next_lease(pool, ordinary.id).await.unwrap().unwrap();
     assert_eq!(build.job.name.as_str(), "build");
@@ -10750,11 +10755,46 @@ async fn steps_with_secrets_go_only_to_deploy_workers_and_wait_for_one() {
         .unwrap()
         .unwrap();
     assert!(check.waits_for_deploy_worker);
+    assert_eq!(
+        check.wait_reason.as_deref(),
+        Some("no x86_64 deploy worker with labels nix is configured"),
+    );
 
     let (deployer, _) =
-        pair_named_worker(pool, "deployer", labels(&["nix", "deploy"]), 4).await.unwrap();
+        pair_named_worker(pool, "deployer", labels(&["nix", "deploy"]), 1).await.unwrap();
+    let accept = async |code_rule| {
+        let patch = database::queries::ci_workers::WorkerUpdate {
+            code_rule: Some(code_rule),
+            ..Default::default()
+        };
+        let outcome = pool
+            .write(async |connection| {
+                database::queries::ci_workers::update_worker(connection, deployer.id, &patch).await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, database::queries::ci_workers::UpdateWorkerOutcome::Updated(_)));
+    };
+    accept(database::types::ci::CodeRule::default()).await;
+    assert!(next_lease(pool, deployer.id).await.unwrap().is_none());
+    assert_eq!(
+        wait().await.as_deref(),
+        Some("deployer does not accept this commit: it accepts nothing yet"),
+    );
+
+    accept(database::types::ci::CodeRule::AnyRun).await;
+    assert_eq!(wait().await.as_deref(), Some("waiting for next worker poll on deployer"));
     let deploy = next_lease(pool, deployer.id).await.unwrap().unwrap();
     assert_eq!(deploy.job.id, deploy_id);
+    assert_eq!(wait().await, None);
+    let again = secret_step("deploy", vec![], &["DEPLOY_TOKEN"]).unwrap();
+    let next = run_on_ref(pool, project.id, push_trigger(), "refs/heads/main", 2, vec![again])
+        .await
+        .unwrap();
+    assert_eq!(
+        next.wait_reasons.get(&next.jobs[0].id).map(String::as_str),
+        Some("no free deploy slot on deployer"),
+    );
     assert!(read_run(pool, run.run.id).await.unwrap().deploy_waits.is_empty());
 }
 

@@ -187,6 +187,28 @@ let
     };
   });
 
+  darwinCacheOverrideEval = assertAllPassed "darwin-cache-override" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      caches = [ testCache ];
+    };
+    nix.settings = {
+      narinfo-cache-negative-ttl = 60;
+      fallback = false;
+    };
+  });
+
+  darwinDisabledWithCachesEval = assertAllPassed "darwin-disabled-with-caches" (evalDarwin {
+    services.garimpo-worker = {
+      enable = false;
+      package = fakeWorker;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      caches = [ testCache ];
+    };
+  });
+
   darwinDaemonEval = assertAllPassed "darwin-daemon" (evalDarwin {
     services.garimpo-worker = {
       enable = true;
@@ -220,6 +242,39 @@ let
         package = fakeWorker;
         serverUrl = "https://garimpo.test";
         caches = [ (testCache // { url = "https://garimpo.test/cache/other"; }) ];
+      };
+    }))
+    (assertSomeFailed "darwin-bad-cache-url" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        cacheUrl = "https://cache.test/cache/main";
+      };
+    }))
+    (assertSomeFailed "darwin-bad-bind-interface" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        bindInterface = "too-long-interface-name";
+      };
+    }))
+    (assertSomeFailed "darwin-bad-bind-address" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        bindAddress = "0.0.0.0";
+      };
+    }))
+    (assertSomeFailed "darwin-bad-caffeinate-per-job-path" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+        caffeinatePerJob = true;
+        caffeinatePath = "caffeinate";
       };
     }))
     (assertSomeFailed "darwin-missing-server-url" (evalDarwin {
@@ -540,6 +595,8 @@ let
 
   darwinAgentCfg = darwinAgentEval.config;
   darwinAgentSvc = darwinAgentCfg.launchd.user.agents.garimpo-worker.serviceConfig;
+  darwinCacheOverrideCfg = darwinCacheOverrideEval.config;
+  darwinDisabledWithCachesCfg = darwinDisabledWithCachesEval.config;
   darwinDaemonCfg = darwinDaemonEval.config;
   darwinDaemonSvc = darwinDaemonCfg.launchd.daemons.garimpo-worker.serviceConfig;
   darwinDedicatedCfg = darwinDedicatedPresetEval.config;
@@ -557,6 +614,34 @@ let
 
   darwinStaticAssertions =
     assert hasCache darwinAgentCfg;
+    assert lib.assertMsg (
+      darwinAgentCfg.nix.settings.narinfo-cache-negative-ttl == 0
+    ) "darwin non-empty caches must default narinfo-cache-negative-ttl to 0";
+    assert lib.assertMsg (
+      darwinAgentCfg.nix.settings.fallback == true
+    ) "darwin non-empty caches must default fallback to true";
+    assert lib.assertMsg (
+      !(darwinDaemonCfg.nix.settings ? narinfo-cache-negative-ttl)
+    ) "darwin empty caches must omit narinfo-cache-negative-ttl";
+    assert lib.assertMsg (
+      !(darwinDaemonCfg.nix.settings ? fallback)
+    ) "darwin empty caches must omit fallback";
+    assert hasCache darwinCacheOverrideCfg;
+    assert lib.assertMsg (
+      darwinCacheOverrideCfg.nix.settings.narinfo-cache-negative-ttl == 60
+    ) "darwin explicit host narinfo-cache-negative-ttl must override lib.mkDefault";
+    assert lib.assertMsg (
+      darwinCacheOverrideCfg.nix.settings.fallback == false
+    ) "darwin explicit host fallback must override lib.mkDefault";
+    assert lib.assertMsg (
+      !(darwinDisabledWithCachesCfg.nix.settings ? extra-substituters)
+    ) "disabled darwin worker must not set extra-substituters";
+    assert lib.assertMsg (
+      !(darwinDisabledWithCachesCfg.nix.settings ? narinfo-cache-negative-ttl)
+    ) "disabled darwin worker must not set narinfo-cache-negative-ttl";
+    assert lib.assertMsg (
+      !(darwinDisabledWithCachesCfg.nix.settings ? fallback)
+    ) "disabled darwin worker must not set fallback";
     assert lib.all lib.id darwinBudgetFailures;
     assert lib.assertMsg (
       darwinBudgetedNix.Nice == 19
@@ -883,6 +968,28 @@ let
     in
     builtins.head agent.serviceConfig.ProgramArguments;
 
+  darwinOffClusterEval = assertAllPassed "darwin-off-cluster" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      serverUrl = "http://garimpo.tail174781.ts.net:50051";
+      cacheUrl = "https://cache.tail174781.ts.net";
+      bindInterface = "utun4";
+      bindAddress = "100.64.0.10";
+      caffeinatePerJob = true;
+      resources = {
+        nixCores = 4;
+        nixMaxJobs = 1;
+      };
+    };
+  });
+
+  darwinOffClusterLauncher =
+    let
+      agent = darwinOffClusterEval.config.launchd.user.agents.garimpo-worker;
+    in
+    builtins.head agent.serviceConfig.ProgramArguments;
+
   darwinModuleCheck =
     assert darwinStaticAssertions;
     pkgs.runCommand "garimpo-darwin-module-check"
@@ -959,7 +1066,26 @@ let
         grep -qF -- '--nix-gc-target-disk-percent] [70]' <<<"$result"
         grep -qF -- 'GARIMPO_WORKER_NIX_CORES=4' <<<"$result"
         grep -qF -- 'GARIMPO_WORKER_NIX_MAX_JOBS=1' <<<"$result"
+        grep -qF -- '--nix-cores] [4]' <<<"$result"
+        grep -qF -- '--nix-max-jobs] [1]' <<<"$result"
         test -d "$fake_home/Library/Application Support/garimpo-worker"
+
+        off_cluster_home="$TMPDIR/off-cluster-home"
+        mkdir -p "$off_cluster_home"
+        off_cluster_out="$(HOME="$off_cluster_home" ${darwinOffClusterLauncher})"
+        for wanted in \
+          "[--nix-cores] [4]" \
+          "[--nix-max-jobs] [1]" \
+          "[--cache-url] [https://cache.tail174781.ts.net]" \
+          "[--bind-interface] [utun4]" \
+          "[--bind-address] [100.64.0.10]" \
+          "[--caffeinate-per-job] [/usr/bin/caffeinate]" \
+          "GARIMPO_WORKER_CACHE_URL=https://cache.tail174781.ts.net"; do
+          if ! grep -qF -- "$wanted" <<<"$off_cluster_out"; then
+            echo "expected $wanted in off-cluster launcher output: $off_cluster_out" >&2
+            exit 1
+          fi
+        done
 
         darwin_gate_cmd="$(awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$result")"
         if [ -z "$darwin_gate_cmd" ] || [ ! -x "$darwin_gate_cmd" ]; then
@@ -1214,6 +1340,28 @@ let
           ];
           tokenFile = "/run/secrets/garimpo-worker-token";
           maxConcurrency = 2;
+        };
+      });
+
+      nixosCacheOverrideEval = assertAllPassed "nixos-cache-override" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          caches = [ testCache ];
+        };
+        nix.settings = {
+          narinfo-cache-negative-ttl = 60;
+          fallback = false;
+        };
+      });
+
+      nixosDisabledWithCachesEval = assertAllPassed "nixos-disabled-with-caches" (evalNixos {
+        services.garimpo-worker = {
+          enable = false;
+          package = fakeWorker;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          caches = [ testCache ];
         };
       });
 
@@ -1699,6 +1847,8 @@ let
       nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
       nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
       nixosAlwaysOnSlice = nixosAlwaysOnCfg.systemd.slices.garimpo-worker.sliceConfig;
+      nixosCacheOverrideCfg = nixosCacheOverrideEval.config;
+      nixosDisabledWithCachesCfg = nixosDisabledWithCachesEval.config;
 
       nixosDesktopCfg = nixosDesktopEval.config;
       nixosDesktopSvc = nixosDesktopCfg.systemd.services.garimpo-worker;
@@ -1808,6 +1958,34 @@ let
 
       nixosStaticAssertions =
         assert hasCache nixosAlwaysOnCfg;
+        assert lib.assertMsg (
+          nixosAlwaysOnCfg.nix.settings.narinfo-cache-negative-ttl == 0
+        ) "nixos non-empty caches must default narinfo-cache-negative-ttl to 0";
+        assert lib.assertMsg (
+          nixosAlwaysOnCfg.nix.settings.fallback == true
+        ) "nixos non-empty caches must default fallback to true";
+        assert lib.assertMsg (
+          !(nixosDesktopCfg.nix.settings ? narinfo-cache-negative-ttl)
+        ) "nixos empty caches must omit narinfo-cache-negative-ttl";
+        assert lib.assertMsg (
+          !(nixosDesktopCfg.nix.settings ? fallback)
+        ) "nixos empty caches must omit fallback";
+        assert hasCache nixosCacheOverrideCfg;
+        assert lib.assertMsg (
+          nixosCacheOverrideCfg.nix.settings.narinfo-cache-negative-ttl == 60
+        ) "nixos explicit host narinfo-cache-negative-ttl must override lib.mkDefault";
+        assert lib.assertMsg (
+          nixosCacheOverrideCfg.nix.settings.fallback == false
+        ) "nixos explicit host fallback must override lib.mkDefault";
+        assert lib.assertMsg (
+          !(nixosDisabledWithCachesCfg.nix.settings ? extra-substituters)
+        ) "disabled nixos worker must not set extra-substituters";
+        assert lib.assertMsg (
+          !(nixosDisabledWithCachesCfg.nix.settings ? narinfo-cache-negative-ttl)
+        ) "disabled nixos worker must not set narinfo-cache-negative-ttl";
+        assert lib.assertMsg (
+          !(nixosDisabledWithCachesCfg.nix.settings ? fallback)
+        ) "disabled nixos worker must not set fallback";
         assert lib.all lib.id nixosBudgetFailures;
         assert nixosAssertionBatchBaselinePasses;
         assert lib.all lib.id nixosBatchFailures;
@@ -2197,6 +2375,15 @@ let
             nativeBuildInputs = [ pkgs.gnugrep ];
           }
           ''
+            grep -qFx -- 'narinfo-cache-negative-ttl = 0' \
+              ${nixosAlwaysOnCfg.environment.etc."nix/nix.conf".source}
+            grep -qFx -- 'fallback = true' \
+              ${nixosAlwaysOnCfg.environment.etc."nix/nix.conf".source}
+            grep -qFx -- 'narinfo-cache-negative-ttl = 60' \
+              ${nixosCacheOverrideCfg.environment.etc."nix/nix.conf".source}
+            grep -qFx -- 'fallback = false' \
+              ${nixosCacheOverrideCfg.environment.etc."nix/nix.conf".source}
+
             argv="$(${nixosBudgetedSvc.serviceConfig.ExecStart} | head -n 1)"
             for wanted in \
               "[--budget-cores-millicores] [24000] [--budget-memory-mib] [40960]" \

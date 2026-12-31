@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -19,8 +19,12 @@ let matchDefaultBranchRuns;
 let normalizeDefaultBranch;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
+/** @type {typeof import("../src/lib/projects").projectHeaderStatus} */
+let projectHeaderStatus;
 /** @type {typeof import("../src/lib/projects").formatConfigSyncErrorPreview} */
 let formatConfigSyncErrorPreview;
+/** @type {typeof import("../src/lib/projects").fullConfigSyncErrorIfTruncated} */
+let fullConfigSyncErrorIfTruncated;
 /** @type {typeof import("../src/lib/projects").STARTER_CI_TEMPLATES} */
 let STARTER_CI_TEMPLATES;
 /** @type {typeof import("../src/lib/projects").starterCiTemplate} */
@@ -35,11 +39,7 @@ let projectOverviewPage;
 let createRawSnippet;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   ({
@@ -49,7 +49,9 @@ before(async () => {
     matchDefaultBranchRuns,
     normalizeDefaultBranch,
     projectStatus,
+    projectHeaderStatus,
     formatConfigSyncErrorPreview,
+    fullConfigSyncErrorIfTruncated,
     STARTER_CI_TEMPLATES,
     starterCiTemplate,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
@@ -168,6 +170,41 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.equal(normalizeDefaultBranch("   "), "main");
   });
 
+  it("derives projectHeaderStatus across all readiness states and rejects non-booleans", () => {
+    assert.deepEqual(projectHeaderStatus({ enabled: true, appVisible: true }), {
+      kind: "enabled",
+      label: "Enabled",
+      tone: "ok",
+      canDispatch: true,
+    });
+    assert.deepEqual(projectHeaderStatus({ enabled: true, appVisible: false }), {
+      kind: "app_access_needed",
+      label: "App access needed",
+      tone: "error",
+      canDispatch: false,
+    });
+    assert.deepEqual(projectHeaderStatus({ enabled: false, appVisible: true }), {
+      kind: "disabled",
+      label: "Disabled",
+      tone: "neutral",
+      canDispatch: false,
+    });
+    assert.deepEqual(projectHeaderStatus({ enabled: false, appVisible: false }), {
+      kind: "disabled",
+      label: "Disabled",
+      tone: "neutral",
+      canDispatch: false,
+    });
+    assert.throws(
+      () => projectHeaderStatus(/** @type {any} */ ({ enabled: true })),
+      /project\.appVisible must be a boolean/,
+    );
+    assert.throws(
+      () => projectHeaderStatus(/** @type {any} */ ({ enabled: "yes", appVisible: true })),
+      /project\.enabled must be a boolean/,
+    );
+  });
+
   it("prioritizes config_sync_error over ready/unchecked and truncates multiline previews", () => {
     assert.deepEqual(
       projectStatus({
@@ -224,6 +261,12 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.throws(() => formatConfigSyncErrorPreview("ab", 0), RangeError);
     const truncated = formatConfigSyncErrorPreview("a".repeat(200), 20);
     assert.equal(truncated, `${"a".repeat(19)}…`);
+    assert.equal(fullConfigSyncErrorIfTruncated(null), null);
+    assert.equal(fullConfigSyncErrorIfTruncated("  \n "), null);
+    assert.equal(fullConfigSyncErrorIfTruncated(` ${"a".repeat(140)}\n`), null);
+    assert.equal(fullConfigSyncErrorIfTruncated(` ${"a".repeat(141)}\n`), "a".repeat(141));
+    const multiline = `line 1\n  ${"b".repeat(140)}`;
+    assert.equal(fullConfigSyncErrorIfTruncated(multiline), multiline);
   });
 
   it("rejects duplicate IDs, corrupt inputs, and oversized slices", () => {
@@ -436,11 +479,7 @@ describe("projects page server loader with ListRuns", () => {
     previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
     process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
 
-    loaderVite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    loaderVite = await createTestViteServer({ appType: "custom" });
     ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
       "/src/routes/projects/+page.server.ts",
     ));
@@ -883,7 +922,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
 
     assert.match(body, /garimpo\.toml sync failed for 1 project/);
-    assert.match(body, /CI schedules, fuzzing, mutation, and observability settings may be stale/);
+    assert.match(body, /CI schedules, fuzzing, and mutation settings may be stale/);
     assert.match(body, /Inspect garimpo/);
     assert.match(body, />Config sync failed</);
     assert.doesNotMatch(body, />Ready</);
@@ -1150,8 +1189,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.doesNotMatch(body, /href="\/projects\/garimpo\/fuzzing"/);
     assert.doesNotMatch(body, /trusted:/);
     assert.doesNotMatch(body, /labels:/);
-    assert.doesNotMatch(body, /<p[^>]*>[^<]*Shadow mode:/);
-    assert.match(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.doesNotMatch(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.match(body, /<p[^>]*>[^<]*Shadow mode: posts neutral GitHub checks immediately/);
     assert.match(body, />Shadow</);
     assert.match(body, /aria-label="Run garimpo"/);
     assert.match(body, /<button[^>]*disabled[^>]*aria-label="Run elo"/);
@@ -1160,6 +1199,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
   it("renders /projects/[slug] header Run now button with readiness states", () => {
     const child = createRawSnippet(() => ({ render: () => "<div>child</div>" }));
     const context = new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]);
+    const escapedSettingsUrl = GITHUB_APP_SETTINGS_URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const settingsUrlPattern = new RegExp(escapedSettingsUrl);
 
     const ready = render(projectLayout, {
       context,
@@ -1188,9 +1229,16 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
     assert.match(
       ready.body,
-      /<button[^>]*aria-label="Run now for garimpo"[^>]*>(?:<!--.*?-->|\s)*Run now/,
+      new RegExp(
+        '<button[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for garimpo"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Run now",
+      ),
     );
     assert.doesNotMatch(ready.body, /<button[^>]*disabled[^>]*aria-label="Run now for garimpo"/);
+    assert.match(ready.body, />Enabled</);
+    assert.doesNotMatch(ready.body, />App access needed</);
+    assert.doesNotMatch(ready.body, /GitHub App access needed/);
+    assert.doesNotMatch(ready.body, settingsUrlPattern);
 
     const disabledProject = render(projectLayout, {
       context,
@@ -1217,7 +1265,51 @@ describe("projects page default-branch health and GitOps sync UI", () => {
         children: child,
       },
     });
-    assert.match(disabledProject.body, /<button[^>]*disabled[^>]*aria-label="Run now for paused"/);
+    assert.match(
+      disabledProject.body,
+      /<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for paused"/,
+    );
+    assert.match(disabledProject.body, />Disabled</);
+    assert.doesNotMatch(disabledProject.body, />App access needed</);
+    assert.doesNotMatch(disabledProject.body, /GitHub App access needed/);
+    assert.doesNotMatch(disabledProject.body, settingsUrlPattern);
+
+    const disabledInvisible = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "4",
+            publicId: "prj_04",
+            slug: "paused-invisible",
+            repository: "lorenzolfm/paused-invisible",
+            defaultBranch: "main",
+            visibility: "private",
+            mode: "gate",
+            enabled: false,
+            appVisible: false,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(
+      disabledInvisible.body,
+      new RegExp(
+        '<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*' +
+          'aria-label="Run now for paused-invisible"',
+      ),
+    );
+    assert.match(disabledInvisible.body, />Disabled</);
+    assert.doesNotMatch(disabledInvisible.body, />App access needed</);
+    assert.doesNotMatch(disabledInvisible.body, /GitHub App access needed/);
+    assert.doesNotMatch(disabledInvisible.body, settingsUrlPattern);
 
     const invisibleProject = render(projectLayout, {
       context,
@@ -1234,8 +1326,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
             enabled: true,
             appVisible: false,
             managedInGit: true,
-            configSyncError: null,
-            configSyncErrorAt: null,
+            configSyncError: "garimpo.toml parse error",
+            configSyncErrorAt: "2026-12-20T00:00:00.000Z",
             badgeToken: null,
           },
           fuzzTargetCount: 0,
@@ -1246,7 +1338,82 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
     assert.match(
       invisibleProject.body,
-      /<button[^>]*disabled[^>]*aria-label="Run now for invisible"/,
+      /<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for invisible"/,
+    );
+    assert.match(invisibleProject.body, />App access needed</);
+    assert.doesNotMatch(invisibleProject.body, />Enabled</);
+    assert.match(invisibleProject.body, /GitHub App access needed/);
+    assert.match(invisibleProject.body, /lorenzolfm\/invisible/);
+    assert.match(
+      invisibleProject.body,
+      new RegExp(
+        `<a[^>]*href="${escapedSettingsUrl}"` +
+          `[^>]*rel="noreferrer"[^>]*target="_blank"[^>]*>` +
+          `(?:<!--.*?-->|\\s)*Open GitHub App settings`,
+      ),
+    );
+    assert.match(invisibleProject.body, /garimpo\.toml sync failed/);
+  });
+
+  it("aligns overview Fuzzing variant and Scheduled CI Button links", () => {
+    const healthy = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo" },
+          fuzzTargetCount: 2,
+          unacknowledgedCrashCount: 0,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+        },
+      },
+    });
+    assert.match(
+      healthy.body,
+      new RegExp(
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-9\\b[^"]*"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
+      ),
+    );
+    assert.doesNotMatch(healthy.body, /bg-status-warning-bg/);
+
+    for (const [href, label] of [
+      ["/runs?project=garimpo&amp;trigger=schedule", "Scheduled runs"],
+      ["/schedule?project=garimpo&amp;book=0", "View schedule"],
+    ]) {
+      const escapedHref = href.replaceAll("/", "\\/").replaceAll("?", "\\?");
+      assert.match(
+        healthy.body,
+        new RegExp(
+          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\brounded-control\\b` +
+            `[^"]*\\bbg-surface-subtle\\b[^"]*\\bpx-3\\.5\\b[^"]*\\bpy-1\\.5\\b` +
+            `[^"]*\\bmin-h-9\\b[^"]*"[^>]*>(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
+        ),
+      );
+    }
+
+    const withCrashes = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo" },
+          fuzzTargetCount: 2,
+          unacknowledgedCrashCount: 3,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+        },
+      },
+    });
+    assert.match(
+      withCrashes.body,
+      new RegExp(
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-status-warning-bg\\b[^"]*\\bmin-h-9\\b[^"]*"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
+      ),
     );
   });
 });
@@ -1331,11 +1498,7 @@ describe("project detail layout server loader", () => {
     );
     const previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
     process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
-    const layoutVite = await createServer({
-      logLevel: "error",
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
-    });
+    const layoutVite = await createTestViteServer({ appType: "custom" });
     try {
       const { load } = await layoutVite.ssrLoadModule(
         "/src/routes/projects/[slug]/+layout.server.ts",

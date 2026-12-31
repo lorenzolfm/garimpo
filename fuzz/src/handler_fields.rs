@@ -1,3 +1,47 @@
+#[derive(Debug, Clone, Copy, arbitrary::Arbitrary)]
+enum UuidFormat {
+    Hyphenated,
+    Compact,
+    Braced,
+    BracedCompact,
+}
+
+#[derive(Debug, arbitrary::Arbitrary)]
+enum UuidInput {
+    V7 { bytes: [u8; 16], format: UuidFormat, uppercase: bool },
+    Any { bytes: [u8; 16], format: UuidFormat, uppercase: bool },
+    Raw(String),
+}
+
+impl UuidInput {
+    fn into_wire(self) -> String {
+        match self {
+            Self::V7 { mut bytes, format, uppercase } => {
+                bytes[6] = (bytes[6] & 0x0f) | 0x70;
+                bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                format_uuid(uuid::Uuid::from_bytes(bytes), format, uppercase)
+            },
+            Self::Any { bytes, format, uppercase } => {
+                format_uuid(uuid::Uuid::from_bytes(bytes), format, uppercase)
+            },
+            Self::Raw(wire) => wire,
+        }
+    }
+}
+
+fn format_uuid(uuid: uuid::Uuid, format: UuidFormat, uppercase: bool) -> String {
+    let mut text = match format {
+        UuidFormat::Hyphenated => uuid.hyphenated().to_string(),
+        UuidFormat::Compact => uuid.simple().to_string(),
+        UuidFormat::Braced => uuid.braced().to_string(),
+        UuidFormat::BracedCompact => format!("{{{}}}", uuid.simple()),
+    };
+    if uppercase {
+        text.make_ascii_uppercase();
+    }
+    text
+}
+
 #[derive(Debug, arbitrary::Arbitrary)]
 enum Input {
     Text(String),
@@ -6,7 +50,7 @@ enum Input {
     Integer(i32),
     Bigint(i64),
     Tautology(bool),
-    Uuid(String),
+    Uuid(UuidInput),
 }
 
 pub fn run(data: &[u8]) {
@@ -52,6 +96,7 @@ pub fn run(data: &[u8]) {
             assert_eq!(database::types::Tautology::try_from(wire).is_ok(), wire);
         },
         Input::Uuid(wire) => {
+            let wire = wire.into_wire();
             let parsed = wire.parse::<database::types::Uuidv7>();
             match postgres_reads(&wire) {
                 None => {
@@ -99,4 +144,46 @@ fn postgres_reads(wire: &str) -> Option<uuid::Uuid> {
         return None;
     }
     uuid::Uuid::try_parse(&digits).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn structured_v7_uuid_formats_reach_uuidv7_ok_path() {
+        let bytes = [0x12; 16];
+        for format in [
+            crate::handler_fields::UuidFormat::Hyphenated,
+            crate::handler_fields::UuidFormat::Compact,
+            crate::handler_fields::UuidFormat::Braced,
+            crate::handler_fields::UuidFormat::BracedCompact,
+        ] {
+            for uppercase in [false, true] {
+                let wire =
+                    crate::handler_fields::UuidInput::V7 { bytes, format, uppercase }.into_wire();
+                assert!(wire.parse::<database::types::Uuidv7>().is_ok(), "{wire}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_v7_and_raw_uuid_variants_reach_error_paths() {
+        let mut non_v7 = [0x12; 16];
+        non_v7[6] = 0x40;
+        non_v7[8] = 0x80;
+        let wire = crate::handler_fields::UuidInput::Any {
+            bytes: non_v7,
+            format: crate::handler_fields::UuidFormat::Hyphenated,
+            uppercase: false,
+        }
+        .into_wire();
+        assert_eq!(
+            wire.parse::<database::types::Uuidv7>(),
+            Err(database::types::Uuidv7TextError::NotUuidv7(database::types::NotUuidv7))
+        );
+        let raw = crate::handler_fields::UuidInput::Raw("not-a-uuid".to_owned()).into_wire();
+        assert_eq!(
+            raw.parse::<database::types::Uuidv7>(),
+            Err(database::types::Uuidv7TextError::NotUuid)
+        );
+    }
 }

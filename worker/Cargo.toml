@@ -12,6 +12,7 @@ aho-corasick = { workspace = true }
 artifacts = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
+hyper-util = { workspace = true }
 json_logging = { workspace = true }
 nix_cache_core = { workspace = true }
 project_config = { workspace = true }
@@ -22,6 +23,7 @@ rustix = { workspace = true, features = ["fs", "param", "process", "system"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+socket2 = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = [
   "fs",
@@ -39,6 +41,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
 tonic = { workspace = true, features = ["channel"] }
 tonic-prost = { workspace = true }
+tower = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
@@ -49,7 +52,6 @@ zstd = { workspace = true }
 proto_build = { workspace = true }
 
 [dev-dependencies]
-hyper-util = { workspace = true }
 rustix = { workspace = true, features = ["time"] }
 tokio = { workspace = true, features = ["test-util"] }
 tonic = { workspace = true, features = ["server"] }

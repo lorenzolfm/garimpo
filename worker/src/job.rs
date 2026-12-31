@@ -3357,24 +3357,96 @@ fn select_nix_build_plan(
     }
 }
 
-fn append_nix_config_cores(
+fn append_nix_config_limits(
     existing: Option<String>,
-    assigned_cores: Option<std::num::NonZeroU32>,
+    cores: Option<std::num::NonZeroU32>,
+    max_jobs: Option<std::num::NonZeroU32>,
 ) -> Option<String> {
-    let Some(cores) = assigned_cores else {
+    let mut lines = Vec::new();
+    if let Some(cores) = cores {
+        lines.push(format!("cores = {}", cores.get()));
+    }
+    if let Some(max_jobs) = max_jobs {
+        lines.push(format!("max-jobs = {}", max_jobs.get()));
+    }
+    if lines.is_empty() {
         return existing;
-    };
-    let line = format!("cores = {}", cores.get());
+    }
+    let appended = lines.join("\n");
     Some(match existing {
         Some(mut current) if !current.is_empty() => {
             if !current.ends_with('\n') {
                 current.push('\n');
             }
-            current.push_str(&line);
+            current.push_str(&appended);
             current
         },
-        _ => line,
+        _ => appended,
     })
+}
+
+fn effective_nix_cores(
+    local_nix_cores: Option<std::num::NonZeroU32>,
+    server_assigned_cores: Option<std::num::NonZeroU32>,
+) -> Option<std::num::NonZeroU32> {
+    match (local_nix_cores, server_assigned_cores) {
+        (Some(local), Some(assigned)) => Some(local.min(assigned)),
+        (Some(local), None) => Some(local),
+        (None, Some(assigned)) => Some(assigned),
+        (None, None) => None,
+    }
+}
+
+struct SleepInhibitGuard {
+    child: Option<tokio::process::Child>,
+}
+
+impl SleepInhibitGuard {
+    async fn start(caffeinate_path: Option<&std::path::Path>) -> Self {
+        let Some(path) = caffeinate_path else {
+            return Self { child: None };
+        };
+        let on_ac_power = if cfg!(target_os = "macos") {
+            crate::macos_power::check_ac_power().await != Some(false)
+        } else {
+            true
+        };
+        Self::start_with_ac_power(Some(path), on_ac_power)
+    }
+
+    fn start_with_ac_power(caffeinate_path: Option<&std::path::Path>, on_ac_power: bool) -> Self {
+        let Some(path) = caffeinate_path else {
+            return Self { child: None };
+        };
+        let mut cmd = tokio::process::Command::new(path);
+        cmd.arg("-i");
+        if on_ac_power {
+            cmd.arg("-s");
+        }
+        cmd.args(["-w", &std::process::id().to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match cmd.spawn() {
+            Ok(child) => Self { child: Some(child) },
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "could not start per-job caffeinate"
+                );
+                Self { child: None }
+            },
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.start_kill());
+            drop(child.wait().await);
+        }
+    }
 }
 
 fn proto_worker_arch_from_nix_system(system: crate::NixSystem) -> crate::proto::WorkerArchInput {
@@ -6558,7 +6630,10 @@ async fn run_flake_probe(
     result
 }
 
-fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<String> {
+fn substituter_config(
+    assignment: &crate::proto::LeasedJobAssignment,
+    cache_origin: Option<&crate::machines::CacheOrigin>,
+) -> Option<String> {
     use base64::Engine as _;
     let cache = assignment.cache_substituter.as_ref()?;
     let name = assignment.project.as_ref()?.cache_name.as_deref()?;
@@ -6579,11 +6654,12 @@ fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<
     {
         return None;
     }
-    let machines = crate::machines::served(&assignment.cache_machines, cache);
-    let mut urls = vec![cache.url.as_str()];
+    let primary_url = crate::machines::reachable_url(&cache.url, cache_origin)?;
+    let machines = crate::machines::served(&assignment.cache_machines, cache, cache_origin);
+    let mut urls = vec![primary_url.as_str()];
     let mut keys = vec![cache.public_key.as_str()];
     for machine in &machines {
-        urls.push(machine.url);
+        urls.push(machine.url.as_str());
         keys.push(machine.public_key);
     }
     Some(format!(
@@ -6660,24 +6736,34 @@ async fn execute_in_mode(
     ))
     .await;
     let assigned_cores_max = crate::options::BUDGET_CORES_MILLICORES_MAX / 1_000;
-    let assigned_cores = (!context.options.is_deploy_worker())
+    let server_cores = (!context.options.is_deploy_worker())
         .then_some(assignment.assigned_cores)
         .flatten()
         .and_then(|raw| std::num::NonZeroU32::new(raw.min(assigned_cores_max)));
+    let assigned_cores = if context.options.is_deploy_worker() {
+        None
+    } else {
+        effective_nix_cores(context.options.nix_cores, server_cores)
+    };
+    let cache_origin = context.options.cache_url.as_ref();
+    let substituters = if context.options.is_deploy_worker() {
+        None
+    } else {
+        substituter_config(assignment, cache_origin)
+    };
+    let downloads_from_cache = substituters.is_some();
     let mut runtime_env = context.runtime_env.clone();
     runtime_env.nix_config = if context.options.is_deploy_worker() {
         Some(DEPLOY_NIX_CONFIG.to_owned())
     } else {
-        append_nix_config_cores(substituter_config(assignment), assigned_cores)
+        append_nix_config_limits(substituters, assigned_cores, context.options.nix_max_jobs)
     };
-    if runtime_env.nix_config.is_some()
-        && !context.options.is_deploy_worker()
-        && let Some(cache) = &assignment.cache_substituter
-    {
-        let machines: Vec<String> = crate::machines::served(&assignment.cache_machines, cache)
-            .into_iter()
-            .map(|machine| format!("`{}`", machine.name))
-            .collect();
+    if downloads_from_cache && let Some(cache) = &assignment.cache_substituter {
+        let machines: Vec<String> =
+            crate::machines::served(&assignment.cache_machines, cache, cache_origin)
+                .into_iter()
+                .map(|machine| format!("`{}`", machine.name))
+                .collect();
         if !machines.is_empty() {
             logs.system(&format!(
                 "this job may download Nix builds that these machines made, instead of building \
@@ -7815,57 +7901,6 @@ async fn check_origins(
     }
 }
 
-struct SleepInhibitGuard {
-    child: Option<tokio::process::Child>,
-}
-
-impl SleepInhibitGuard {
-    async fn start(caffeinate_path: Option<&std::path::Path>) -> Self {
-        let Some(path) = caffeinate_path else {
-            return Self { child: None };
-        };
-        let on_ac_power = if cfg!(target_os = "macos") {
-            crate::macos_power::check_ac_power().await != Some(false)
-        } else {
-            true
-        };
-        Self::start_with_ac_power(Some(path), on_ac_power)
-    }
-
-    fn start_with_ac_power(caffeinate_path: Option<&std::path::Path>, on_ac_power: bool) -> Self {
-        let Some(path) = caffeinate_path else {
-            return Self { child: None };
-        };
-        let mut cmd = tokio::process::Command::new(path);
-        cmd.arg("-i");
-        if on_ac_power {
-            cmd.arg("-s");
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        match cmd.spawn() {
-            Ok(child) => Self { child: Some(child) },
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "could not start per-job caffeinate"
-                );
-                Self { child: None }
-            },
-        }
-    }
-
-    async fn stop(mut self) {
-        if let Some(mut child) = self.child.take() {
-            drop(child.start_kill());
-            drop(child.wait().await);
-        }
-    }
-}
-
 #[cfg(test)]
 async fn run_with_backend<B: JobBackend>(
     context: &std::sync::Arc<crate::agent::Context>,
@@ -7956,8 +7991,12 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         };
         let upstream_keys =
             crate::cache_push::UpstreamKeys::parse(&assignment.cache_upstream_public_keys);
-        let machines = crate::machines::Machines::parse(&assignment.cache_machines);
-        let cache_url = assignment.cache_substituter.as_ref().map(|cache| cache.url.clone());
+        let cache_origin = context.options.cache_url.as_ref();
+        let machines = crate::machines::Machines::parse(&assignment.cache_machines, cache_origin);
+        let cache_url = assignment
+            .cache_substituter
+            .as_ref()
+            .and_then(|cache| crate::machines::reachable_url(&cache.url, cache_origin));
         let cache_push_name = cache_push_target(assignment);
         let (raw_ending, built) = match (&raw_ending, &exec_stats.executed) {
             (
@@ -8052,7 +8091,6 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             leave_alone(context, &turn).await;
             remove_scratch(scratch.clone()).await;
         }
-        sleep_inhibit.stop().await;
         drop(turn);
         drop(logs);
         let logs_wait = if matches!(
@@ -8175,6 +8213,7 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             Ending::Abandon(_) => (false, RunOutcome::Finished),
         };
         drop(stopper);
+        sleep_inhibit.stop().await;
         if let FlakeObservation::Probe(key) = flake
             && reported
             && !context.shutdown.is_cancelled()
@@ -9279,6 +9318,14 @@ mod tests {
             std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReportRunFlakeChecksRequest>>>,
         released: std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReleaseLeaseRequest>>>,
         down_until: Option<tokio::time::Instant>,
+        caffeinate_pid_file: Option<std::path::PathBuf>,
+        awake_at_completion: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    fn is_process_alive(pid_file: &std::path::Path) -> bool {
+        let pid = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+        let pid = rustix::process::Pid::from_raw(pid).unwrap();
+        rustix::process::test_kill_process(pid).is_ok()
     }
 
     impl MockJobBackend {
@@ -9339,6 +9386,9 @@ mod tests {
             request: crate::proto::CompleteJobRequest,
         ) -> impl std::future::Future<Output = crate::job::CompleteResult> + Send {
             self.completed.lock().unwrap().push(request);
+            if let Some(pid_file) = &self.caffeinate_pid_file {
+                self.awake_at_completion.lock().unwrap().push(is_process_alive(pid_file));
+            }
             std::future::ready(
                 if self.down_until.is_some_and(|up| tokio::time::Instant::now() < up) {
                     Err(tonic::Status::unavailable("connection refused"))
@@ -9398,6 +9448,11 @@ mod tests {
             job_timeout: std::time::Duration::from_secs(60),
             nix_binary,
             nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
+            nix_cores: None,
+            nix_max_jobs: None,
+            cache_url: None,
+            bind_interface: None,
+            bind_address: None,
             caffeinate_per_job: None,
             memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
             ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
@@ -9489,6 +9544,11 @@ mod tests {
                 job_timeout: std::time::Duration::from_secs(60),
                 nix_binary,
                 nix_eval_jobs_binary,
+                nix_cores: None,
+                nix_max_jobs: None,
+                cache_url: None,
+                bind_interface: None,
+                bind_address: None,
                 caffeinate_per_job: None,
                 memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
                 ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
@@ -9662,7 +9722,7 @@ mod tests {
                 url: url.to_owned(),
                 public_key: public_key.to_owned(),
             });
-            crate::job::substituter_config(&assignment)
+            crate::job::substituter_config(&assignment, None)
         };
         let settings = config(url, &key).unwrap();
         assert!(settings.contains("require-sigs = true"));
@@ -9700,7 +9760,7 @@ mod tests {
             url: url.to_owned(),
             public_key: key("main", 1),
         });
-        let plain = crate::job::substituter_config(&lease).unwrap();
+        let plain = crate::job::substituter_config(&lease, None).unwrap();
         let served =
             |url: &str| Some(crate::proto::cache_machine::Access::ServedUrl(url.to_owned()));
         let machine = crate::proto::CacheMachine {
@@ -9709,7 +9769,7 @@ mod tests {
             access: served(&format!("{url}/machines/desktop")),
         };
         lease.cache_machines = vec![machine.clone()];
-        let config = crate::job::substituter_config(&lease).unwrap();
+        let config = crate::job::substituter_config(&lease, None).unwrap();
         let substituters = format!("extra-substituters = {url} {url}/machines/desktop\n");
         let keys = format!(
             "extra-trusted-public-keys = {} {}\nrequire-sigs = true\n",
@@ -9717,6 +9777,12 @@ mod tests {
             key("desktop-1", 2)
         );
         assert!(config.starts_with(&format!("{substituters}{keys}")), "{config}");
+
+        let origin = crate::machines::CacheOrigin::parse("https://cache.tail.ts.net").unwrap();
+        let overridden = crate::job::substituter_config(&lease, Some(&origin)).unwrap();
+        let expected_sub = "extra-substituters = https://cache.tail.ts.net/cache/main \
+                            https://cache.tail.ts.net/cache/main/machines/desktop\n";
+        assert!(overridden.starts_with(&format!("{expected_sub}{keys}")), "{overridden}");
 
         for access in [
             None,
@@ -9727,7 +9793,7 @@ mod tests {
             served(&format!("{url}/machines/desktop https://evil.example")),
         ] {
             lease.cache_machines = vec![crate::proto::CacheMachine { access, ..machine.clone() }];
-            assert_eq!(crate::job::substituter_config(&lease).as_ref(), Some(&plain));
+            assert_eq!(crate::job::substituter_config(&lease, None).as_ref(), Some(&plain));
         }
         let refused: [fn(&mut crate::proto::CacheMachine); 3] = [
             |machine| machine.name.push_str("\nrequire-sigs = false"),
@@ -9738,8 +9804,92 @@ mod tests {
             let mut changed = machine.clone();
             change(&mut changed);
             lease.cache_machines = vec![changed];
-            assert_eq!(crate::job::substituter_config(&lease).as_ref(), Some(&plain));
+            assert_eq!(crate::job::substituter_config(&lease, None).as_ref(), Some(&plain));
         }
+    }
+
+    #[test]
+    fn nix_limits_populate_nix_config_with_or_without_cache_and_clamp_server_cores() {
+        let nz = |n: u32| std::num::NonZeroU32::new(n);
+
+        assert_eq!(crate::job::effective_nix_cores(nz(4), nz(8)), nz(4));
+        assert_eq!(crate::job::effective_nix_cores(nz(4), nz(2)), nz(2));
+        assert_eq!(crate::job::effective_nix_cores(nz(4), None), nz(4));
+        assert_eq!(crate::job::effective_nix_cores(None, nz(6)), nz(6));
+        assert_eq!(crate::job::effective_nix_cores(None, None), None);
+
+        assert_eq!(
+            crate::job::append_nix_config_limits(None, nz(4), nz(1)).as_deref(),
+            Some("cores = 4\nmax-jobs = 1")
+        );
+        assert_eq!(
+            crate::job::append_nix_config_limits(
+                Some("extra-substituters = https://cache.tail.ts.net/cache/main".to_owned()),
+                nz(2),
+                nz(1),
+            )
+            .as_deref(),
+            Some(
+                "extra-substituters = https://cache.tail.ts.net/cache/main\ncores = 2\n\
+                 max-jobs = 1"
+            )
+        );
+        assert_eq!(crate::job::append_nix_config_limits(None, None, None), None);
+
+        let runtime = crate::secrets::WorkerRuntimeEnv {
+            nix_config: crate::job::append_nix_config_limits(None, nz(4), nz(1)),
+            ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
+        };
+        let scrubbed = crate::secrets::ScrubbedEnv::build(
+            &runtime,
+            std::path::Path::new("/tmp/home"),
+            std::path::Path::new("/tmp/tmp"),
+            &std::collections::BTreeMap::new(),
+            &[],
+            true,
+        );
+        let vars: std::collections::BTreeMap<String, String> =
+            scrubbed.into_vars().into_iter().collect();
+        assert_eq!(vars.get("NIX_CONFIG").map(String::as_str), Some("cores = 4\nmax-jobs = 1"));
+    }
+
+    #[tokio::test]
+    async fn sleep_inhibit_guard_spawns_caffeinate_with_i_and_stops_on_completion() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-sleep-inhibit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("started");
+        let script = dir.join("fake-caffeinate");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s' \"$*\" > {}\nexec sleep 60\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let noop = crate::job::SleepInhibitGuard::start(None).await;
+        assert!(noop.child.is_none());
+        noop.stop().await;
+
+        let guard = crate::job::SleepInhibitGuard::start(Some(&script)).await;
+        let pid = guard.child.as_ref().and_then(tokio::process::Child::id).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("-i -s -w {}", std::process::id())
+        );
+
+        guard.stop().await;
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        if std::path::Path::new("/proc").exists() {
+            assert!(!proc_dir.exists(), "expected caffeinate child {pid} to be stopped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10530,6 +10680,44 @@ command = "touch {dir}/late-started"
             &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
         );
         (format!("file://{}", repos.display()), sha)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_keeps_the_machine_awake_until_its_result_is_reported() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("garimpo-awake-job-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (git_base, sha) = setup_flake_bare_repo(&root);
+        let pid_file = root.join("caffeinate.pid");
+        let caffeinate = root.join("fake-caffeinate");
+        let script = format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid_file.display());
+        std::fs::write(&caffeinate, script).unwrap();
+        std::fs::set_permissions(&caffeinate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wait = format!("while [ ! -s '{}' ]; do sleep 0.05; done", pid_file.display());
+        let mut context = test_step_context(
+            &root.join("state"),
+            git_base,
+            vec!["sh".to_owned(), "-c".to_owned(), wait],
+            "/nonexistent/garimpo-no-nix".to_owned(),
+        );
+        std::sync::Arc::get_mut(&mut context).unwrap().options.caffeinate_per_job =
+            Some(caffeinate);
+        let backend = MockJobBackend {
+            caffeinate_pid_file: Some(pid_file.clone()),
+            ..MockJobBackend::default()
+        };
+        crate::job::run_with_backend(
+            &context,
+            test_assignment(10, 1, 100, &sha, None),
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
+        assert_eq!(*backend.awake_at_completion.lock().unwrap(), [true]);
+        assert!(!is_process_alive(&pid_file));
+        context.flake_probes.drain().await;
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -16243,7 +16431,10 @@ image = "alpine:3.21"
         while !marker.exists() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "-i -s");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("-i -s -w {}", std::process::id())
+        );
 
         ac_guard.stop().await;
         if std::path::Path::new("/proc").exists() {
@@ -16259,7 +16450,10 @@ image = "alpine:3.21"
         while !marker.exists() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "-i");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!("-i -w {}", std::process::id())
+        );
         batt_guard.stop().await;
 
         let _ = std::fs::remove_dir_all(&dir);

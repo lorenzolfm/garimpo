@@ -41,7 +41,6 @@ let
 
   embeddedBy = {
     ".".settings = at ".env";
-    analyst.browserScripts = at "analyst/src/browser";
     database_runtime.migrations = at "migrations";
   };
   cratesWithTheirFiles =
@@ -58,7 +57,6 @@ let
     inherit tests;
     examples = at "examples";
     garimpoToml = at "garimpo.toml";
-    probeCases = at "sentinel/tests/probes.toml";
   };
 
   frontend = fileset.maybeMissing (at "frontend");
@@ -69,7 +67,6 @@ let
     lineWidth.files = fileset.difference root (present [
       "README.md"
       "docs"
-      "examples/loops/recordings"
       "fuzz/corpus"
       "frontend/package-lock.json"
       "prototypes"
@@ -119,13 +116,13 @@ let
   };
 
   programs = {
-    analyst = package "garimpo-analyst";
     server = package "garimpo";
     web = {
       inherit proto;
       frontend = fileset.difference frontend (present [
         "frontend/.prettierignore"
         "frontend/.prettierrc"
+        "frontend/scripts/run-tests.js"
         "frontend/tests"
       ]);
     };
@@ -156,7 +153,6 @@ let
     "nix"
     "prototypes"
     "scripts/check-quickstart.py"
-    "scripts/check-sentinel-probes.py"
     "scripts/fake-control-plane.py"
     "scripts/fake-github.py"
     "scripts/test-quickstart.py"

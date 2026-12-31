@@ -94,7 +94,12 @@
           {/if}
         </p>
       </div>
-      <Button href={`/projects/${slug}/fuzzing`} variant="warning" size="sm" class="min-h-9">
+      <Button
+        href={`/projects/${slug}/fuzzing`}
+        variant={unackedCount > 0 ? "warning" : "secondary"}
+        size="sm"
+        class="min-h-9"
+      >
         Open Fuzzing tab
       </Button>
     </div>
@@ -121,23 +126,22 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <a
+        <Button
           href={`/runs?project=${encodeURIComponent(slug)}&trigger=schedule`}
-          class="inline-flex min-h-9 items-center rounded-control border border-border-control
-                 bg-surface-subtle px-3 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-fg-secondary hover:bg-surface-elevated"
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
         >
           Scheduled runs
-        </a>
-        <a
+        </Button>
+        <Button
           href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
-          class="inline-flex min-h-9 items-center rounded-control border
-                 border-border-control bg-surface-subtle px-3.5 text-xs font-semibold
-                 text-fg-primary transition-colors hover:border-fg-secondary
-                 hover:bg-surface-elevated"
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
         >
           View schedule
-        </a>
+        </Button>
       </div>
     </div>
 
