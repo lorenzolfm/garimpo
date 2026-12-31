@@ -88,7 +88,6 @@ diesel_ids!(
     RunAnnotationId(i64) as BigInt,
     McpTokenId(i64) as BigInt,
     InsightId(i64) as BigInt,
-    IntegrationReadId(i64) as BigInt,
     NixCacheId(i64) as BigInt,
     NixCacheNarId(i64) as BigInt,
     NixCacheNarinfoId(i64) as BigInt,
@@ -103,10 +102,6 @@ diesel_ids!(
     ProjectProbeId(i64) as BigInt,
     DataSourceId(i64) as BigInt,
     DataSourceFeedId(i64) as BigInt,
-    AnalystId(i64) as BigInt,
-    AnalysisId(i64) as BigInt,
-    AnalystInsightId(i64) as BigInt,
-    ProbeProposalId(i64) as BigInt,
     FixWatchId(i64) as BigInt,
 );
 
@@ -126,7 +121,6 @@ positive_ids!(
     RunAnnotationId,
     McpTokenId,
     InsightId,
-    IntegrationReadId,
     NixCacheId,
     NixCacheNarId,
     NixCacheNarinfoId,
@@ -141,10 +135,6 @@ positive_ids!(
     ProjectProbeId,
     DataSourceId,
     DataSourceFeedId,
-    AnalystId,
-    AnalysisId,
-    AnalystInsightId,
-    ProbeProposalId,
     FixWatchId,
     LeaseId,
 );

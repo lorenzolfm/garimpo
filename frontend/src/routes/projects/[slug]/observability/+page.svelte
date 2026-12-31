@@ -1,7 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { afterNavigate, goto } from "$app/navigation";
-  import AnalysisPanel from "$lib/components/analyses/AnalysisPanel.svelte";
   import DashboardHost, {
     type PerformanceDashboardHostState,
   } from "$lib/components/performance/PerformanceDashboardHost.svelte";
@@ -168,10 +167,7 @@
   const probeListMessage = $derived(
     form && "probeListMessage" in form ? form.probeListMessage : null,
   );
-  const analysisError = $derived(form && "analysisError" in form ? form.analysisError : null);
-  const analysisMessage = $derived(form && "analysisMessage" in form ? form.analysisMessage : null);
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
-  const probeReview = $derived(form && "review" in form ? (form.review ?? null) : null);
   const probeError = $derived(form && "probeError" in form ? form.probeError : null);
   const probeSavedMessage = $derived(
     form && "probeSaved" in form && form.probeSaved && "probeMessage" in form
@@ -673,18 +669,6 @@
           <span class="font-mono text-fg-primary">{slug}</span>.
         </p>
       </AlertBanner>
-    {/if}
-
-    {#if canManage}
-      <AnalysisPanel
-        slug={data.project.slug}
-        analysis={data.analysis}
-        problem={data.analysisProblem}
-        error={analysisError ?? null}
-        message={analysisMessage ?? null}
-        mapped={data.observability?.enabled ?? false}
-        review={probeReview}
-      />
     {/if}
 
     <SurfaceCard as="section" class="space-y-4" ariaLabelledby="probes-heading">

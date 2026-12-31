@@ -49,7 +49,6 @@ pub struct Offer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    Investigation,
     Model,
     Runbook,
     Evidence,

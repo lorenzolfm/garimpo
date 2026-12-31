@@ -23,6 +23,7 @@
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
+  import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
@@ -133,16 +134,10 @@
     | { kind: "edit-schedule"; schedule: ScheduleView; resetId: number }
     | { kind: "edit-slot"; slot: SlotView; resetId: number };
 
-  type SlotDetailPanelHandle = ReturnType<SlotDetailPanelComponent>;
-
   let newSlotButton = $state<HTMLButtonElement | undefined>(undefined);
-  let bookingDialog = $state<HTMLDialogElement | undefined>(undefined);
-  let detailDialog = $state<HTMLDialogElement | undefined>(undefined);
-  let detailPanel = $state<SlotDetailPanelHandle | undefined>(undefined);
-  let detailConfirmingCancel = $state(false);
+  let bookingDialog = $state<HTMLElement | null>(null);
+  let detailDialog = $state<HTMLElement | null>(null);
   let lastTriggerElement: HTMLElement | null = null;
-  let bookingBackdropDown = false;
-  let detailBackdropDown = false;
   let nextBookingResetId = 0;
 
   function allocateBookingResetId(): number {
@@ -227,7 +222,6 @@
     if (key !== null && data.queryPrefill.openBooking) {
       dismissedFeedback = true;
       bookingNotice = null;
-      detailConfirmingCancel = false;
       bookingDrawer = {
         kind: "new",
         prefill: {
@@ -429,28 +423,13 @@
   $effect(() => {
     if (!showBookingDrawer && !showDetailDrawer) {
       lastTriggerElement = null;
-      detailConfirmingCancel = false;
-      bookingBackdropDown = false;
-      detailBackdropDown = false;
     }
   });
 
   $effect(() => {
-    const dialog = bookingDialog;
-    if (!dialog) {
-      return;
+    if ((showBookingDrawer || showDetailDrawer) && lastTriggerElement === null) {
+      captureTrigger();
     }
-    if (!dialog.open && typeof dialog.showModal === "function") {
-      if (lastTriggerElement === null) {
-        captureTrigger();
-      }
-      dialog.showModal();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
   });
 
   $effect(() => {
@@ -463,24 +442,6 @@
     if (loaderKind !== "idle") {
       dialog.querySelector<HTMLElement>("#booking-form-heading")?.focus();
     }
-  });
-
-  $effect(() => {
-    const dialog = detailDialog;
-    if (!dialog) {
-      return;
-    }
-    if (!dialog.open && typeof dialog.showModal === "function") {
-      if (lastTriggerElement === null) {
-        captureTrigger();
-      }
-      dialog.showModal();
-    }
-    return () => {
-      if (dialog.open) {
-        dialog.close();
-      }
-    };
   });
 
   $effect(() => {
@@ -748,7 +709,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "new",
       prefill: { kind: "none" },
@@ -761,7 +721,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "new",
       prefill: {
@@ -777,7 +736,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "edit-schedule",
       schedule,
@@ -790,7 +748,6 @@
     captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
-    detailConfirmingCancel = false;
     bookingDrawer = {
       kind: "edit-slot",
       slot,
@@ -815,20 +772,10 @@
 
   async function closeDetailDrawer() {
     const target = takeLastTrigger();
-    detailConfirmingCancel = false;
     await goto(buildScheduleUrl({ slot: null }), {
       reset: false,
     });
     await restoreTriggerFocus(target);
-  }
-
-  function handleDetailDialogCancel(event: Event) {
-    event.preventDefault();
-    if (detailConfirmingCancel && detailPanel !== undefined) {
-      void detailPanel.dismissCancelConfirmation();
-      return;
-    }
-    void closeDetailDrawer();
   }
 
   async function handleBookingSuccess(info: BookingSuccessInfo) {
@@ -1100,146 +1047,143 @@
     {/if}
   </SurfaceCard>
 
-  {#snippet lazyDrawerFallback(options: {
-    headingId: string;
-    label: string;
-    status: "loading" | "failed";
-    onRetry: () => void;
-    onClose: () => void;
-  })}
-    <SurfaceCard as="section" ariaLabelledby={options.headingId} class="space-y-4">
-      <div class="flex items-start justify-between gap-3">
-        <h2 id={options.headingId} tabindex="-1" class="text-base font-semibold text-fg-primary">
-          {options.status === "failed"
-            ? `Could not load ${options.label}`
-            : `Loading ${options.label}…`}
-        </h2>
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          aria-label={`Close ${options.label}`}
-          onclick={options.onClose}
-        >
-          <span aria-hidden="true" class="text-base leading-none">×</span>
-        </Button>
-      </div>
-      {#if options.status === "failed"}
-        <AlertBanner tone="error">
-          <p>The {options.label} failed to load. Check your connection and try again.</p>
-        </AlertBanner>
-        <div class="flex items-center justify-end gap-2">
-          <Button type="button" size="sm" variant="secondary" onclick={options.onClose}>
-            Close
-          </Button>
-          <Button type="button" size="sm" variant="primary" onclick={options.onRetry}>Retry</Button>
-        </div>
-      {:else}
-        <p role="status" class="text-sm text-fg-secondary">
-          Loading {options.label}…
-        </p>
-      {/if}
-    </SurfaceCard>
+  {#snippet lazyDrawerBody(options: { label: string; status: "loading" | "failed" })}
+    {#if options.status === "failed"}
+      <AlertBanner tone="error">
+        <p>The {options.label} failed to load. Check your connection and try again.</p>
+      </AlertBanner>
+    {:else}
+      <p role="status" class="text-sm text-fg-secondary">
+        Loading {options.label}…
+      </p>
+    {/if}
   {/snippet}
 
   {#if showBookingDrawer && bookingDrawer !== null && bookingFormMode !== null}
-    <dialog
-      bind:this={bookingDialog}
-      aria-labelledby="booking-form-heading"
-      oncancel={(event) => {
-        event.preventDefault();
-        void closeBookingDrawer();
-      }}
-      onpointerdown={(event) => {
-        bookingBackdropDown = event.target === event.currentTarget;
-      }}
-      onclick={(event) => {
-        const shouldClose = bookingBackdropDown && event.target === event.currentTarget;
-        bookingBackdropDown = false;
-        if (shouldClose) {
-          void closeBookingDrawer();
-        }
-      }}
-      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
-             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
-             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
-    >
-      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        {#if bookingFormLoader.state.kind === "loaded"}
-          {@const SlotBookingFormView = bookingFormLoader.state.component}
-          <SlotBookingFormView
-            mode={bookingFormMode}
-            projects={data.projects}
-            workers={data.workers}
-            existingSlots={data.slots}
-            {browserTimeZone}
-            {now}
-            serverProblem={formProblem}
-            initialValues={formInitialValues}
-            resetKey={String(bookingDrawer.resetId)}
-            onClose={() => void closeBookingDrawer()}
-            onSuccess={(info) => void handleBookingSuccess(info)}
-          />
-        {:else}
-          {@render lazyDrawerFallback({
-            headingId: "booking-form-heading",
-            label: "booking form",
-            status: bookingFormLoader.state.kind === "failed" ? "failed" : "loading",
-            onRetry: bookingFormLoader.retry,
-            onClose: () => void closeBookingDrawer(),
-          })}
-        {/if}
-      </div>
-    </dialog>
+    {#if bookingFormLoader.state.kind === "loaded"}
+      {@const SlotBookingFormView = bookingFormLoader.state.component}
+      <SlotBookingFormView
+        mode={bookingFormMode}
+        projects={data.projects}
+        workers={data.workers}
+        existingSlots={data.slots}
+        {browserTimeZone}
+        {now}
+        serverProblem={formProblem}
+        initialValues={formInitialValues}
+        resetKey={String(bookingDrawer.resetId)}
+        surface="drawer"
+        bind:panelElement={bookingDialog}
+        onClose={() => void closeBookingDrawer()}
+        onSuccess={(info) => void handleBookingSuccess(info)}
+      />
+    {:else}
+      <OverlaySurface
+        open={true}
+        variant="drawer"
+        size="wide"
+        title={bookingFormLoader.state.kind === "failed"
+          ? "Could not load booking form"
+          : "Loading booking form…"}
+        titleId="booking-form-heading"
+        closeLabel="Close booking drawer"
+        restoreFocus={false}
+        bodyClass="overflow-y-auto p-5 sm:p-6"
+        bind:panelElement={bookingDialog}
+        onClose={() => void closeBookingDrawer()}
+      >
+        {@render lazyDrawerBody({
+          label: "booking form",
+          status: bookingFormLoader.state.kind === "failed" ? "failed" : "loading",
+        })}
+
+        {#snippet footer()}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => void closeBookingDrawer()}
+          >
+            {bookingFormLoader.state.kind === "failed" ? "Close" : "Cancel"}
+          </Button>
+          {#if bookingFormLoader.state.kind === "failed"}
+            <Button
+              type="button"
+              variant="primary"
+              size="md"
+              class="min-h-11"
+              onclick={bookingFormLoader.retry}
+            >
+              Retry
+            </Button>
+          {/if}
+        {/snippet}
+      </OverlaySurface>
+    {/if}
   {/if}
 
   {#if showDetailDrawer && selectedSlotDetail}
-    <dialog
-      bind:this={detailDialog}
-      aria-labelledby="slot-detail-heading"
-      oncancel={handleDetailDialogCancel}
-      onpointerdown={(event) => {
-        detailBackdropDown = event.target === event.currentTarget;
-      }}
-      onclick={(event) => {
-        const shouldClose = detailBackdropDown && event.target === event.currentTarget;
-        detailBackdropDown = false;
-        if (shouldClose) {
-          void closeDetailDrawer();
-        }
-      }}
-      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
-             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
-             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
-    >
-      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
-        {#if detailPanelLoader.state.kind === "loaded"}
-          {@const SlotDetailPanelView = detailPanelLoader.state.component}
-          <SlotDetailPanelView
-            bind:this={detailPanel}
-            bind:confirmingCancel={detailConfirmingCancel}
-            detail={selectedSlotDetail}
-            projects={data.projects}
-            workers={data.workers}
-            {browserTimeZone}
-            {now}
-            closeHref={buildScheduleUrl({ slot: null })}
-            onClose={() => void closeDetailDrawer()}
-            onEditSchedule={(schedule) => openEditSchedule(schedule)}
-            onEditSlot={(slot) => openEditSlot(slot)}
-            onActionCompleted={() => void invalidate("app:schedule")}
-          />
-        {:else}
-          {@render lazyDrawerFallback({
-            headingId: "slot-detail-heading",
-            label: "slot detail panel",
-            status: detailPanelLoader.state.kind === "failed" ? "failed" : "loading",
-            onRetry: detailPanelLoader.retry,
-            onClose: () => void closeDetailDrawer(),
-          })}
-        {/if}
-      </div>
-    </dialog>
+    {#if detailPanelLoader.state.kind === "loaded"}
+      {@const SlotDetailPanelView = detailPanelLoader.state.component}
+      <SlotDetailPanelView
+        detail={selectedSlotDetail}
+        projects={data.projects}
+        workers={data.workers}
+        {browserTimeZone}
+        {now}
+        closeHref={buildScheduleUrl({ slot: null })}
+        surface="drawer"
+        bind:panelElement={detailDialog}
+        onClose={() => void closeDetailDrawer()}
+        onEditSchedule={(schedule) => openEditSchedule(schedule)}
+        onEditSlot={(slot) => openEditSlot(slot)}
+        onActionCompleted={() => void invalidate("app:schedule")}
+      />
+    {:else}
+      <OverlaySurface
+        open={true}
+        variant="drawer"
+        size="wide"
+        title={detailPanelLoader.state.kind === "failed"
+          ? "Could not load slot detail panel"
+          : "Loading slot detail panel…"}
+        titleId="slot-detail-heading"
+        closeLabel="Close slot details"
+        restoreFocus={false}
+        bodyClass="overflow-y-auto p-5 sm:p-6"
+        bind:panelElement={detailDialog}
+        onClose={() => void closeDetailDrawer()}
+      >
+        {@render lazyDrawerBody({
+          label: "slot detail panel",
+          status: detailPanelLoader.state.kind === "failed" ? "failed" : "loading",
+        })}
+
+        {#snippet footer()}
+          <Button
+            type="button"
+            variant="secondary"
+            size="md"
+            class="min-h-11"
+            onclick={() => void closeDetailDrawer()}
+          >
+            Close
+          </Button>
+          {#if detailPanelLoader.state.kind === "failed"}
+            <Button
+              type="button"
+              variant="primary"
+              size="md"
+              class="min-h-11"
+              onclick={detailPanelLoader.retry}
+            >
+              Retry
+            </Button>
+          {/if}
+        {/snippet}
+      </OverlaySurface>
+    {/if}
   {/if}
 
   <section aria-labelledby="week-view-heading" class="space-y-4">

@@ -192,7 +192,7 @@ Findings and insights open at `/inbox/<kind>/<id>`.
 | Tab | Shows |
 | --- | --- |
 | **Solutions** | One to three solutions, the recommended one first. The runbook of an alert is the first one, with its steps as a numbered list and a button that copies each command |
-| **Activity** | Each sweep that changed the item, its grade changes, what an investigation checked, who acted, the issue and the pull request |
+| **Activity** | Each sweep that changed the item, its grade changes, the model explanation, who acted, the issue and the pull request |
 | **Evidence** | The chart with its limit, then one line for each source, with its link and age. Queries, labels and raw log lines are folded under **Technical detail**. |
 
 A **solution** has a title, a summary, three tags and a prompt. The color of a tag says whether it is
@@ -207,8 +207,8 @@ isn't possible, the page says why and the prompt can still be copied.
 
 | Item | Where its solutions come from |
 | --- | --- |
-| Finding | [An investigation, the model call that explains it, or garimpo's own rules](design/007-sentinel.md#solutions) |
-| Insight | The options that garimpo's rules or the analyst gave it |
+| Finding | [The model explanation or garimpo's own rules](design/007-sentinel.md#solutions) |
+| Insight | The options from garimpo's rules |
 
 **Archive** asks why: *not worth it*, *expected* or *wrong*, with an optional note. It mutes a
 finding and dismisses an insight. The reason, the heart, the start, the snooze and the
@@ -232,7 +232,7 @@ the plan on the server changed since the page was opened.
 | Check | From | Says |
 | --- | --- | --- |
 | The problem | The finding's own query and limit, whether Sentinel still reports it, or garimpo's measurement for an insight | Whether it is gone |
-| Extra ones | The solution or a person: PromQL, LogQL, one SQL query, or the name of a [saved query](integrations.md#saved-queries) | Whether it is gone |
+| Extra ones | The solution or a person: PromQL or LogQL | Whether it is gone |
 | Guards | Error lines, restarts, pods that weren't ready for 10 minutes, unhealthy Argo CD apps | Whether something else broke |
 | Use | Normal log lines in a day, against the day before the deploy | Whether enough happened to prove anything |
 
@@ -262,9 +262,7 @@ page shows both values.
   merge, because the fix can't run before that.
 - For an insight it measures the days before the merge, as many as the insight reflects on. With
   fewer runs in those days than the insight needs for its own verdict, there is no such value.
-- A SQL query can't be asked about the past. garimpo runs it when it sees the merge and then each hour
-  until the deploy. A value that is over 2 hours old at the deploy doesn't count. A change that takes
-  effect with its merge has no such wait, so its SQL checks are never "Worse".
+- An older check that needs a database query returns **Can't tell**.
 - Whether Sentinel reports the problem is only a yes or a no, so that check is never "Worse".
 - There is no such value when someone pressed **Check now**, when the source didn't answer, or when the
   fix already ran at all of those moments. Then a check of the problem can still say "Not fixed", but

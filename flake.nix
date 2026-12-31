@@ -38,7 +38,6 @@
           pkgs = import nixpkgs {
             inherit system;
             overlays = [ rust-overlay.overlays.default ];
-            config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
           };
 
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
@@ -169,7 +168,6 @@
 
           ciServerArgs = "--package garimpo --bin garimpo";
           ciWorkerArgs = "--package garimpo-worker --bin garimpo-worker";
-          ciAnalystArgs = "--package garimpo-analyst --bin garimpo-analyst";
 
           deps = craneLib.buildDepsOnly (
             common
@@ -177,7 +175,6 @@
               buildPhaseCargoCommand = ''
                 cargoWithProfile build --locked ${ciServerArgs}
                 cargoWithProfile build --locked ${ciWorkerArgs}
-                cargoWithProfile build --locked ${ciAnalystArgs}
               '';
               doCheck = false;
             }
@@ -309,25 +306,6 @@
                 homepage = "https://github.com/lorenzolfm/garimpo";
                 license = pkgs.lib.licenses.asl20;
                 mainProgram = "garimpo-worker";
-                platforms = systems;
-              };
-            }
-          );
-
-          ciAnalyst = craneLib.buildPackage (
-            common
-            // onlyCratesOf "garimpo-analyst" sources.analyst
-            // {
-              pname = "garimpo-analyst";
-              cargoArtifacts = deps;
-              cargoExtraArgs = "--locked ${ciAnalystArgs}";
-              doCheck = false;
-
-              meta = {
-                description = "Pull-based runner that analyzes projects for garimpo";
-                homepage = "https://github.com/lorenzolfm/garimpo";
-                license = pkgs.lib.licenses.asl20;
-                mainProgram = "garimpo-analyst";
                 platforms = systems;
               };
             }
@@ -1469,8 +1447,6 @@
           services = [
             ciServer
             ciWorker
-            ciAnalyst
-            checked.analystImage.claude
             web
             webRuntime
             pkgs.cacert
@@ -1710,17 +1686,6 @@
                 inherit (ciWorker) meta;
               };
 
-              analystImage = import ./nix/analyst-image.nix {
-                inherit pkgs checkImage revision;
-                analyst = ciAnalyst;
-              };
-
-              analystApiImage = import ./nix/analyst-image.nix {
-                inherit pkgs checkImage revision;
-                analyst = ciAnalyst;
-                harness = "api";
-              };
-
               fuzzImage = import ./nix/fuzz-image.nix {
                 inherit
                   pkgs
@@ -1750,7 +1715,6 @@
 
               images = {
                 garimpo = serverImage;
-                garimpo-analyst = analystImage.image;
                 garimpo-web = webImage;
                 garimpo-worker = workerImage.image;
               };
@@ -1783,7 +1747,6 @@
                 inherit dev serviceClosures web;
                 garimpo = ciServer;
                 garimpo-worker = ciWorker;
-                garimpo-analyst = ciAnalyst;
                 default = ciServer;
                 runnerEntrypoint = runnerEntrypointBundle.package;
               }
@@ -1791,8 +1754,6 @@
                 image = serverImage;
                 inherit webImage;
                 workerImage = workerImage.image;
-                analystImage = analystImage.image;
-                analystApiImage = analystApiImage.image;
                 fuzzImage = fuzzImage.image;
                 mutantsImage = mutantsImage.image;
               }
@@ -1802,8 +1763,6 @@
             in
             {
               inherit
-                analystApiImage
-                analystImage
                 batchImages
                 deployBundle
                 fuzzImage
@@ -1820,9 +1779,6 @@
             inherit (moduleChecks) quickstart quickstartFlags;
             inherit serviceClosures;
             workerImage = checked.workerImage.check;
-            analystImage = checked.analystImage.check;
-            analystApiImage = checked.analystApiImage.image;
-            analystApiImageCheck = checked.analystApiImage.check;
           }
           // pkgs.lib.optionalAttrs deploys { inherit (checked.deployBundle) deploy; };
 
@@ -1852,7 +1808,6 @@
 
           rustBuilds = {
             garimpo = ciServer;
-            garimpo-analyst = ciAnalyst;
             garimpo-worker = ciWorker;
           }
           // clippyChecks
@@ -1925,11 +1880,6 @@
               server = ciServer;
             };
             checkedPrograms = {
-              analyst = checkedProgram {
-                package = "garimpo-analyst";
-                src = sources.analyst;
-                args = ciAnalystArgs;
-              };
               worker = checkedProgram {
                 package = "garimpo-worker";
                 src = sources.worker;

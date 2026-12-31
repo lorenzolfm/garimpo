@@ -770,8 +770,6 @@ mod tests {
     fn a_stored_label_decodes_or_is_refused_with_the_error_of_its_type() {
         type Priority = crate::types::ci::RunPriority;
         type PrioritySql = crate::schema::sql_types::RunPriority;
-        type Analysis = crate::types::analyses::AnalysisKind;
-        type AnalysisSql = crate::schema::sql_types::AnalysisKind;
         type Metric = crate::types::insights::InsightMetric;
         type MetricSql = crate::schema::sql_types::InsightMetric;
         type Status = crate::types::WorkerStatus;
@@ -790,9 +788,6 @@ mod tests {
         assert_eq!(decode::<PrioritySql, Priority>(b"high"), Ok(Priority::High));
         assert_eq!(refused::<PrioritySql, Priority>(b"\xff"), "a run_priority of \"\u{fffd}\"");
 
-        assert_eq!(decode::<AnalysisSql, Analysis>(b"observe"), Ok(Analysis::Observe));
-        assert_eq!(refused::<AnalysisSql, Analysis>(b"other"), "an analysis_kind of \"other\"");
-
         assert_eq!(decode::<MetricSql, Metric>(b"failure_rate"), Ok(Metric::FailureRate));
         assert_eq!(refused::<MetricSql, Metric>(b"nope"), "unknown insight_metric value");
         assert!(refused::<MetricSql, Metric>(b"\xff").contains("invalid utf-8"));
@@ -801,12 +796,7 @@ mod tests {
         assert_eq!(refused::<StatusSql, Status>(b"nope"), "unknown worker_status value \"nope\"");
         assert!(refused::<StatusSql, Status>(b"\xff").contains("invalid utf-8"));
 
-        assert_eq!(decode::<ScopeSql, Scope>(b"analyst"), Ok(Scope::Analyst));
-        assert_encodes::<ScopeSql, Scope>(&Scope::Analyst);
-        assert_eq!(
-            refused::<ScopeSql, Scope>(b"admin"),
-            "scope must be 'read', 'write' or 'analyst'"
-        );
+        assert_eq!(refused::<ScopeSql, Scope>(b"analyst"), "scope must be 'read' or 'write'");
 
         assert_eq!(
             decode::<ScheduleToolSql, ScheduleTool>(b"book_slot"),

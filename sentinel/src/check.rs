@@ -52,8 +52,6 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Self; 3] = [Self::Metrics, Self::Logs, Self::Database];
-
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {

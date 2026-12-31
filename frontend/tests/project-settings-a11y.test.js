@@ -104,8 +104,6 @@ const baseObservabilityData = {
   dataSources: 1,
   feeds: [prometheusFeed],
   feedsProblem: null,
-  analysis: null,
-  analysisProblem: null,
   pageTitle: "garimpo · Observability",
   canManage: true,
   project: {

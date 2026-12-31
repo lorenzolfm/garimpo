@@ -200,50 +200,6 @@ impl Grafana {
         Ok(sentinel::sources::parse_tempo_search(&response.body)?)
     }
 
-    pub async fn metric_names(
-        &self,
-        uid: &sentinel::config::DatasourceUid,
-        scoped: &sentinel::scope::ScopedPromql,
-        range: Range,
-    ) -> Result<Vec<String>, Error> {
-        let (start, end) = range.rfc3339()?;
-        let query = crate::sentinel::http::query(&[
-            ("match[]", scoped.as_str()),
-            ("start", &start),
-            ("end", &end),
-        ]);
-        let path = proxy(uid, &format!("/api/v1/label/__name__/values?{query}"));
-        let response = self.client.get(&path).await?;
-        Ok(sentinel::sources::parse_label_values(&response.body)?)
-    }
-
-    pub async fn metric_series(
-        &self,
-        uid: &sentinel::config::DatasourceUid,
-        scoped: &sentinel::scope::ScopedPromql,
-        range: Range,
-        limit: u32,
-    ) -> Result<Vec<sentinel::sources::Labels>, Error> {
-        let (start, end) = range.rfc3339()?;
-        let query = crate::sentinel::http::query(&[
-            ("match[]", scoped.as_str()),
-            ("start", &start),
-            ("end", &end),
-            ("limit", &limit.to_string()),
-        ]);
-        let response = self.client.get(&proxy(uid, &format!("/api/v1/series?{query}"))).await?;
-        Ok(sentinel::sources::parse_series_labels(&response.body)?)
-    }
-
-    pub async fn metric_types(
-        &self,
-        uid: &sentinel::config::DatasourceUid,
-    ) -> Result<std::collections::BTreeMap<String, String>, Error> {
-        let path = proxy(uid, "/api/v1/metadata?limit_per_metric=1");
-        let response = self.client.get(&path).await?;
-        Ok(sentinel::sources::parse_metric_types(&response.body)?)
-    }
-
     pub async fn metrics_range(
         &self,
         uid: &sentinel::config::DatasourceUid,
@@ -274,23 +230,6 @@ impl Grafana {
         let path = proxy(uid, &format!("/api/v1/query_range?{query}"));
         let response = self.client.get(&path).await?;
         Ok(sentinel::sources::parse_matrix(&response.body)?)
-    }
-
-    pub async fn log_streams(
-        &self,
-        uid: &sentinel::config::DatasourceUid,
-        scoped: &sentinel::scope::ScopedLogql,
-        range: Range,
-    ) -> Result<Vec<sentinel::sources::Labels>, Error> {
-        let (start, end) = range.rfc3339()?;
-        let query = crate::sentinel::http::query(&[
-            ("match[]", scoped.as_str()),
-            ("start", &start),
-            ("end", &end),
-        ]);
-        let path = proxy(uid, &format!("/loki/api/v1/series?{query}"));
-        let response = self.client.get(&path).await?;
-        Ok(sentinel::sources::parse_series_labels(&response.body)?)
     }
 
     pub async fn log_lines(
@@ -332,24 +271,5 @@ impl Grafana {
         let path = proxy(uid, &format!("/loki/api/v1/query_range?{query}"));
         let response = self.client.get(&path).await?;
         Ok(sentinel::sources::parse_matrix(&response.body)?)
-    }
-
-    pub async fn spans(
-        &self,
-        uid: &sentinel::config::DatasourceUid,
-        scoped: &sentinel::scope::ScopedTraceql,
-        range: Range,
-        traces: u32,
-        spans_per_trace: u32,
-    ) -> Result<sentinel::sources::FoundSpans, Error> {
-        let query = crate::sentinel::http::query(&[
-            ("q", scoped.as_str()),
-            ("start", &range.start.unix_timestamp().to_string()),
-            ("end", &range.end.unix_timestamp().to_string()),
-            ("limit", &traces.to_string()),
-            ("spss", &spans_per_trace.to_string()),
-        ]);
-        let response = self.client.get(&proxy(uid, &format!("/api/search?{query}"))).await?;
-        Ok(sentinel::sources::parse_spans(&response.body)?)
     }
 }

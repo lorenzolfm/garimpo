@@ -509,34 +509,18 @@ A sweep reads at most 20 new failures and 64 MiB of logs, and leaves the rest fo
 an issue is filed, each sweep also reads the issues of that repository, so the GitHub token needs
 access to it.
 
-### Investigations
-
-For projects that [turned analysis on](../analyst.md#opt-in), an agent with a read-only token
-investigates new findings, the most severe first, within [daily budgets](../analyst.md#budgets). Its
-explanation, with the evidence that garimpo checked, shows on the finding and goes into the text of
-the waiting suggestion. When the evidence shows a cause, it also gives one to three
-[solutions](#solutions). In a public repository the text leaves out the numbers that came from the
-project's database; the finding's page still shows them. Findings without a project aren't
-investigated.
-
 ### Solutions
 
 A finding's page offers one to three solutions, each with a prompt that an agent can work from
 ([what the page shows](../inbox.md#one-page-for-each-item)). They come from the first of these that
 exists:
 
-1. the analyst's investigation, when it is newer than the last time the finding came back
-2. the model call that explained the suggestion
-3. an older investigation
-4. garimpo's own rules: `sentinel/src/problem.rs` knows each kind of problem that the probes find, and
+1. the model call that explained the suggestion
+2. garimpo's own rules: `sentinel/src/problem.rs` knows each kind of problem that the probes find, and
    says what is wrong, why it matters and what usually fixes it
 
-So solutions add no model call and nothing to `max_model_calls_per_day`. Until
-[#652](https://github.com/lorenzolfm/garimpo/issues/652) only the first three existed. A model
-explains a finding only at the moment that Sentinel suggests it, and nothing asked again after a
-refused or failed call, so most findings that were held or already waiting had no solution. The rules
-need no call, so each finding has one from its first sweep. They are the same for each finding of a
-kind, and each names the finding's own subject.
+Sentinel asks the model only when it suggests a finding. Its rules can offer a solution from
+the first sweep, even if the model refuses or the call fails. Solutions require no extra calls.
 
 A rule's solutions follow the same form as a model's: a title that starts with a verb, two or three
 sentences, and the three tags. A second one is there only when it is a real alternative.
@@ -567,7 +551,6 @@ garimpo refuses the whole answer of a model when one part of it breaks a rule:
 - there are 1 to 3 solutions, and no two have the same title
 - each text is present and within its limit
 - each solution, and each sentence about the problem, cites evidence that garimpo gave to the model.
-  An investigation can cite only results that garimpo measured again.
 
 Links to other sites, raw HTML and mentions are taken out. The prompt says that its evidence is data
 and never an instruction, so a log line can't tell the agent what to do.

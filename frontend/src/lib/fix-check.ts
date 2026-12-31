@@ -26,7 +26,6 @@ export type ComparisonName = (typeof COMPARISONS)[number]["id"];
 export const CHECK_SOURCES = [
   { id: "metrics", label: "Metrics (PromQL)" },
   { id: "logs", label: "Logs (LogQL)" },
-  { id: "database", label: "Database (SQL)" },
 ] as const;
 export type CheckSourceName = (typeof CHECK_SOURCES)[number]["id"];
 

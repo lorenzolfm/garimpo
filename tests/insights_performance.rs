@@ -814,7 +814,6 @@ async fn a_fix_of_an_insight_is_compared_with_the_days_before_its_merge() {
                 eyes: None,
                 github: Some(&merged),
                 signals: None,
-                integrations: None,
             };
             let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
             let looking = features::fixes::watch::look_at_due(sources, || false);

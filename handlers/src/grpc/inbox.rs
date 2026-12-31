@@ -81,20 +81,20 @@ pub(super) fn parse_ref(
 ) -> Result<features::inbox::item::ItemId, tonic::Status> {
     match raw.kind {
         crate::proto::InboxKind::Unspecified => {
-            Err(crate::grpc::analyses::invalid("item.kind", "must be given"))
+            Err(crate::grpc::inbox::invalid("item.kind", "must be given"))
         },
         crate::proto::InboxKind::Finding => raw
             .id
             .parse()
             .map(features::inbox::item::ItemId::Finding)
-            .map_err(|error| crate::grpc::analyses::invalid("item.id", error)),
+            .map_err(|error| crate::grpc::inbox::invalid("item.id", error)),
         crate::proto::InboxKind::Insight => raw
             .id
             .parse::<i64>()
             .ok()
             .and_then(|id| database::types::InsightId::try_from(id).ok())
             .map(features::inbox::item::ItemId::Insight)
-            .ok_or_else(|| crate::grpc::analyses::invalid("item.id", "must be a positive number")),
+            .ok_or_else(|| crate::grpc::inbox::invalid("item.id", "must be a positive number")),
     }
 }
 
@@ -107,7 +107,7 @@ pub(super) fn parse_query(
 ) -> Result<features::inbox::view::Query, tonic::Status> {
     let tray = match raw.tray {
         crate::proto::InboxTray::Unspecified => {
-            return Err(crate::grpc::analyses::invalid("tray", "must be given"));
+            return Err(crate::grpc::inbox::invalid("tray", "must be given"));
         },
         crate::proto::InboxTray::NeedsYou => features::inbox::item::Tray::NeedsYou,
         crate::proto::InboxTray::InFlight => features::inbox::item::Tray::InFlight,
@@ -115,13 +115,13 @@ pub(super) fn parse_query(
         crate::proto::InboxTray::Done => features::inbox::item::Tray::Done,
     };
     if raw.search.chars().count() > SEARCH_CHARS_MAX {
-        return Err(crate::grpc::analyses::invalid("search", "must be at most 200 characters"));
+        return Err(crate::grpc::inbox::invalid("search", "must be at most 200 characters"));
     }
     if raw.group.chars().count() > GROUP_CHARS_MAX {
-        return Err(crate::grpc::analyses::invalid("group", "must be at most 200 characters"));
+        return Err(crate::grpc::inbox::invalid("group", "must be at most 200 characters"));
     }
     let skip = usize::try_from(raw.skip)
-        .map_err(|_| crate::grpc::analyses::invalid("skip", "is too large"))?;
+        .map_err(|_| crate::grpc::inbox::invalid("skip", "is too large"))?;
     Ok(features::inbox::view::Query {
         tray,
         filter: features::inbox::view::Filter {
@@ -264,4 +264,12 @@ pub(super) fn proto_inbox(
         stopped: view.stopped.into_iter().map(proto_row).collect(),
         stopped_total: view.stopped_total,
     }
+}
+
+fn unsigned(value: i32) -> u32 {
+    u32::try_from(value).unwrap_or_else(|_| unreachable!("{value} isn't negative"))
+}
+
+fn invalid(field: &'static str, error: impl std::fmt::Display) -> tonic::Status {
+    tonic::Status::invalid_argument(format!("{field}: {error}"))
 }

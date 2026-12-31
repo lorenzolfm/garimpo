@@ -1,5 +1,4 @@
 use crate::Run as _;
-use diesel::PgExpressionMethods as _;
 use diesel::PgJsonbExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
@@ -968,7 +967,6 @@ pub async fn list_jobs_by_kind_filtered(
 pub enum InsightsOf {
     EveryProject,
     ProjectAndFleet(crate::types::ProjectId),
-    ProjectOnly(crate::types::ProjectId),
 }
 
 pub async fn list_insights_filtered(
@@ -995,15 +993,6 @@ pub async fn list_insights_filtered(
                     .eq(project)
                     .or(crate::schema::insights::evidence_json.contains(affected)),
             )
-        },
-        InsightsOf::ProjectOnly(project) => {
-            let fleet = crate::types::insights::InsightFingerprint::parse(
-                crate::queries::insights::FLEET_QUEUE.to_owned(),
-            )
-            .unwrap_or_else(|_| unreachable!("valid queue fingerprint"));
-            query
-                .filter(crate::schema::insights::project_id.eq(project))
-                .filter(crate::schema::insights::fingerprint.is_distinct_from(fleet))
         },
     };
     if let Some(filter_state) = state {

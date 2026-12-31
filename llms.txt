@@ -24,7 +24,5 @@ have the exact files and commands, and a check after each step.
 
 - [Observability](docs/observability.md): metrics, logs and traces
 - [CI insights](docs/ci-insights.md): tracked changes in CI speed
-- [Analyst](docs/analyst.md): an agent that studies one project
 - [Inbox](docs/inbox.md) covers findings, CI insights, grades and checks after a deploy.
-- [Integrations](docs/integrations.md): the database, GitHub and website that such an agent may read
 - [Agent guide](AGENTS.md): how to change garimpo itself

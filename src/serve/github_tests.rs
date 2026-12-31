@@ -677,8 +677,6 @@ impl WalkingHarness {
                     garimpo::github::client::SharedTls::default(),
                 ),
             ),
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,

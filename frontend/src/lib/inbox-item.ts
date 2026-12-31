@@ -27,7 +27,7 @@ export const ITEM_TABS = [
 export type ItemTabName = (typeof ITEM_TABS)[number]["id"];
 
 export type LevelName = "low" | "medium" | "high";
-export type OriginName = "investigation" | "model" | "runbook" | "rules" | "evidence";
+export type OriginName = "model" | "runbook" | "rules" | "evidence";
 export type VerbName = "open" | "comment" | "reopen" | "note" | "note-and-close";
 
 export interface ClaimView {
@@ -163,8 +163,6 @@ export function solutionLetter(index: number): string {
 }
 
 const ORIGINS: Record<OriginName, string> = {
-  investigation:
-    "The analyst wrote this after it looked into the finding. garimpo measured the evidence again.",
   model: "A model wrote this from the evidence that garimpo gave it. Read it before you start it.",
   runbook: "No model wrote this. These are the steps of the runbook that belongs to it.",
   rules: "garimpo's rules wrote this from what they measured.",
