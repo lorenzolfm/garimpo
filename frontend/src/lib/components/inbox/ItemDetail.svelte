@@ -2,12 +2,10 @@
   import { deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
   import LazyDialogFallback from "$lib/components/LazyDialogFallback.svelte";
-  import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TabList from "$lib/components/ui/TabList.svelte";
-  import { versionToStart, type DesignVersionView } from "$lib/design-canvas";
   import { canCheckNow, planEdit, type PlanEdit } from "$lib/fix-check";
   import { INBOX_KINDS, itemHref, labelIn } from "$lib/inbox";
   import {
@@ -27,7 +25,7 @@
   import { assertInvariant } from "$lib/invariant";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
   import { createLazyComponentController, type LazyComponentState } from "$lib/lazy-component";
-  import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
+  import { optionOfKey } from "$lib/solutions";
   import { readFilingOutcome } from "$lib/sentinel";
   import {
     StepUpActionError,
@@ -42,7 +40,6 @@
 
   interface Props {
     item: ItemView;
-    suggestion: SuggestionDetailView | null;
     hasFailed: boolean;
     now: number;
     passkeyEnrollment: PasskeyEnrollment | null;
@@ -54,7 +51,6 @@
 
   let {
     item,
-    suggestion,
     hasFailed,
     now,
     passkeyEnrollment,
@@ -65,10 +61,9 @@
   }: Props = $props();
 
   const uid = $props.id();
-  const design = $derived(suggestion?.design ?? null);
   const ready = $derived(item.start.kind === "ready" ? item.start.ready : null);
   const isQueued = $derived(item.start.kind === "queued");
-  const issue = $derived(suggestion === null ? item.member.issueUrl : null);
+  const issue = $derived(item.member.issueUrl);
   const hasIssue = $derived(item.member.issueUrl !== null);
   const plan = $derived.by(() => {
     if (item.plan === null) {
@@ -93,15 +88,6 @@
   let sourceFocusGeneration = 0;
   let stepUpTriggerEl: HTMLElement | null = null;
   let isPollingPaused = $state(false);
-  let pickedOption = $state(untrack(() => item.chosen ?? item.recommended));
-  let picks = $state<Record<number, string>>(
-    untrack(() => {
-      const first =
-        design && (design.chosenVersion ?? versionToStart(design, pickedOption, {})?.publicId);
-      return first ? { [pickedOption]: first } : {};
-    }),
-  );
-
   function createReactiveLazyComponent<T>(
     label: string,
     load: () => Promise<{ readonly default: T }>,
@@ -131,21 +117,6 @@
 
   const initialOptionalPanels = untrack(() => preloadedPanels ?? ssrOptionalInboxPanels);
 
-  const designCanvasLoader = createReactiveLazyComponent(
-    "design canvas",
-    () => import("$lib/components/loops/DesignCanvas.svelte"),
-    initialOptionalPanels.designCanvas,
-  );
-  const designSystemLoader = createReactiveLazyComponent(
-    "design system",
-    () => import("$lib/components/loops/DesignSystem.svelte"),
-    initialOptionalPanels.designSystem,
-  );
-  const suggestionEvidenceLoader = createReactiveLazyComponent(
-    "suggestion evidence",
-    () => import("$lib/components/loops/SuggestionEvidence.svelte"),
-    ssrOptionalInboxPanels.suggestionEvidence,
-  );
   const fixPlanLoader = createReactiveLazyComponent(
     "fix plan",
     () => import("./FixPlan.svelte"),
@@ -177,9 +148,6 @@
   );
 
   const allLazyLoaders = [
-    designCanvasLoader,
-    designSystemLoader,
-    suggestionEvidenceLoader,
     fixPlanLoader,
     fixResultLoader,
     itemActivityLoader,
@@ -220,20 +188,9 @@
     if (!preloadedPanels) {
       return;
     }
-    designCanvasLoader.seed(preloadedPanels.designCanvas);
-    designSystemLoader.seed(preloadedPanels.designSystem);
     fixPlanLoader.seed(preloadedPanels.fixPlan);
     fixResultLoader.seed(preloadedPanels.fixResult);
     runbookLoader.seed(preloadedPanels.runbook);
-  });
-
-  $effect(() => {
-    if (design && suggestion) {
-      designCanvasLoader.ensure();
-    }
-    if (design) {
-      designSystemLoader.ensure();
-    }
   });
 
   $effect(() => {
@@ -260,9 +217,6 @@
     }
     if (tab === "evidence") {
       itemEvidenceLoader.ensure();
-      if (suggestion) {
-        suggestionEvidenceLoader.ensure();
-      }
     }
   });
 
@@ -296,35 +250,9 @@
     });
   });
 
-  function versionOf({ option }: SolutionView): DesignVersionView | null {
-    return design && versionToStart(design, option, picks);
-  }
-
-  function pick(version: DesignVersionView) {
-    pickedOption = version.option;
-    picks[version.option] = version.publicId;
-  }
-
-  function pickSolution(solution: SolutionView) {
-    const version = versionOf(solution);
-    if (version !== null) {
-      pick(version);
-    }
-  }
-
-  function keyOf(solution: SolutionView): string {
-    return `${solution.option}:${versionOf(solution)?.publicId ?? ""}`;
-  }
-
   function draftOf(solution: SolutionView): PromptDraft {
-    const { issueTitle, issueBody } = versionOf(solution) ?? solution;
-    return { title: issueTitle, body: issueBody, ...edits[keyOf(solution)] };
-  }
-
-  function problemOf(solution: SolutionView): string | null {
-    return design !== null && versionOf(solution) === null
-      ? "No version of this design passes the checks. Ask for a revision first."
-      : null;
+    const { issueTitle, issueBody } = solution;
+    return { title: issueTitle, body: issueBody, ...edits[solution.option] };
   }
 
   function submitting(solution: SolutionView): SubmitFunction {
@@ -558,9 +486,6 @@
       It is on GitHub: <a class={link} href={issue} rel="noopener noreferrer">open the issue</a>
     </AlertBanner>
   {/if}
-  {#if suggestion}
-    <SuggestionProgress suggestion={suggestion.item.suggestion} />
-  {/if}
 
   {#if item.fix}
     {#if fixResultLoader.state.kind === "loaded"}
@@ -625,24 +550,6 @@
           </p>
         {/each}
       </div>
-      {#if design && suggestion}
-        {#if designCanvasLoader.state.kind === "loaded"}
-          {@const DesignCanvasView = designCanvasLoader.state.component}
-          <DesignCanvasView
-            suggestionId={suggestion.item.suggestion.publicId}
-            {design}
-            isNew={suggestion.item.suggestion.state === "new"}
-            picked={picks[pickedOption] ?? null}
-            onpick={pick}
-          />
-        {:else}
-          {@render lazyPanelFallback(
-            "design canvas",
-            designCanvasLoader.state,
-            designCanvasLoader.retry,
-          )}
-        {/if}
-      {/if}
       {#if item.plan && plan}
         {#if fixPlanLoader.state.kind === "loaded"}
           {@const FixPlanView = fixPlanLoader.state.component}
@@ -663,34 +570,19 @@
           isRecommended={item.noRecommendation === null}
           {ready}
           draft={draftOf(solution)}
-          isEdited={edits[keyOf(solution)] !== undefined}
+          isEdited={edits[solution.option] !== undefined}
           isChosen={item.chosen === solution.option}
           isPending={startingOption === solution.option}
-          version={versionOf(solution)?.publicId ?? null}
-          problem={problemOf(solution)}
           {plan}
           onedit={(change) => {
-            const key = keyOf(solution);
+            const key = solution.option;
             edits[key] = { ...edits[key], ...change };
           }}
-          onreset={() => delete edits[keyOf(solution)]}
+          onreset={() => delete edits[solution.option]}
           onstart={submitting(solution)}
-          onselect={() => pickSolution(solution)}
         />
       {/each}
       {#if item.noRecommendation === null}{@render steps()}{/if}
-      {#if design}
-        {#if designSystemLoader.state.kind === "loaded"}
-          {@const DesignSystemView = designSystemLoader.state.component}
-          <DesignSystemView system={design.system} />
-        {:else}
-          {@render lazyPanelFallback(
-            "design system",
-            designSystemLoader.state,
-            designSystemLoader.retry,
-          )}
-        {/if}
-      {/if}
     </div>
 
     <div
@@ -731,18 +623,6 @@
             itemEvidenceLoader.state,
             itemEvidenceLoader.retry,
           )}
-        {/if}
-        {#if suggestion}
-          {#if suggestionEvidenceLoader.state.kind === "loaded"}
-            {@const SuggestionEvidenceView = suggestionEvidenceLoader.state.component}
-            <SuggestionEvidenceView detail={suggestion} />
-          {:else if tab === "evidence"}
-            {@render lazyPanelFallback(
-              "suggestion evidence",
-              suggestionEvidenceLoader.state,
-              suggestionEvidenceLoader.retry,
-            )}
-          {/if}
         {/if}
       </SurfaceCard>
     </div>

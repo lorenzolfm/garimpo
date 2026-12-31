@@ -1070,7 +1070,6 @@ dependencies = [
 name = "garimpo-analyst"
 version = "0.1.0"
 dependencies = [
- "base64",
  "bytes",
  "garimpo-analyst",
  "getrandom 0.4.3",

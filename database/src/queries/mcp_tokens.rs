@@ -1,8 +1,8 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
-use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const LIST_LIMIT_MAX: u16 = 200;
@@ -31,7 +31,6 @@ struct ActiveToken {
     scope: crate::types::mcp::McpTokenScope,
     expires_at: time::OffsetDateTime,
     project_id: Option<crate::types::ProjectId>,
-    analysis_id: Option<crate::types::AnalysisId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +41,6 @@ pub struct AuthenticatedMcpToken {
     pub scope: crate::types::mcp::McpTokenScope,
     pub expires_at: time::OffsetDateTime,
     project_id: Option<crate::types::ProjectId>,
-    pub loop_reads: Option<crate::queries::loops::LoopReads>,
 }
 
 impl AuthenticatedMcpToken {
@@ -228,6 +226,20 @@ pub async fn find_active_by_digest(
         .filter(crate::schema::mcp_tokens::token_sha256.eq(Some(digest)))
         .filter(crate::schema::mcp_tokens::revoked_at.is_null())
         .filter(crate::schema::mcp_tokens::expires_at.gt(now))
+        .filter(
+            crate::schema::mcp_tokens::analysis_id.is_null().or(diesel::dsl::exists(
+                crate::schema::analyses::table
+                    .filter(
+                        crate::schema::analyses::kind
+                            .eq_any(crate::types::analyses::AnalysisKind::ALL),
+                    )
+                    .filter(
+                        crate::schema::analyses::id
+                            .nullable()
+                            .eq(crate::schema::mcp_tokens::analysis_id),
+                    ),
+            )),
+        )
         .select(ActiveToken::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -235,20 +247,6 @@ pub async fn find_active_by_digest(
         return Ok(None);
     };
     assert!(token.expires_at > now.get());
-    let loop_reads =
-        match token.analysis_id {
-            None => None,
-            Some(analysis_id) => {
-                crate::schema::analyses::table
-                    .inner_join(crate::schema::loops::table.on(
-                        crate::schema::analyses::loop_id.eq(crate::schema::loops::id.nullable()),
-                    ))
-                    .filter(crate::schema::analyses::id.eq(analysis_id))
-                    .select(crate::queries::loops::LoopReads::as_select())
-                    .load_at_most_one(connection)
-                    .await?
-            },
-        };
     Ok(Some(AuthenticatedMcpToken {
         id: token.id,
         public_id: token.public_id,
@@ -256,7 +254,6 @@ pub async fn find_active_by_digest(
         scope: token.scope,
         expires_at: token.expires_at,
         project_id: token.project_id,
-        loop_reads,
     }))
 }
 

@@ -659,9 +659,6 @@ impl WalkingHarness {
         let fetcher: std::sync::Arc<dyn features::github::RepoFileFetcher> = cloned_fetcher;
         let cloned_opener = std::sync::Arc::clone(&github_client);
         let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned_opener;
-        let cloned_reader = std::sync::Arc::clone(&github_client);
-        let reader: std::sync::Arc<dyn features::analyses::context_files::ContextFileReader> =
-            cloned_reader;
         let trusted_senders = std::sync::Arc::new(trusted_senders);
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
@@ -674,7 +671,6 @@ impl WalkingHarness {
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             repo_file_fetcher: Some(fetcher),
-            context_file_reader: Some(reader),
             issue_opener: Some(opener),
             data_source_connector: std::sync::Arc::new(
                 garimpo::data_sources::GrafanaConnector::new(

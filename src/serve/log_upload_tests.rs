@@ -577,7 +577,7 @@ async fn check_log_case(
 
 #[test]
 fn random_failures_and_retries_leave_the_exact_log_with_every_loss_reported() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let config = proptest::test_runner::Config {
         cases: proptest::test_runner::Config::default().cases.div_ceil(4),
         failure_persistence: None,

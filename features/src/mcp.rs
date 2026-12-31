@@ -797,8 +797,7 @@ pub async fn record_job_log_read(
     job_id: database::types::JobId,
     page: &JobLogPage,
 ) -> Result<LogReadOutcome, database::Error> {
-    let may_write_insights = token.reach() != database::types::mcp::McpTokenReach::EveryProject
-        && token.loop_reads.is_none();
+    let may_write_insights = token.reach() != database::types::mcp::McpTokenReach::EveryProject;
     if !may_write_insights || page.start_byte >= page.end_byte {
         return Ok(LogReadOutcome::Allowed);
     }

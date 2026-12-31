@@ -1784,7 +1784,6 @@
                 garimpo = ciServer;
                 garimpo-worker = ciWorker;
                 garimpo-analyst = ciAnalyst;
-                axe-core = import ./nix/axe-core.nix { inherit pkgs; };
                 default = ciServer;
                 runnerEntrypoint = runnerEntrypointBundle.package;
               }

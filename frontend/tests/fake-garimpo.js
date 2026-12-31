@@ -23,13 +23,12 @@ export async function startFakeGarimpo() {
     });
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+  const http = createHttpServer();
   const vite = await createServer({
     logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
+    server: { middlewareMode: true, hmr: false, ws: { server: http } },
   });
-  const http = createHttpServer((request, response) => {
-    vite.middlewares(request, response);
-  });
+  http.on("request", vite.middlewares);
   http.listen(0, "127.0.0.1");
   await once(http, "listening");
   const address = /** @type {import("node:net").AddressInfo} */ (http.address());

@@ -31,7 +31,7 @@
       case "performance":
         return group.key;
       default:
-        return group.key.startsWith("loop:") ? "loop" : "project";
+        return "project";
     }
   });
 </script>
@@ -59,12 +59,11 @@
     </span>
   </span>
   <span class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary sm:ml-auto">
-    <span>Suggestions <b class="font-mono text-fg-primary">{group.suggested}</b></span>
+    <span>Suggested <b class="font-mono text-fg-primary">{group.suggested}</b></span>
     {#if group.held > 0}
       <span>Held <b class="font-mono text-fg-primary">{group.held}</b></span>
     {/if}
     <span>In progress <b class="font-mono text-fg-primary">{group.inProgress}</b></span>
-    <span>Ready for review <b class="font-mono text-fg-primary">{group.readyForReview}</b></span>
   </span>
 {/snippet}
 

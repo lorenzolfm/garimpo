@@ -3,7 +3,7 @@
   import type { SubmitFunction } from "$app/forms";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
   import SeverityLabel from "$lib/components/inbox/SeverityLabel.svelte";
-  import SignalChart from "$lib/components/loops/SignalChart.svelte";
+  import SignalChart from "$lib/components/analyses/SignalChart.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import CopyButton from "$lib/components/ui/CopyButton.svelte";
@@ -20,7 +20,7 @@
     type ProposedProbeView,
     type TriedProbeView,
   } from "$lib/analyses";
-  import { PROSE_MAX_LENGTH } from "$lib/loops";
+  import { PROSE_MAX_LENGTH } from "$lib/solutions";
   import {
     COMPARATOR_OPTIONS,
     OBSERVABILITY_PROBE_NAME_MAX_BYTES,

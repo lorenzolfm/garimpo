@@ -333,7 +333,6 @@ describe("performance helpers", () => {
     assert.equal(dashPatterns.size, states.length);
     assert.equal(prefixes.size, states.length);
     for (let i = 0; i < states.length; i += 1) {
-      assert.equal(perfLib.annotationStroke(states[i]), encodings[i].stroke);
       assert.equal(encodings[i].label, perfLib.insightStateLabel(states[i]));
       assert.ok(Object.isFrozen(encodings[i]));
     }

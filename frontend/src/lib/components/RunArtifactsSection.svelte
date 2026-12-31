@@ -109,7 +109,7 @@
           </h2>
           <span
             class="rounded-sm border border-border-subtle bg-surface-elevated px-1.5 py-0.5
-                   font-mono text-xs text-fg-secondary"
+                   font-mono text-xs text-fg-secondary tabular-nums"
           >
             {`${artifacts.length} ${artifacts.length === 1 ? "file" : "files"}`}
           </span>
@@ -177,7 +177,7 @@
                   {group.jobName}
                 </h3>
               {/if}
-              <span class="shrink-0 font-mono text-xs text-fg-muted">
+              <span class="shrink-0 font-mono text-xs text-fg-muted tabular-nums">
                 {countLabel}
               </span>
             </div>
@@ -202,14 +202,14 @@
                         </span>
                       {/if}
                       {#if artifact.attempt > 1}
-                        <span class="font-mono text-[11px] text-fg-muted">
+                        <span class="font-mono text-[11px] text-fg-muted tabular-nums">
                           {`attempt ${artifact.attempt}`}
                         </span>
                       {/if}
                     </div>
                   </div>
                   <div class="flex shrink-0 items-center gap-3">
-                    <span class="font-mono text-xs text-fg-muted">
+                    <span class="font-mono text-xs text-fg-muted tabular-nums">
                       {formatBytes(artifact.sizeBytes)}
                     </span>
                     <a

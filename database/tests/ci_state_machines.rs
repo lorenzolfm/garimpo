@@ -5588,7 +5588,7 @@ async fn check_aging_case(
 }
 
 fn check_aging_cases(batch: bool) -> Result<AgingCoverage, Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let config = proptest::test_runner::Config {
         cases: proptest::test_runner::Config::default().cases.div_ceil(16),
         failure_persistence: None,

@@ -60,16 +60,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     icon: "inbox",
     tier: "primary",
     chordKey: "b",
-    keywords: [
-      "loops",
-      "suggestions",
-      "review",
-      "sentinel",
-      "findings",
-      "insights",
-      "alerts",
-      "act now",
-    ],
+    keywords: ["review", "sentinel", "findings", "insights", "alerts", "act now"],
     owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
   },
   {

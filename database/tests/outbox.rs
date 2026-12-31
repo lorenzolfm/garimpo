@@ -2202,7 +2202,7 @@ fn kind(address: &str) -> &'static str {
 
 #[test]
 fn an_address_is_valid_exactly_when_the_domain_takes_it() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let select = "SELECT $1::text::outbox_address";
 
@@ -2264,7 +2264,7 @@ fn error() -> impl proptest::strategy::Strategy<Value = String> {
 
 #[test]
 fn a_cut_error_is_one_that_the_domain_takes_and_is_the_text_where_it_takes_that() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let select = "SELECT $1::text::outbox_error";
     let domain_takes = async |text: &str| match setup.client.query_one(select, &[&text]).await {
@@ -3572,7 +3572,7 @@ fn sends_claims_finishes_fails_and_revives_in_any_order_leave_the_table_the_mode
         ..proptest::test_runner::Config::default()
     };
     let mut runner = proptest::test_runner::TestRunner::new(config);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let setup = runtime.block_on(Setup::new()).unwrap();
     let handled = database::queries::outbox::HandledAddresses::new(&MODELLED)
         .unwrap_or_else(|error| unreachable!("{error}"));

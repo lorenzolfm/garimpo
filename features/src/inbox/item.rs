@@ -2,18 +2,16 @@
 pub enum Kind {
     Finding,
     Insight,
-    Suggestion,
 }
 
 impl Kind {
-    pub const ALL: [Self; 3] = [Self::Finding, Self::Insight, Self::Suggestion];
+    pub const ALL: [Self; 2] = [Self::Finding, Self::Insight];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ItemId {
     Finding(database::types::sentinel::SentinelFingerprint),
     Insight(database::types::InsightId),
-    Suggestion(database::types::Uuidv7),
 }
 
 impl ItemId {
@@ -22,7 +20,6 @@ impl ItemId {
         match self {
             Self::Finding(_) => Kind::Finding,
             Self::Insight(_) => Kind::Insight,
-            Self::Suggestion(_) => Kind::Suggestion,
         }
     }
 
@@ -31,7 +28,6 @@ impl ItemId {
         match self {
             Self::Finding(fingerprint) => fingerprint.as_str().to_owned(),
             Self::Insight(id) => (**id).to_string(),
-            Self::Suggestion(public_id) => public_id.to_string(),
         }
     }
 
@@ -40,7 +36,6 @@ impl ItemId {
         let kind = match self.kind() {
             Kind::Finding => "finding",
             Kind::Insight => "insight",
-            Kind::Suggestion => "suggestion",
         };
         format!("/inbox/{kind}/{}", self.text())
     }
@@ -50,7 +45,6 @@ impl ItemId {
         match kind {
             Kind::Finding => raw.parse().ok().map(Self::Finding),
             Kind::Insight => raw.parse::<i64>().ok()?.try_into().ok().map(Self::Insight),
-            Kind::Suggestion => raw.parse().ok().map(Self::Suggestion),
         }
     }
 }
@@ -73,13 +67,10 @@ pub enum State {
     NotFixed,
     CheckNow,
     CantTell,
-    ReadyForReview,
     Suggested,
     Held,
-    Reflect,
     Filing,
     Filed,
-    InProgress,
     Measuring,
     Verifying,
     Fixed,
@@ -92,18 +83,15 @@ pub enum State {
 }
 
 impl State {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 17] = [
         Self::GotWorse,
         Self::NotFixed,
         Self::CheckNow,
         Self::CantTell,
-        Self::ReadyForReview,
         Self::Suggested,
         Self::Held,
-        Self::Reflect,
         Self::Filing,
         Self::Filed,
-        Self::InProgress,
         Self::Measuring,
         Self::Verifying,
         Self::Fixed,
@@ -122,13 +110,9 @@ impl State {
             | Self::NotFixed
             | Self::CheckNow
             | Self::CantTell
-            | Self::ReadyForReview
             | Self::Suggested
-            | Self::Held
-            | Self::Reflect => Tray::NeedsYou,
-            Self::Filing | Self::Filed | Self::InProgress | Self::Measuring | Self::Verifying => {
-                Tray::InFlight
-            },
+            | Self::Held => Tray::NeedsYou,
+            Self::Filing | Self::Filed | Self::Measuring | Self::Verifying => Tray::InFlight,
             Self::Snoozed => Tray::Snoozed,
             Self::Fixed
             | Self::Muted
@@ -143,15 +127,12 @@ impl State {
         match self {
             Self::GotWorse => 0,
             Self::NotFixed => 1,
-            Self::ReadyForReview => 2,
             Self::CheckNow => 3,
             Self::CantTell => 4,
             Self::Suggested => 5,
             Self::Held => 6,
-            Self::Reflect => 7,
             Self::Filing
             | Self::Filed
-            | Self::InProgress
             | Self::Measuring
             | Self::Verifying
             | Self::Fixed
@@ -171,7 +152,6 @@ pub enum Goal {
     Delivery,
     Tests,
     Performance,
-    Loop { name: String, public_id: database::types::Uuidv7 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
