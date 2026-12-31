@@ -23,6 +23,8 @@ let projectStatus;
 let projectHeaderStatus;
 /** @type {typeof import("../src/lib/projects").formatConfigSyncErrorPreview} */
 let formatConfigSyncErrorPreview;
+/** @type {typeof import("../src/lib/projects").fullConfigSyncErrorIfTruncated} */
+let fullConfigSyncErrorIfTruncated;
 /** @type {typeof import("../src/lib/projects").STARTER_CI_TEMPLATES} */
 let STARTER_CI_TEMPLATES;
 /** @type {typeof import("../src/lib/projects").starterCiTemplate} */
@@ -49,6 +51,7 @@ before(async () => {
     projectStatus,
     projectHeaderStatus,
     formatConfigSyncErrorPreview,
+    fullConfigSyncErrorIfTruncated,
     STARTER_CI_TEMPLATES,
     starterCiTemplate,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
@@ -258,6 +261,12 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.throws(() => formatConfigSyncErrorPreview("ab", 0), RangeError);
     const truncated = formatConfigSyncErrorPreview("a".repeat(200), 20);
     assert.equal(truncated, `${"a".repeat(19)}…`);
+    assert.equal(fullConfigSyncErrorIfTruncated(null), null);
+    assert.equal(fullConfigSyncErrorIfTruncated("  \n "), null);
+    assert.equal(fullConfigSyncErrorIfTruncated(` ${"a".repeat(140)}\n`), null);
+    assert.equal(fullConfigSyncErrorIfTruncated(` ${"a".repeat(141)}\n`), "a".repeat(141));
+    const multiline = `line 1\n  ${"b".repeat(140)}`;
+    assert.equal(fullConfigSyncErrorIfTruncated(multiline), multiline);
   });
 
   it("rejects duplicate IDs, corrupt inputs, and oversized slices", () => {
@@ -1180,8 +1189,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.doesNotMatch(body, /href="\/projects\/garimpo\/fuzzing"/);
     assert.doesNotMatch(body, /trusted:/);
     assert.doesNotMatch(body, /labels:/);
-    assert.doesNotMatch(body, /<p[^>]*>[^<]*Shadow mode:/);
-    assert.match(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.doesNotMatch(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.match(body, /<p[^>]*>[^<]*Shadow mode: posts neutral GitHub checks immediately/);
     assert.match(body, />Shadow</);
     assert.match(body, /aria-label="Run garimpo"/);
     assert.match(body, /<button[^>]*disabled[^>]*aria-label="Run elo"/);
