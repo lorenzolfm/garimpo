@@ -162,9 +162,6 @@ crate::types::diesel_macros::sql_enum! {
     }
 }
 
-pub const FINDING_COPY_PREFIXES: [&str; 3] =
-    ["logs:sentinel:", "metrics:sentinel:", "traces:sentinel:"];
-
 crate::types::diesel_macros::text_newtype!(
     InsightFingerprint as crate::schema::sql_types::InsightFingerprint
 );
@@ -186,17 +183,6 @@ impl InsightFingerprint {
             return Err(InsightValueError("insight fingerprint contains disallowed characters"));
         }
         Ok(Self(raw))
-    }
-
-    #[must_use]
-    pub fn copied_finding(&self) -> Option<crate::types::sentinel::SentinelFingerprint> {
-        let mut prefixes = FINDING_COPY_PREFIXES.into_iter();
-        prefixes.find_map(|prefix| self.0.strip_prefix(prefix)).and_then(|rest| rest.parse().ok())
-    }
-
-    #[must_use]
-    pub fn copies_of(finding: &crate::types::sentinel::SentinelFingerprint) -> [Self; 3] {
-        FINDING_COPY_PREFIXES.map(|prefix| Self(format!("{prefix}{finding}")))
     }
 }
 

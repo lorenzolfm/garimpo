@@ -45,33 +45,25 @@ impl Served {
     pub(crate) async fn start_behind(
         trusted_proxies: features::forwarded::TrustedProxies,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(DEFAULTS, trusted_proxies, "1".parse()?, None).await
+        Self::start_with(DEFAULTS, trusted_proxies, "1".parse()?).await
     }
 
     pub(crate) async fn start_held(
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let trusted_proxies = features::forwarded::TrustedProxies::none();
-        Self::start_with(DEFAULTS, trusted_proxies, error_floor, None).await
-    }
-
-    pub(crate) async fn start_reading(
-        integrations: features::integrations::Source,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let trusted_proxies = features::forwarded::TrustedProxies::none();
-        Self::start_with(DEFAULTS, trusted_proxies, "1".parse()?, Some(integrations)).await
+        Self::start_with(DEFAULTS, trusted_proxies, error_floor).await
     }
 
     pub(crate) async fn start_on(base: Base<'_>) -> Result<Self, Box<dyn std::error::Error>> {
         let trusted_proxies = features::forwarded::TrustedProxies::none();
-        Self::start_with(base, trusted_proxies, "1".parse()?, None).await
+        Self::start_with(base, trusted_proxies, "1".parse()?).await
     }
 
     async fn start_with(
         base: Base<'_>,
         trusted_proxies: features::forwarded::TrustedProxies,
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
-        integrations: Option<features::integrations::Source>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         look(&test_database).await?.batch_execute(base.sql).await?;
@@ -103,9 +95,6 @@ impl Served {
             schedule,
             commit: COMMIT.parse()?,
         };
-        let connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
-            garimpo::github::client::SharedTls::default(),
-        ));
         let state = handlers::state::AppState {
             database: pool.clone(),
             cipher,
@@ -117,21 +106,12 @@ impl Served {
             clone_token_minter: None,
             accessible_repo_lister: None,
             repo_file_fetcher: None,
-            context_file_reader: None,
             issue_opener: None,
-            data_source_connector: std::sync::Arc::<garimpo::data_sources::GrafanaConnector>::clone(
-                &connector,
-            ),
-            signal_reader: Some(connector),
-            integrations,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),

@@ -66,7 +66,7 @@
   role={live ? "status" : undefined}
   {title}
   class={[
-    "inline-flex items-center rounded-full border whitespace-nowrap",
+    "inline-flex items-center rounded-full border whitespace-nowrap tabular-nums",
     resolved.sizeStyle.container,
     resolved.surfaceClass,
   ]}

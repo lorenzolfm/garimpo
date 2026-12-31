@@ -1,4 +1,3 @@
-import { RUNBOOK_SOURCE } from "$lib/inbox-item";
 import type { PreloadedInboxPanels } from "$lib/inbox-ssr-panels";
 import { assertInvariant } from "$lib/invariant";
 import { isValidComponentValue } from "$lib/lazy-component";
@@ -29,41 +28,21 @@ function loadOptionalPanel<T>(
 }
 
 export const load: PageLoad = async ({ data }) => {
-  const needsDesign = Boolean(data.suggestion?.design);
   const needsFixPlan = data.item.plan !== null;
   const needsFixResult = data.item.fix !== null;
-  const needsRunbook = data.item.sources.some(({ id }) => id === RUNBOOK_SOURCE);
 
-  const [designCanvas, designSystem, fixPlan, fixResult, runbook] = await Promise.all([
-    needsDesign
-      ? loadOptionalPanel(
-          "design canvas",
-          () => import("$lib/components/loops/DesignCanvas.svelte"),
-        )
-      : Promise.resolve(null),
-    needsDesign
-      ? loadOptionalPanel(
-          "design system",
-          () => import("$lib/components/loops/DesignSystem.svelte"),
-        )
-      : Promise.resolve(null),
+  const [fixPlan, fixResult] = await Promise.all([
     needsFixPlan
       ? loadOptionalPanel("fix plan", () => import("$lib/components/inbox/FixPlan.svelte"))
       : Promise.resolve(null),
     needsFixResult
       ? loadOptionalPanel("fix result", () => import("$lib/components/inbox/FixResult.svelte"))
       : Promise.resolve(null),
-    needsRunbook
-      ? loadOptionalPanel("runbook", () => import("$lib/components/inbox/Runbook.svelte"))
-      : Promise.resolve(null),
   ]);
 
   const preloadedPanels: PreloadedInboxPanels = {
-    designCanvas,
-    designSystem,
     fixPlan,
     fixResult,
-    runbook,
   };
 
   return {

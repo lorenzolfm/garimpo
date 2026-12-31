@@ -37,6 +37,7 @@ let
 
   launchdDomain = if cfg.mode == "daemon" then "system" else "gui/$(id -u)";
   launchdTarget = "${launchdDomain}/${cfg.label}";
+  usesCaffeinate = cfg.alwaysOn || cfg.caffeinatePerJob;
 
   ctlScript = common.mkCtlScript {
     inherit pkgs pauseFileExpr;
@@ -182,6 +183,19 @@ let
       "$caffeinate_bin" -s -i -w "$$" </dev/null >/dev/null &
     '';
     inherit pauseFileExpr;
+    extraWorkerArgs =
+      lib.optionals (res.nixCores != null) [
+        "--nix-cores"
+        (toString res.nixCores)
+      ]
+      ++ lib.optionals (res.nixMaxJobs != null) [
+        "--nix-max-jobs"
+        (toString res.nixMaxJobs)
+      ]
+      ++ lib.optionals cfg.caffeinatePerJob [
+        "--caffeinate-per-job"
+        cfg.caffeinatePath
+      ];
     extraExports =
       lib.optionalAttrs (res.nixCores != null) {
         GARIMPO_WORKER_NIX_CORES = toString res.nixCores;
@@ -340,10 +354,23 @@ in
         '';
       };
 
+      caffeinatePerJob = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Prevent macOS idle sleep only while a job is running, until its result
+          is reported, with caffeinate -i -w <worker pid> for each active job.
+          Off by default; leaves alwaysOn unchanged.
+        '';
+      };
+
       caffeinatePath = lib.mkOption {
         type = lib.types.str;
         default = "/usr/bin/caffeinate";
-        description = "Absolute path to caffeinate used when alwaysOn is enabled.";
+        description = ''
+          Absolute path to caffeinate used when alwaysOn or caffeinatePerJob is
+          enabled.
+        '';
       };
 
       resources = {
@@ -394,20 +421,23 @@ in
         };
 
         nixCores = lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.positive;
+          type = lib.types.nullOr (lib.types.ints.between 1 256);
           default = if workstationMode then 4 else null;
           defaultText = lib.literalExpression "if workstationMode then 4 else null";
           description = ''
-            Explicit Nix builder cores exported via NIX_CONFIG (required because
-            macOS multi-user nix-daemon ignores client nice/ProcessType).
+            Upper limit for Nix builder cores enforced by garimpo-worker in job
+            NIX_CONFIG and nix build --cores (required because macOS multi-user
+            nix-daemon ignores client nice/ProcessType).
           '';
         };
 
         nixMaxJobs = lib.mkOption {
-          type = lib.types.nullOr lib.types.ints.positive;
+          type = lib.types.nullOr (lib.types.ints.between 1 256);
           default = if workstationMode then 1 else null;
           defaultText = lib.literalExpression "if workstationMode then 1 else null";
-          description = "Explicit Nix max-jobs exported via NIX_CONFIG.";
+          description = ''
+            Explicit Nix max-jobs enforced by garimpo-worker in job NIX_CONFIG.
+          '';
         };
       };
 
@@ -520,10 +550,10 @@ in
 
     assertions = sharedAssertions ++ [
       {
-        assertion = !cfg.alwaysOn || common.isNonRootHostPath cfg.caffeinatePath;
+        assertion = !usesCaffeinate || common.isNonRootHostPath cfg.caffeinatePath;
         message = ''
           services.garimpo-worker.caffeinatePath must be a non-root absolute path
-          when alwaysOn is enabled.
+          when alwaysOn or caffeinatePerJob is enabled.
         '';
       }
       {

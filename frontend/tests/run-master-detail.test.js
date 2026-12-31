@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -14,11 +14,7 @@ let runsLib;
 let runDetailPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   jobSelection = /** @type {typeof import("../src/lib/run-job-selection")} */ (
     await vite.ssrLoadModule("/src/lib/run-job-selection.ts")

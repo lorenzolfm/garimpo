@@ -24,27 +24,6 @@ export const PRIMARY_ACTION_RULE = {
   allowedSources: ["lib/components/BrandMark.svelte", "lib/components/ui/Button.svelte"] as const,
 };
 
-export const SURFACE_TOKENS = {
-  canvas: "var(--color-canvas)",
-  surface: "var(--color-surface)",
-  header: "var(--color-surface-header)",
-  elevated: "var(--color-surface-elevated)",
-  subtle: "var(--color-surface-subtle)",
-} as const;
-
-export const BORDER_TOKENS = {
-  subtle: "var(--color-border-subtle)",
-  default: "var(--color-border-default)",
-  strong: "var(--color-border-strong)",
-  control: "var(--color-border-control)",
-} as const;
-
-export const FOREGROUND_TOKENS = {
-  primary: "var(--color-fg-primary)",
-  secondary: "var(--color-fg-secondary)",
-  muted: "var(--color-fg-muted)",
-} as const;
-
 export const HEADING_CLASSES = {
   pageTitle: "text-[22px] leading-7 font-semibold tracking-tight text-fg-primary",
   sectionTitle: "text-sm font-semibold tracking-tight text-fg-primary",
@@ -52,6 +31,8 @@ export const HEADING_CLASSES = {
 } as const;
 
 export type ExtraLifecycleState =
+  | "held"
+  | "in-progress"
   | "done"
   | "failed"
   | "running"
@@ -101,14 +82,12 @@ function visual(family: LifecycleFamily, tone: StatusTone, label: string): Lifec
 export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>> = {
   suggested: visual("suggested", "warning", "Suggested"),
   held: visual("suggested", "warning", "Held"),
-  reflect: visual("suggested", "warning", "Did it work?"),
   "cant-tell": visual("suggested", "warning", "Can't tell if it's fixed"),
   queued: visual("suggested", "warning", "Queued"),
   pending: visual("suggested", "warning", "Pending"),
   waiting: visual("suggested", "warning", "Waiting"),
 
   "in-progress": visual("in-progress", "info", "In progress"),
-  filing: visual("in-progress", "info", "Being filed"),
   filed: visual("in-progress", "info", "Issue open"),
   measuring: visual("in-progress", "info", "Measuring the fix"),
   verifying: visual("in-progress", "info", "Verifying"),
@@ -117,18 +96,15 @@ export const LIFECYCLE_VISUALS: Readonly<Record<LifecycleState, LifecycleVisual>
   stopping: visual("in-progress", "info", "Stopping"),
   active: visual("in-progress", "info", "Active"),
 
-  "ready-for-review": visual("ready-for-review", "ok", "Ready for review"),
   fixed: visual("ready-for-review", "ok", "Fixed"),
   succeeded: visual("ready-for-review", "ok", "Succeeded"),
   online: visual("ready-for-review", "ok", "Online"),
   ok: visual("ready-for-review", "ok", "Healthy"),
 
   done: visual("done", "neutral", "Done"),
-  closed: visual("done", "neutral", "Closed"),
   resolved: visual("done", "neutral", "Resolved"),
   dismissed: visual("done", "neutral", "Dismissed"),
   snoozed: visual("done", "neutral", "Snoozed"),
-  muted: visual("done", "neutral", "Muted"),
   stopped: visual("done", "neutral", "Stopped by itself"),
   cancelled: visual("done", "neutral", "Cancelled"),
   preempted: visual("done", "neutral", "Preempted"),
@@ -155,13 +131,4 @@ export function isLifecycleState(value: string): value is LifecycleState {
 export function lifecycleVisual(state: LifecycleState): LifecycleVisual {
   assertInvariant(isLifecycleState(state), `unknown LifecycleState ${String(state)}`);
   return LIFECYCLE_VISUALS[state];
-}
-
-export function lifecycleTone(state: LifecycleState): StatusTone {
-  return lifecycleVisual(state).tone;
-}
-
-export function runLifecycleState(state: string): LifecycleState | null {
-  assertInvariant(typeof state === "string", "run lifecycle state must be a string");
-  return isLifecycleState(state) ? state : null;
 }

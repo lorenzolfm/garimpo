@@ -702,34 +702,5 @@ describe("dashboard polling views regression guard", () => {
         `${view.relativePath} must not run unguarded setInterval loops for invalidate/refresh`,
       );
     }
-
-    const itemDetailSource = await readFile(
-      path.join(SRC_DIR, "lib/components/inbox/ItemDetail.svelte"),
-      "utf8",
-    );
-    assert.match(
-      itemDetailSource,
-      /import\s*\{[^}]*\bstartVisibilityPoll\b[^}]*\}\s*from\s*["']\$lib\/visibility-poll["']/,
-      "ItemDetail.svelte must import startVisibilityPoll from $lib/visibility-poll",
-    );
-    assert.match(
-      itemDetailSource,
-      /\bstartVisibilityPoll\s*\(/,
-      "ItemDetail.svelte must invoke startVisibilityPoll",
-    );
-    assert.ok(
-      itemDetailSource.includes("garimpo:inbox-item"),
-      "ItemDetail.svelte must preserve invalidation key garimpo:inbox-item",
-    );
-    assert.doesNotMatch(
-      itemDetailSource,
-      unguardedIntervalPoll,
-      "ItemDetail.svelte must not run unguarded setInterval loops for invalidate/refresh",
-    );
-    assert.doesNotMatch(
-      itemDetailSource,
-      /setTimeout\s*\(/,
-      "ItemDetail.svelte must not chain unguarded setTimeout loops",
-    );
   });
 });

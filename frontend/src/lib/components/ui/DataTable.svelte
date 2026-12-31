@@ -503,7 +503,7 @@
         resolved.maxHeightClass,
       ]}
     >
-      <table bind:this={tableEl} class="w-full border-collapse text-left text-sm">
+      <table bind:this={tableEl} class="w-full border-collapse text-left text-sm tabular-nums">
         <caption
           class={captionVisible
             ? "border-b border-border-subtle bg-surface-header/50 px-4 py-2.5 text-left text-xs " +

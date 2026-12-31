@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const EXTRACTED_ELEMENTS_MAX = 64;
 
@@ -29,11 +29,7 @@ let adminPage;
 let adminTotpPage;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   runDetailControls = /** @type {typeof import("../src/lib/run-detail-controls")} */ (
     await vite.ssrLoadModule("/src/lib/run-detail-controls.ts")
@@ -245,7 +241,7 @@ describe("operational contrast and target sizes", () => {
     });
   });
 
-  it("renders /projects with accessible labels, placeholders, and min-h-7 repository link", () => {
+  it("renders /projects with accessible labels, placeholders, and repository link target", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -279,9 +275,9 @@ describe("operational contrast and target sizes", () => {
     assert.doesNotMatch(body, /\btext-zinc-500\b/);
     assert.doesNotMatch(body, /\bplaceholder:text-zinc-600\b/);
     assert.match(body, /placeholder:text-fg-muted/);
-    assertSingleControl(body, "a", "lorenzolfm/garimpo", {
+    assertSingleControl(body, "a", "lorenzolfm/garimpo (opens in new tab)", {
       attrs: { href: "https://github.com/lorenzolfm/garimpo" },
-      classes: ["min-h-7"],
+      classes: ["min-h-11", "sm:min-h-9"],
     });
   });
 

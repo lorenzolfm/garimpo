@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [features]
 libfuzzer = ["targets", "dep:libfuzzer-sys"]
-targets = ["seal/testing", "webauthn/testing"]
+targets = ["seal/testing", "totp/testing", "webauthn/testing"]
 
 [dependencies]
 arbitrary = { workspace = true }

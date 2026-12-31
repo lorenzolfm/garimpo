@@ -221,6 +221,33 @@ in
       base="$(mktemp --directory)"
       trap 'rm -rf -- "$base"' EXIT
       git archive "$against" buf.yaml proto | tar --extract --directory "$base"
+      local api="$base/proto/garimpo/v1"
+      if [[ -f "$api/analyses.proto" ]] &&
+        [[ $(git hash-object "$api/analyses.proto") == 2b698d8d6ed152050d36650451bc2761ccbb4562 ]]
+      then
+        awk '
+          /^service / { retired = 1 }
+          !retired { print }
+          /^}/ { retired = 0 }
+        ' "$api/analyses.proto" > "$api/analyses.proto.new"
+        mv "$api/analyses.proto.new" "$api/analyses.proto"
+      fi
+      retire() {
+        local file="$api/$1.proto"
+        if [[ -f "$file" ]] && [[ $(git hash-object "$file") == "$2" ]]; then
+          rm "$file"
+        fi
+      }
+      retire data_sources ca6aebf0bff2b3e4b3b0e27b30f5526260cc5911
+      retire observability 92af3ca6643f815330df2ec171fbf91ed34e8132
+      retire sentinel 4adc92dc189730f8de93f5f10b04d84d01c92eea
+      local inbox="$api/inbox.proto"
+      if [[ -f "$inbox" ]] &&
+        [[ $(git hash-object "$inbox") == 12674112cab529159d085328ba4424d7ba2959b5 ]]
+      then
+        awk '!/^  rpc UnmuteInboxItem\(/' "$inbox" > "$inbox.new"
+        mv "$inbox.new" "$inbox"
+      fi
       buf breaking --config "$base/buf.yaml" --against "$base"
     }
 

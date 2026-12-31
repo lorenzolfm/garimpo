@@ -8,11 +8,7 @@
 {#key `${data.item.member.kind}:${data.item.member.id}`}
   <ItemDetail
     item={data.item}
-    suggestion={data.suggestion}
-    hasFailed={data.hasFailed}
     now={data.now}
-    passkeyEnrollment={data.passkeyEnrollment}
-    totpEnabled={data.totpEnabled}
     preloadedPanels={data.preloadedPanels}
     problem={form && "problem" in form ? form.problem : undefined}
     message={form && "message" in form ? form.message : undefined}

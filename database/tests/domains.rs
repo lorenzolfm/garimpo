@@ -26,7 +26,7 @@ fn agrees<T: Clone + std::fmt::Debug, P: tokio_postgres::types::ToSql + Sync>(
     kind: impl Fn(&T) -> &'static str,
     kinds: &[&'static str],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let (_test_database, client) = runtime.block_on(setup())?;
     let isolation = "SET default_transaction_isolation = 'read committed'";
     runtime.block_on(client.batch_execute(isolation))?;
@@ -587,7 +587,7 @@ impl Read {
 
 #[test]
 fn uuidv7_reads_a_text_exactly_as_postgres_reads_one() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (_test_database, client) = runtime.block_on(setup()).unwrap();
 
     let config = proptest::test_runner::Config {

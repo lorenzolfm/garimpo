@@ -1,9 +1,9 @@
 <script lang="ts">
   import InlineCode from "$lib/components/InlineCode.svelte";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import SignalChart from "$lib/components/loops/SignalChart.svelte";
+  import SignalChart from "$lib/components/inbox/SignalChart.svelte";
   import { evidenceView, isInternal, type ItemChartView, type SourceView } from "$lib/inbox-item";
-  import { formatPoint } from "$lib/loops";
+  import { formatPoint } from "$lib/solutions";
 
   interface Props {
     sources: SourceView[];

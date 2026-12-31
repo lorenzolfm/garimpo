@@ -1,12 +1,52 @@
 #[derive(Debug, arbitrary::Arbitrary)]
+enum SecretBytes<'bytes> {
+    Valid([u8; totp::SECRET_BYTES]),
+    Raw(&'bytes [u8]),
+}
+
+#[derive(Debug, Clone, Copy, arbitrary::Arbitrary)]
+enum StepOffset {
+    PreviousTwo,
+    Previous,
+    Current,
+    Next,
+    NextTwo,
+}
+
+impl StepOffset {
+    fn apply(self, step: u64) -> u64 {
+        match self {
+            Self::PreviousTwo => step.saturating_sub(2),
+            Self::Previous => step.saturating_sub(1),
+            Self::Current => step,
+            Self::Next => step.saturating_add(1),
+            Self::NextTwo => step.saturating_add(2),
+        }
+    }
+
+    fn accepted(self) -> bool {
+        match self {
+            Self::Previous | Self::Current | Self::Next => true,
+            Self::PreviousTwo | Self::NextTwo => false,
+        }
+    }
+}
+
+#[derive(Debug, arbitrary::Arbitrary)]
+enum CodeInput<'bytes> {
+    AtOffset(StepOffset),
+    Raw(&'bytes str),
+}
+
+#[derive(Debug, arbitrary::Arbitrary)]
 enum Input<'bytes> {
     Code(&'bytes str),
     RecoveryCode(&'bytes str),
     Secret {
-        bytes: &'bytes [u8],
+        bytes: SecretBytes<'bytes>,
         issuer: &'bytes str,
         account: &'bytes str,
-        code: &'bytes str,
+        code: CodeInput<'bytes>,
         step: u64,
     },
 }
@@ -35,6 +75,10 @@ pub fn run(data: &[u8]) {
             }
         },
         Input::Secret { bytes, issuer, account, code, step } => {
+            let bytes = match bytes {
+                SecretBytes::Valid(ref fixed) => fixed.as_slice(),
+                SecretBytes::Raw(raw) => raw,
+            };
             let Ok(secret) = totp::Secret::from_bytes(bytes) else {
                 assert_ne!(bytes.len(), totp::SECRET_BYTES);
                 return;
@@ -53,12 +97,68 @@ pub fn run(data: &[u8]) {
                 assert!(uri.starts_with("otpauth://totp/"), "{}", *uri);
                 assert!(uri.is_ascii(), "{}", *uri);
             }
-            if let Ok(code) = totp::Code::from_text(code)
-                && (1..u64::MAX).contains(&step)
-                && let Some(matched) = secret.matched(&code, totp::Step::new(step))
-            {
-                assert!(matched.get().abs_diff(step) <= 1, "{matched:?} for {step}");
+            let (code, accepted) = match code {
+                CodeInput::AtOffset(offset) => {
+                    let at = totp::Step::new(offset.apply(step));
+                    let text = totp::testing::code_text(&secret, at);
+                    let code = totp::Code::from_text(&text)
+                        .unwrap_or_else(|error| unreachable!("{text}: {error}"));
+                    (code, offset.accepted())
+                },
+                CodeInput::Raw(raw) => {
+                    let Ok(code) = totp::Code::from_text(raw) else {
+                        return;
+                    };
+                    (code, false)
+                },
+            };
+            if (1..u64::MAX).contains(&step) {
+                let matched = secret.matched(&code, totp::Step::new(step));
+                if accepted {
+                    assert!(matched.is_some(), "a code of a step beside {step} is accepted");
+                }
+                if let Some(matched) = matched {
+                    assert!(matched.get().abs_diff(step) <= 1, "{matched:?} for {step}");
+                }
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_code_at_each_offset_is_matched_only_one_step_either_side() {
+        let secret = totp::Secret::from_bytes(&[0x42; totp::SECRET_BYTES]).unwrap();
+        for (selector, step_of_code) in
+            [(0x00, 998), (0x40, 999), (0x80, 1000), (0xc0, 1001), (0xff, 1002)]
+        {
+            let mut data = vec![0, 0, 0, 0xff, 0, 0, 0, 0];
+            data.extend_from_slice(&[0x42; totp::SECRET_BYTES]);
+            data.extend_from_slice(b"ga");
+            data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, selector]);
+            data.extend_from_slice(&1000_u64.to_le_bytes());
+            data.extend_from_slice(&[1, 1]);
+            let input: crate::totp_codes::Input<'_> =
+                arbitrary::Arbitrary::arbitrary_take_rest(arbitrary::Unstructured::new(&data))
+                    .unwrap();
+            let crate::totp_codes::Input::Secret {
+                bytes: crate::totp_codes::SecretBytes::Valid(bytes),
+                issuer: "g",
+                account: "a",
+                code: crate::totp_codes::CodeInput::AtOffset(offset),
+                step: 1000,
+            } = input
+            else {
+                panic!("{input:?}");
+            };
+            assert_eq!(bytes, [0x42; totp::SECRET_BYTES]);
+            assert_eq!(offset.apply(1000), step_of_code);
+
+            let code = totp::testing::code(&secret, totp::Step::new(step_of_code));
+            let matched = secret.matched(&code, totp::Step::new(1000));
+            assert_eq!(matched.is_some(), offset.accepted(), "{offset:?}");
+            crate::totp_codes::run(&data);
+        }
     }
 }

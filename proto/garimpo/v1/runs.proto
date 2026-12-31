@@ -477,4 +477,5 @@ message GetMutationReportResponse {
   uint64 actionable_survivors = 12;
   uint64 cosmetic_survivors = 13;
   optional MutationTool tool = 14;
+  optional bool survivors_truncated = 15;
 }
