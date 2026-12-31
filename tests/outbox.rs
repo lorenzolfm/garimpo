@@ -202,7 +202,6 @@ impl Worker {
                 database,
                 github: None,
                 trusted_senders: None,
-                sentinel: None,
                 notifications: None,
             },
             sessions,

@@ -4388,7 +4388,10 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
 
     let fetched_ready =
         control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
-    assert_eq!(fetched_ready.jobs[0].wait_reason, None);
+    assert_eq!(
+        fetched_ready.jobs[0].wait_reason.as_deref(),
+        Some("waiting for next worker poll on macbook")
+    );
 }
 
 #[tokio::test]

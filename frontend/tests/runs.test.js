@@ -306,6 +306,53 @@ describe("runs helpers", () => {
     assert.equal(runsLib.jobWaitLabel("held from macbook"), "Held from worker");
     assert.equal(runsLib.jobWaitLabel("released by macbook: busy"), "Released back to queue");
     assert.equal(runsLib.jobWaitLabel("waiting for macbook: idle"), "Waiting for gated worker");
+    assert.equal(
+      runsLib.jobWaitLabel("waiting for 3.0 GiB of the Nix daemon's memory on homelab-2"),
+      "Waiting for worker",
+    );
+  });
+
+  it("raises no alarm while a job waits for its turn", () => {
+    /** @param {string} waitReason */
+    const queued = (waitReason) => ({
+      id: "1",
+      name: "deploy",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+      waitReason,
+    });
+    const routine = [
+      "run is held — waiting for a person to release it",
+      "waiting for job build",
+      "waiting for jobs build, lint and 3 more",
+      "waiting for upstream dependencies",
+      "waiting for next worker poll on homelab-2",
+      "waiting with 3 other ready jobs of the same or higher priority for homelab-2",
+      "waiting behind 2 ready CI jobs for homelab-2",
+    ];
+    assert.deepEqual(runsLib.queuedWaitJobs(routine.map(queued)), []);
+
+    const blocked = [
+      "secrets are not allowed for this run",
+      "no x86_64 deploy worker is configured",
+      "no free build slot on homelab-2",
+      "waiting for jobs: disk full",
+    ];
+    assert.equal(runsLib.queuedWaitJobs(blocked.map(queued)).length, blocked.length);
+
+    const lost = { ...queued(routine[5]), lostOnWorkers: ["homelab-2"] };
+    assert.deepEqual(runsLib.jobWait(lost), { kind: "lost_lease" });
   });
 
   it("formats compact priority badges and ranks", () => {

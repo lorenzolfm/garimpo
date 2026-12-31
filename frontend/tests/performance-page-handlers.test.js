@@ -255,7 +255,7 @@ describe("runRetryInvalidation", () => {
     try {
       const outcome = await perfLib.runRetryInvalidation({
         isPending: false,
-        dependency: perfLib.PROJECT_OBSERVABILITY_DEPENDENCY,
+        dependency: perfLib.PERFORMANCE_DEPENDENCY,
         invalidate: async () => {
           throw boom;
         },
@@ -274,7 +274,7 @@ describe("runRetryInvalidation", () => {
 
     assert.deepEqual(retryingStates, [true, false]);
     assert.deepEqual(failures, ["upstream timeout"]);
-    assert.deepEqual(consoleCalls, [["Retry observability load failed:", boom]]);
+    assert.deepEqual(consoleCalls, [["Retry performance load failed:", boom]]);
   });
 
   it("falls back to default error message for blank or non-Error throws", async () => {
@@ -369,10 +369,6 @@ describe("runRetryInvalidation", () => {
 describe("performanceRouteId", () => {
   it("maps each known performance dependency to its SvelteKit route id", () => {
     assert.equal(perfLib.performanceRouteId(perfLib.PERFORMANCE_DEPENDENCY), "/performance");
-    assert.equal(
-      perfLib.performanceRouteId(perfLib.PROJECT_OBSERVABILITY_DEPENDENCY),
-      "/projects/[slug]/observability",
-    );
   });
 
   it("rejects unknown performance dependencies", () => {

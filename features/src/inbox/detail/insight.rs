@@ -1,7 +1,6 @@
 const NO_GITHUB: &str = "garimpo needs its GitHub App to file issues.";
 const FILED: &str = "An issue already tracks it.";
 const DECIDED: &str = "It is dismissed or resolved.";
-const COPIED: &str = "The inbox shows its Sentinel finding instead. Start that one.";
 
 const SHOWN_DETAILS_MAX: usize = 4;
 
@@ -26,9 +25,6 @@ fn harm(insight: &database::queries::insights::Insight) -> &'static str {
     let Some(found) = &insight.fingerprint else {
         return "Someone looked at this and wrote it down to fix it.";
     };
-    if found.copied_finding().is_some() {
-        return "Sentinel saw this in a running service.";
-    }
     let harms = [
         ("fuzz:crash:", "Real input can look like this too, and then the program stops."),
         (
@@ -119,12 +115,12 @@ fn samples(insight: &database::queries::insights::Insight) -> String {
 fn measured(
     insight: &database::queries::insights::Insight,
     base_url: Option<&str>,
-) -> Vec<sentinel::solution::Source> {
+) -> Vec<crate::solution::Source> {
     let mut sources = Vec::new();
     let mut add = |label: &str, text: String, detail: Option<String>, url: Option<String>| {
         if !text.is_empty() {
             let (id, label) = (format!("i{}", sources.len() + 1), label.to_owned());
-            sources.push(sentinel::solution::Source { id, label, text, detail, url });
+            sources.push(crate::solution::Source { id, label, text, detail, url });
         }
     };
     let evidence = &insight.evidence;
@@ -148,7 +144,7 @@ fn measured(
     technical.push(format!(
         "Baseline: {} of {scope} = {}",
         target.metric(),
-        sentinel::config::format_value(insight.baseline_value.get())
+        crate::text::format_value(insight.baseline_value.get())
     ));
     let mut shown = Vec::new();
     for detail in evidence.details().iter().filter(|_| !is_fleet) {
@@ -179,28 +175,26 @@ fn measured(
     sources
 }
 
-const fn level(effort: database::types::insights::OptionEffort) -> sentinel::solution::Level {
+const fn level(effort: database::types::insights::OptionEffort) -> crate::solution::Level {
     match effort {
-        database::types::insights::OptionEffort::Low => sentinel::solution::Level::Low,
-        database::types::insights::OptionEffort::Medium => sentinel::solution::Level::Medium,
-        database::types::insights::OptionEffort::High => sentinel::solution::Level::High,
+        database::types::insights::OptionEffort::Low => crate::solution::Level::Low,
+        database::types::insights::OptionEffort::Medium => crate::solution::Level::Medium,
+        database::types::insights::OptionEffort::High => crate::solution::Level::High,
     }
 }
 
-const fn impact(grade: sentinel::grade::Grade) -> sentinel::solution::Level {
+const fn impact(grade: crate::grade::Grade) -> crate::solution::Level {
     match grade {
-        sentinel::grade::Grade::Low => sentinel::solution::Level::Low,
-        sentinel::grade::Grade::Medium => sentinel::solution::Level::Medium,
-        sentinel::grade::Grade::High | sentinel::grade::Grade::Critical => {
-            sentinel::solution::Level::High
-        },
+        crate::grade::Grade::Low => crate::solution::Level::Low,
+        crate::grade::Grade::Medium => crate::solution::Level::Medium,
+        crate::grade::Grade::High | crate::grade::Grade::Critical => crate::solution::Level::High,
     }
 }
 
 fn plan(
     insight: &database::queries::insights::Insight,
     chosen: Option<&database::types::insights::InsightOption>,
-) -> sentinel::solution::Plan {
+) -> crate::solution::Plan {
     let action = crate::insights::public_action(insight);
     let metric = insight.target.metric();
     let watched = crate::insights::wording::watched(insight);
@@ -217,7 +211,7 @@ fn plan(
         leave.push_str("\n\nThese are other options, which this one replaces:\n\n");
         leave.push_str(&others.join("\n"));
     }
-    sentinel::solution::Plan {
+    crate::solution::Plan {
         where_to_look: format!(
             "Start from the evidence above, and from what decides {watched} (`{metric}`) of \
              {scope}."
@@ -242,24 +236,24 @@ fn plan(
 fn claims(
     project: &str,
     insight: &database::queries::insights::Insight,
-    sources: &[sentinel::solution::Source],
-) -> Vec<sentinel::solution::Claim> {
+    sources: &[crate::solution::Source],
+) -> Vec<crate::solution::Claim> {
     let first = sources.first().map(|source| source.id.clone());
     vec![
-        sentinel::solution::Claim {
+        crate::solution::Claim {
             text: wrong(project, insight),
             sources: first.into_iter().collect(),
         },
-        sentinel::solution::Claim { text: matters(insight), sources: Vec::new() },
+        crate::solution::Claim { text: matters(insight), sources: Vec::new() },
     ]
 }
 
 fn offers(
     project: &str,
     insight: &database::queries::insights::Insight,
-    audience: sentinel::render::Audience,
+    audience: crate::solution::Audience,
     base_url: Option<&str>,
-    grade: sentinel::grade::Grade,
+    grade: crate::grade::Grade,
 ) -> Vec<crate::inbox::detail::Offer> {
     let sources = measured(insight, base_url);
     let claims = claims(project, insight, &sources);
@@ -268,7 +262,7 @@ fn offers(
         let plan = plan(insight, chosen);
         crate::brief::Draft {
             title: audience.clean(&crate::insights::wording::title(project, insight)),
-            body: sentinel::solution::prompt(audience, &claims, &cited, &plan),
+            body: crate::solution::prompt(audience, &claims, &cited, &plan),
         }
     };
     let note = expected(insight);
@@ -286,9 +280,7 @@ fn offers(
             impact: crate::inbox::detail::Rating { level: Some(impact(grade)), note },
             scope: crate::inbox::detail::Rating::UNRATED,
             risk: crate::inbox::detail::Rating::UNRATED,
-            is_runbook: false,
             draft: draft(None),
-            checks: Vec::new(),
         }];
     }
     let (recommended, chosen) = (recommended(insight), chosen(insight));
@@ -307,16 +299,14 @@ fn offers(
                 },
                 scope: rated(ratings.map_or_else(|| found.effort(), |of| of.scope)),
                 risk: ratings.map_or(crate::inbox::detail::Rating::UNRATED, |of| rated(of.risk)),
-                is_runbook: false,
                 draft: draft(Some(found)),
-                checks: Vec::new(),
             }
         })
         .collect();
     offers.sort_by_key(|offer| {
         (offer.option != recommended, Some(offer.option) != chosen, offer.option)
     });
-    offers.truncate(sentinel::solution::SOLUTIONS_MAX);
+    offers.truncate(crate::solution::SOLUTIONS_MAX);
     offers
 }
 
@@ -344,21 +334,13 @@ fn start(
         },
         _ => return crate::inbox::detail::Start::Blocked(DECIDED),
     }
-    if insight.is_copy() {
-        return crate::inbox::detail::Start::Blocked(COPIED);
-    }
     if !can_file {
         return crate::inbox::detail::Start::Blocked(NO_GITHUB);
     }
     crate::inbox::detail::Start::Ready(Box::new(crate::inbox::detail::Ready {
-        verb: crate::sentinel::filing::Verb::Open,
         repository: format!("{}/{}", found.github_owner.as_str(), found.github_repo.as_str()),
         issue_number: None,
         labels: crate::insights::issue_labels(insight),
-        ending: String::new(),
-        digest: None,
-        fixed_text: None,
-        warning: None,
     }))
 }
 
@@ -418,10 +400,9 @@ pub(super) async fn read(
     let insight = &found.insight;
     let project = found.project_slug.as_str();
     let repository = format!("{}/{}", found.github_owner.as_str(), found.github_repo.as_str());
-    let visibilities = crate::sentinel::suggestions::Visibilities::load(connection).await?;
-    let audience = crate::insights::audience(&repository, &visibilities);
     let items = crate::inbox::sources::insight_items(connection, vec![(**insight).clone()]).await?;
-    let grade = items.first().map_or(sentinel::grade::Grade::Low, |item| item.ruled.grade);
+    let grade = items.first().map_or(crate::grade::Grade::Low, |item| item.ruled.grade);
+    let audience = crate::insights::audience(connection, Some(&repository)).await?;
     let offers = offers(project, insight, audience, around.base_url, grade);
     let sources = measured(insight, None)
         .into_iter()
@@ -471,7 +452,6 @@ pub(super) async fn read(
         activity,
         events: events(insight),
         issue,
-        can_unmute: false,
     }))
 }
 
@@ -571,8 +551,8 @@ mod tests {
     }
 
     fn offers(found: &database::queries::insights::Insight) -> Vec<crate::inbox::detail::Offer> {
-        let audience = sentinel::render::Audience::Private;
-        super::offers("acme", found, audience, None, sentinel::grade::Grade::Low)
+        let audience = crate::solution::Audience::Private;
+        super::offers("acme", found, audience, None, crate::grade::Grade::Low)
     }
 
     const SLOW: Option<&str> = Some("metrics:slowest-check:test");
@@ -613,8 +593,8 @@ mod tests {
         let offers = offers(&found);
         let titles: Vec<_> = offers.iter().map(|offer| offer.title.as_str()).collect();
         assert_eq!(titles, ["Cache it", "Split check test"]);
-        let high = Some(sentinel::solution::Level::High);
-        let low = Some(sentinel::solution::Level::Low);
+        let high = Some(crate::solution::Level::High);
+        let low = Some(crate::solution::Level::Low);
         for offer in &offers {
             assert_eq!([offer.impact.level, offer.scope.level, offer.risk.level], [high, low, low]);
         }
@@ -637,23 +617,12 @@ mod tests {
         assert!(folded.contains("The longest step is app-0.1.0."), "{folded}");
         let offers = offers(&found);
         assert_eq!(offers[0].draft.title, now);
-        assert_eq!(offers[0].impact.level, Some(sentinel::solution::Level::Low));
+        assert_eq!(offers[0].impact.level, Some(crate::solution::Level::Low));
         assert_eq!(offers[0].risk, crate::inbox::detail::Rating::UNRATED);
     }
 
     #[test]
     fn a_card_without_options_says_where_to_look_first() {
-        let copy = "logs:sentinel:0123456789abcdef";
-        let title = "Address log burst: gateway lost <num> jobs";
-        let found = insight(Some(copy), title, Vec::new());
-        assert_eq!(super::wrong("acme", &found), "gateway lost … jobs.");
-        assert!(super::matters(&found).starts_with("Sentinel saw this in a running service."));
-        assert_eq!(
-            super::no_recommendation(&found).as_deref(),
-            Some("garimpo has no fix for this one. Look first at the log of a slow run.")
-        );
-        assert_eq!(offers(&found)[0].title, "Look for the cause in the log of a slow run");
-
         let found = insight(None, "Tests take too long", Vec::new());
         assert_eq!(super::wrong("acme", &found), "Check test takes 7.5 min in a typical run.");
         assert!(super::matters(&found).starts_with("Someone looked at this"));

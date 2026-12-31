@@ -14,7 +14,6 @@ const LIST_PAGE_FILES = [
   "src/routes/projects/[slug]/secrets/+page.svelte",
   "src/routes/admin/+page.svelte",
   "src/routes/admin/permissions/+page.svelte",
-  "src/lib/components/inbox/Learning.svelte",
 ];
 
 /** @param {string} relativePath */
@@ -160,57 +159,5 @@ describe("1,280 px list-page overflow containment and sticky action columns", ()
     assert.match(rendered.body, /class="[^"]*\boverflow-x-auto\b/);
     assert.match(rendered.body, />actions<\/th>/);
     assert.match(rendered.body, /href="\/runs\/101"/);
-  });
-
-  it("renders Learning outcomes DataTable with sticky column and overflow-x-auto", async () => {
-    const { render } = await vite.ssrLoadModule("svelte/server");
-    const { default: Learning } = await vite.ssrLoadModule(
-      "/src/lib/components/inbox/Learning.svelte",
-    );
-    const rendered = render(Learning, {
-      props: {
-        learning: {
-          scorecard: {
-            since: "2026-03-01T00:00:00Z",
-            until: "2026-04-01T00:00:00Z",
-            total: {
-              raised: 10,
-              acted: 6,
-              dismissed: 2,
-              ignored: 1,
-              undecided: 1,
-              precision: 0.75,
-              minutesToAction: 15,
-            },
-            regrades: { up: 1, down: 0 },
-            opinions: { useful: 5, notWorthIt: 1, expected: 1, wrong: 0 },
-            fixes: { gone: 3, reduced: 1, unchanged: 0, tooEarly: 1, unknown: 1 },
-            probes: [
-              {
-                probe: "garimpo-outbox-failed",
-                kind: "metric",
-                project: "garimpo",
-                raised: 10,
-                acted: 6,
-                dismissed: 2,
-                ignored: 1,
-                undecided: 1,
-                precision: 0.75,
-                minutesToAction: 15,
-                regrades: { up: 1, down: 0 },
-                opinions: { useful: 5, notWorthIt: 1, expected: 1, wrong: 0 },
-              },
-            ],
-          },
-          suggested: [],
-          accepted: [],
-          past: [],
-        },
-      },
-    });
-
-    assert.match(rendered.body, /data-sticky-last-column="true"/);
-    assert.match(rendered.body, /class="[^"]*\boverflow-x-auto\b/);
-    assert.match(rendered.body, />People said<\/th>/);
   });
 });

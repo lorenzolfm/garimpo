@@ -77,14 +77,6 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Admin(crate::commands::AdminCommand::Sentinel(command)) => {
-            Box::pin(crate::commands::admin_sentinel(
-                crate::environment::Settings::read()?,
-                command,
-            ))
-            .await?;
-            Ok(std::process::ExitCode::SUCCESS)
-        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
             crate::commands::PairingTokenCommand::Create(args),
         )) => {
@@ -134,10 +126,6 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep) => {
-            let settings = crate::environment::SentinelSettings::read()?;
-            Ok(crate::commands::sentinel_sweep(settings).await?)
-        },
     }
 }
 
@@ -152,10 +140,8 @@ async fn serve(
         admin_grpc_socket,
         cache,
         webhook,
-        grafana_webhook_secret,
         github_app,
         projects_file,
-        sentinel,
         admin_hasher_slots,
         admin_error_floor,
         trusted_proxies,
@@ -213,24 +199,7 @@ async fn serve(
             None
         },
     };
-    let configured_sentinel = match sentinel {
-        Some(sentinel_settings) => Some(
-            crate::commands::build_configured_sentinel(&sentinel_settings, Some(&console_url))
-                .map_err(|error| format!("sentinel: {error}"))?,
-        ),
-        None => None,
-    };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
-    let grafana_connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
-        garimpo::github::client::SharedTls::new(ca_cert_file.as_deref()),
-    ));
-    let sentinel_config =
-        configured_sentinel.as_ref().map(garimpo::sentinel::service::Configured::config);
-    let sentinel_runtime = std::sync::Arc::new(garimpo::sentinel::service::SentinelRuntime::new(
-        configured_sentinel,
-        std::sync::Arc::clone(&grafana_connector),
-        std::sync::Arc::clone(&cipher),
-    ));
     let crons = garimpo::crons::CRONS;
     #[cfg(feature = "testing")]
     let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
@@ -298,7 +267,6 @@ async fn serve(
             commit,
         })
         .with_inbox(features::inbox::detail::Surroundings {
-            config: sentinel_config.clone(),
             base_url: Some(console_url.as_str().to_owned()),
             can_file: issue_opener.is_some(),
         });
@@ -323,8 +291,6 @@ async fn serve(
             let reader: std::sync::Arc<dyn features::nix_cache::NarReader> = cloned;
             reader
         });
-    let sentinel_sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> =
-        std::sync::Arc::<garimpo::sentinel::service::SentinelRuntime>::clone(&sentinel_runtime);
     let retention = cache
         .as_ref()
         .zip(cache_store.clone())
@@ -378,11 +344,6 @@ async fn serve(
             .map_or(features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT, |settings| {
                 settings.retention.machines().max_bytes()
             }),
-        grafana_webhook_secret: grafana_webhook_secret
-            .map(|secret| std::sync::Arc::new(secret.into_exposed())),
-        sentinel_config,
-        sentinel_sweeper: Some(sentinel_sweeper),
-        data_source_connector: grafana_connector,
         notification_sender,
         webhook_trusted_senders,
     };
@@ -608,7 +569,6 @@ async fn serve(
             garimpo::cron::Context {
                 database: databases.crons.clone(),
                 github: github_client.clone(),
-                sentinel: Some(std::sync::Arc::clone(&sentinel_runtime)),
             },
             draining,
         );
@@ -620,7 +580,6 @@ async fn serve(
             github: github_client.clone(),
             trusted_senders: Some(webhook_trusted_senders),
             notifications: notification_delivery,
-            sentinel: Some(sentinel_runtime),
         };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();

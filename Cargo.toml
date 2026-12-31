@@ -35,7 +35,6 @@ ring = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 seal = { workspace = true }
-sentinel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -122,7 +121,6 @@ members = [
   "runner",
   "scheduler",
   "seal",
-  "sentinel",
   "stop",
   "telemetry",
   "totp",
@@ -239,7 +237,6 @@ rustls = { version = "0.23.49", features = ["ring", "std", "tls12"], default-fea
 rustls-pki-types = { version = "1.16.0", features = ["std"], default-features = false }
 scheduler = { path = "scheduler" }
 seal = { path = "seal" }
-sentinel = { path = "sentinel" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = [
   "float_roundtrip",

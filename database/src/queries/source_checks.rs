@@ -16,12 +16,6 @@ struct SourceCheckRow {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::source_checks)]
-struct ReportRow {
-    report_json: Option<serde_json::Value>,
-}
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::source_checks)]
 struct FailingRow {
     failing_since: Option<time::OffsetDateTime>,
 }
@@ -41,7 +35,6 @@ pub struct SourceCheck {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Success {
-    Sentinel { report: serde_json::Value },
     Insights,
 }
 
@@ -49,15 +42,7 @@ impl Success {
     #[must_use]
     pub const fn source(&self) -> crate::types::inbox::CheckSource {
         match self {
-            Self::Sentinel { .. } => crate::types::inbox::CheckSource::Sentinel,
             Self::Insights => crate::types::inbox::CheckSource::Insights,
-        }
-    }
-
-    const fn report(&self) -> Option<&serde_json::Value> {
-        match self {
-            Self::Sentinel { report } => Some(report),
-            Self::Insights => None,
         }
     }
 }
@@ -66,6 +51,7 @@ pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<SourceCheck>, crate::Error> {
     let rows = crate::schema::source_checks::table
+        .filter(crate::schema::source_checks::source.eq(crate::types::inbox::CheckSource::Insights))
         .order(crate::schema::source_checks::source.asc())
         .select(SourceCheckRow::as_select())
         .load_up_to(connection, SOURCES_MAX)
@@ -83,17 +69,6 @@ pub async fn list(
         .collect())
 }
 
-pub async fn sentinel_report(
-    connection: &mut crate::ReadConnection<'_>,
-) -> Result<Option<serde_json::Value>, crate::Error> {
-    let row = crate::schema::source_checks::table
-        .find(crate::types::inbox::CheckSource::Sentinel)
-        .select(ReportRow::as_select())
-        .load_at_most_one(connection)
-        .await?;
-    Ok(row.and_then(|row| row.report_json))
-}
-
 pub async fn record_success(
     connection: &mut crate::WriteConnection<'_>,
     success: &Success,
@@ -104,7 +79,6 @@ pub async fn record_success(
             crate::schema::source_checks::checked_at.eq(Some(connection.now().get())),
             crate::schema::source_checks::failing_since.eq(None::<time::OffsetDateTime>),
             crate::schema::source_checks::error.eq(None::<&crate::types::NonEmptyText>),
-            crate::schema::source_checks::report_json.eq(success.report()),
         ))
         .on_conflict(crate::schema::source_checks::source)
         .do_update()
@@ -115,8 +89,6 @@ pub async fn record_success(
                 .eq(diesel::upsert::excluded(crate::schema::source_checks::failing_since)),
             crate::schema::source_checks::error
                 .eq(diesel::upsert::excluded(crate::schema::source_checks::error)),
-            crate::schema::source_checks::report_json
-                .eq(diesel::upsert::excluded(crate::schema::source_checks::report_json)),
         ))
         .execute_one(connection)
         .await

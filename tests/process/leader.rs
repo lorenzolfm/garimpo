@@ -405,8 +405,6 @@ async fn the_gauges_come_from_the_leader_alone() {
         ("waiting", "github-check-run", 0),
         ("waiting", "github-resolve-pr-comment", 0),
         ("waiting", "github-sync-project-config", 0),
-        ("waiting", "sentinel-github-write", 0),
-        ("waiting", "sentinel-webhook-triage", 0),
     ]
     .map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
     assert_eq!(outbox, each);

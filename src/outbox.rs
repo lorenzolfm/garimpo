@@ -10,7 +10,6 @@ pub struct Context {
     pub database: database_runtime::Database,
     pub github: Option<std::sync::Arc<crate::github::Client>>,
     pub trusted_senders: Option<std::sync::Arc<features::github::TrustedSenders>>,
-    pub sentinel: Option<std::sync::Arc<crate::sentinel::service::SentinelRuntime>>,
     pub notifications: Option<crate::notifications::Delivery>,
 }
 
