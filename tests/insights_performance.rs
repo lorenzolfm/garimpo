@@ -2836,7 +2836,7 @@ async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
 }
 
 #[tokio::test]
-async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding() {
+async fn repeated_sweeps_update_one_insight_for_each_crash_mutant_and_slow_check() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
     let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(10)));
