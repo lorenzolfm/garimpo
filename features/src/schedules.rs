@@ -1531,7 +1531,8 @@ pub async fn cancel_slot(
     Ok(outcome)
 }
 
-fn resolve_ref_name(
+#[must_use]
+pub fn resolve_ref_name(
     project: &database::queries::projects::ProjectRow,
 ) -> database::types::GitRefName {
     let raw = if project.default_branch.starts_with("refs/") {

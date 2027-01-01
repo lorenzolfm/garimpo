@@ -1,9 +1,8 @@
 import type { ProjectHeaderView } from "$lib/fuzz";
 
-type BadgeProject = Pick<
-  ProjectHeaderView,
-  "slug" | "visibility" | "repository" | "defaultBranch" | "badgeToken"
->;
+type BadgeProject = Pick<ProjectHeaderView, "slug" | "visibility" | "badgeToken">;
+
+const GARIMPO_PUBLIC_URL = "https://garimpo.lorenzo.sh";
 
 export function badgeOrigin(raw: string | undefined): string | null {
   if (!raw || !/^https?:\/\/[^\s/?#@\\]+\/*$/i.test(raw)) return null;
@@ -12,15 +11,6 @@ export function badgeOrigin(raw: string | undefined): string | null {
   } catch {
     return null;
   }
-}
-
-function githubPath(value: string): string {
-  return value
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/")
-    .replaceAll("(", "%28")
-    .replaceAll(")", "%29");
 }
 
 export function projectBadge(
@@ -35,10 +25,7 @@ export function projectBadge(
     const origin = badgeOrigin(publicUrl);
     if (!origin) return null;
     const src = origin + path;
-    const repo = githubPath(project.repository);
-    const branch = githubPath(project.defaultBranch);
-    const target = `https://github.com/${repo}/commits/${branch}`;
-    return { src, markdown: `[![Build status](${src})](${target})` };
+    return { src, markdown: `[![Garimpo CI](${src})](${GARIMPO_PUBLIC_URL})` };
   }
   if (!badgeOrigin(restUrl) || !project.badgeToken) return null;
   const src = `${path}?token=${encodeURIComponent(project.badgeToken)}`;

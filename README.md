@@ -473,10 +473,16 @@ See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` re
 
 `GET /badges/{slug}.svg` on `WEBHOOK_SOCKET` (port 8081) returns an SVG for a public
 project's latest push run on its default branch. The badge shows `unknown` until that branch
-has one. Pull requests, other refs, and scheduled, idle and manual runs do not count. Send no
-request body or query string.
-The listener ignores all query parameters, including `branch` and `token`. Private projects,
-unknown projects and invalid slugs all return the same 404.
+has one. Pull requests, other refs, and scheduled, idle and manual runs do not count.
+
+`GET /badges/{slug}/fuzz.svg` on the same listener returns an SVG for the project's fuzzing. It
+reads the 500 newest fuzz jobs of enabled targets on the default branch, takes the latest of each
+target, and shows the worst state. It is green only if all of these passed, and shows `unknown`
+until there is one.
+
+Both also answer `HEAD`. `?label=` replaces the text on the left, up to 32 characters. The listener
+ignores all other query parameters, including `branch` and `token`, and refuses a request body.
+Private projects, unknown projects and invalid slugs all return the same 404.
 
 The public listener reserves one separate database connection per pod for badge reads.
 Before upgrading, check that PostgreSQL allows at least 91 usable connections across
@@ -485,13 +491,12 @@ two pods and a command. The server previously required 89.
 Set the web app's optional `GARIMPO_PUBLIC_BADGE_URL` to the public HTTP(S) origin
 (`https://garimpo-hooks.lorenzo.sh` in production), without credentials, a path, query or
 fragment. The project page uses that origin for the preview and copyable Markdown. The
-badge links to the default branch's commit history on GitHub. Without a valid origin the
-page hides the public badge.
+badge links to https://garimpo.lorenzo.sh. Without a valid origin the page hides the public badge.
 
 For installations where the web app can reach `REST_SOCKET` (port 8080), set
 `GARIMPO_REST_URL` to its HTTP(S) origin to enable private badges through the web app.
-The REST endpoint accepts an optional `branch` and requires the project's scoped `token`
-for private projects. Anyone with the token and access to the proxy can read that status.
+The REST endpoint accepts an optional `branch` and `label`, and requires the project's scoped
+`token` for private projects. Anyone with the token and access to the proxy can read that status.
 Keep private snippets private. Leave this variable unset to hide private badges.
 
 ## MCP access
