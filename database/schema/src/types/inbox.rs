@@ -20,7 +20,6 @@ crate::types::diesel_macros::sql_enum! {
 
 crate::types::diesel_macros::sql_enum! {
     pub CheckSource as crate::schema::sql_types::CheckSource, "a", "check_source" {
-        Sentinel => "sentinel",
         Insights => "insights",
     }
 }

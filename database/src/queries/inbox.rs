@@ -1,7 +1,6 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
-use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const ACTIVE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(2_000).unwrap();
@@ -125,11 +124,6 @@ pub enum Kind {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::inbox_regrades)]
 struct RegradeRow {
-    #[diesel(
-        select_expression = crate::schema::inbox_regrades::insight_id.assume_not_null(),
-        select_expression_type =
-            diesel::dsl::AssumeNotNull<crate::schema::inbox_regrades::insight_id>,
-    )]
     insight_id: crate::types::InsightId,
     ruled: crate::types::inbox::InboxGrade,
     chosen: Option<crate::types::inbox::InboxGrade>,
@@ -168,7 +162,6 @@ pub async fn last_regrades(
     let rows = match kind {
         Kind::Insight => {
             regrades
-                .filter(crate::schema::inbox_regrades::insight_id.is_not_null())
                 .distinct_on(crate::schema::inbox_regrades::insight_id)
                 .order((crate::schema::inbox_regrades::insight_id.asc(), newest))
                 .load_up_to(connection, REGRADES_MAX)
@@ -282,11 +275,6 @@ impl Deed {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::inbox_deeds)]
 struct DeedRow {
-    #[diesel(
-        select_expression = crate::schema::inbox_deeds::insight_id.assume_not_null(),
-        select_expression_type =
-            diesel::dsl::AssumeNotNull<crate::schema::inbox_deeds::insight_id>,
-    )]
     insight_id: crate::types::InsightId,
     deed: crate::types::inbox::InboxDeed,
     archive_reason: Option<crate::types::inbox::ArchiveReason>,
@@ -384,12 +372,7 @@ pub async fn archives(
         .select(DeedRow::as_select())
         .order(crate::schema::inbox_deeds::id.desc());
     let rows = match kind {
-        Kind::Insight => {
-            deeds
-                .filter(crate::schema::inbox_deeds::insight_id.is_not_null())
-                .load_up_to(connection, REGRADES_MAX)
-                .await?
-        },
+        Kind::Insight => deeds.load_up_to(connection, REGRADES_MAX).await?,
     };
     rows.into_iter().map(Done::from_row).collect()
 }

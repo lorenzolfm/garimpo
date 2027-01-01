@@ -3179,23 +3179,18 @@ mod lifecycle {
         ALTER TABLE admin_logs DISABLE TRIGGER admin_logs_kept_truncate;
         ALTER TABLE mcp_run_actions DISABLE TRIGGER mcp_run_actions_kept_truncate;
         ALTER TABLE mcp_schedule_actions DISABLE TRIGGER mcp_schedule_actions_kept_truncate;
-        ALTER TABLE mcp_observability_actions
-            DISABLE TRIGGER mcp_observability_actions_kept_truncate;
         ALTER TABLE admin_log_answers DISABLE TRIGGER admin_log_answers_kept_truncate;
         ALTER TABLE admin_user_permissions DISABLE TRIGGER admin_user_permissions_kept_truncate;
         ALTER TABLE crons DISABLE TRIGGER crons_kept_truncate;
         TRUNCATE admin_log_answers, admin_logs, mcp_run_actions, mcp_schedule_actions,
-          mcp_observability_actions, admin_passkey_challenges, admin_sessions,
+          admin_passkey_challenges, admin_sessions,
           admin_user_auth_attempts, admin_user_passkeys, admin_user_passwords,
           admin_user_permissions, admin_user_recovery_codes, admin_user_totp_enrolments,
           admin_user_totps, admin_users, cron_runs, crons, inbox_deeds, inbox_regrades,
-          fix_readings, fix_events, fix_watches, integration_reads,
-          integration_read_outcomes RESTART IDENTITY;
+          fix_readings, fix_events, fix_watches RESTART IDENTITY;
         ALTER TABLE admin_logs ENABLE TRIGGER admin_logs_kept_truncate;
         ALTER TABLE mcp_run_actions ENABLE TRIGGER mcp_run_actions_kept_truncate;
         ALTER TABLE mcp_schedule_actions ENABLE TRIGGER mcp_schedule_actions_kept_truncate;
-        ALTER TABLE mcp_observability_actions
-            ENABLE TRIGGER mcp_observability_actions_kept_truncate;
         ALTER TABLE admin_log_answers ENABLE TRIGGER admin_log_answers_kept_truncate;
         ALTER TABLE admin_user_permissions ENABLE TRIGGER admin_user_permissions_kept_truncate;
         ALTER TABLE crons ENABLE TRIGGER crons_kept_truncate;

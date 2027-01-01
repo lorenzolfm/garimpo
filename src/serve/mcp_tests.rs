@@ -3154,12 +3154,19 @@ async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
 }
 
 #[tokio::test]
-async fn a_stored_analyst_token_cannot_list_or_call_any_tool() {
+async fn only_read_and_write_tokens_work_before_and_after_retiring_the_analyst() {
     let test_database = database::testing::test_database().await;
     let (pool, closer, client) = pool_of(&test_database).await;
+    client
+        .batch_execute(include_str!(
+            "../../migrations/2027-01-01-124200-0000_drop_retired_tables/down.sql"
+        ))
+        .await
+        .unwrap();
     let cipher = std::sync::Arc::new(seal::testing::cipher());
     let router = handlers::mcp::router(handlers::mcp::McpState::new(pool.clone(), cipher));
     let writer = mint_writer(&pool, "writer").await;
+    let reader = mint_read_token(&pool, "reader", "1d").await;
     let retired = format!("gmcp_{}", "a".repeat(43));
     let digest = sha2::Sha256::digest(retired.as_bytes());
     upsert_test_project(&pool, "elo", 1, true).await;
@@ -3197,6 +3204,16 @@ async fn a_stored_analyst_token_cannot_list_or_call_any_tool() {
     .await
     .unwrap();
     assert!(matches!(revoked, features::mcp_tokens::RevokeOutcome::Revoked(_)));
+    client
+        .batch_execute(include_str!(
+            "../../migrations/2027-01-01-124200-0000_drop_retired_tables/up.sql"
+        ))
+        .await
+        .unwrap();
+    for token in [&reader, &writer] {
+        let (status, _, _) = post_mcp(&router, Some(token), &list).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+    }
     let replacement = mint_read_token(&pool, "retired", "1d").await;
     denied(&list).await;
     let (status, _, _) = post_mcp(&router, Some(&replacement), &list).await;

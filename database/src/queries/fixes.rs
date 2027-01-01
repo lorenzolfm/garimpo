@@ -2,7 +2,6 @@ use crate::Run as _;
 use diesel::PgExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
-use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const READINGS_PER_STAGE_MAX: usize = 32;
@@ -19,11 +18,6 @@ const _: () = assert!(ROUNDS_MAX == 20 && READINGS_PER_STAGE_MAX * (1 + 20 * 6) 
 struct WatchRow {
     id: crate::types::FixWatchId,
     public_id: crate::types::Uuidv7,
-    #[diesel(
-        select_expression = crate::schema::fix_watches::insight_id.assume_not_null(),
-        select_expression_type =
-            diesel::dsl::AssumeNotNull<crate::schema::fix_watches::insight_id>,
-    )]
     insight_id: crate::types::InsightId,
     solution: Option<crate::types::NonEmptyText>,
     plan_json: serde_json::Value,
@@ -210,7 +204,6 @@ pub async fn due(
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<crate::types::FixWatchId>, crate::Error> {
     crate::schema::fix_watches::table
-        .filter(crate::schema::fix_watches::insight_id.is_not_null())
         .filter(crate::schema::fix_watches::state.ne(crate::types::fixes::FixWatchState::Judged))
         .filter(crate::schema::fix_watches::next_look_at.le(now))
         .order((
@@ -227,7 +220,6 @@ pub async fn watch(
     id: crate::types::FixWatchId,
 ) -> Result<Option<Watch>, crate::Error> {
     let row = crate::schema::fix_watches::table
-        .filter(crate::schema::fix_watches::insight_id.is_not_null())
         .filter(crate::schema::fix_watches::id.eq(id))
         .select(WatchRow::as_select())
         .load_at_most_one(connection)
@@ -262,7 +254,6 @@ pub async fn latest(
     let rows = match kind {
         crate::queries::inbox::Kind::Insight => {
             watches
-                .filter(crate::schema::fix_watches::insight_id.is_not_null())
                 .distinct_on(crate::schema::fix_watches::insight_id)
                 .order((crate::schema::fix_watches::insight_id.asc(), newest))
                 .load_up_to(connection, LATEST_MAX)

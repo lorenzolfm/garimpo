@@ -315,8 +315,7 @@ async fn the_logs_are_truncated_only_while_they_hold_none() {
 
     client
         .batch_execute(
-            "TRUNCATE admin_logs, admin_log_answers, mcp_run_actions, mcp_schedule_actions, \
-             mcp_observability_actions",
+            "TRUNCATE admin_logs, admin_log_answers, mcp_run_actions, mcp_schedule_actions",
         )
         .await
         .unwrap();
