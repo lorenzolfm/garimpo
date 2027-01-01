@@ -15056,6 +15056,8 @@ image = "alpine:3.21"
 
     #[derive(Default)]
     struct MockArtifactServerState {
+        lease_calls: std::sync::atomic::AtomicUsize,
+        fail_leases: std::sync::atomic::AtomicBool,
         by_step: std::sync::Mutex<
             std::collections::HashMap<String, Vec<crate::proto::UpstreamJobArtifact>>,
         >,
@@ -15075,6 +15077,10 @@ image = "alpine:3.21"
     }
 
     impl MockArtifactServerState {
+        fn lease_count(&self) -> usize {
+            self.lease_calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn add_file_artifact(
             &self,
             step: &str,
@@ -15382,6 +15388,24 @@ image = "alpine:3.21"
         fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
             let state = std::sync::Arc::clone(&self.state);
             match req.uri().path() {
+                "/garimpo.v1.WorkerService/LeaseJob" => Box::pin(async move {
+                    let lease = tower::service_fn(
+                        move |_: tonic::Request<crate::proto::LeaseJobRequest>| {
+                            state.lease_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let response = if state
+                                .fail_leases
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                Err(tonic::Status::unavailable("restarting"))
+                            } else {
+                                Ok(tonic::Response::new(crate::proto::LeaseJobResponse::default()))
+                            };
+                            std::future::ready(response)
+                        },
+                    );
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    Ok(grpc.unary(lease, req).await)
+                }),
                 "/garimpo.v1.WorkerService/ReportEvalJobs" => Box::pin(async move {
                     let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                     Ok(grpc.unary(ReportSvc(state), req).await)
@@ -15447,6 +15471,118 @@ image = "alpine:3.21"
             crate::agent::bearer(&token),
         );
         MockArtifactHarness { client, state, server }
+    }
+
+    fn polling_context(
+        scratch: &std::path::Path,
+        harness: &MockArtifactHarness,
+        batch: bool,
+    ) -> std::sync::Arc<crate::agent::Context> {
+        let mut context = test_context(scratch, String::new(), String::new(), String::new());
+        context.client = harness.client.clone();
+        context.poll_every = crate::agent::POLL_EVERY;
+        context.options.max_concurrency = std::num::NonZeroU16::new(2).unwrap();
+        let pollers = std::num::NonZeroU16::new(crate::options::BUDGET_MAX_JOBS_MAX).unwrap();
+        context.slots = crate::slots::SlotPool::with_poller_cap(
+            context.options.max_concurrency,
+            pollers,
+            batch,
+        );
+        std::sync::Arc::new(context)
+    }
+
+    async fn check_slot_polling(fail: bool, interval: std::time::Duration) {
+        let harness = spawn_mock_artifact_server().await;
+        harness.state.fail_leases.store(fail, std::sync::atomic::Ordering::Relaxed);
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-poll").unwrap();
+        let context = polling_context(scratch.path(), &harness, false);
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..crate::options::BUDGET_MAX_JOBS_MAX {
+            tasks.spawn(crate::agent::slot(std::sync::Arc::clone(&context), index));
+        }
+
+        let tick = std::time::Duration::from_millis(1);
+        tokio::time::sleep(interval.checked_sub(tick).unwrap()).await;
+        assert_eq!(harness.state.lease_count(), 2);
+        assert!(context.local_work.try_exclusive().is_some());
+        tokio::time::sleep(tick * 2).await;
+        assert_eq!(harness.state.lease_count(), 4);
+
+        context.slots.set_ci_concurrency_limit(3);
+        tokio::time::sleep(interval / 4).await;
+        assert_eq!(harness.state.lease_count(), 5);
+        context.slots.set_ci_concurrency_limit(1);
+        tokio::time::sleep(interval).await;
+        assert_eq!(harness.state.lease_count(), 6);
+
+        let shutdown = tokio::time::Instant::now();
+        context.shutdown.cancel();
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
+        assert!(shutdown.elapsed().is_zero());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_slots_poll_once_per_permit() {
+        check_slot_polling(false, crate::agent::POLL_EVERY).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_slots_poll_once_per_permit() {
+        check_slot_polling(true, crate::agent::RETRY_AFTER).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draining_after_acquisition_releases_the_turn_but_keeps_the_permit() {
+        let harness = spawn_mock_artifact_server().await;
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-drain-poll").unwrap();
+        let context = polling_context(scratch.path(), &harness, false);
+        assert_eq!(context.slots.set_ci_concurrency_limit(1), Some(1));
+
+        let maintenance = context.local_work.try_exclusive().unwrap();
+        let task = tokio::spawn(crate::agent::slot(std::sync::Arc::clone(&context), 0));
+        tokio::time::sleep(context.poll_every / 2).await;
+        assert!(context.slots.try_acquire_lease_permit().is_none());
+        context.draining.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(maintenance);
+
+        tokio::time::sleep(context.poll_every / 2).await;
+        assert_eq!(harness.state.lease_count(), 0);
+        assert!(context.local_work.try_exclusive().is_some());
+        assert!(context.slots.try_acquire_lease_permit().is_none());
+
+        context.shutdown.cancel();
+        task.await.unwrap().unwrap();
+        assert!(context.slots.try_acquire_lease_permit().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_can_hold_a_ci_slot_while_both_pollers_pause() {
+        let harness = spawn_mock_artifact_server().await;
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-batch-poll").unwrap();
+        let context = polling_context(scratch.path(), &harness, true);
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..2 {
+            tasks.spawn(crate::agent::slot(std::sync::Arc::clone(&context), index));
+        }
+        tokio::time::sleep(context.poll_every / 2).await;
+        assert_eq!(harness.state.lease_count(), 2);
+        let mut batch = context.slots.try_acquire_lease_permit().unwrap();
+        assert!(context.slots.try_acquire_lease_permit().is_none());
+        assert_eq!(batch.into_batch(1, "mutation"), 1);
+        assert_eq!(context.slots.blocked_snapshot().blocked_ci_slots, 1);
+        tokio::time::sleep(context.poll_every).await;
+        assert_eq!(harness.state.lease_count(), 3);
+
+        drop(batch);
+        assert_eq!(context.slots.blocked_snapshot().blocked_ci_slots, 0);
+        tokio::time::sleep(context.poll_every / 4).await;
+        assert_eq!(harness.state.lease_count(), 4);
+        context.shutdown.cancel();
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
     }
 
     fn test_step_name(name: &str) -> crate::config::StepName {
