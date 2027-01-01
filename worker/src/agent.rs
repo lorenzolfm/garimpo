@@ -333,7 +333,6 @@ pub struct Context {
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
     pub batch: Option<BatchRuntime>,
     pub poll_every: std::time::Duration,
-    pub heartbeat_every: std::time::Duration,
     pub host: crate::HostInfo,
     pub jobs_dir: std::path::PathBuf,
     pub git_cache_dir: std::path::PathBuf,
@@ -457,6 +456,8 @@ struct BatchLane {
 
 #[derive(Debug, Clone, Copy)]
 struct Probe {
+    #[cfg(feature = "testing")]
+    test_node: Option<crate::node::TestNode>,
     host: crate::HostInfo,
     nix: bool,
     nix_eval_jobs: bool,
@@ -542,6 +543,14 @@ async fn hardware(
     state_dir: &std::path::Path,
 ) -> Result<crate::proto::WorkerHardware, Error> {
     assert!(state_dir.is_absolute(), "state_dir must be absolute");
+    #[cfg(feature = "testing")]
+    if let Some(node) = probe.test_node {
+        return Ok(crate::proto::WorkerHardware {
+            cpu_cores: probe.host.cpu_cores().get(),
+            memory_mib: node.memory_mib,
+            disk_free_mib: 100_000,
+        });
+    }
     let dir = state_dir.to_owned();
     let disk_free_mib = tokio::task::spawn_blocking(move || disk_free_mib(&dir))
         .await
@@ -908,11 +917,16 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     Ok(response.drain_requested)
 }
 
-async fn heartbeats(context: std::sync::Arc<Context>, probe: Probe) -> Result<(), Error> {
+async fn heartbeats(
+    context: std::sync::Arc<Context>,
+    probe: Probe,
+    heartbeat_every: std::time::Duration,
+) -> Result<(), Error> {
+    assert!(!heartbeat_every.is_zero(), "worker heartbeat interval must be positive");
     loop {
         tokio::select! {
             () = context.shutdown.cancelled() => return Ok(()),
-            () = tokio::time::sleep(context.heartbeat_every) => {},
+            () = tokio::time::sleep(heartbeat_every) => {},
             () = context.slots.wait_heartbeat_requested() => {},
             () = context.heartbeat_wake.notified() => {},
         }
@@ -1406,19 +1420,16 @@ pub async fn serve(options: crate::options::RunOptions) -> Result<(), Error> {
     let shutdown = tokio_util::sync::CancellationToken::new();
     signals(shutdown.clone())?;
     let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
-    serve_with_runtime(options, runtime_env, POLL_EVERY, HEARTBEAT_EVERY, None, shutdown).await
+    serve_with_runtime(options, runtime_env, POLL_EVERY, shutdown).await
 }
 
 pub async fn serve_with_runtime(
     options: crate::options::RunOptions,
     runtime_env: crate::secrets::WorkerRuntimeEnv,
     poll_every: std::time::Duration,
-    heartbeat_every: std::time::Duration,
-    proc_root: Option<std::path::PathBuf>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Error> {
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
-    assert!(!heartbeat_every.is_zero(), "worker heartbeat_every must be positive");
     let has_deploy_label = options.labels.iter().any(|label| label == crate::options::DEPLOY_LABEL);
     assert_eq!(options.is_deploy_worker(), has_deploy_label, "the deploy label sets the role");
     let local_work = crate::local_work::LocalWork::contain();
@@ -1523,7 +1534,18 @@ pub async fn serve_with_runtime(
     };
     let podman =
         batch.as_ref().is_some_and(|rt| matches!(rt.runner, crate::batch::BatchRunner::Podman(_)));
-    let probe = Probe { host, nix, nix_eval_jobs, podman, batch_lane };
+    let probe = Probe {
+        host,
+        nix,
+        nix_eval_jobs,
+        podman,
+        batch_lane,
+        #[cfg(feature = "testing")]
+        test_node: match &options.role {
+            crate::options::Role::Server(config) => config.test_node,
+            _ => None,
+        },
+    };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
     let channel = build_channel(
@@ -1531,16 +1553,22 @@ pub async fn serve_with_runtime(
         options.bind_interface.clone(),
         options.bind_address,
     )?;
-    let mut headroom = crate::headroom::HeadroomSampler::new(
+    let headroom = crate::headroom::HeadroomSampler::new(
         host.cpu_cores().get(),
         probe.nix,
         options.nix_daemon_cgroup.clone(),
         options.owner_active_cmd.clone(),
     )
     .with_nix_daemon_observer(options.nix_daemon_observer.clone());
-    if let Some(proc_root) = proc_root {
-        headroom = headroom.with_proc_root(proc_root);
-    }
+    let heartbeat_every = HEARTBEAT_EVERY;
+    #[cfg(feature = "testing")]
+    let (headroom, heartbeat_every) = if let Some(node) = probe.test_node {
+        assert!(node.memory_available_mib <= node.memory_mib);
+        assert!(!node.heartbeat_every.is_zero());
+        (headroom.with_test_memory(node.memory_available_mib), node.heartbeat_every)
+    } else {
+        (headroom, heartbeat_every)
+    };
     let machine_watch = MachineWatch::start(&options.role, &headroom).await;
     let supports_budget_leasing = machine_watch.supports_budget_leasing();
     let bearer = credential(&options, &channel, probe, supports_budget_leasing).await?;
@@ -1578,7 +1606,6 @@ pub async fn serve_with_runtime(
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
         batch,
         poll_every,
-        heartbeat_every,
         host,
         jobs_dir,
         git_cache_dir,
@@ -1668,7 +1695,7 @@ pub async fn serve_with_runtime(
         ));
     }
     let mut beating = tokio::task::JoinSet::new();
-    beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe));
+    beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe, heartbeat_every));
     let gate_task = context
         .gate
         .is_configured()

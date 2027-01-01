@@ -215,8 +215,6 @@ async fn a_shutdown_ends_the_podman_probe() {
         options,
         garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
         std::time::Duration::from_millis(50),
-        garimpo_worker::agent::HEARTBEAT_EVERY,
-        None,
         shutdown.clone(),
     ));
     tokio::time::timeout(std::time::Duration::from_secs(20), async {

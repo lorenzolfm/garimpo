@@ -2965,8 +2965,6 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
         options,
         garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
         std::time::Duration::from_millis(50),
-        garimpo_worker::agent::HEARTBEAT_EVERY,
-        None,
         tokio_util::sync::CancellationToken::new(),
     ));
     let paired = loop {

@@ -5073,8 +5073,6 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         options,
         garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
         std::time::Duration::from_millis(50),
-        garimpo_worker::agent::HEARTBEAT_EVERY,
-        None,
         shutdown.clone(),
     ));
 
@@ -5404,37 +5402,29 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
         ["--pressure", "memory-available-mib=16777216:16777215"],
     ];
     let arguments = arguments.concat().into_iter().map(str::to_owned).collect();
-    let options = garimpo_worker::options::RunOptions::parse(arguments).unwrap();
-    let proc_root = state_dir.join("proc");
-    let pressure_dir = proc_root.join("pressure");
-    std::fs::create_dir_all(&pressure_dir).unwrap();
-    std::fs::write(
-        proc_root.join("meminfo"),
-        "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n",
-    )
-    .unwrap();
-    std::fs::write(proc_root.join("stat"), "cpu  100 0 100 800 0 0 0 0 0 0\n").unwrap();
-    let calm_psi = concat!(
-        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
-        "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
-    );
-    for signal in ["cpu", "memory", "io"] {
-        std::fs::write(pressure_dir.join(signal), calm_psi).unwrap();
-    }
+    let mut options = garimpo_worker::options::RunOptions::parse(arguments).unwrap();
+    let garimpo_worker::options::Role::Server(node) = &mut options.role else {
+        panic!("expected a server worker");
+    };
+    node.test_node = Some(garimpo_worker::node::TestNode {
+        memory_mib: 16_384,
+        memory_available_mib: 8_192,
+        heartbeat_every: std::time::Duration::from_millis(50),
+    });
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+    let mut worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
         options,
         garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
         std::time::Duration::from_millis(50),
-        std::time::Duration::from_millis(50),
-        Some(proc_root),
         shutdown.clone(),
     ));
 
-    let gated = wait_for_worker(&mut control, "that is gated", |worker| {
-        worker.status == i32::from(crate::proto::WorkerStatus::Gated)
-    })
-    .await;
+    let gated = tokio::select! {
+        result = &mut worker_task => panic!("worker exited before gating: {result:?}"),
+        worker = wait_for_worker(&mut control, "that is gated", |worker| {
+            worker.status == i32::from(crate::proto::WorkerStatus::Gated)
+        }) => worker,
+    };
     assert!(gated.budget_leasing);
     assert_eq!(
         gated.budget_limit,
@@ -5442,7 +5432,7 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
     );
     let gate = gated.gate.unwrap();
     assert_eq!(gate.kind, i32::from(crate::proto::WorkerGateKind::Memory));
-    assert!(gate.reason.ends_with("MiB of memory available, limit 16777216 MiB"), "{gate:?}");
+    assert_eq!(gate.reason, "8192 MiB of memory available, limit 16777216 MiB");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let state = async |control: &mut ControlClient| {
         let request = crate::proto::GetRunRequest { run_id: run.id };

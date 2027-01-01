@@ -35,8 +35,9 @@ struct SamplerState {
 }
 
 pub struct HeadroomSampler {
+    #[cfg(feature = "testing")]
+    test_memory_available_mib: Option<u32>,
     host_cores: u32,
-    proc_root: std::path::PathBuf,
     nix_daemon_cgroup: Option<std::path::PathBuf>,
     nix_daemon_observer: Option<std::path::PathBuf>,
     owner_active_cmd: Option<std::path::PathBuf>,
@@ -87,20 +88,14 @@ impl HeadroomSampler {
         });
         Self {
             host_cores,
-            proc_root: std::path::PathBuf::from("/proc"),
+            #[cfg(feature = "testing")]
+            test_memory_available_mib: None,
             nix_daemon_cgroup: resolved_nix_cgroup,
             nix_daemon_observer: None,
             owner_active_cmd,
             state: std::sync::Arc::new(std::sync::Mutex::new(SamplerState::default())),
             nix_daemon_limit: std::sync::Mutex::new(NixDaemonLimit::NeverRead),
         }
-    }
-
-    #[must_use]
-    pub fn with_proc_root(mut self, proc_root: std::path::PathBuf) -> Self {
-        assert!(proc_root.is_absolute(), "proc_root must be absolute");
-        self.proc_root = proc_root;
-        self
     }
 
     #[must_use]
@@ -163,17 +158,34 @@ impl HeadroomSampler {
         }
     }
 
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_test_memory(mut self, memory_mib: u32) -> Self {
+        assert!(memory_mib <= MEMORY_MIB_MAX);
+        self.test_memory_available_mib = Some(memory_mib);
+        self
+    }
+
     pub async fn node_pressure(&self) -> crate::pressure::Readings {
+        #[cfg(feature = "testing")]
+        if let Some(memory_mib) = self.test_memory_available_mib {
+            return [
+                (crate::pressure::Signal::MemoryAvailable, memory_mib.into()),
+                (crate::pressure::Signal::MemoryStall, 0.into()),
+                (crate::pressure::Signal::CpuStall, 0.into()),
+                (crate::pressure::Signal::IoStall, 0.into()),
+                (crate::pressure::Signal::Load, 0.into()),
+            ]
+            .into();
+        }
         if cfg!(target_os = "macos") {
             macos_pressure(self.host_cores).await
         } else {
-            let proc_root = self.proc_root.clone();
-            tokio::task::spawn_blocking(move || linux_pressure(&proc_root)).await.unwrap_or_else(
-                |error| {
+            tokio::task::spawn_blocking(|| linux_pressure(std::path::Path::new("/proc")))
+                .await
+                .unwrap_or_else(|error| {
                     tracing::warn!(%error, "linux node pressure sampler task failed");
                     crate::pressure::Readings::new()
-                },
-            )
+                })
         }
     }
 
@@ -194,13 +206,12 @@ impl HeadroomSampler {
             readings
         } else {
             let state_dir = state_dir.to_owned();
-            let proc_root = self.proc_root.clone();
             let nix_daemon_cgroup = self.nix_daemon_cgroup.clone();
             tokio::task::spawn_blocking(move || {
-                let mut readings = linux_pressure(&proc_root);
+                let mut readings = linux_pressure(std::path::Path::new("/proc"));
                 apply_linux_cgroup_stalls(
                     &mut readings,
-                    &proc_root,
+                    std::path::Path::new("/proc"),
                     std::path::Path::new("/sys/fs/cgroup"),
                     nix_daemon_cgroup.as_deref(),
                 );
@@ -220,6 +231,13 @@ impl HeadroomSampler {
         &self,
         gate_veto: Option<&crate::gate::GateVeto>,
     ) -> Option<crate::proto::WorkerHeadroomReport> {
+        #[cfg(feature = "testing")]
+        if let Some(memory_mib) = self.test_memory_available_mib {
+            return Some(crate::proto::WorkerHeadroomReport {
+                memory_available_mib: Some(memory_mib),
+                ..Default::default()
+            });
+        }
         let owner_override = match self.owner_active_cmd.as_deref() {
             Some(cmd) => OwnerPresenceOverride::Fixed(run_owner_active_cmd(cmd).await),
             None => OwnerPresenceOverride::Auto,
@@ -248,14 +266,13 @@ impl HeadroomSampler {
             sample_macos(self.host_cores, owner_override, gate_idle).await
         } else {
             let host_cores = self.host_cores;
-            let proc_root = self.proc_root.clone();
             let nix_daemon_cgroup = self.nix_daemon_cgroup.clone();
             let state = std::sync::Arc::clone(&self.state);
             match tokio::task::spawn_blocking(move || {
                 let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 sample_linux_with_roots(
                     host_cores,
-                    &proc_root,
+                    std::path::Path::new("/proc"),
                     std::path::Path::new("/sys/fs/cgroup"),
                     std::path::Path::new("/run"),
                     nix_daemon_cgroup.as_deref(),
@@ -289,7 +306,7 @@ impl HeadroomSampler {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         NixDaemonLimit::from_snapshot(snapshot.headroom.memory_limit_mib);
                     apply_remote_daemon_headroom(&mut report, snapshot.headroom);
-                    let node_cpus = read_node_cpus(&self.proc_root);
+                    let node_cpus = read_node_cpus(std::path::Path::new("/proc"));
                     self.state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)

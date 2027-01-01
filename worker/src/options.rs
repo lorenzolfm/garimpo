@@ -882,7 +882,12 @@ fn parse_node_config(
                      --nix-gc-trigger-disk-percent",
         });
     }
-    Ok(crate::node::Config { thresholds: parse_pressure(pressure)?, budget_limit })
+    Ok(crate::node::Config {
+        thresholds: parse_pressure(pressure)?,
+        budget_limit,
+        #[cfg(feature = "testing")]
+        test_node: None,
+    })
 }
 
 fn budget_cores(flag: &'static str, raw: &str) -> Result<std::num::NonZeroU32, OptionError> {

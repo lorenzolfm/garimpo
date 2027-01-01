@@ -99,8 +99,6 @@ pub(super) fn spawn_named_worker(
         options,
         runtime_env,
         std::time::Duration::from_millis(50),
-        garimpo_worker::agent::HEARTBEAT_EVERY,
-        None,
         worker_shutdown,
     ));
     (shutdown, handle)

@@ -72,7 +72,7 @@ doctest_macros = { workspace = true }
 ed25519-dalek = { workspace = true }
 flate2 = { workspace = true }
 garimpo = { path = ".", features = ["testing"] }
-garimpo-worker = { path = "worker" }
+garimpo-worker = { path = "worker", features = ["testing"] }
 hmac = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }

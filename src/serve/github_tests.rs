@@ -5933,8 +5933,6 @@ async fn spawn_test_worker(
         options,
         runtime_env,
         std::time::Duration::from_millis(50),
-        garimpo_worker::agent::HEARTBEAT_EVERY,
-        None,
         worker_shutdown,
     ));
     (shutdown, handle)
@@ -7062,8 +7060,6 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         worker2_options,
         worker2_env,
         std::time::Duration::from_millis(50),
-        garimpo_worker::agent::HEARTBEAT_EVERY,
-        None,
         worker2_stop.clone(),
     ));
 
