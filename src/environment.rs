@@ -59,6 +59,8 @@ pub(crate) struct Settings {
     pub(crate) indexes: blind_index::Indexes,
     #[cfg(feature = "testing")]
     pub(crate) fast_enrolments: bool,
+    #[cfg(feature = "testing")]
+    pub(crate) fast_reaper: bool,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) commit: features::admin_logs::RunningCommit,
@@ -123,6 +125,8 @@ impl Settings {
         let settings = Self {
             #[cfg(feature = "testing")]
             fast_enrolments: sources.maybe_parse("GARIMPO_TEST_FAST_ENROLMENTS")?.unwrap_or(false),
+            #[cfg(feature = "testing")]
+            fast_reaper: sources.maybe_parse("GARIMPO_TEST_FAST_REAPER")?.unwrap_or(false),
             grpc_socket,
             rest_socket,
             mcp_socket,
@@ -299,6 +303,8 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             indexes,
             #[cfg(feature = "testing")]
                 fast_enrolments: _,
+            #[cfg(feature = "testing")]
+                fast_reaper: _,
             drain_window: _,
             migrate_wait: _,
             commit: _,
@@ -841,6 +847,8 @@ mod tests {
         assert_eq!(settings.commit, features::admin_logs::RunningCommit::NONE);
         #[cfg(feature = "testing")]
         assert!(!settings.fast_enrolments);
+        #[cfg(feature = "testing")]
+        assert!(!settings.fast_reaper);
     }
 
     #[test]

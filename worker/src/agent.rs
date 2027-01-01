@@ -8,7 +8,9 @@ pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 pub const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+const TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const NIX_PROBE_FLAG: &str = "--version";
 const NIX_EVAL_JOBS_PROBE_FLAG: &str = "--help";
 const PODMAN_PROBE_FLAG: &str = "--version";
@@ -40,6 +42,12 @@ const _: () = assert!(NIX_CACHED_BUILD_LANES > 0);
 const _: () = assert!(!NIX_PROBE_LIMITS.timeout.is_zero());
 const _: () = assert!(!PODMAN_PROBE_LIMITS.timeout.is_zero());
 const _: () = assert!(PODMAN_PROBE_LIMITS.attempts_max.get() == 3);
+const _: () = assert!(!HTTP2_KEEPALIVE_INTERVAL.is_zero());
+const _: () = assert!(!HTTP2_KEEPALIVE_TIMEOUT.is_zero());
+const _: () = assert!(
+    HTTP2_KEEPALIVE_INTERVAL.as_nanos() + HTTP2_KEEPALIVE_TIMEOUT.as_nanos()
+        < RPC_TIMEOUT.as_nanos()
+);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
@@ -506,7 +514,7 @@ impl Probe {
 
 async fn memory_mib() -> Result<u32, std::io::Error> {
     let bytes = if cfg!(target_os = "macos") {
-        let output = tokio::process::Command::new("sysctl")
+        let output = tokio::process::Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.memsize"])
             .stdin(std::process::Stdio::null())
             .output()
@@ -1733,17 +1741,22 @@ pub async fn serve_with_runtime(
     slot_result
 }
 
+fn channel_endpoint(server: String) -> Result<tonic::transport::Endpoint, Error> {
+    Ok(tonic::transport::Endpoint::from_shared(server)
+        .map_err(Error::Endpoint)?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(TCP_KEEPALIVE))
+        .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true))
+}
+
 pub(crate) fn build_channel(
     server: String,
     bind_interface: Option<String>,
     bind_address: Option<std::net::IpAddr>,
 ) -> Result<tonic::transport::Channel, Error> {
-    let endpoint = tonic::transport::Endpoint::from_shared(server)
-        .map_err(Error::Endpoint)?
-        .connect_timeout(CONNECT_TIMEOUT)
-        .tcp_keepalive(Some(KEEPALIVE))
-        .http2_keep_alive_interval(KEEPALIVE)
-        .keep_alive_while_idle(true);
+    let endpoint = channel_endpoint(server)?;
     if bind_interface.is_none() && bind_address.is_none() {
         return Ok(endpoint.connect_lazy());
     }
@@ -1751,7 +1764,7 @@ pub(crate) fn build_channel(
         bind_interface,
         bind_address,
         connect_timeout: CONNECT_TIMEOUT,
-        keepalive: KEEPALIVE,
+        keepalive: TCP_KEEPALIVE,
     };
     Ok(endpoint.connect_with_connector_lazy(connector))
 }
@@ -2001,6 +2014,39 @@ mod tests {
         assert!(matches!(
             cache.try_begin_probe(&key_a),
             crate::agent::FlakeProbeClaim::StartProbe(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_idle_channel_closes_a_silent_socket_before_the_rpc_timeout() {
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = crate::agent::channel_endpoint(format!("http://{address}")).unwrap();
+        let channel = endpoint.connect().await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut peer = stream.take(4096);
+        let mut bytes = Vec::new();
+        tokio::time::pause();
+        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+        tokio::time::resume();
+        tokio::time::timeout(std::time::Duration::from_secs(2), peer.read_to_end(&mut bytes))
+            .await
+            .expect("an unanswered keepalive must close the connection")
+            .unwrap();
+        assert!(bytes.starts_with(b"PRI * HTTP/2.0"));
+        assert!(peer.limit() > 0);
+        drop(channel);
+    }
+
+    #[test]
+    fn channel_endpoint_preserves_the_address_and_rejects_malformed_uris() {
+        let endpoint = crate::agent::channel_endpoint("http://127.0.0.1:50051".to_owned()).unwrap();
+        assert_eq!(endpoint.uri().to_string(), "http://127.0.0.1:50051/");
+        assert!(matches!(
+            crate::agent::channel_endpoint("http://[invalid".to_owned()),
+            Err(crate::agent::Error::Endpoint(_))
         ));
     }
 

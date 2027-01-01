@@ -306,10 +306,14 @@ CI built with its paths as build inputs, in the workers' stores and in the cache
 ## Server restarts
 
 A lease lasts 180 seconds by default (`--lease-ttl-secs`) and the worker renews it every
-10 seconds. Jobs keep running while garimpo is unreachable, as long as a renewal succeeds
-before the lease expires. A job that ends meanwhile keeps reporting its outcome for up to
-120 seconds. If a worker dies without releasing its leases, garimpo needs up to the whole
-lease to notice, and only then requeues the jobs or ends them as `worker_lost`.
+10 seconds. After a connection failure the worker retries after 1, 2, 4 and then 5 seconds
+until it succeeds or the lease expires. With a shorter lease the delay never exceeds the
+usual renewal interval. A job that ends while garimpo is unreachable keeps reporting its
+outcome for up to 120 seconds.
+
+When a server becomes leader it waits 45 seconds before processing expired leases. It still
+marks silent workers offline during that time. The grace period delays requeuing jobs or
+ending them as `worker_lost`. Workers must still renew before expiry to keep their jobs.
 
 A lost lease counts as an infrastructure failure, so a CI job (`nix_eval`, `nix_build`, and `step`)
 gets [automatic retries](#automatic-retries) after one, even when `max_attempts` is `1`. When it
