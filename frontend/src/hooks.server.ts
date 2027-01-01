@@ -40,10 +40,6 @@ function isAllowedDuringPasswordChange(routeId: RouteId): boolean {
   return routeId === "/healthz" || routeId === "/admin/password" || routeId === "/logout";
 }
 
-function isAdminRoute(routeId: RouteId): boolean {
-  return routeId === "/admin" || (routeId !== null && routeId.startsWith("/admin/"));
-}
-
 function isAdminApiRoute(routeId: RouteId): boolean {
   return (
     routeId === "/admin/passkeys/begin" ||
@@ -56,14 +52,30 @@ function isAdminApiRoute(routeId: RouteId): boolean {
   );
 }
 
+const CACHEABLE_PAGES = new Set([
+  "/",
+  "/inbox",
+  "/inbox/[kind]/[id]",
+  "/inbox/checks",
+  "/machines",
+  "/performance",
+  "/projects",
+  "/projects/[slug]",
+  "/projects/[slug]/crashes/[artifactId]",
+  "/projects/[slug]/fuzzing",
+  "/projects/[slug]/mutants",
+  "/projects/[slug]/notifications",
+  "/projects/[slug]/secrets",
+  "/projects/[slug]/webhooks",
+  "/runs",
+  "/runs/[id]",
+  "/schedule",
+]);
+
 export function canUseCachedSession(method: string, routeId: RouteId): boolean {
-  if (method !== "GET" && method !== "HEAD") {
-    return false;
-  }
-  if (isAdminRoute(routeId) || isAdminApiRoute(routeId) || isLoginRoute(routeId)) {
-    return false;
-  }
-  return true;
+  return (
+    (method === "GET" || method === "HEAD") && routeId !== null && CACHEABLE_PAGES.has(routeId)
+  );
 }
 
 function isPasskeyApiRoute(routeId: RouteId): boolean {
@@ -112,6 +124,27 @@ export const init: ServerInit = () => {
   requireFixedOrigin();
 };
 
+// A page can recover from a failed RPC (e.g. the inbox summary). If that RPC evicted
+// the session, verify it again before sending data from the other loaders.
+async function verifyCachedRead(
+  session: Extract<App.AdminSession, { status: "authenticated" }>,
+  response: Response,
+): Promise<Response> {
+  let identity;
+  try {
+    identity = await whoAmICached(session.token);
+  } catch (caught) {
+    error(describeGrpcError(caught).isUnavailable ? 503 : 500, "Failed to verify admin session.");
+  }
+  if (identity.status === "authenticated" && identity.publicId === session.publicId) {
+    return response;
+  }
+  if (session.withoutLogin) {
+    error(503, "The shared session ended. Reload the page to try again.");
+  }
+  return consoleRedirect(identity.status === "must_change_password" ? "/admin/password" : "/login");
+}
+
 const handleWithoutLogin: Handle = async ({ event, resolve }) => {
   const routeId = event.route.id;
   const foreign = foreignRequest(event.request, event.url);
@@ -121,10 +154,9 @@ const handleWithoutLogin: Handle = async ({ event, resolve }) => {
   if (isLoginRoute(routeId)) {
     redirect(303, safeRedirectTarget(event.url.searchParams.get("next")));
   }
+  const useCache = canUseCachedSession(event.request.method, routeId);
   try {
-    event.locals.session = await sharedSession({
-      useCache: canUseCachedSession(event.request.method, routeId),
-    });
+    event.locals.session = await sharedSession({ useCache });
   } catch (caught) {
     console.error("Opening the session without a login failed:", caught);
     const status = describeGrpcError(caught).isUnavailable ? 503 : 500;
@@ -140,7 +172,7 @@ const handleWithoutLogin: Handle = async ({ event, resolve }) => {
   const response = withNoStore(await resolve(event));
   // Inside another website's frame, a click there would come from this origin.
   response.headers.set("x-frame-options", "DENY");
-  return response;
+  return useCache ? verifyCachedRead(event.locals.session, response) : response;
 };
 
 export const handle: Handle = async ({ event, resolve }) => {
@@ -172,14 +204,13 @@ export const handle: Handle = async ({ event, resolve }) => {
     return withNoStore(await resolve(event));
   }
 
+  const useCache = canUseCachedSession(event.request.method, routeId);
   const cookie = readSessionCookie(event.cookies);
   if (cookie.state === "malformed") {
     clearSessionCookie(event.cookies, event.url, event.request);
   } else if (cookie.state === "valid") {
     try {
-      const identity = canUseCachedSession(event.request.method, routeId)
-        ? await whoAmICached(cookie.token)
-        : await whoAmI(cookie.token);
+      const identity = useCache ? await whoAmICached(cookie.token) : await whoAmI(cookie.token);
       if (identity.status === "authenticated") {
         event.locals.session = {
           status: "authenticated",
@@ -246,7 +277,8 @@ export const handle: Handle = async ({ event, resolve }) => {
     redirect(303, next);
   }
 
-  return withNoStore(await resolve(event));
+  const response = withNoStore(await resolve(event));
+  return useCache ? verifyCachedRead(event.locals.session, response) : response;
 };
 
 function generateErrorId(): ErrorId {

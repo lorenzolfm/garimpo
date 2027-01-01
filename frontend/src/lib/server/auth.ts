@@ -27,27 +27,19 @@ import type {
 import type { Duration } from "$lib/proto/google/protobuf/duration";
 import type { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import type { PasskeyEnrollment } from "$lib/step-up";
+import { admin, authMetadata, describeGrpcError, invariant, unary } from "$lib/server/grpc";
 import {
-  GrpcStatus,
-  admin,
-  authMetadata,
-  describeGrpcError,
-  invariant,
-  registerAuthenticatedCallErrorListener,
-  unary,
-} from "$lib/server/grpc";
+  MUST_CHANGE_PASSWORD_MESSAGE,
+  sessionCache,
+  type WhoAmIResult,
+} from "$lib/server/session-cache";
 import { timestampToIso } from "$lib/server/proto";
 import { redirect, type Cookies } from "@sveltejs/kit";
-import { createHash } from "node:crypto";
 
 export const SESSION_COOKIE = "garimpo_session";
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 8;
 export const ADMIN_TIMEOUT_MS = 30_000;
-export const WHOAMI_CACHE_DEFAULT_TTL_MS = 20_000;
-export const WHOAMI_CACHE_MAX_TTL_MS = 59_000;
-export const WHOAMI_CACHE_DEFAULT_MAX_ENTRIES = 256;
-export const MUST_CHANGE_PASSWORD_MESSAGE =
-  "the password is the one the admin was made with: change it first";
+export { MUST_CHANGE_PASSWORD_MESSAGE, type WhoAmIResult };
 export const TOTP_ON_MESSAGE = "TOTP is on: remove it to enrol again";
 export {
   GRANT_PERMISSION_METHOD,
@@ -89,206 +81,6 @@ export type SecondFactorParseResult =
 
 export type SessionCookieState =
   { state: "absent" } | { state: "valid"; token: string } | { state: "malformed" };
-
-export type WhoAmIResult =
-  | { status: "authenticated"; publicId: string; totpEnabled: boolean }
-  | { status: "must_change_password" }
-  | { status: "unauthenticated" };
-
-export type AuthenticatedWhoAmIResult = Extract<WhoAmIResult, { status: "authenticated" }>;
-
-export interface WhoAmICacheOptions {
-  ttlMs?: number;
-  maxEntries?: number;
-  now?: () => number;
-}
-
-interface WhoAmICacheEntry {
-  value: AuthenticatedWhoAmIResult;
-  expiresAt: number;
-}
-
-interface InFlightWhoAmILookup {
-  promise: Promise<WhoAmIResult>;
-  invalidated: boolean;
-}
-
-export function hashSessionToken(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
-}
-
-function validateCacheTtlMs(ttlMs: number): void {
-  invariant(
-    Number.isInteger(ttlMs) && ttlMs > 0 && ttlMs <= WHOAMI_CACHE_MAX_TTL_MS,
-    `whoAmI cache TTL must be an integer in 1..${WHOAMI_CACHE_MAX_TTL_MS} ms`,
-  );
-}
-
-function validateCacheMaxEntries(maxEntries: number): void {
-  invariant(
-    Number.isInteger(maxEntries) && maxEntries > 0,
-    "whoAmI cache maxEntries must be a positive integer",
-  );
-}
-
-export class WhoAmICache {
-  private readonly entries = new Map<string, WhoAmICacheEntry>();
-  private readonly inFlight = new Map<string, InFlightWhoAmILookup>();
-  private ttlMs: number;
-  private maxEntries: number;
-  private now: () => number;
-
-  constructor(options: WhoAmICacheOptions = {}) {
-    this.ttlMs = options.ttlMs ?? WHOAMI_CACHE_DEFAULT_TTL_MS;
-    this.maxEntries = options.maxEntries ?? WHOAMI_CACHE_DEFAULT_MAX_ENTRIES;
-    this.now = options.now ?? Date.now;
-    validateCacheTtlMs(this.ttlMs);
-    validateCacheMaxEntries(this.maxEntries);
-  }
-
-  get size(): number {
-    return this.entries.size;
-  }
-
-  getKeysForTesting(): string[] {
-    return Array.from(this.entries.keys());
-  }
-
-  configure(options: WhoAmICacheOptions): void {
-    if (options.ttlMs !== undefined) {
-      validateCacheTtlMs(options.ttlMs);
-      this.ttlMs = options.ttlMs;
-    }
-    if (options.maxEntries !== undefined) {
-      validateCacheMaxEntries(options.maxEntries);
-      this.maxEntries = options.maxEntries;
-      this.evictOverflow();
-    }
-    if (options.now !== undefined) {
-      this.now = options.now;
-    }
-  }
-
-  private getValid(key: string): AuthenticatedWhoAmIResult | undefined {
-    const entry = this.entries.get(key);
-    if (entry === undefined) {
-      return undefined;
-    }
-    if (entry.expiresAt <= this.now()) {
-      this.entries.delete(key);
-      return undefined;
-    }
-    this.entries.delete(key);
-    this.entries.set(key, entry);
-    return entry.value;
-  }
-
-  private setValid(key: string, value: AuthenticatedWhoAmIResult, expiresAt: number): void {
-    if (expiresAt <= this.now()) {
-      this.entries.delete(key);
-      return;
-    }
-    if (this.entries.has(key)) {
-      this.entries.delete(key);
-    }
-    this.entries.set(key, { value, expiresAt });
-    this.evictOverflow();
-  }
-
-  private evictOverflow(): void {
-    while (this.entries.size > this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
-      }
-      this.entries.delete(oldestKey);
-    }
-  }
-
-  lookup(token: string, fetcher: (token: string) => Promise<WhoAmIResult>): Promise<WhoAmIResult> {
-    const key = hashSessionToken(token);
-    const cached = this.getValid(key);
-    if (cached !== undefined) {
-      return Promise.resolve(cached);
-    }
-    const existing = this.inFlight.get(key);
-    if (existing !== undefined) {
-      return existing.promise;
-    }
-    const startedAt = this.now();
-    const record: InFlightWhoAmILookup = {
-      invalidated: false,
-      promise: Promise.resolve({ status: "unauthenticated" }),
-    };
-    record.promise = fetcher(token)
-      .then((result) => {
-        if (result.status === "authenticated") {
-          if (!record.invalidated) {
-            this.setValid(key, result, startedAt + this.ttlMs);
-          }
-        } else {
-          this.entries.delete(key);
-        }
-        return result;
-      })
-      .finally(() => {
-        if (this.inFlight.get(key) === record) {
-          this.inFlight.delete(key);
-        }
-      });
-    this.inFlight.set(key, record);
-    return record.promise;
-  }
-
-  evict(token: string): void {
-    const key = hashSessionToken(token);
-    this.entries.delete(key);
-    const pending = this.inFlight.get(key);
-    if (pending !== undefined) {
-      pending.invalidated = true;
-      this.inFlight.delete(key);
-    }
-  }
-
-  clear(): void {
-    for (const pending of this.inFlight.values()) {
-      pending.invalidated = true;
-    }
-    this.inFlight.clear();
-    this.entries.clear();
-  }
-}
-
-const sessionWhoAmICache = new WhoAmICache();
-
-export function evictWhoAmICache(token: string): void {
-  sessionWhoAmICache.evict(token);
-}
-
-export function clearWhoAmICache(): void {
-  sessionWhoAmICache.clear();
-}
-
-export function configureWhoAmICache(options: WhoAmICacheOptions): void {
-  sessionWhoAmICache.configure(options);
-}
-
-export function getWhoAmICacheSize(): number {
-  return sessionWhoAmICache.size;
-}
-
-export function getWhoAmICacheKeysForTesting(): string[] {
-  return sessionWhoAmICache.getKeysForTesting();
-}
-
-registerAuthenticatedCallErrorListener((token, error) => {
-  if (
-    error.code === GrpcStatus.UNAUTHENTICATED ||
-    (error.code === GrpcStatus.PERMISSION_DENIED && error.details === MUST_CHANGE_PASSWORD_MESSAGE)
-  ) {
-    evictWhoAmICache(token);
-  }
-});
 
 export interface PasskeySummary {
   name: string;
@@ -767,11 +559,9 @@ export async function whoAmI(token: string): Promise<WhoAmIResult> {
   } catch (error) {
     const info = describeGrpcError(error);
     if (info.isUnauthenticated) {
-      evictWhoAmICache(token);
       return { status: "unauthenticated" };
     }
     if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
-      evictWhoAmICache(token);
       return { status: "must_change_password" };
     }
     throw error;
@@ -779,7 +569,7 @@ export async function whoAmI(token: string): Promise<WhoAmIResult> {
 }
 
 export function whoAmICached(token: string): Promise<WhoAmIResult> {
-  return sessionWhoAmICache.lookup(token, whoAmI);
+  return sessionCache.lookup(token, whoAmI);
 }
 
 export async function signIn(
@@ -798,6 +588,8 @@ export async function signIn(
     },
     { timeoutMs: ADMIN_TIMEOUT_MS },
   );
+  // Sign-in replaces the previous session, but the reply does not identify it.
+  sessionCache.clear();
   invariant(response.sessionToken.length > 0, "SignIn returned an empty session_token");
   return response;
 }
@@ -810,6 +602,7 @@ export async function openNoLoginSession(): Promise<string> {
     {},
     { timeoutMs: ADMIN_TIMEOUT_MS },
   );
+  sessionCache.clear();
   invariant(
     SESSION_TOKEN_PATTERN.test(response.sessionToken),
     "OpenNoLoginSession must return a base64url session_token",
@@ -818,18 +611,14 @@ export async function openNoLoginSession(): Promise<string> {
 }
 
 export async function signOut(token: string): Promise<void> {
-  evictWhoAmICache(token);
+  sessionCache.evict(token);
   const client = admin();
-  try {
-    await unary(
-      client,
-      client.signOut,
-      {},
-      { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-    );
-  } finally {
-    evictWhoAmICache(token);
-  }
+  await unary(
+    client,
+    client.signOut,
+    {},
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function changePassword(
@@ -839,20 +628,16 @@ export async function changePassword(
   secondFactor: SecondFactorInput,
 ): Promise<void> {
   const client = admin();
-  try {
-    await unary(
-      client,
-      client.changePassword,
-      {
-        currentPassword,
-        newPassword,
-        secondFactor: toProtoSecondFactor(secondFactor),
-      },
-      { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-    );
-  } finally {
-    evictWhoAmICache(token);
-  }
+  await unary(
+    client,
+    client.changePassword,
+    {
+      currentPassword,
+      newPassword,
+      secondFactor: toProtoSecondFactor(secondFactor),
+    },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function enrolTotp(token: string): Promise<TotpEnrollment> {
@@ -873,17 +658,13 @@ export async function confirmTotp(
   totpCode: string,
 ): Promise<string[]> {
   const client = admin();
-  try {
-    const response = await unary(
-      client,
-      client.confirmTotp,
-      { password, totpCode },
-      { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-    );
-    return response.recoveryCodes;
-  } finally {
-    evictWhoAmICache(token);
-  }
+  const response = await unary(
+    client,
+    client.confirmTotp,
+    { password, totpCode },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  ).finally(() => sessionCache.evict(token));
+  return response.recoveryCodes;
 }
 
 export async function verifyStepUp(token: string, proof: StepUpProof): Promise<void> {
@@ -901,16 +682,12 @@ export async function verifyStepUp(token: string, proof: StepUpProof): Promise<v
 
 export async function removeTotp(token: string, proof: StepUpProof): Promise<void> {
   const client = admin();
-  try {
-    await unary(
-      client,
-      client.removeTotp,
-      { proof },
-      { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-    );
-  } finally {
-    evictWhoAmICache(token);
-  }
+  await unary(
+    client,
+    client.removeTotp,
+    { proof },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function listPasskeys(token: string): Promise<PasskeySummary[]> {
@@ -966,14 +743,10 @@ export async function finishAddPasskey(
   request: FinishAddPasskeyRequest,
 ): Promise<void> {
   const client = admin();
-  try {
-    await unary(client, client.finishAddPasskey, request, {
-      metadata: authMetadata(token),
-      timeoutMs: ADMIN_TIMEOUT_MS,
-    });
-  } finally {
-    evictWhoAmICache(token);
-  }
+  await unary(client, client.finishAddPasskey, request, {
+    metadata: authMetadata(token),
+    timeoutMs: ADMIN_TIMEOUT_MS,
+  }).finally(() => sessionCache.evict(token));
 }
 
 export async function removePasskey(
@@ -982,16 +755,12 @@ export async function removePasskey(
   proof: StepUpProof,
 ): Promise<void> {
   const client = admin();
-  try {
-    await unary(
-      client,
-      client.removePasskey,
-      { credentialId, proof },
-      { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-    );
-  } finally {
-    evictWhoAmICache(token);
-  }
+  await unary(
+    client,
+    client.removePasskey,
+    { credentialId, proof },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function beginPasskeySignIn(): Promise<BeginPasskeySignInResponse> {
@@ -1009,6 +778,7 @@ export async function finishPasskeySignIn(
     { assertion },
     { timeoutMs: ADMIN_TIMEOUT_MS },
   );
+  sessionCache.clear();
   invariant(response.sessionToken.length > 0, "FinishPasskeySignIn returned an empty token");
   return response;
 }
@@ -1094,21 +864,17 @@ export async function grantPermission(
     default:
       assertNever(expiry);
   }
-  try {
-    await unary(
-      client,
-      client.grantPermission,
-      {
-        publicId,
-        method,
-        expiry: protoExpiry,
-        proof,
-      },
-      { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-    );
-  } finally {
-    evictWhoAmICache(token);
-  }
+  await unary(
+    client,
+    client.grantPermission,
+    {
+      publicId,
+      method,
+      expiry: protoExpiry,
+      proof,
+    },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function revokePermission(
@@ -1121,20 +887,16 @@ export async function revokePermission(
   invariant(isPermissionedAdminMethod(method), "revokePermission requires a permissioned method");
   invariant(proof.by.oneofKind !== undefined, "revokePermission requires a step-up proof");
   const client = admin();
-  try {
-    await unary(
-      client,
-      client.revokePermission,
-      {
-        publicId,
-        method,
-        proof,
-      },
-      { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-    );
-  } finally {
-    evictWhoAmICache(token);
-  }
+  await unary(
+    client,
+    client.revokePermission,
+    {
+      publicId,
+      method,
+      proof,
+    },
+    { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function listPermissions(

@@ -8,6 +8,7 @@ import {
   makeBackendErrorStatus,
 } from "$lib/backend-status";
 import { assertInvariant as invariant } from "$lib/invariant";
+import { MUST_CHANGE_PASSWORD_MESSAGE, sessionCache } from "$lib/server/session-cache";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { LoopsServiceClient } from "$lib/proto/garimpo/v1/inbox.grpc-client";
@@ -357,22 +358,6 @@ type UnaryMethod<Req, Res> = (
   callback: (err: ServiceError | null, res?: Res) => void,
 ) => ClientUnaryCall;
 
-type AuthenticatedCallErrorListener = (
-  token: string,
-  error: { code: grpcStatus; details?: string },
-) => void;
-
-const authErrorListeners = new Set<AuthenticatedCallErrorListener>();
-
-export function registerAuthenticatedCallErrorListener(
-  listener: AuthenticatedCallErrorListener,
-): () => void {
-  authErrorListeners.add(listener);
-  return () => {
-    authErrorListeners.delete(listener);
-  };
-}
-
 function extractBearerToken(metadata: Metadata): string | null {
   const [value] = metadata.get("authorization");
   if (typeof value !== "string" || !value.startsWith("Bearer ")) {
@@ -400,15 +385,13 @@ export function unary<Client, Req, Res>(
     method.call(client, request, metadata, callOptions, (err, res) => {
       if (err) {
         if (
-          authErrorListeners.size > 0 &&
-          isServiceError(err) &&
-          (err.code === grpcStatus.UNAUTHENTICATED || err.code === grpcStatus.PERMISSION_DENIED)
+          err.code === grpcStatus.UNAUTHENTICATED ||
+          (err.code === grpcStatus.PERMISSION_DENIED &&
+            err.details === MUST_CHANGE_PASSWORD_MESSAGE)
         ) {
           const token = extractBearerToken(metadata);
           if (token !== null) {
-            for (const listener of authErrorListeners) {
-              listener(token, err);
-            }
+            sessionCache.evict(token);
           }
         }
         reject(err);

@@ -67,7 +67,7 @@ function forget(token: Promise<string>): void {
 /** The one session that every browser shares. The server ends it after a while or a restart. */
 export async function sharedSession(
   options: { useCache?: boolean } = {},
-): Promise<App.AdminSession> {
+): Promise<Extract<App.AdminSession, { status: "authenticated" }>> {
   const useCache = options.useCache ?? false;
   for (let attempt = 0; attempt < OPEN_ATTEMPTS_MAX; attempt++) {
     const pending = sharedToken();

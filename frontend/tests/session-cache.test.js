@@ -19,6 +19,8 @@ const VALID_STEP_UP = {
 let garimpo;
 /** @type {typeof import("../src/lib/server/auth")} */
 let auth;
+/** @type {typeof import("../src/lib/server/session-cache")} */
+let sessions;
 /** @type {typeof import("../src/lib/server/ci")} */
 let ci;
 /** @type {typeof import("../src/lib/server/no-login")} */
@@ -35,6 +37,10 @@ let totpEnabled = false;
 let listPasskeysError = null;
 /** @type {{ code: number; message: string } | null} */
 let listSecretsError = null;
+/** @type {{ code: number; message: string } | null} */
+let summaryError = null;
+/** @type {{ code: number; message: string } | null} */
+let confirmError = null;
 
 before(async () => {
   garimpo = await startFakeGarimpo();
@@ -46,6 +52,7 @@ before(async () => {
   const load = (path) =>
     ssrEnv?.runner ? ssrEnv.runner.import(path) : garimpo.vite.ssrLoadModule(path);
   auth = /** @type {typeof auth} */ (await load("/src/lib/server/auth.ts"));
+  sessions = /** @type {typeof sessions} */ (await load("/src/lib/server/session-cache.ts"));
   ci = /** @type {typeof ci} */ (await load("/src/lib/server/ci.ts"));
   noLogin = /** @type {typeof noLogin} */ (await load("/src/lib/server/no-login.ts"));
   hooks = /** @type {typeof hooks} */ (await load("/src/hooks.server.ts"));
@@ -56,7 +63,7 @@ before(async () => {
   const { ControlService } = /** @type {any} */ (
     await load("/src/lib/proto/garimpo/v1/control.ts")
   );
-  const { LoopsService } = /** @type {any} */ (await load("/src/lib/proto/garimpo/v1/loops.ts"));
+  const { LoopsService } = /** @type {any} */ (await load("/src/lib/proto/garimpo/v1/inbox.ts"));
   const { RunsService } = /** @type {any} */ (await load("/src/lib/proto/garimpo/v1/runs.ts"));
   const { ProjectsService } = /** @type {any} */ (
     await load("/src/lib/proto/garimpo/v1/projects.ts")
@@ -65,6 +72,10 @@ before(async () => {
   garimpo.register(
     AdminService,
     (name, _request, authorization) => {
+      if (name === "SignIn" || name === "FinishPasskeySignIn") {
+        assert.deepEqual(authorization, []);
+        return { sessionToken: "replacement-token" };
+      }
       if (name === "OpenNoLoginSession") {
         openNoLoginCalls += 1;
         return { sessionToken: `no-login-token-${openNoLoginCalls}` };
@@ -92,6 +103,7 @@ before(async () => {
         return { passkeys: [] };
       }
       if (name === "ConfirmTotp") {
+        if (confirmError) throw refused(confirmError);
         return { recoveryCodes: ["code-1", "code-2"] };
       }
       assert.ok(authorization.length === 1, `${name} should send authorization header`);
@@ -111,7 +123,14 @@ before(async () => {
     "any",
   );
 
-  garimpo.register(LoopsService, () => ({}), "any");
+  garimpo.register(
+    LoopsService,
+    () => {
+      if (summaryError) throw refused(summaryError);
+      return { pendingByKind: {} };
+    },
+    "any",
+  );
   garimpo.register(RunsService, () => ({ runs: [] }), "any");
   garimpo.register(ProjectsService, () => ({ projects: [] }), "any");
 });
@@ -124,12 +143,9 @@ beforeEach(() => {
   totpEnabled = false;
   listPasskeysError = null;
   listSecretsError = null;
-  auth.clearWhoAmICache();
-  auth.configureWhoAmICache({
-    ttlMs: auth.WHOAMI_CACHE_DEFAULT_TTL_MS,
-    maxEntries: auth.WHOAMI_CACHE_DEFAULT_MAX_ENTRIES,
-    now: Date.now,
-  });
+  summaryError = null;
+  confirmError = null;
+  sessions.resetSessionCacheForTesting();
 });
 
 /**
@@ -152,7 +168,7 @@ function request(path, options = {}) {
 describe("WhoAmICache unit behavior", () => {
   it("hashes session tokens with SHA-256 and never stores raw tokens as keys", async () => {
     const rawToken = "secret-session-token-do-not-store";
-    const cache = new auth.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
+    const cache = new sessions.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
     await cache.lookup(rawToken, async () => ({
       status: "authenticated",
       publicId: PUBLIC_ID,
@@ -161,7 +177,7 @@ describe("WhoAmICache unit behavior", () => {
 
     const keys = cache.getKeysForTesting();
     assert.equal(keys.length, 1);
-    assert.equal(keys[0], auth.hashSessionToken(rawToken));
+    assert.equal(keys[0], sessions.hashSessionToken(rawToken));
     assert.notEqual(keys[0], rawToken);
     assert.ok(!keys.some((key) => key.includes(rawToken)));
   });
@@ -174,7 +190,7 @@ describe("WhoAmICache unit behavior", () => {
       resolveRpc = resolve;
     });
 
-    const cache = new auth.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
+    const cache = new sessions.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
     const fetcher = () => {
       fetchCalls += 1;
       return /** @type {Promise<import("../src/lib/server/auth").WhoAmIResult>} */ (rpcPromise);
@@ -203,7 +219,7 @@ describe("WhoAmICache unit behavior", () => {
       resolveFirst = resolve;
     });
 
-    const cache = new auth.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
+    const cache = new sessions.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
     const firstLookup = cache.lookup("race-token", () => {
       fetchCalls += 1;
       return /** @type {Promise<import("../src/lib/server/auth").WhoAmIResult>} */ (firstPromise);
@@ -221,9 +237,72 @@ describe("WhoAmICache unit behavior", () => {
     assert.equal(fetchCalls, 2);
   });
 
+  it("counts pending lookups against the same capacity as ready entries", async () => {
+    const cache = new sessions.WhoAmICache({ maxEntries: 2 });
+    const gate = Promise.withResolvers();
+    const fetcher = async () => {
+      await gate.promise;
+      return /** @type {const} */ ({
+        status: "authenticated",
+        publicId: PUBLIC_ID,
+        totpEnabled: true,
+      });
+    };
+    const pending = ["first", "second", "third"].map((token) => cache.lookup(token, fetcher));
+    assert.deepEqual(cache.getKeysForTesting(), ["second", "third"].map(sessions.hashSessionToken));
+    gate.resolve(undefined);
+    await Promise.all(pending);
+    assert.deepEqual(cache.getKeysForTesting(), ["second", "third"].map(sessions.hashSessionToken));
+  });
+
+  it("stops sharing a pending lookup at the TTL and ignores its late completion", async () => {
+    let now = 0;
+    const cache = new sessions.WhoAmICache({ ttlMs: 20, now: () => now });
+    const gate = Promise.withResolvers();
+    const first = cache.lookup("token", async () => {
+      await gate.promise;
+      return { status: "authenticated", publicId: PUBLIC_ID, totpEnabled: false };
+    });
+    now = 20;
+    let calls = 0;
+    const fresh = async () => {
+      calls++;
+      return /** @type {const} */ ({
+        status: "authenticated",
+        publicId: PUBLIC_ID,
+        totpEnabled: true,
+      });
+    };
+    const second = cache.lookup("token", fresh);
+    assert.equal(calls, 1);
+    const expected = await second;
+    gate.resolve(undefined);
+    await first;
+    assert.deepEqual(await cache.lookup("token", fresh), expected);
+    assert.equal(calls, 1);
+  });
+
+  it("a late denial from an evicted lookup cannot delete a newer result", async () => {
+    const cache = new sessions.WhoAmICache();
+    const gate = Promise.withResolvers();
+    const first = cache.lookup("token", async () => {
+      await gate.promise;
+      return { status: "unauthenticated" };
+    });
+    cache.evict("token");
+    await cache.lookup("token", async () => ({
+      status: "authenticated",
+      publicId: PUBLIC_ID,
+      totpEnabled: true,
+    }));
+    gate.resolve(undefined);
+    await first;
+    assert.equal(cache.size, 1);
+  });
+
   it("never caches unauthenticated, must_change_password, or thrown errors", async () => {
     let fetchCalls = 0;
-    const cache = new auth.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
+    const cache = new sessions.WhoAmICache({ ttlMs: 20_000, maxEntries: 16 });
 
     const r1 = await cache.lookup("tok-unauth", async () => {
       fetchCalls += 1;
@@ -253,7 +332,7 @@ describe("WhoAmICache unit behavior", () => {
   it("enforces bounded LRU eviction and refreshes recency on hit", async () => {
     let nowMs = 1_000;
     let fetchCalls = 0;
-    const cache = new auth.WhoAmICache({
+    const cache = new sessions.WhoAmICache({
       ttlMs: 20_000,
       maxEntries: 2,
       now: () => nowMs,
@@ -291,7 +370,7 @@ describe("WhoAmICache unit behavior", () => {
   it("expires entries once the TTL elapses and validates TTL bounds", async () => {
     let nowMs = 10_000;
     let fetchCalls = 0;
-    const cache = new auth.WhoAmICache({
+    const cache = new sessions.WhoAmICache({
       ttlMs: 20_000,
       maxEntries: 16,
       now: () => nowMs,
@@ -314,9 +393,9 @@ describe("WhoAmICache unit behavior", () => {
     await cache.lookup("tok-ttl", fetchAuth);
     assert.equal(fetchCalls, 2);
 
-    assert.throws(() => new auth.WhoAmICache({ ttlMs: 60_000 }), /Invariant violation/);
-    assert.throws(() => new auth.WhoAmICache({ ttlMs: 0 }), /Invariant violation/);
-    assert.throws(() => new auth.WhoAmICache({ maxEntries: 0 }), /Invariant violation/);
+    assert.throws(() => new sessions.WhoAmICache({ ttlMs: 60_000 }), /Invariant violation/);
+    assert.throws(() => new sessions.WhoAmICache({ ttlMs: 0 }), /Invariant violation/);
+    assert.throws(() => new sessions.WhoAmICache({ maxEntries: 0 }), /Invariant violation/);
   });
 });
 
@@ -334,6 +413,9 @@ describe("canUseCachedSession route and method policy", () => {
       assert.equal(hooks.canUseCachedSession(method, "/runs"), false, `${method} /runs`);
     }
     const uncachedRoutes = [
+      null,
+      "/runs/[id]/artifacts/[artifactId]/download",
+      "/projects/[slug]/crashes/[artifactId]/download",
       "/admin",
       "/admin/password",
       "/admin/totp",
@@ -404,6 +486,8 @@ describe("hooks.server.ts session cache integration", () => {
       "/admin/totp",
       "/admin/permissions",
       "/api/projects/7/dispatch-inputs",
+      "/runs/7/artifacts/invalid/download",
+      "/projects/demo/crashes/invalid/download",
       "/login",
       "/logout",
     ]) {
@@ -421,7 +505,7 @@ describe("hooks.server.ts session cache integration", () => {
     const r2 = await request("/runs");
     assert.equal(r2.status, 303);
     assert.equal(whoAmICalls, 2);
-    assert.equal(auth.getWhoAmICacheSize(), 0);
+    assert.equal(sessions.sessionCache.size, 0);
 
     whoAmIMode = "must_change_password";
     const r3 = await request("/runs");
@@ -429,7 +513,7 @@ describe("hooks.server.ts session cache integration", () => {
     const r4 = await request("/runs");
     assert.equal(r4.status, 303);
     assert.equal(whoAmICalls, 4);
-    assert.equal(auth.getWhoAmICacheSize(), 0);
+    assert.equal(sessions.sessionCache.size, 0);
 
     whoAmIMode = "unavailable";
     const r5 = await request("/runs");
@@ -437,7 +521,81 @@ describe("hooks.server.ts session cache integration", () => {
     const r6 = await request("/runs");
     assert.equal(r6.status, 503);
     assert.equal(whoAmICalls, 6);
-    assert.equal(auth.getWhoAmICacheSize(), 0);
+    assert.equal(sessions.sessionCache.size, 0);
+  });
+
+  it("does not serve a cached page after the backend rejects its session", async () => {
+    assert.equal((await request("/runs")).status, 200);
+    summaryError = { code: status.UNAUTHENTICATED, message: "no session" };
+    whoAmIMode = "unauthenticated";
+    const response = await request("/runs");
+    assert.equal(response.status, 303);
+    assert.match(response.headers.get("location") ?? "", /^\/login/);
+    assert.equal(sessions.sessionCache.size, 0);
+  });
+
+  it("redirects a poll when the backend now requires a password change", async () => {
+    assert.equal((await request("/runs")).status, 200);
+    summaryError = {
+      code: status.PERMISSION_DENIED,
+      message: auth.MUST_CHANGE_PASSWORD_MESSAGE,
+    };
+    whoAmIMode = "must_change_password";
+    const response = await request("/runs/__data.json");
+    assert.deepEqual(await response.json(), {
+      type: "redirect",
+      status: 303,
+      location: "/admin/password",
+    });
+    assert.equal(sessions.sessionCache.size, 0);
+  });
+
+  it("fails closed if verification after eviction is unavailable", async () => {
+    assert.equal((await request("/runs")).status, 200);
+    summaryError = { code: status.UNAUTHENTICATED, message: "no session" };
+    whoAmIMode = "unavailable";
+    assert.equal((await request("/runs")).status, 503);
+    assert.equal(sessions.sessionCache.size, 0);
+  });
+
+  it("keeps other tokens warm when one changes and evicts even on mutation failure", async () => {
+    await auth.whoAmICached(DEFAULT_TOKEN);
+    await auth.whoAmICached("other");
+    assert.equal(whoAmICalls, 2);
+    confirmError = { code: status.UNAVAILABLE, message: "response lost" };
+    await assert.rejects(auth.confirmTotp(DEFAULT_TOKEN, "password", "123456"));
+    await auth.whoAmICached("other");
+    assert.equal(whoAmICalls, 2);
+    await auth.whoAmICached(DEFAULT_TOKEN);
+    assert.equal(whoAmICalls, 3);
+  });
+
+  it("keeps valid sessions on unrelated permission denials", async () => {
+    await auth.whoAmICached(DEFAULT_TOKEN);
+    listSecretsError = { code: status.PERMISSION_DENIED, message: "permission required" };
+    await assert.rejects(ci.listProjectSecrets(DEFAULT_TOKEN, 7n));
+    await auth.whoAmICached(DEFAULT_TOKEN);
+    assert.equal(whoAmICalls, 1);
+  });
+
+  it("discards replaced sessions on password, passkey and no-login sign-in", async () => {
+    const assertion = {
+      challenge: new Uint8Array(32),
+      credentialId: new Uint8Array([1]),
+      clientDataJson: new Uint8Array([2]),
+      authenticatorData: new Uint8Array(37),
+      signature: new Uint8Array([3]),
+    };
+    for (const signIn of [
+      () => auth.signIn("admin@example.com", "password", { kind: "none" }),
+      () => auth.finishPasskeySignIn(assertion),
+      () => auth.openNoLoginSession(),
+    ]) {
+      await auth.whoAmICached(DEFAULT_TOKEN);
+      assert.equal(sessions.sessionCache.size, 1);
+      await signIn();
+      assert.equal(sessions.sessionCache.size, 0);
+    }
   });
 
   it("evicts the cached token hash on every auth mutation function", async () => {
@@ -493,38 +651,38 @@ describe("hooks.server.ts session cache integration", () => {
       mutations
     )) {
       await auth.whoAmICached(DEFAULT_TOKEN);
-      assert.equal(auth.getWhoAmICacheSize(), 1, `cache warm before ${name}`);
+      assert.equal(sessions.sessionCache.size, 1, `cache warm before ${name}`);
       await runMutation();
-      assert.equal(auth.getWhoAmICacheSize(), 0, `${name} must evict token hash`);
+      assert.equal(sessions.sessionCache.size, 0, `${name} must evict token hash`);
     }
   });
 
   it("evicts on UNAUTHENTICATED or MUST_CHANGE_PASSWORD from any authenticated RPC", async () => {
     await auth.whoAmICached(DEFAULT_TOKEN);
-    assert.equal(auth.getWhoAmICacheSize(), 1);
+    assert.equal(sessions.sessionCache.size, 1);
 
     listPasskeysError = { code: status.UNAUTHENTICATED, message: "session revoked" };
     await assert.rejects(auth.listPasskeys(DEFAULT_TOKEN));
-    assert.equal(auth.getWhoAmICacheSize(), 0);
+    assert.equal(sessions.sessionCache.size, 0);
 
     listPasskeysError = null;
     await auth.whoAmICached(DEFAULT_TOKEN);
-    assert.equal(auth.getWhoAmICacheSize(), 1);
+    assert.equal(sessions.sessionCache.size, 1);
 
     listPasskeysError = {
       code: status.PERMISSION_DENIED,
       message: auth.MUST_CHANGE_PASSWORD_MESSAGE,
     };
     await assert.rejects(auth.listPasskeys(DEFAULT_TOKEN));
-    assert.equal(auth.getWhoAmICacheSize(), 0);
+    assert.equal(sessions.sessionCache.size, 0);
 
     listPasskeysError = null;
     await auth.whoAmICached(DEFAULT_TOKEN);
-    assert.equal(auth.getWhoAmICacheSize(), 1);
+    assert.equal(sessions.sessionCache.size, 1);
 
     listSecretsError = { code: status.UNAUTHENTICATED, message: "session expired" };
     await assert.rejects(ci.listProjectSecrets(DEFAULT_TOKEN, 7n));
-    assert.equal(auth.getWhoAmICacheSize(), 0);
+    assert.equal(sessions.sessionCache.size, 0);
   });
 
   it("reuses the short-TTL cache for sharedSession on read-only requests", async () => {
@@ -544,7 +702,7 @@ describe("hooks.server.ts session cache integration", () => {
   it("benchmark: 5-second live polls over 60 seconds dramatically reduce WhoAmI RPCs", async () => {
     const pollTicks = 13; // t = 0s, 5s, 10s, ..., 60s
     const pollIntervalMs = 5_000;
-    const ttlMs = auth.WHOAMI_CACHE_DEFAULT_TTL_MS;
+    const ttlMs = sessions.WHOAMI_CACHE_DEFAULT_TTL_MS;
 
     // Baseline (uncached): every poll invokes live whoAmI.
     let uncachedCalls = 0;
@@ -558,8 +716,7 @@ describe("hooks.server.ts session cache integration", () => {
 
     // Cached (20s TTL): simulates 5s __data.json polls over 60s.
     let nowMs = 1_000_000;
-    auth.clearWhoAmICache();
-    auth.configureWhoAmICache({ ttlMs, now: () => nowMs });
+    sessions.resetSessionCacheForTesting({ ttlMs, now: () => nowMs });
     whoAmICalls = 0;
 
     for (let tick = 0; tick < pollTicks; tick += 1) {
