@@ -1717,3 +1717,23 @@ async fn dropping_retired_tables_preserves_insights_tokens_audit_and_live_crons(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn retired_enum_values_cannot_return_to_shared_tables()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_test_database, client) = setup().await?;
+    let analyst = [(
+        "analyst token",
+        "INSERT INTO mcp_tokens (public_id, name, scope, token_sha256, created_at, expires_at)
+         VALUES (uuidv7(), 'old', 'analyst', pg_catalog.sha256('old'), now(),
+                 now() + interval '1 hour')",
+    )];
+    let sentinel = [(
+        "sentinel check",
+        "INSERT INTO source_checks (source, checked_at) VALUES ('sentinel', now())",
+    )];
+    let mut wrong = refused_by(&client, &analyst, "mcp_tokens_supported_scope").await;
+    wrong.extend(refused_by(&client, &sentinel, "source_checks_insights_only").await);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}

@@ -49,6 +49,9 @@ ALTER TABLE fix_watches
   DROP COLUMN suggestion_id,
   ALTER COLUMN insight_id SET NOT NULL;
 
+DROP INDEX fix_watches_by_insight;
+CREATE INDEX fix_watches_by_insight ON fix_watches (insight_id, id DESC);
+
 ALTER TABLE inbox_deeds
   DROP CONSTRAINT inbox_deeds_finding_fingerprint_fkey,
   DROP CONSTRAINT inbox_deeds_suggestion_id_fkey,
@@ -64,6 +67,9 @@ ALTER TABLE inbox_regrades
   DROP COLUMN finding_fingerprint,
   DROP COLUMN suggestion_id,
   ALTER COLUMN insight_id SET NOT NULL;
+
+DROP INDEX inbox_regrades_by_insight;
+CREATE INDEX inbox_regrades_by_insight ON inbox_regrades (insight_id, id DESC);
 
 CREATE TRIGGER fix_watches_plan_immutable BEFORE UPDATE ON fix_watches
   FOR EACH ROW
