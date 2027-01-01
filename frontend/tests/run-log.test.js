@@ -396,6 +396,7 @@ describe("paged live logs", () => {
       firstError: null,
       errorLines: [],
       errorCount: 0,
+      tailRevision: 0,
     });
     assert.deepEqual(pages.read(0), []);
     assert.equal(pageForLine(size), 0);
@@ -410,6 +411,7 @@ describe("paged live logs", () => {
       firstError: null,
       errorLines: [],
       errorCount: 0,
+      tailRevision: 1,
     });
     assert.equal(pages.search("error").totalMatches, 0);
     runLog.appendSegment(segments, "stdout", "or: one\r", 1);
@@ -419,6 +421,7 @@ describe("paged live logs", () => {
       firstError: size,
       errorLines: [size],
       errorCount: 1,
+      tailRevision: 2,
     });
     assert.equal(pages.search("error").totalMatches, 1);
     runLog.appendSegment(segments, "stdout", "\n" + "tail\n".repeat(size - 1) + "partial");
@@ -428,6 +431,7 @@ describe("paged live logs", () => {
       firstError: size,
       errorLines: [size],
       errorCount: 1,
+      tailRevision: 3,
     });
     runLog.appendSegment(segments, "stderr", "error: two\n");
     const expected = {
@@ -436,6 +440,7 @@ describe("paged live logs", () => {
       firstError: size,
       errorLines: [size, size * 2 + 1],
       errorCount: 2,
+      tailRevision: 4,
     };
     assert.deepEqual(pages.update(), expected);
     assert.deepEqual(pages.update(), expected);
@@ -460,6 +465,7 @@ describe("paged live logs", () => {
       firstError: size,
       errorLines: [size, size * 2 + 1, size * 2 + 2],
       errorCount: 3,
+      tailRevision: 5,
     });
   });
 
