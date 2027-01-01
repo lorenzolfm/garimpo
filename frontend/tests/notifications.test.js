@@ -405,7 +405,8 @@ describe("/projects/[slug]/notifications route", () => {
     });
 
     register(ProjectsService, {
-      GetProject: ({ request }) => {
+      GetProject: ({ request, metadata }) => {
+        assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
         if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
           throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
         }
@@ -453,9 +454,18 @@ describe("/projects/[slug]/notifications route", () => {
       },
     });
 
-    notificationsRoute = /** @type {typeof notificationsRoute} */ (
+    const { controlSession } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const route = /** @type {typeof notificationsRoute} */ (
       await vite.ssrLoadModule("/src/routes/projects/[slug]/notifications/+page.server.ts")
     );
+    notificationsRoute = {
+      ...route,
+      actions: {
+        ...route.actions,
+        create: (event) => controlSession.run(token, route.actions.create, event),
+        update: (event) => controlSession.run(token, route.actions.update, event),
+      },
+    };
 
     http = createHttpServer(vite.middlewares);
     http.listen(0, "127.0.0.1");

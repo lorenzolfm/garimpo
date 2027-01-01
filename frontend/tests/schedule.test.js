@@ -29,6 +29,8 @@ let origin;
 let scheduleLib;
 /** @type {typeof import("../src/lib/server/schedule")} */
 let serverScheduleLib;
+/** @type {typeof import("../src/lib/server/grpc").controlSession} */
+let controlSession;
 /** @type {typeof import("svelte/server").render} */
 let render;
 /** @type {import("svelte").Component<any>} */
@@ -123,6 +125,7 @@ before(async () => {
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
 
   vite = await createTestViteServer();
+  ({ controlSession } = await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
 
   scheduleLib = /** @type {typeof scheduleLib} */ (
     await vite.ssrLoadModule("/src/lib/schedule.ts")
@@ -191,7 +194,9 @@ before(async () => {
   });
 
   register(ProjectsService, {
-    ListDomainProjects: ({ request }) => {
+    ListDomainProjects: (call) => {
+      requireBearer(call);
+      const { request } = call;
       if (request.limit !== undefined && (request.limit === 0 || request.limit > 100)) {
         throw Object.assign(new Error("limit must be at most 100"), {
           code: status.INVALID_ARGUMENT,
@@ -290,7 +295,8 @@ before(async () => {
   });
 
   register(SchedulesService, {
-    ListSchedules: () => {
+    ListSchedules: (call) => {
+      requireBearer(call);
       if (failNextListSchedules) {
         failNextListSchedules = false;
         throw Object.assign(new Error("backend unavailable"), { code: status.UNAVAILABLE });
@@ -2977,7 +2983,7 @@ describe("schedule SSR and accessibility", () => {
 
 describe("schedule end-to-end HTTP flow", () => {
   it("books elo nightly fuzzing, rejects conflicts, starts, watches, and cancels", async () => {
-    const projectOptions = await serverScheduleLib.listProjectOptions();
+    const projectOptions = await controlSession.run(TOKEN, serverScheduleLib.listProjectOptions);
     const eloOption = projectOptions.find((project) => project.slug === "elo");
     const garimpoOption = projectOptions.find((project) => project.slug === "garimpo");
     assert.equal(eloOption?.config.status, "synced");
@@ -3832,7 +3838,9 @@ describe("schedule end-to-end HTTP flow", () => {
       },
     ];
     try {
-      const fuzzSchedules = await serverScheduleLib.listProjectSchedulesByKind(
+      const fuzzSchedules = await controlSession.run(
+        TOKEN,
+        serverScheduleLib.listProjectSchedulesByKind,
         ELO_PROJECT_ID,
         "fuzz",
       );
@@ -3840,7 +3848,9 @@ describe("schedule end-to-end HTTP flow", () => {
       assert.equal(fuzzSchedules[0].kind, "fuzz");
       assert.equal(fuzzSchedules[0].capacityUnit, "worker-mini");
 
-      const mutationSchedules = await serverScheduleLib.listProjectSchedulesByKind(
+      const mutationSchedules = await controlSession.run(
+        TOKEN,
+        serverScheduleLib.listProjectSchedulesByKind,
         ELO_PROJECT_ID,
         "mutation",
       );

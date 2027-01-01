@@ -23,6 +23,8 @@ let auth;
 let sessions;
 /** @type {typeof import("../src/lib/server/ci")} */
 let ci;
+/** @type {typeof import("../src/lib/server/grpc")} */
+let grpc;
 /** @type {typeof import("../src/lib/server/no-login")} */
 let noLogin;
 /** @type {typeof import("../src/hooks.server")} */
@@ -41,6 +43,11 @@ let listSecretsError = null;
 let summaryError = null;
 /** @type {{ code: number; message: string } | null} */
 let confirmError = null;
+/** @type {Map<string, string[]>} */
+const runSessions = new Map();
+/** @type {string[]} */
+let watchAuthorization = [];
+let workerCalls = 0;
 
 before(async () => {
   garimpo = await startFakeGarimpo();
@@ -54,6 +61,7 @@ before(async () => {
   auth = /** @type {typeof auth} */ (await load("/src/lib/server/auth.ts"));
   sessions = /** @type {typeof sessions} */ (await load("/src/lib/server/session-cache.ts"));
   ci = /** @type {typeof ci} */ (await load("/src/lib/server/ci.ts"));
+  grpc = /** @type {typeof grpc} */ (await load("/src/lib/server/grpc.ts"));
   noLogin = /** @type {typeof noLogin} */ (await load("/src/lib/server/no-login.ts"));
   hooks = /** @type {typeof hooks} */ (await load("/src/hooks.server.ts"));
 
@@ -114,7 +122,13 @@ before(async () => {
 
   garimpo.register(
     ControlService,
-    (name) => {
+    (name, request, authorization) => {
+      if (name === "ListWorkers") workerCalls += 1;
+      if (name === "ListRuns" && request.actor) runSessions.set(request.actor, authorization);
+      if (name === "WatchRun") {
+        watchAuthorization = authorization;
+        throw refused({ code: status.UNAUTHENTICATED, message: "session expired" });
+      }
       if (name === "ListProjectSecrets" && listSecretsError !== null) {
         throw refused(listSecretsError);
       }
@@ -138,6 +152,9 @@ before(async () => {
 after(() => garimpo.stop());
 
 beforeEach(() => {
+  runSessions.clear();
+  watchAuthorization = [];
+  workerCalls = 0;
   whoAmICalls = 0;
   whoAmIMode = "authenticated";
   totpEnabled = false;
@@ -440,6 +457,50 @@ describe("canUseCachedSession route and method policy", () => {
 });
 
 describe("hooks.server.ts session cache integration", () => {
+  it("refuses a control call outside a request before sending it", async () => {
+    await assert.rejects(ci.listWorkers(), /control RPC requires a session/);
+    assert.equal(workerCalls, 0);
+  });
+
+  it("refuses ambiguous credentials even with a request session", async () => {
+    const client = grpc.control();
+    const metadata = grpc.authMetadata(DEFAULT_TOKEN);
+    metadata.add("authorization", "Bearer other");
+    await assert.rejects(
+      grpc.controlSession.run(DEFAULT_TOKEN, () =>
+        grpc.unary(client, client.listWorkers, {}, { metadata }),
+      ),
+      /only one authorization header/,
+    );
+    assert.equal(workerCalls, 0);
+  });
+
+  it("forwards each visitor's session on concurrent control reads", async () => {
+    const responses = await Promise.all([
+      request("/runs?actor=alice", { token: "first" }),
+      request("/runs?actor=bob", { token: "second" }),
+    ]);
+    assert.deepEqual(
+      responses.map((response) => response.status),
+      [200, 200],
+    );
+    assert.deepEqual(runSessions.get("alice"), ["Bearer first"]);
+    assert.deepEqual(runSessions.get("bob"), ["Bearer second"]);
+  });
+
+  it("evicts only the session rejected by a run stream", async () => {
+    await auth.whoAmICached(DEFAULT_TOKEN);
+    await auth.whoAmICached("other");
+    assert.equal(sessions.sessionCache.size, 2);
+    const response = await request("/runs/7/events", { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /event: problem/);
+    assert.deepEqual(watchAuthorization, [`Bearer ${DEFAULT_TOKEN}`]);
+    assert.deepEqual(sessions.sessionCache.getKeysForTesting(), [
+      sessions.hashSessionToken("other"),
+    ]);
+  });
+
   it("caches repeated GET requests, HEAD requests, and __data.json polls within TTL", async () => {
     const r1 = await request("/runs");
     assert.equal(r1.status, 200);

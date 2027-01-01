@@ -649,6 +649,7 @@ before(async () => {
     },
 
     GetArtifactPayload: (call) => {
+      assert.deepEqual(call.metadata.get("authorization"), [`Bearer ${token}`]);
       if (call.request.artifactPublicId !== artifactId) {
         call.emit("error", Object.assign(new Error("not found"), { code: status.NOT_FOUND }));
         return;

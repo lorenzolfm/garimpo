@@ -150,7 +150,7 @@ describe("visual regression at 1280px and 1440px", () => {
     garimpo.register(
       garimpoProto.GarimpoService,
       (method) => (method === "Ping" ? { message: "pong" } : {}),
-      "any",
+      false,
     );
 
     /** @param {Record<string, any>} overrides */
@@ -230,6 +230,13 @@ describe("visual regression at 1280px and 1440px", () => {
     ];
 
     garimpo.register(inboxProto.LoopsService, (method) => {
+      if (method === "GetInboxItem")
+        return {
+          member: mkMember({}),
+          solutions: [{ title: "Repair disk" }],
+          origin: inboxProto.InboxOrigin.RULES,
+          start: { oneofKind: "ready", ready: { verb: inboxProto.InboxVerb.OPEN } },
+        };
       if (method === "CountActNow") {
         return { problems: 1, isPartial: false };
       }
@@ -281,9 +288,65 @@ describe("visual regression at 1280px and 1440px", () => {
       return {};
     });
 
+    const project = {
+      id: 1n,
+      slug: "garimpo",
+      publicId: "019c1234-5678-7abc-8def-aaaaaaaaaaaa",
+      githubOwner: "lorenzolfm",
+      githubRepo: "garimpo",
+      visibility: 2,
+      mode: 1,
+      defaultBranch: "main",
+    };
+    const runs = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
+    const projects = await garimpo.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/projects.ts");
+    garimpo.register(projects.ProjectsService, () => ({ project, projects: [{ project }] }));
+    garimpo.register(runs.RunsService, (name, request) => {
+      if (name === "GetCrashReport") {
+        return {
+          project,
+          artifact: { publicId: request.artifactPublicId },
+          kind: 1,
+          filename: "crash",
+        };
+      }
+      return { project };
+    });
     garimpo.register(
       control.ControlService,
       (method, request) => {
+        if (method === "WatchRun" || method === "GetRun") {
+          return {
+            run: {
+              id: 842n,
+              projectId: 1n,
+              state: types.RunState.RUNNING,
+              triggerEvent: types.RunTriggerEvent.PUSH,
+              createdAt: ts(6),
+            },
+            jobs: [
+              {
+                id: 12n,
+                runId: 842n,
+                name: "build",
+                kind: types.JobKind.STEP,
+                state: types.JobState.RUNNING,
+                attempt: 1,
+                startedAt: ts(5),
+              },
+            ],
+          };
+        }
+        if (method === "StreamJobLogs") {
+          return {
+            chunk: {
+              jobId: 12n,
+              seq: 1n,
+              stream: types.JobLogStream.STDOUT,
+              data: Buffer.from("browser received live output\n"),
+            },
+          };
+        }
         if (method === "ListWorkers") {
           return {
             workers: [
@@ -320,6 +383,7 @@ describe("visual regression at 1280px and 1440px", () => {
               {
                 id: 1n,
                 slug: "garimpo",
+                mode: 1,
                 githubOwner: "lorenzolfm",
                 githubRepo: "garimpo",
                 defaultBranch: "main",
@@ -329,6 +393,7 @@ describe("visual regression at 1280px and 1440px", () => {
               {
                 id: 2n,
                 slug: "homelab",
+                mode: 1,
                 githubOwner: "lorenzolfm",
                 githubRepo: "homelab",
                 defaultBranch: "main",
@@ -339,6 +404,7 @@ describe("visual regression at 1280px and 1440px", () => {
           };
         }
         if (method === "ListRuns") {
+          if (request.triggerEvent === types.RunTriggerEvent.IDLE) return {};
           const allRuns = [
             {
               id: 842n,
@@ -418,7 +484,7 @@ describe("visual regression at 1280px and 1440px", () => {
         }
         return {};
       },
-      "any",
+      true,
     );
 
     garimpo.register(
@@ -444,12 +510,46 @@ describe("visual regression at 1280px and 1440px", () => {
         }
         return {};
       },
-      "any",
+      true,
     );
   });
 
   after(async () => {
     await garimpo?.stop();
+  });
+
+  it("opens control pages and follows live logs with the visitor session", async (t) => {
+    if (!playwrightPython || !garimpo) {
+      t.skip("Playwright browser runtime is unavailable in this environment");
+      return;
+    }
+    const driver = String.raw`
+import sys
+from playwright.sync_api import sync_playwright, expect
+
+origin, token, chrome = sys.argv[1:]
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome or None)
+    page = browser.new_page()
+    page.goto(origin + "/projects")
+    assert page.url.startswith(origin + "/login")
+    page.context.add_cookies([{"name": "garimpo_session", "value": token, "url": origin}])
+    for path in [
+        "/", "/inbox", "/inbox/checks", "/inbox/insight/4", "/machines", "/performance",
+        "/projects", "/projects/garimpo", "/projects/garimpo/fuzzing", "/projects/garimpo/mutants",
+        "/projects/garimpo/crashes/019c1234-5678-7abc-8def-0123456789ab",
+        "/projects/garimpo/notifications", "/projects/garimpo/secrets",
+        "/projects/garimpo/webhooks",
+        "/schedule", "/runs", "/runs/842?job=12",
+    ]:
+        response = page.goto(origin + path, wait_until="domcontentloaded")
+        assert response.ok and page.url == origin + path, (path, response.status, page.url)
+    expect(page.get_by_text("browser received live output")).to_be_visible(timeout=10000)
+    browser.close()
+`;
+    await execFileAsync(playwrightPython, ["-c", driver, garimpo.origin, token, chromePath], {
+      timeout: 90000,
+    });
   });
 
   it("keeps Inbox <=40px above the fold and Home balanced without overflow", async (t) => {

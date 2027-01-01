@@ -142,6 +142,7 @@ function makeChunk(jobId, seq, text = `line-${seq}\n`) {
  */
 
 class MockControlClient {
+  sessionKey = "session";
   /** @param {Map<string, MockChunk[]>} [historicalChunksByJob] */
   constructor(historicalChunksByJob = new Map()) {
     /** @type {Array<{ request: any, stream: MockGrpcStream }>} */
@@ -322,6 +323,24 @@ describe("parseLastEventId & serializeCursors", () => {
 });
 
 describe("RunBrokerRegistry multiplexing and permit bounds", () => {
+  it("does not share upstream calls between sessions on the same run", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const clients = [new MockControlClient(), new MockControlClient()];
+    clients[1].sessionKey = "other";
+    const responses = clients.map((client) =>
+      registry.openEventStream(77n, new Request("http://localhost/runs/77/events"), client),
+    );
+    assert.equal(registry.brokerCount, 2);
+    assert.equal(clients[0].watchCalls.length, 1);
+    assert.equal(clients[1].watchCalls.length, 1);
+    await responses[0].body?.cancel();
+    assert.equal(clients[0].watchCalls[0].stream.cancelled, true);
+    assert.equal(clients[1].watchCalls[0].stream.cancelled, false);
+    assert.equal(registry.brokerCount, 1);
+    await responses[1].body?.cancel();
+    assert.equal(registry.brokerCount, 0);
+  });
+
   it("multiplexes 16 subscribers on a 64-job active run into <= 65 streams", async () => {
     const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
     const client = new MockControlClient();
@@ -343,7 +362,7 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
 
     assert.equal(client.watchCalls.length, 1, "only 1 WatchRun stream for 16 tabs");
     assert.equal(registry.brokerCount, 1);
-    assert.equal(registry.subscriberCount(runId), 16);
+    assert.equal(registry.subscriberCount(runId, client), 16);
 
     client.watchCalls[0].stream.pushData({
       run: makeRun(runId, protoTypes.RunState.RUNNING),
@@ -450,11 +469,11 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
     assert.equal(client.logCalls.length, 1, "QUEUED job 1 must not open streamJobLogs");
     assert.equal(client.logCalls[0].request.jobId, 2n);
     assert.equal(client.logCalls[0].request.follow, false);
-    assert.equal(registry.activeCallCount(runId), 2, "watchRun + job 2 drain active");
+    assert.equal(registry.activeCallCount(runId, client), 2, "watchRun + job 2 drain active");
 
     // Settle job 2 drain call -> handle must be removed from active Set.
     client.logCalls[0].stream.finish();
-    assert.equal(registry.activeCallCount(runId), 1, "settled handle removed on end");
+    assert.equal(registry.activeCallCount(runId, client), 1, "settled handle removed on end");
 
     // Snapshot 2: job 1 transitions from QUEUED to RUNNING.
     client.watchCalls[0].stream.pushData({
@@ -465,11 +484,11 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
     assert.equal(client.logCalls.length, 2, "job 1 opens streamJobLogs once active");
     assert.equal(client.logCalls[1].request.jobId, 1n);
     assert.equal(client.logCalls[1].request.follow, true);
-    assert.equal(registry.activeCallCount(runId), 2);
+    assert.equal(registry.activeCallCount(runId, client), 2);
 
     // Settle job 1 and watchRun -> activeCallCount drops to 0.
     client.logCalls[1].stream.finish();
-    assert.equal(registry.activeCallCount(runId), 1);
+    assert.equal(registry.activeCallCount(runId, client), 1);
 
     ac.abort();
     await collector.close();
@@ -633,7 +652,7 @@ describe("Slow subscriber eviction", () => {
       client,
     );
 
-    assert.equal(registry.subscriberCount(runId), 2);
+    assert.equal(registry.subscriberCount(runId, client), 2);
 
     client.watchCalls[0].stream.pushData({
       run: makeRun(runId, protoTypes.RunState.RUNNING),
@@ -650,7 +669,7 @@ describe("Slow subscriber eviction", () => {
     await colHealthy.waitFor((events) => events.filter((e) => e.event === "log").length === 10);
 
     assert.equal(
-      registry.subscriberCount(runId),
+      registry.subscriberCount(runId, client),
       1,
       "slow subscriber must be evicted while healthy subscriber remains attached",
     );
@@ -801,12 +820,12 @@ describe("Run stream recovery", () => {
     const connect = () =>
       registry.openEventStream(1n, new Request("http://localhost/runs/1/events"), client);
     const streams = Array.from({ length: 1024 }, connect);
-    assert.equal(registry.subscriberCount(1n), 1024);
+    assert.equal(registry.subscriberCount(1n, client), 1024);
     assert.equal(await connect().text(), ": busy\n\n");
     assert.equal(client.watchCalls.length, 1);
     await streams.pop()?.body?.cancel();
     streams.push(connect());
-    assert.equal(registry.subscriberCount(1n), 1024);
+    assert.equal(registry.subscriberCount(1n, client), 1024);
     await Promise.all(streams.map((stream) => stream.body?.cancel()));
     assert.equal(registry.brokerCount, 0);
   });
@@ -879,7 +898,7 @@ describe("Run stream recovery", () => {
       ["run", "log"],
     );
     assert.equal(late.events.at(-1)?.id, "7:1");
-    assert.equal(registry.subscriberCount(1n), 1);
+    assert.equal(registry.subscriberCount(1n, client), 1);
     const retry = connect("7:1");
     assert.equal(client.drainLogCalls[1].request.afterSeq, 1n);
     await Promise.all([first.close(), retry.close()]);
@@ -933,7 +952,7 @@ describe("Run stream recovery", () => {
     assert.deepEqual(client.logCalls[1].request, { jobId: 7n, follow: true });
     client.logCalls[1].stream.pushData({ chunk: makeChunk(7, 0) });
     await second.waitFor((events) => events.some((event) => event.id === "7:0"));
-    assert.equal(registry.activeCallCount(1n), 2);
+    assert.equal(registry.activeCallCount(1n, client), 2);
     assert.equal(
       first.events.some((event) => event.event === "log"),
       false,
