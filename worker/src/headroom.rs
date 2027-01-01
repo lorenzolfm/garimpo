@@ -1088,26 +1088,11 @@ fn parse_macos_loadavg_cores_free(host_cores: u32, text: &str) -> Option<u32> {
 }
 
 async fn macos_owner_active() -> Option<bool> {
-    let power = crate::macos_power::check_power_state().await;
-    if !power.allows_admission() {
-        return None;
-    }
-    let output = tokio::time::timeout(
-        OWNER_CMD_TIMEOUT,
-        tokio::process::Command::new("ioreg")
-            .args(["-c", "IOHIDSystem"])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let hid = parse_macos_hid_owner_active(&String::from_utf8_lossy(&output.stdout));
-    combine_macos_owner_active(power, hid)
+    let (power, hid) = tokio::join!(
+        crate::macos_power::check_power_state(),
+        crate::macos_power::ioreg("IOHIDSystem"),
+    );
+    combine_macos_owner_active(power, hid.as_deref().and_then(parse_macos_hid_owner_active))
 }
 
 fn combine_macos_owner_active(

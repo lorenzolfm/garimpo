@@ -1,10 +1,14 @@
+use tokio::io::AsyncReadExt as _;
+
 const POWER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const IOPM_FULL_WAKE_STATE: u32 = 4;
-const IOPM_DARK_WAKE_STATE: u32 = 3;
-const IOPM_DEVICE_USABLE_FLAG: u32 = 0x8000;
+const POWER_OUTPUT_BYTES_MAX: usize = 1_048_576;
+const IOPM_POWER_ON: u32 = 0x02;
+const SYSTEM_CAPABILITY_CPU: u32 = 0x01;
+const SYSTEM_CAPABILITY_GRAPHICS: u32 = 0x02;
 
 const _: () = assert!(!POWER_CMD_TIMEOUT.is_zero());
-const _: () = assert!(IOPM_DARK_WAKE_STATE < IOPM_FULL_WAKE_STATE);
+const _: () = assert!(POWER_OUTPUT_BYTES_MAX > 0);
+const _: () = assert!(SYSTEM_CAPABILITY_CPU & SYSTEM_CAPABILITY_GRAPHICS == 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacosPowerState {
@@ -35,195 +39,193 @@ impl MacosPowerState {
     }
 }
 
-fn parse_named_u32(dict: &str, key: &str) -> Option<u32> {
-    let (_, rest) = dict.split_once(key)?;
-    let rest = rest.trim_start().strip_prefix('=')?.trim_start();
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
+fn decimal(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if value.len() > 10 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<u32>().ok()
+    value.parse().ok()
 }
 
-fn extract_iopower_management_dict(text: &str) -> Option<&str> {
-    let mut in_root_domain = !text.contains("+-o ");
-    for line in text.lines() {
-        if let Some(after_node) = line.split_once("+-o ").map(|(_, rest)| rest) {
-            in_root_domain = after_node.starts_with("IOPMrootDomain");
-        }
-        if !in_root_domain {
-            continue;
-        }
-        if let Some((_, rhs)) = line.split_once("\"IOPowerManagement\"") {
-            let rhs = rhs.trim_start().strip_prefix('=')?.trim_start();
-            let inside = rhs.strip_prefix('{')?;
-            let (dict, _) = inside.split_once('}')?;
-            return Some(dict);
+struct RootPower {
+    current: u32,
+    maximum: u32,
+    flags: u32,
+}
+
+fn power_fields(dict: &str) -> Option<RootPower> {
+    let mut current = None;
+    let mut maximum = None;
+    let mut flags = None;
+    for field in dict.strip_prefix('{')?.strip_suffix('}')?.split(',') {
+        let (name, value) = field.split_once('=')?;
+        let slot = match name.trim() {
+            "\"CurrentPowerState\"" => &mut current,
+            "\"MaxPowerState\"" => &mut maximum,
+            "\"CapabilityFlags\"" => &mut flags,
+            "\"MachineState\"" | "\"DesiredPowerState\"" => return None,
+            _ => continue,
+        };
+        if slot.replace(decimal(value)?).is_some() {
+            return None;
         }
     }
-    None
+    Some(RootPower { current: current?, maximum: maximum?, flags: flags? })
 }
 
 #[must_use]
 pub fn parse_iopm_root_domain_power_state(text: &str) -> MacosPowerState {
-    let Some(dict) = extract_iopower_management_dict(text) else {
+    if text.len() > POWER_OUTPUT_BYTES_MAX {
+        return MacosPowerState::Unknown;
+    }
+    let mut lines = text.trim_start().lines();
+    let Some(root) = lines.next().and_then(|line| line.strip_prefix("+-o ")) else {
         return MacosPowerState::Unknown;
     };
-    let Some(current) = parse_named_u32(dict, "\"CurrentPowerState\"") else {
+    if root.split_whitespace().next() != Some("IOPMrootDomain") {
         return MacosPowerState::Unknown;
-    };
-    let max_state = parse_named_u32(dict, "\"MaxPowerState\"");
-    let capability_flags = parse_named_u32(dict, "\"CapabilityFlags\"");
-
-    if current == IOPM_DARK_WAKE_STATE {
-        return MacosPowerState::DarkWake;
     }
-    if current < IOPM_DARK_WAKE_STATE {
-        return MacosPowerState::Sleeping;
-    }
-    if max_state.is_some_and(|max| current < max) {
-        return MacosPowerState::Sleeping;
-    }
-    if current >= IOPM_FULL_WAKE_STATE {
-        if capability_flags.is_some_and(|flags| flags & IOPM_DEVICE_USABLE_FLAG == 0) {
-            return MacosPowerState::DarkWake;
+    let mut power = None;
+    let mut capabilities = None;
+    for line in lines {
+        let line = line.trim_start_matches([' ', '|', '\t']);
+        if line.starts_with("+-o ") {
+            return MacosPowerState::Unknown;
         }
-        return MacosPowerState::FullWake;
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim_end() {
+            "\"IOPowerManagement\"" if power.is_none() => power = Some(value.trim()),
+            "\"System Capabilities\"" if capabilities.is_none() => capabilities = Some(value),
+            "\"IOPowerManagement\"" | "\"System Capabilities\"" => return MacosPowerState::Unknown,
+            _ => {},
+        }
     }
-    MacosPowerState::Unknown
+    let Some(RootPower { current, maximum, flags }) = power.and_then(power_fields) else {
+        return MacosPowerState::Unknown;
+    };
+    match current {
+        0..=2 => MacosPowerState::Sleeping,
+        3 => MacosPowerState::DarkWake,
+        4 if maximum == 4 && flags & IOPM_POWER_ON != 0 => match capabilities.and_then(decimal) {
+            Some(bits) if bits & SYSTEM_CAPABILITY_CPU == 0 => MacosPowerState::Sleeping,
+            Some(bits) if bits & SYSTEM_CAPABILITY_GRAPHICS == 0 => MacosPowerState::DarkWake,
+            Some(_) => MacosPowerState::FullWake,
+            None => MacosPowerState::Unknown,
+        },
+        _ => MacosPowerState::Unknown,
+    }
 }
 
 #[must_use]
 pub fn parse_pmset_ac_power(text: &str) -> Option<bool> {
-    if text.contains("Now drawing from 'AC Power'") {
-        Some(true)
-    } else if text.contains("Now drawing from 'Battery Power'") {
-        Some(false)
-    } else {
-        None
+    match text.lines().next()?.trim() {
+        "Now drawing from 'AC Power'" => Some(true),
+        "Now drawing from 'Battery Power'" => Some(false),
+        _ => None,
     }
 }
 
-pub async fn check_power_state_with_binary(ioreg: &std::path::Path) -> MacosPowerState {
-    let output = tokio::time::timeout(
-        POWER_CMD_TIMEOUT,
-        tokio::process::Command::new(ioreg)
-            .args(["-r", "-c", "IOPMrootDomain", "-d", "1"])
+async fn probe(binary: &std::path::Path, args: &[&str]) -> Option<String> {
+    assert!(binary.is_absolute());
+    let run = async {
+        let mut child = tokio::process::Command::new(binary)
+            .args(args)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let Ok(Ok(output)) = output else {
-        return MacosPowerState::Unknown;
+            .spawn()
+            .ok()?;
+        let limit = u64::try_from(POWER_OUTPUT_BYTES_MAX).ok()? + 1;
+        let mut text = String::new();
+        child.stdout.take()?.take(limit).read_to_string(&mut text).await.ok()?;
+        if text.len() > POWER_OUTPUT_BYTES_MAX || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        Some(text)
     };
-    if !output.status.success() {
-        return MacosPowerState::Unknown;
-    }
-    parse_iopm_root_domain_power_state(&String::from_utf8_lossy(&output.stdout))
+    tokio::time::timeout(POWER_CMD_TIMEOUT, run).await.ok()?
+}
+
+pub(crate) async fn ioreg(class: &str) -> Option<String> {
+    let args = ["-r", "-c", class, "-d", "1", "-w", "0"];
+    probe(std::path::Path::new("/usr/sbin/ioreg"), &args).await
 }
 
 pub async fn check_power_state() -> MacosPowerState {
-    check_power_state_with_binary(std::path::Path::new("ioreg")).await
-}
-
-pub async fn check_power_state_veto() -> Option<crate::gate::GateVeto> {
-    check_power_state().await.veto()
-}
-
-pub async fn check_ac_power_with_binary(pmset: &std::path::Path) -> Option<bool> {
-    let output = tokio::time::timeout(
-        POWER_CMD_TIMEOUT,
-        tokio::process::Command::new(pmset)
-            .args(["-g", "batt"])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let Ok(Ok(output)) = output else {
-        return None;
-    };
-    if !output.status.success() {
-        return None;
+    match ioreg("IOPMrootDomain").await {
+        Some(text) => parse_iopm_root_domain_power_state(&text),
+        None => MacosPowerState::Unknown,
     }
-    parse_pmset_ac_power(&String::from_utf8_lossy(&output.stdout))
 }
 
 pub async fn check_ac_power() -> Option<bool> {
-    check_ac_power_with_binary(std::path::Path::new("pmset")).await
+    let text = probe(std::path::Path::new("/usr/bin/pmset"), &["-g", "batt"]).await?;
+    parse_pmset_ac_power(&text)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MacosPowerState, check_ac_power_with_binary, check_power_state_with_binary,
-        parse_iopm_root_domain_power_state, parse_pmset_ac_power,
-    };
-
-    #[test]
-    fn full_wake_iopm_root_domain_allows_admission() {
-        let output = "\
+    const AWAKE: &str = "\
 +-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000100, registered, matched, active>
   | {
-  |   \"IOPowerManagement\" = {\"CapabilityFlags\"=32768,\"MaxPowerState\"=4,\
-\"CurrentPowerState\"=4}
-  |   \"Wake Type\" = \"User\"
+  |   \"IOPowerManagement\" = {\"ChildrenPowerState\"=0,\"DevicePowerState\"=4,\
+\"CurrentPowerState\"=4,\"CapabilityFlags\"=2,\"MaxPowerState\"=4}
+  |   \"System Capabilities\" = 15
   | }
 ";
-        let state = parse_iopm_root_domain_power_state(output);
-        assert_eq!(state, MacosPowerState::FullWake);
+
+    #[test]
+    fn root_domain_needs_cpu_and_graphics_for_full_wake() {
+        let state = super::parse_iopm_root_domain_power_state(AWAKE);
+        assert_eq!(state, super::MacosPowerState::FullWake);
         assert!(state.allows_admission());
         assert_eq!(state.veto(), None);
-    }
 
-    #[test]
-    fn dark_wake_iopm_root_domain_vetoes_admission_with_power_kind() {
-        let doze = "\
-+-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000100, registered, matched, active>
-  | {
-  |   \"IOPowerManagement\" = {\"CapabilityFlags\"=0,\"MaxPowerState\"=4,\"CurrentPowerState\"=3}
-  |   \"Wake Type\" = \"Maintenance\"
-  | }
-";
-        let state = parse_iopm_root_domain_power_state(doze);
-        assert_eq!(state, MacosPowerState::DarkWake);
-        assert!(!state.allows_admission());
-        let veto = state.veto().expect("Dark Wake must veto admission");
-        assert_eq!(veto.kind, crate::proto::WorkerGateKind::Power);
-        assert!(veto.reason.contains("Dark Wake"), "reason: {}", veto.reason);
-
-        let dark_cap_zero = "\
-  |   \"IOPowerManagement\" = {\"CurrentPowerState\"=4,\"MaxPowerState\"=4,\"CapabilityFlags\"=0}
-";
-        let state = parse_iopm_root_domain_power_state(dark_cap_zero);
-        assert_eq!(state, MacosPowerState::DarkWake);
-        assert!(!state.allows_admission());
-        assert_eq!(state.veto().unwrap().kind, crate::proto::WorkerGateKind::Power);
+        for doze in [
+            AWAKE.replace("= 15", "= 9"),
+            AWAKE.replace("CurrentPowerState\"=4", "CurrentPowerState\"=3"),
+        ] {
+            let state = super::parse_iopm_root_domain_power_state(&doze);
+            assert_eq!(state, super::MacosPowerState::DarkWake);
+            assert!(!state.allows_admission());
+            let veto = state.veto().expect("Dark Wake must veto admission");
+            assert_eq!(veto.kind, crate::proto::WorkerGateKind::Power);
+            assert!(veto.reason.contains("Dark Wake"), "reason: {}", veto.reason);
+        }
     }
 
     #[test]
     fn sleep_transition_and_unknown_output_fail_closed() {
         for raw in [
-            "\"IOPowerManagement\" = {\"CapabilityFlags\"=0,\"MaxPowerState\"=4,\
-             \"CurrentPowerState\"=2}",
-            "\"IOPowerManagement\" = {\"CapabilityFlags\"=0,\"MaxPowerState\"=4,\
-             \"CurrentPowerState\"=0}",
+            AWAKE.replace("= 15", "= 0"),
+            AWAKE.replace("CurrentPowerState\"=4", "CurrentPowerState\"=2"),
         ] {
-            let state = parse_iopm_root_domain_power_state(raw);
-            assert_eq!(state, MacosPowerState::Sleeping, "{raw}");
+            let state = super::parse_iopm_root_domain_power_state(&raw);
+            assert_eq!(state, super::MacosPowerState::Sleeping);
             assert!(!state.allows_admission());
-            assert_eq!(state.veto().unwrap().kind, crate::proto::WorkerGateKind::Power);
         }
 
         for invalid in [
-            "",
-            "\"IOPowerManagement\" = {\"CapabilityFlags\"=32768}",
-            "\"IOPowerManagement\" = {\"CurrentPowerState\"=garbage}",
-            "+-o OtherService <class Other>\n  | \"IOPowerManagement\" = {\"CurrentPowerState\"=4}",
+            String::new(),
+            AWAKE.replace("+-o IOPMrootDomain", "+-o IOPMrootDomainOther"),
+            AWAKE.replace("CurrentPowerState\"=4", "CurrentPowerState\"=4oops"),
+            AWAKE.replace("CurrentPowerState\"=4", "CurrentPowerState\"=5"),
+            AWAKE.replace("MaxPowerState\"=4", "MaxPowerState\"=5"),
+            AWAKE.replace("\"CapabilityFlags\"=2,", ""),
+            AWAKE.replace("Flags\"=2", "Flags\"=0"),
+            AWAKE.replace("Flags\"=2", "Flags\"=4294967298"),
+            AWAKE.replace("= 15", "= 15junk"),
+            AWAKE.replace("System Capabilities", "Other"),
+            AWAKE.replace("=4}", "=4,\"DesiredPowerState\"=2}"),
+            AWAKE.replace("=4}", "=4,\"MachineState\"=10}"),
+            AWAKE.replace("=4}", "=4,\"CurrentPowerState\"=2}"),
+            AWAKE.replace("=4}", "=4"),
         ] {
-            let state = parse_iopm_root_domain_power_state(invalid);
-            assert_eq!(state, MacosPowerState::Unknown, "{invalid}");
+            let state = super::parse_iopm_root_domain_power_state(&invalid);
+            assert_eq!(state, super::MacosPowerState::Unknown, "{invalid}");
             assert!(!state.allows_admission());
             assert_eq!(state.veto().unwrap().kind, crate::proto::WorkerGateKind::Power);
         }
@@ -232,20 +234,42 @@ mod tests {
     #[test]
     fn parses_pmset_ac_and_battery_power() {
         assert_eq!(
-            parse_pmset_ac_power("Now drawing from 'AC Power'\n -InternalBattery-0 100%; charged"),
+            super::parse_pmset_ac_power(
+                "Now drawing from 'AC Power'\n -InternalBattery-0 100%; charged"
+            ),
             Some(true)
         );
         assert_eq!(
-            parse_pmset_ac_power("Now drawing from 'Battery Power'\nAC Power adapter: none\n"),
+            super::parse_pmset_ac_power(
+                "Now drawing from 'Battery Power'\nAC Power adapter: none\n"
+            ),
             Some(false)
         );
-        assert_eq!(parse_pmset_ac_power("unexpected output"), None);
+        assert_eq!(
+            super::parse_pmset_ac_power("unexpected output\nNow drawing from 'AC Power'"),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_probe_stops_at_the_deadline() {
+        let start = tokio::time::Instant::now();
+        let shell = std::path::Path::new("/bin/sh");
+        let output = super::probe(shell, &["-c", "exec sleep 60"]).await;
+        assert_eq!(output, None);
+        assert_eq!(start.elapsed(), super::POWER_CMD_TIMEOUT);
     }
 
     #[tokio::test]
-    async fn missing_or_failing_power_binaries_fail_closed() {
+    async fn failed_and_oversized_probes_are_unavailable() {
         let missing = std::path::Path::new("/nonexistent/garimpo-no-such-ioreg");
-        assert_eq!(check_power_state_with_binary(missing).await, MacosPowerState::Unknown);
-        assert_eq!(check_ac_power_with_binary(missing).await, None);
+        assert_eq!(super::probe(missing, &["-r"]).await, None);
+        let shell = std::path::Path::new("/bin/sh");
+        assert_eq!(super::probe(shell, &["-c", "echo partial; exit 1"]).await, None);
+        for size in [super::POWER_OUTPUT_BYTES_MAX, super::POWER_OUTPUT_BYTES_MAX + 1] {
+            let command = format!("head -c {size} /dev/zero");
+            let output = super::probe(shell, &["-c", &command]).await;
+            assert_eq!(output.is_some(), size == super::POWER_OUTPUT_BYTES_MAX);
+        }
     }
 }

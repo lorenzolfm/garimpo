@@ -67,61 +67,92 @@ let
     inherit (gate) inhibitFile maxRootDiskPercent leaseMaxRootDiskPercent;
     name = "garimpo-darwin-availability-gate";
     checksBeforeDisk = ''
+      power_probe() {
+        local LC_ALL=C output
+        output="$(timeout --kill-after=1 5 "$@" 2>/dev/null | head -c 1048577)" || return 1
+        if (( ''${#output} > 1048576 )); then
+          return 1
+        fi
+        printf '%s\n' "$output"
+      }
+
       ${lib.optionalString gate.requireAcPower ''
         pmset_bin=${lib.escapeShellArg gate.pmsetPath}
         if [ ! -x "$pmset_bin" ]; then
           veto power "AC power status unavailable"
         fi
-        batt="$(timeout 5 "$pmset_bin" -g batt)" || veto power "AC power status unavailable"
-        if ! grep -qF -- "Now drawing from 'AC Power'" <<<"$batt"; then
+        batt="$(power_probe "$pmset_bin" -g batt)" || veto power "AC power status unavailable"
+        if [ "$(head -n 1 <<<"$batt")" != "Now drawing from 'AC Power'" ]; then
           veto power "on battery power"
         fi
       ''}
 
       ${lib.optionalString gate.requireFullWake ''
-        ioreg_bin=${lib.escapeShellArg gate.ioregPath}
-        if [ ! -x "$ioreg_bin" ]; then
-          veto power "macOS power state unavailable"
-        fi
-        power_out="$(timeout 5 "$ioreg_bin" -r -c IOPMrootDomain -d 1)" \
-          || veto power "macOS power state unavailable"
-        power_state="$(awk '
-          BEGIN { in_root = 0; seen_node = 0; state = "unknown" }
-          /\+-o / {
-            seen_node = 1
-            in_root = ($0 ~ /\+-o IOPMrootDomain([[:space:]]|$)/)
-          }
-          (!seen_node || in_root) && /"IOPowerManagement"[[:space:]]*=[[:space:]]*\{/ {
-            if (match($0, /"CurrentPowerState"[[:space:]]*=[[:space:]]*([0-9]+)/, c)) {
-              cur = c[1] + 0
-              has_max = match($0, /"MaxPowerState"[[:space:]]*=[[:space:]]*([0-9]+)/, mx)
-              has_cap = match($0, /"CapabilityFlags"[[:space:]]*=[[:space:]]*([0-9]+)/, cap)
-              if (cur == 3) {
-                state = "dark_wake"
-              } else if (cur < 3 || (has_max && cur < (mx[1] + 0))) {
-                state = "sleeping"
-              } else if (has_cap && int((cap[1] + 0) / 32768) % 2 == 0) {
-                state = "dark_wake"
-              } else if (cur >= 4) {
-                state = "full_wake"
-              }
-              exit
-            }
-          }
-          END { print state }
-        ' <<<"$power_out")" || power_state="unknown"
-        case "$power_state" in
-          full_wake) ;;
-          dark_wake)
-            veto power "macOS host is sleeping (Dark Wake)"
-            ;;
-          sleeping)
-            veto power "macOS host is sleeping or transitioning to sleep"
-            ;;
-          *)
+        if [ "''${GARIMPO_GATE_MODE:-lease}" != running ]; then
+          ioreg_bin=${lib.escapeShellArg gate.ioregPath}
+          if [ ! -x "$ioreg_bin" ]; then
             veto power "macOS power state unavailable"
-            ;;
-        esac
+          fi
+          power_state="$(
+            power_probe "$ioreg_bin" -r -c IOPMrootDomain -d 1 -w 0 |
+              LC_ALL=C awk '
+                function number(value) {
+                  if (value !~ /^[0-9]{1,10}$/ || value + 0 > 4294967295) invalid = 1
+                  return value + 0
+                }
+                NR == 1 {
+                  if ($1 != "+-o" || $2 != "IOPMrootDomain") invalid = 1
+                  next
+                }
+                /^[ |\t]*\+-o / { invalid = 1 }
+                /^[ |\t]*"System Capabilities"[ \t]*=/ {
+                  sub(/^[^=]*=[ \t]*/, "")
+                  sub(/[ \t]*$/, "")
+                  system_count++
+                  capabilities = number($0)
+                }
+                /^[ |\t]*"IOPowerManagement"[ \t]*=/ {
+                  power_count++
+                  if (!sub(/^[^=]*=[ \t]*\{/, "") || !sub(/\}[ \t]*$/, "")) invalid = 1
+                  count = split($0, fields, ",")
+                  for (i = 1; i <= count; i++) {
+                    if (!match(fields[i], /^[ \t]*"([^"]+)"[ \t]*=[ \t]*(.*)$/, pair)) {
+                      invalid = 1
+                      break
+                    }
+                    key = pair[1]
+                    sub(/[ \t]*$/, "", pair[2])
+                    if (key == "DesiredPowerState" || key == "MachineState") invalid = 1
+                    if (key ~ /^(CurrentPowerState|MaxPowerState|CapabilityFlags)$/) {
+                      if (key in power) invalid = 1
+                      power[key] = number(pair[2])
+                    }
+                  }
+                }
+                END {
+                  if (invalid || power_count != 1 || length(power) != 3) {
+                    print "unknown"
+                    exit
+                  }
+                  current = power["CurrentPowerState"]
+                  if (current == 3) print "dark_wake"
+                  else if (current < 3) print "sleeping"
+                  else if (current != 4 || power["MaxPowerState"] != 4 || system_count != 1)
+                    print "unknown"
+                  else if (!and(power["CapabilityFlags"], 2)) print "unknown"
+                  else if (!and(capabilities, 1)) print "sleeping"
+                  else if (!and(capabilities, 2)) print "dark_wake"
+                  else print "full_wake"
+                }
+              '
+          )" || power_state="unknown"
+          case "$power_state" in
+            full_wake) ;;
+            dark_wake) veto power "macOS host is sleeping (Dark Wake)" ;;
+            sleeping) veto power "macOS host is sleeping or transitioning to sleep" ;;
+            *) veto power "macOS power state unavailable" ;;
+          esac
+        fi
       ''}
 
       ${lib.optionalString (gate.minIdleSeconds != null) ''
@@ -129,7 +160,7 @@ let
         if [ ! -x "$ioreg_bin" ]; then
           veto idle "user idle time unavailable"
         fi
-        ioreg_out="$(timeout 5 "$ioreg_bin" -c IOHIDSystem)" \
+        ioreg_out="$(power_probe "$ioreg_bin" -r -c IOHIDSystem -d 1 -w 0)" \
           || veto idle "user idle time unavailable"
         idle_secs="$(awk '
           match($0, /"HIDIdleTime"[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/, m) {
@@ -408,9 +439,8 @@ in
         description = ''
           Prevent macOS idle and AC system sleep only while a job is running,
           until its result is reported, by running caffeinate -i -s -w <worker
-          pid> on AC power (or -i -w <worker pid> on battery) for each active
-          job. Defaults to true when preset = "workstation"; leaves alwaysOn
-          unchanged.
+          pid> on confirmed AC power and -i -w <worker pid> otherwise.
+          The workstation preset enables this independently of alwaysOn.
         '';
       };
 
@@ -536,8 +566,9 @@ in
               config.services.garimpo-worker.availabilityGate.requireAcPower
             '';
             description = ''
-              Veto during macOS Dark Wake or sleep transitions by inspecting
-              IOPMrootDomain power state (ioreg -r -c IOPMrootDomain -d 1).
+              Check for full wake in the standalone availability gate before leases.
+              The macOS worker also checks wake state before every lease, even
+              without an external gate. A wake veto does not stop running jobs.
             '';
           };
 
@@ -560,7 +591,7 @@ in
           ioregPath = lib.mkOption {
             type = lib.types.str;
             default = "/usr/sbin/ioreg";
-            description = "Absolute path to ioreg used for HID idle detection.";
+            description = "Absolute path to ioreg used for wake and HID idle detection.";
           };
 
           installCtl = lib.mkOption {
