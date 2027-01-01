@@ -370,9 +370,26 @@ struct ScheduleFields<'a> {
     shard_count: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
 enum ScheduleTarget<'a> {
     Project { public_id: &'a str },
     Schedule { public_id: &'a str },
+}
+
+impl<'a> ScheduleTarget<'a> {
+    const fn audit_method(self) -> database::queries::admin_logs::Method {
+        match self {
+            Self::Project { .. } => crate::grpc::audited::method!(Schedules, "CreateSchedule"),
+            Self::Schedule { .. } => crate::grpc::audited::method!(Schedules, "UpdateSchedule"),
+        }
+    }
+
+    const fn field(self) -> (&'static str, &'a str) {
+        match self {
+            Self::Project { public_id } => ("project_public_id", public_id),
+            Self::Schedule { public_id } => ("public_id", public_id),
+        }
+    }
 }
 
 struct ParsedScheduleFields {
@@ -385,13 +402,10 @@ struct ParsedScheduleFields {
 }
 
 fn schedule_audit_body(
-    target: &ScheduleTarget<'_>,
+    target: ScheduleTarget<'_>,
     fields: &ScheduleFields<'_>,
 ) -> serde_json::Value {
-    let (target_key, target_public_id) = match target {
-        ScheduleTarget::Project { public_id } => ("project_public_id", public_id),
-        ScheduleTarget::Schedule { public_id } => ("public_id", public_id),
-    };
+    let (target_key, target_public_id) = target.field();
     serde_json::json!({
         (target_key): target_public_id,
         "kind": fields.kind.as_str(),
@@ -438,6 +452,133 @@ fn conflict_status(conflict: &features::schedules::SlotConflict) -> tonic::Statu
 
 fn window_error_status(error: features::schedules::TimeWindowError) -> tonic::Status {
     tonic::Status::invalid_argument(error.to_string())
+}
+
+enum ScheduleWriteOutcome {
+    Saved {
+        schedule: features::schedules::ScheduleView,
+        materialized_slots: Vec<features::schedules::SlotView>,
+    },
+    ProjectNotFound,
+    NotFound,
+    ProjectDisabled,
+    InvalidTimeZone,
+    TargetExceedsBatchLane(String),
+    Conflict(features::schedules::SlotConflict),
+}
+
+impl From<features::schedules::CreateScheduleOutcome> for ScheduleWriteOutcome {
+    fn from(outcome: features::schedules::CreateScheduleOutcome) -> Self {
+        match outcome {
+            features::schedules::CreateScheduleOutcome::Created {
+                schedule,
+                materialized_slots,
+            } => Self::Saved { schedule, materialized_slots },
+            features::schedules::CreateScheduleOutcome::ProjectNotFound => Self::ProjectNotFound,
+            features::schedules::CreateScheduleOutcome::ProjectDisabled => Self::ProjectDisabled,
+            features::schedules::CreateScheduleOutcome::InvalidTimeZone => Self::InvalidTimeZone,
+            features::schedules::CreateScheduleOutcome::TargetExceedsBatchLane(reason) => {
+                Self::TargetExceedsBatchLane(reason)
+            },
+            features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
+                Self::Conflict(conflict)
+            },
+        }
+    }
+}
+
+impl From<features::schedules::UpdateScheduleOutcome> for ScheduleWriteOutcome {
+    fn from(outcome: features::schedules::UpdateScheduleOutcome) -> Self {
+        match outcome {
+            features::schedules::UpdateScheduleOutcome::Updated {
+                schedule,
+                materialized_slots,
+            } => Self::Saved { schedule, materialized_slots },
+            features::schedules::UpdateScheduleOutcome::NotFound => Self::NotFound,
+            features::schedules::UpdateScheduleOutcome::ProjectDisabled => Self::ProjectDisabled,
+            features::schedules::UpdateScheduleOutcome::InvalidTimeZone => Self::InvalidTimeZone,
+            features::schedules::UpdateScheduleOutcome::TargetExceedsBatchLane(reason) => {
+                Self::TargetExceedsBatchLane(reason)
+            },
+            features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
+                Self::Conflict(conflict)
+            },
+        }
+    }
+}
+
+impl ScheduleWriteOutcome {
+    fn into_proto(
+        self,
+    ) -> Result<(crate::proto::Schedule, Vec<crate::proto::Slot>), tonic::Status> {
+        match self {
+            Self::Saved { schedule, materialized_slots } => {
+                Ok((proto_schedule(&schedule), materialized_slots.iter().map(proto_slot).collect()))
+            },
+            Self::ProjectNotFound => Err(tonic::Status::not_found("project not found")),
+            Self::NotFound => Err(tonic::Status::not_found("schedule not found")),
+            Self::ProjectDisabled => Err(tonic::Status::failed_precondition("project is disabled")),
+            Self::InvalidTimeZone => {
+                Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
+            },
+            Self::TargetExceedsBatchLane(reason) => Err(tonic::Status::failed_precondition(reason)),
+            Self::Conflict(conflict) => Err(conflict_status(&conflict)),
+        }
+    }
+}
+
+impl Schedules {
+    async fn write_schedule<R>(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        target: ScheduleTarget<'_>,
+        fields: ScheduleFields<'_>,
+        build_response: impl FnOnce(crate::proto::Schedule, Vec<crate::proto::Slot>) -> R,
+    ) -> Result<tonic::Response<R>, tonic::Status> {
+        let method = target.audit_method();
+        let audit_body = schedule_audit_body(target, &fields);
+        crate::grpc::audited::write(&self.state, metadata, method, &audit_body, || async {
+            let (target_label, target_raw) = target.field();
+            let target_id = crate::grpc::domain::parse_uuid(target_label, target_raw)?;
+            let parsed = parse_schedule_fields(&fields)?;
+            let outcome = match target {
+                ScheduleTarget::Project { .. } => features::schedules::create_schedule(
+                    &self.state.database,
+                    features::schedules::CreateScheduleRequest {
+                        project_public_id: target_id,
+                        kind: parsed.kind,
+                        capacity_unit: parsed.capacity_unit,
+                        days_of_week: parsed.days_of_week,
+                        start_minute_of_day: parsed.start_minute_of_day,
+                        time_zone: parsed.time_zone,
+                        duration_seconds: parsed.duration_seconds,
+                        enabled: fields.enabled,
+                    },
+                )
+                .await
+                .map(ScheduleWriteOutcome::from),
+                ScheduleTarget::Schedule { .. } => features::schedules::update_schedule(
+                    &self.state.database,
+                    features::schedules::UpdateScheduleRequest {
+                        public_id: target_id,
+                        kind: parsed.kind,
+                        capacity_unit: parsed.capacity_unit,
+                        days_of_week: parsed.days_of_week,
+                        start_minute_of_day: parsed.start_minute_of_day,
+                        time_zone: parsed.time_zone,
+                        duration_seconds: parsed.duration_seconds,
+                        enabled: fields.enabled,
+                    },
+                )
+                .await
+                .map(ScheduleWriteOutcome::from),
+            }
+            .map_err(|error| crate::grpc::database_status(&error))?;
+            let (schedule, materialized_slots) = outcome.into_proto()?;
+            Ok(build_response(schedule, materialized_slots))
+        })
+        .await
+    }
 }
 
 #[tonic::async_trait]
@@ -585,58 +726,13 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             enabled: req.enabled,
             shard_count: req.shard_count,
         };
-        let audit_body = schedule_audit_body(
-            &ScheduleTarget::Project { public_id: &req.project_public_id },
-            &fields,
-        );
-        crate::grpc::audited::write(
-            &self.state,
+        self.write_schedule(
             &metadata,
-            crate::grpc::audited::method!(Schedules, "CreateSchedule"),
-            &audit_body,
-            || async {
-                let project_public_id =
-                    crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
-                let parsed = parse_schedule_fields(&fields)?;
-                let outcome = features::schedules::create_schedule(
-                    &self.state.database,
-                    features::schedules::CreateScheduleRequest {
-                        project_public_id,
-                        kind: parsed.kind,
-                        capacity_unit: parsed.capacity_unit,
-                        days_of_week: parsed.days_of_week,
-                        start_minute_of_day: parsed.start_minute_of_day,
-                        time_zone: parsed.time_zone,
-                        duration_seconds: parsed.duration_seconds,
-                        enabled: req.enabled,
-                    },
-                )
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-                match outcome {
-                    features::schedules::CreateScheduleOutcome::Created {
-                        schedule,
-                        materialized_slots,
-                    } => Ok(crate::proto::CreateScheduleResponse {
-                        schedule: Some(proto_schedule(&schedule)),
-                        materialized_slots: materialized_slots.iter().map(proto_slot).collect(),
-                    }),
-                    features::schedules::CreateScheduleOutcome::ProjectNotFound => {
-                        Err(tonic::Status::not_found("project not found"))
-                    },
-                    features::schedules::CreateScheduleOutcome::ProjectDisabled => {
-                        Err(tonic::Status::failed_precondition("project is disabled"))
-                    },
-                    features::schedules::CreateScheduleOutcome::InvalidTimeZone => {
-                        Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
-                    },
-                    features::schedules::CreateScheduleOutcome::TargetExceedsBatchLane(reason) => {
-                        Err(tonic::Status::failed_precondition(reason))
-                    },
-                    features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
-                        Err(conflict_status(&conflict))
-                    },
-                }
+            ScheduleTarget::Project { public_id: &req.project_public_id },
+            fields,
+            |schedule, materialized_slots| crate::proto::CreateScheduleResponse {
+                schedule: Some(schedule),
+                materialized_slots,
             },
         )
         .await
@@ -657,55 +753,13 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             enabled: req.enabled,
             shard_count: req.shard_count,
         };
-        let audit_body =
-            schedule_audit_body(&ScheduleTarget::Schedule { public_id: &req.public_id }, &fields);
-        crate::grpc::audited::write(
-            &self.state,
+        self.write_schedule(
             &metadata,
-            crate::grpc::audited::method!(Schedules, "UpdateSchedule"),
-            &audit_body,
-            || async {
-                let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-                let parsed = parse_schedule_fields(&fields)?;
-                let outcome = features::schedules::update_schedule(
-                    &self.state.database,
-                    features::schedules::UpdateScheduleRequest {
-                        public_id,
-                        kind: parsed.kind,
-                        capacity_unit: parsed.capacity_unit,
-                        days_of_week: parsed.days_of_week,
-                        start_minute_of_day: parsed.start_minute_of_day,
-                        time_zone: parsed.time_zone,
-                        duration_seconds: parsed.duration_seconds,
-                        enabled: req.enabled,
-                    },
-                )
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?;
-                match outcome {
-                    features::schedules::UpdateScheduleOutcome::Updated {
-                        schedule,
-                        materialized_slots,
-                    } => Ok(crate::proto::UpdateScheduleResponse {
-                        schedule: Some(proto_schedule(&schedule)),
-                        materialized_slots: materialized_slots.iter().map(proto_slot).collect(),
-                    }),
-                    features::schedules::UpdateScheduleOutcome::NotFound => {
-                        Err(tonic::Status::not_found("schedule not found"))
-                    },
-                    features::schedules::UpdateScheduleOutcome::ProjectDisabled => {
-                        Err(tonic::Status::failed_precondition("project is disabled"))
-                    },
-                    features::schedules::UpdateScheduleOutcome::InvalidTimeZone => {
-                        Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
-                    },
-                    features::schedules::UpdateScheduleOutcome::TargetExceedsBatchLane(reason) => {
-                        Err(tonic::Status::failed_precondition(reason))
-                    },
-                    features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
-                        Err(conflict_status(&conflict))
-                    },
-                }
+            ScheduleTarget::Schedule { public_id: &req.public_id },
+            fields,
+            |schedule, materialized_slots| crate::proto::UpdateScheduleResponse {
+                schedule: Some(schedule),
+                materialized_slots,
             },
         )
         .await
