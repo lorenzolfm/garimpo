@@ -54,7 +54,7 @@ struct OneMissed {
 impl features::webhook_recovery::HookDeliveries for OneMissed {
     fn list_hook_deliveries<'a>(
         &'a self,
-        cursor: Option<&'a str>,
+        cursor: Option<&'a database::queries::github_webhook_deliveries::WebhookRecoveryCursor>,
     ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
     {
         assert_eq!(cursor, None);
@@ -407,7 +407,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         delivered_at: pool.now().get(),
         payload: pr_bytes.clone(),
     });
-    let mut sweeper = features::webhook_recovery::Sweeper::new(
+    let sweeper = features::webhook_recovery::Sweeper::new(
         pool.clone(),
         github,
         std::sync::Arc::new(trusted.clone()),

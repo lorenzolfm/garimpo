@@ -39,7 +39,6 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
 ];
 const USER_AGENT: &str = "garimpo";
 const HOOK_DELIVERY_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
-const HOOK_CURSOR_MAX_LEN: usize = 512;
 const PULL_REQUESTS_PAGE_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const PULL_REQUESTS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const PULL_REQUESTS_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -57,7 +56,8 @@ const _: () =
 const _: () = assert!(RESPONSE_BODY_MAX_BYTES > 0);
 const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
 const _: () = assert!(HOOK_DELIVERY_BODY_MAX_BYTES > features::github::WEBHOOK_PAYLOAD_BYTES_MAX);
-const _: () = assert!(HOOK_CURSOR_MAX_LEN > 0 && HOOK_CURSOR_MAX_LEN < URL_MAX_LEN);
+const _: () =
+    assert!(database::queries::github_webhook_deliveries::HOOK_CURSOR_BYTES_MAX < URL_MAX_LEN);
 const _: () = assert!(PULL_REQUESTS_PAGE_BODY_MAX_BYTES >= RESPONSE_BODY_MAX_BYTES);
 const _: () = assert!(
     PULL_REQUESTS_OPERATION_TIMEOUT.as_millis() >= PULL_REQUESTS_REQUEST_TIMEOUT.as_millis()
@@ -2722,13 +2722,13 @@ impl Client {
 
     pub async fn list_hook_deliveries(
         &self,
-        cursor: Option<&str>,
+        cursor: Option<&database::queries::github_webhook_deliveries::WebhookRecoveryCursor>,
     ) -> Result<features::webhook_recovery::HookDeliveryPage, GithubError> {
         let per_page = features::webhook_recovery::DELIVERIES_PER_PAGE;
         let mut path = format!("/app/hook/deliveries?per_page={per_page}");
         if let Some(cursor) = cursor {
             path.push_str("&cursor=");
-            path.push_str(cursor);
+            path.push_str(cursor.as_str());
         }
         let jwt = self.get_or_sign_jwt().await?;
         let (headers, found): (_, Vec<HookDeliveryResponse>) = self
@@ -3069,7 +3069,9 @@ fn parse_hook_delivery(
     })
 }
 
-fn next_cursor(headers: &http::HeaderMap) -> Result<Option<String>, GithubError> {
+type NextCursor = Option<database::queries::github_webhook_deliveries::WebhookRecoveryCursor>;
+
+fn next_cursor(headers: &http::HeaderMap) -> Result<NextCursor, GithubError> {
     for value in headers.get_all(http::header::LINK) {
         let text = value.to_str().map_err(|error| {
             GithubError::InvalidResponse(format!("Link header is not ASCII: {error}"))
@@ -3087,20 +3089,14 @@ fn next_cursor(headers: &http::HeaderMap) -> Result<Option<String>, GithubError>
             .trim_end_matches('>')
             .split_once('?')
             .and_then(|(_, query)| query.split('&').find_map(|pair| pair.strip_prefix("cursor=")))
-            .filter(|cursor| is_url_safe_cursor(cursor))
             .ok_or_else(|| {
-                GithubError::InvalidResponse("next page Link has no usable cursor".to_owned())
+                GithubError::InvalidResponse("next page Link has no cursor".to_owned())
             })?;
-        return Ok(Some(cursor.to_owned()));
+        return database::queries::github_webhook_deliveries::WebhookRecoveryCursor::parse(cursor)
+            .map(Some)
+            .map_err(|error| GithubError::InvalidResponse(format!("next page cursor: {error}")));
     }
     Ok(None)
-}
-
-fn is_url_safe_cursor(cursor: &str) -> bool {
-    let safe = |byte: u8| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'%' | b'=')
-    };
-    !cursor.is_empty() && cursor.len() <= HOOK_CURSOR_MAX_LEN && cursor.bytes().all(safe)
 }
 
 fn encode_uri_component(raw: &str) -> String {
@@ -3378,11 +3374,16 @@ fn hook_delivery_error(error: &GithubError) -> features::webhook_recovery::HookD
 impl features::webhook_recovery::HookDeliveries for Client {
     fn list_hook_deliveries<'a>(
         &'a self,
-        cursor: Option<&'a str>,
+        cursor: Option<&'a database::queries::github_webhook_deliveries::WebhookRecoveryCursor>,
     ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
     {
         Box::pin(async move {
-            self.list_hook_deliveries(cursor).await.map_err(|error| hook_delivery_error(&error))
+            self.list_hook_deliveries(cursor).await.map_err(|error| match error {
+                GithubError::HttpStatus { status: 400 | 422, .. } if cursor.is_some() => {
+                    features::webhook_recovery::HookDeliveryError::Unusable(error.to_string())
+                },
+                error => hook_delivery_error(&error),
+            })
         })
     }
 
@@ -3770,9 +3771,10 @@ fkNCo6xzgu++DC8bJw==
             "<{page}?per_page=100&cursor=v1_9>; rel=\"prev\", \
              <{page}?per_page=100&cursor=v1_12077215967>; rel=\"next\""
         );
-        assert_eq!(cursor(&both).unwrap().as_deref(), Some("v1_12077215967"));
+        assert_eq!(cursor(&both).unwrap().unwrap().as_str(), "v1_12077215967");
         assert_eq!(cursor(&format!("<{page}?cursor=v1_9>; rel=\"prev\"")).unwrap(), None);
-        let long = "a".repeat(crate::github::client::HOOK_CURSOR_MAX_LEN + 1);
+        let long =
+            "a".repeat(database::queries::github_webhook_deliveries::HOOK_CURSOR_BYTES_MAX + 1);
         for unusable in ["", "cursor=", "cursor=a/b", "page=2", &format!("cursor={long}")] {
             let link = format!("<{page}?{unusable}>; rel=\"next\"");
             assert!(cursor(&link).is_err(), "{unusable}");

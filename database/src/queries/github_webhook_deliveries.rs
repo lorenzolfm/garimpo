@@ -6,6 +6,7 @@ use diesel::query_dsl::QueryDsl as _;
 
 pub const DELIVERY_ID_BYTES_MAX: usize = 128;
 pub const EVENT_NAME_BYTES_MAX: usize = 64;
+pub const HOOK_CURSOR_BYTES_MAX: usize = 512;
 pub const WEBHOOK_PAYLOAD_RETENTION_DAYS: i64 = 7;
 pub const WEBHOOK_PAYLOAD_CAP_PER_SCOPE: i64 = 500;
 pub const UNVERIFIED_DELIVERY_RETENTION_DAYS: i64 = 7;
@@ -16,6 +17,7 @@ pub const DELIVERY_LIST_LIMIT_MAX: u32 = 200;
 
 const _: () = assert!(DELIVERY_ID_BYTES_MAX > 0);
 const _: () = assert!(EVENT_NAME_BYTES_MAX > 0);
+const _: () = assert!(HOOK_CURSOR_BYTES_MAX > 0);
 const _: () = assert!(WEBHOOK_PAYLOAD_RETENTION_DAYS > 0);
 const _: () = assert!(WEBHOOK_PAYLOAD_CAP_PER_SCOPE > 0);
 const _: () = assert!(UNVERIFIED_DELIVERY_RETENTION_DAYS > 0);
@@ -128,6 +130,48 @@ fn parse_token(raw: String, max: usize) -> Result<crate::types::NonEmptyText, He
     let text = crate::types::NonEmptyText::try_from(raw)
         .unwrap_or_else(|_| unreachable!("validated printable ASCII token is non-empty text"));
     Ok(text)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookRecoveryCursor(crate::types::NonEmptyText);
+
+impl WebhookRecoveryCursor {
+    pub fn parse(raw: impl Into<String>) -> Result<Self, HeaderTokenError> {
+        let raw = raw.into();
+        if raw.is_empty() {
+            return Err(HeaderTokenError::Empty);
+        }
+        if raw.len() > HOOK_CURSOR_BYTES_MAX {
+            return Err(HeaderTokenError::TooLong { bytes: raw.len(), max: HOOK_CURSOR_BYTES_MAX });
+        }
+        let valid = raw.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'%' | b'=')
+        });
+        if !valid {
+            return Err(HeaderTokenError::InvalidCharacters);
+        }
+        let text = crate::types::NonEmptyText::try_from(raw)
+            .unwrap_or_else(|_| unreachable!("validated recovery cursor is non-empty text"));
+        Ok(Self(text))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncatedRecoveryScan {
+    pub cursor: WebhookRecoveryCursor,
+    pub recorded_at: time::OffsetDateTime,
+    pub settled_until: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebhookRecoveryState {
+    pub settled_until: Option<time::OffsetDateTime>,
+    pub truncated: Option<TruncatedRecoveryScan>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -327,6 +371,17 @@ struct DeliveryHeadRow {
 )]
 struct DeliveryProjectScopeRow {
     project_id: Option<crate::types::ProjectId>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(
+    table_name = crate::schema::github_webhook_recovery_state,
+)]
+struct RecoveryStateRow {
+    settled_until: Option<time::OffsetDateTime>,
+    truncated_cursor: Option<crate::types::NonEmptyText>,
+    truncated_recorded_at: Option<time::OffsetDateTime>,
+    truncated_settled_until: Option<time::OffsetDateTime>,
 }
 
 const PRUNE_BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_000).unwrap();
@@ -779,6 +834,69 @@ pub async fn delete_stale_unverified_deliveries(
     .await
 }
 
+pub async fn load_recovery_state(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<WebhookRecoveryState, crate::Error> {
+    let row: Option<RecoveryStateRow> = crate::schema::github_webhook_recovery_state::table
+        .find(crate::types::Tautology)
+        .select(RecoveryStateRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(WebhookRecoveryState::default());
+    };
+    let truncated =
+        match (row.truncated_cursor, row.truncated_recorded_at, row.truncated_settled_until) {
+            (None, None, None) => None,
+            (Some(cursor), Some(recorded_at), Some(settled_until)) => Some(TruncatedRecoveryScan {
+                cursor: WebhookRecoveryCursor(cursor),
+                recorded_at,
+                settled_until,
+            }),
+            _ => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    "inconsistent github_webhook_recovery_state truncation fields".into(),
+                )));
+            },
+        };
+    Ok(WebhookRecoveryState { settled_until: row.settled_until, truncated })
+}
+
+pub async fn save_recovery_state(
+    connection: &mut crate::WriteConnection<'_>,
+    state: &WebhookRecoveryState,
+) -> Result<(), crate::Error> {
+    let now = connection.now();
+    let (cursor, recorded_at, truncated_settled_until) = match &state.truncated {
+        Some(truncated) => {
+            (Some(&truncated.cursor.0), Some(truncated.recorded_at), Some(truncated.settled_until))
+        },
+        None => (None, None, None),
+    };
+    diesel::insert_into(crate::schema::github_webhook_recovery_state::table)
+        .values((
+            crate::schema::github_webhook_recovery_state::id.eq(crate::types::Tautology),
+            crate::schema::github_webhook_recovery_state::settled_until.eq(state.settled_until),
+            crate::schema::github_webhook_recovery_state::truncated_cursor.eq(cursor),
+            crate::schema::github_webhook_recovery_state::truncated_recorded_at.eq(recorded_at),
+            crate::schema::github_webhook_recovery_state::truncated_settled_until
+                .eq(truncated_settled_until),
+            crate::schema::github_webhook_recovery_state::updated_at.eq(now),
+        ))
+        .on_conflict(crate::schema::github_webhook_recovery_state::id)
+        .do_update()
+        .set((
+            crate::schema::github_webhook_recovery_state::settled_until.eq(state.settled_until),
+            crate::schema::github_webhook_recovery_state::truncated_cursor.eq(cursor),
+            crate::schema::github_webhook_recovery_state::truncated_recorded_at.eq(recorded_at),
+            crate::schema::github_webhook_recovery_state::truncated_settled_until
+                .eq(truncated_settled_until),
+            crate::schema::github_webhook_recovery_state::updated_at.eq(now),
+        ))
+        .execute_exact(connection, 1)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     struct Fixture {
@@ -1150,5 +1268,73 @@ mod tests {
                 assert_eq!(pruned.reclaimed_bytes, u64::from(expected), "{prefix}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn recovery_state_round_trips() {
+        let fixture = setup().await;
+        let initial_state = crate::within(
+            crate::Budget::of(1),
+            fixture.pool.read(async |connection| super::load_recovery_state(connection).await),
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial_state, super::WebhookRecoveryState::default());
+
+        assert!(matches!(
+            super::WebhookRecoveryCursor::parse(""),
+            Err(super::HeaderTokenError::Empty)
+        ));
+        assert!(matches!(
+            super::WebhookRecoveryCursor::parse("a".repeat(super::HOOK_CURSOR_BYTES_MAX + 1)),
+            Err(super::HeaderTokenError::TooLong { .. })
+        ));
+        assert!(matches!(
+            super::WebhookRecoveryCursor::parse("bad cursor"),
+            Err(super::HeaderTokenError::InvalidCharacters)
+        ));
+
+        let now = fixture.pool.now().get().replace_nanosecond(0).unwrap();
+        let truncated_state = super::WebhookRecoveryState {
+            settled_until: None,
+            truncated: Some(super::TruncatedRecoveryScan {
+                cursor: super::WebhookRecoveryCursor::parse("v1_100").unwrap(),
+                recorded_at: now,
+                settled_until: now - time::Duration::hours(2),
+            }),
+        };
+        crate::within(
+            crate::Budget::of(1),
+            fixture.pool.write(async |connection| {
+                super::save_recovery_state(connection, &truncated_state).await
+            }),
+        )
+        .await
+        .unwrap();
+        let loaded = crate::within(
+            crate::Budget::of(1),
+            fixture.pool.read(async |connection| super::load_recovery_state(connection).await),
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded, truncated_state);
+
+        let settled_state =
+            super::WebhookRecoveryState { settled_until: Some(now), truncated: None };
+        crate::within(
+            crate::Budget::of(1),
+            fixture.pool.write(async |connection| {
+                super::save_recovery_state(connection, &settled_state).await
+            }),
+        )
+        .await
+        .unwrap();
+        let loaded = crate::within(
+            crate::Budget::of(1),
+            fixture.pool.read(async |connection| super::load_recovery_state(connection).await),
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded, settled_state);
     }
 }

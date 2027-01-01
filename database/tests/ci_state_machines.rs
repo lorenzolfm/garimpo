@@ -3824,7 +3824,7 @@ async fn webhook_run_lookup_matches_non_cancelled_github_runs_by_project_and_hea
             })
             .await
             .unwrap();
-        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+        let database::queries::ci_runs::CreateWebhookRunOutcome::Created(run) = created else {
             panic!("expected Created");
         };
         run.run.id
@@ -4014,19 +4014,30 @@ async fn create_triggered_run_as(
         actor: database::types::GithubActor::try_from(actor)?,
         jobs: vec![job_spec("check", database::types::JobKind::Step, vec![], 1)?],
     };
-    let created = pool
+    let run = pool
         .write(async |connection| {
             if run_input.trigger.event().is_github_webhook() {
-                database::queries::ci_runs::create_webhook_run(connection, &run_input).await
+                match database::queries::ci_runs::create_webhook_run(connection, &run_input).await?
+                {
+                    database::queries::ci_runs::CreateWebhookRunOutcome::Created(created) => {
+                        match database::queries::ci_runs::get_run(connection, created.run.id)
+                            .await?
+                        {
+                            Some(run) => Ok(Ok(run)),
+                            None => Ok(Err("created webhook run disappeared".to_owned())),
+                        }
+                    },
+                    other => Ok(Err(format!("expected Created, got {other:?}"))),
+                }
             } else {
-                database::queries::ci_runs::create_run(connection, &run_input).await
+                match database::queries::ci_runs::create_run(connection, &run_input).await? {
+                    database::queries::ci_runs::CreateRunOutcome::Created(run) => Ok(Ok(*run)),
+                    other => Ok(Err(format!("expected Created, got {other:?}"))),
+                }
             }
         })
-        .await?;
-    let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
-        return Err(format!("expected Created, got {created:?}").into());
-    };
-    Ok(*run)
+        .await??;
+    Ok(run)
 }
 
 async fn lease_ready_job(
@@ -4354,19 +4365,24 @@ async fn create_nix_eval_run(
         actor: database::types::GithubActor::try_from(actor)?,
         jobs: vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?],
     };
-    let created = pool
+    let run = pool
         .write(async |connection| {
-            database::queries::ci_runs::create_webhook_run(connection, &run_input).await
+            match database::queries::ci_runs::create_webhook_run(connection, &run_input).await? {
+                database::queries::ci_runs::CreateWebhookRunOutcome::Created(created) => {
+                    match database::queries::ci_runs::get_run(connection, created.run.id).await? {
+                        Some(run) => Ok(Ok(run)),
+                        None => Ok(Err("created webhook run disappeared".to_owned())),
+                    }
+                },
+                other => Ok(Err(format!("expected Created, got {other:?}"))),
+            }
         })
-        .await?;
-    let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
-        return Err(format!("expected Created, got {created:?}").into());
-    };
+        .await??;
     assert_eq!(run.run.project_id, project_id);
     assert_eq!(run.jobs.len(), 1);
     assert_eq!(run.jobs[0].name.as_str(), "nix-eval");
     assert_eq!(run.jobs[0].kind, database::types::JobKind::NixEval);
-    Ok(*run)
+    Ok(run)
 }
 
 async fn report_eval_builds(
@@ -11072,15 +11088,20 @@ async fn push_with_deploy(
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
         jobs,
     };
-    let created = pool
+    let run = pool
         .write(async |connection| {
-            database::queries::ci_runs::create_webhook_run(connection, &input).await
+            match database::queries::ci_runs::create_webhook_run(connection, &input).await? {
+                database::queries::ci_runs::CreateWebhookRunOutcome::Created(created) => {
+                    match database::queries::ci_runs::get_run(connection, created.run.id).await? {
+                        Some(run) => Ok(Ok(run)),
+                        None => Ok(Err("created webhook run disappeared".to_owned())),
+                    }
+                },
+                other => Ok(Err(format!("expected Created, got {other:?}"))),
+            }
         })
-        .await?;
-    let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
-        return Err(format!("expected Created, got {created:?}").into());
-    };
-    Ok(*run)
+        .await??;
+    Ok(run)
 }
 
 #[tokio::test]
@@ -16711,5 +16732,55 @@ async fn release_lease_records_consume_attempt_retries_and_check_contexts_load_t
         .expect("run check context");
     assert_eq!(run_ctx.earlier_attempts.get(&consume_id), Some(&job_ctx.earlier_attempts));
     assert!(!run_ctx.earlier_attempts.contains_key(&demote_id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_webhook_run_does_not_conflict_with_a_concurrent_worker_update()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "busy-worker", vec!["nix".into()], 2).await?;
+
+    let (mut worker_tx_client, worker_tx_conn) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(worker_tx_conn);
+
+    let worker_tx = worker_tx_client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::Serializable)
+        .start()
+        .await?;
+    let queued_jobs: i64 =
+        worker_tx.query_one("SELECT count(*) FROM jobs WHERE state = 'queued'", &[]).await?.get(0);
+    assert_eq!(queued_jobs, 0);
+    worker_tx
+        .execute(
+            "UPDATE workers SET disk_free_mib = disk_free_mib + 1 WHERE id = $1",
+            &[&*worker.id],
+        )
+        .await?;
+
+    let input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: push_trigger(),
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: database::types::Commit::try_from("a".repeat(40))?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?],
+    };
+    let created = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_webhook_run(connection, &input).await
+        })
+        .await?;
+    let database::queries::ci_runs::CreateWebhookRunOutcome::Created(created) = created else {
+        return Err(format!("expected Created, got {created:?}").into());
+    };
+    assert_eq!(created.run.project_id, project.id);
+    assert_eq!(created.jobs.len(), 1);
+
+    worker_tx.commit().await?;
     Ok(())
 }

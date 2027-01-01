@@ -14,7 +14,7 @@ pub struct Source {
 
 pub async fn run(database: database_runtime::Database, source: Source, stop: stop::Stop) {
     let Source { github, trusted_senders } = source;
-    let mut sweeper =
+    let sweeper =
         features::webhook_recovery::Sweeper::new(database.pool(), github, trusted_senders);
     loop {
         let budget = database::Budget::of(features::webhook_recovery::SWEEP_TRANSACTIONS_MAX);
