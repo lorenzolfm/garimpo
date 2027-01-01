@@ -551,7 +551,8 @@ async fn mutation_incomplete_counts_as_failed_and_stale_schedules_are_reported()
     let insert_schedule = async |project: i64,
                                  kind: &str,
                                  unit: &str,
-                                 enabled: bool|
+                                 enabled: bool,
+                                 created_days_ago: i32|
            -> Result<i64, tokio_postgres::Error> {
         let row = ci
             .client
@@ -564,17 +565,19 @@ async fn mutation_incomplete_counts_as_failed_and_stale_schedules_are_reported()
                    uuidv7(), $1, $2::text::batch_kind, $3::text::capacity_unit_id, 127, 60, 'UTC',
                    3600, $4, CASE WHEN $2 = 'mutation' THEN 7::mutation_shard_count END,
                    CASE WHEN $2 = 'mutation' THEN 0::mutation_shard_index END,
-                   now() - INTERVAL '30 days', now() - INTERVAL '30 days'
+                   now() - make_interval(days => $5), now() - make_interval(days => $5)
                  ) RETURNING id",
-                &[&project, &kind, &unit, &enabled],
+                &[&project, &kind, &unit, &enabled, &created_days_ago],
             )
             .await?;
         Ok(row.get(0))
     };
-    let active_mutation = insert_schedule(elo, "mutation", "unit-elo", true).await?;
-    let stale_mutation = insert_schedule(garimpo, "mutation", "unit-garimpo", true).await?;
-    let _disabled_mutation = insert_schedule(garimpo, "mutation", "unit-disabled", false).await?;
-    let _stale_fuzz = insert_schedule(garimpo, "fuzz", "unit-fuzz", true).await?;
+    let active_mutation = insert_schedule(elo, "mutation", "unit-elo", true, 30).await?;
+    let stale_mutation = insert_schedule(garimpo, "mutation", "unit-garimpo", true, 30).await?;
+    let _new_mutation = insert_schedule(garimpo, "mutation", "unit-new", true, 27).await?;
+    let _disabled_mutation =
+        insert_schedule(garimpo, "mutation", "unit-disabled", false, 30).await?;
+    let _stale_fuzz = insert_schedule(garimpo, "fuzz", "unit-fuzz", true, 30).await?;
 
     let incomplete_run = ci.run(elo, ("schedule", "main", "succeeded"), 24 * 60).await?;
     ci.job(incomplete_run, "mutation:elo", ("mutation", "{}", "incomplete"), (24 * 60, 30)).await?;

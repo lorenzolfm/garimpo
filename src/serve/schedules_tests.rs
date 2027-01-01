@@ -539,10 +539,23 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
             .into_inner()
             .assignment
             .unwrap();
+        let leased_job_id = leased.job.unwrap().id;
+        worker
+            .renew_lease(with_worker_bearer(
+                crate::proto::RenewLeaseRequest {
+                    job_id: leased_job_id,
+                    lease_id: leased.lease_id,
+                    lease_ttl: None,
+                    mark_running: true,
+                },
+                &worker_token,
+            ))
+            .await
+            .unwrap();
         worker
             .complete_job(with_worker_bearer(
                 crate::proto::CompleteJobRequest {
-                    job_id: leased.job.unwrap().id,
+                    job_id: leased_job_id,
                     lease_id: leased.lease_id,
                     outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
                         crate::proto::JobSucceededInput { summary_markdown: None },
@@ -554,12 +567,14 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
             ))
             .await
             .unwrap();
-        let _ = schedules
+        let completed = schedules
             .cancel_slot(with_bearer(
                 crate::proto::CancelSlotRequest { public_id: active_slot.public_id.clone() },
                 &admin_token,
             ))
-            .await;
+            .await
+            .unwrap_err();
+        assert_eq!(completed.code(), tonic::Code::FailedPrecondition, "{completed:?}");
 
         if expected < 2 {
             let updated = schedules

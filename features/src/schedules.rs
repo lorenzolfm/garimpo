@@ -4512,33 +4512,7 @@ memory_mib = 4096
     #[tokio::test]
     async fn explicit_scope_shard_omits_metadata_and_previous_job_isolates_shards() {
         let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
-        harness
-            .client
-            .batch_execute(
-                "INSERT INTO pairing_tokens (
-                   code_rule, token_sha256, labels, created_at, expires_at, consumed_at
-                 ) VALUES (
-                   'any_run', decode(repeat('44', 32), 'hex'),
-                   ARRAY[]::text[],
-                   '2026-12-16 00:00:00+00',
-                   '2026-12-16 01:00:00+00',
-                   '2026-12-16 00:05:00+00'
-                 );
-                 INSERT INTO workers (
-                   code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
-                   memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
-                   cap_docker, labels, max_concurrency, paused, accepting_work,
-                   created_at, last_heartbeat_at, revoked_at
-                 )
-                 SELECT
-                   'any_run', 'worker-shard-test', id, decode(repeat('55', 32), 'hex'),
-                   'online', 'linux',
-                   'x86_64', 8, 16384, 102400, TRUE, TRUE, TRUE, FALSE, ARRAY[]::text[],
-                   4, FALSE, TRUE, '2026-12-16 00:05:00+00', '2026-12-16 00:05:00+00', NULL
-                 FROM pairing_tokens WHERE consumed_at IS NOT NULL;",
-            )
-            .await
-            .unwrap();
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-explicit-scope", 2).await;
         let toml = r#"
 [project]
 slug = "sched-fuzz"
@@ -4624,33 +4598,21 @@ memory_mib = 4096
             assert!(pinned.spec_json.get("shard_count").is_none());
             rotated_jobs.push(rotated);
 
-            let run_id = *detail.run.unwrap().id;
-            harness
-                .client
-                .batch_execute(&format!(
-                    "UPDATE jobs
-                     SET state = 'leased',
-                         attempt = 1,
-                         worker_id = (SELECT id FROM workers WHERE name = 'worker-shard-test'),
-                         lease_id = 1,
-                         lease_expires_at = '2026-12-{day:02} 02:05:00+00',
-                         updated_at = '2026-12-{day:02} 02:01:00+00'
-                     WHERE run_id = {run_id};
-                     UPDATE jobs
-                     SET state = 'running',
-                         started_at = '2026-12-{day:02} 02:02:00+00',
-                         updated_at = '2026-12-{day:02} 02:02:00+00'
-                     WHERE run_id = {run_id};
-                     UPDATE jobs
-                     SET state = 'succeeded',
-                         lease_expires_at = NULL,
-                         finished_at = '2026-12-{day:02} 02:30:00+00',
-                         exit_code = 0,
-                         updated_at = '2026-12-{day:02} 02:30:00+00'
-                     WHERE run_id = {run_id};",
-                ))
-                .await
-                .unwrap();
+            for _ in &detail.jobs {
+                let leased = lease_fuzz_job(&harness.pool, worker_id).await;
+                let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+                    panic!("expected mutation job leased, got {leased:?}");
+                };
+                mark_running_and_complete(
+                    &harness.pool,
+                    &harness.clock,
+                    worker_id,
+                    &leased,
+                    60,
+                    database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                )
+                .await;
+            }
             harness.set_now(utc(2026, time::Month::December, day, 3, 0, 0));
             let ended = harness.tick().await;
             assert_eq!(ended.slots_completed, 1);

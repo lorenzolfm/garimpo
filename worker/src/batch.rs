@@ -1356,9 +1356,8 @@ pub(crate) fn collect_mutation(
                 match artifacts::mutants::parse_stryker_report_json(json) {
                     Ok(report) => {
                         let total = Some(report.total());
-                        let outcomes = (bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)
-                            .then_some(bytes);
-                        (report, total, outcomes)
+                        assert!(bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX);
+                        (report, total, Some(bytes))
                     },
                     Err(artifacts::mutants::MutantsParseError::InvalidJson(error))
                         if interrupted && error.is_eof() =>
@@ -1411,17 +1410,15 @@ pub(crate) fn collect_mutation(
                 .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?;
             match artifacts::mutants::parse_outcomes_json(json) {
                 Ok(report) => {
-                    let outcomes = (bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)
-                        .then_some(bytes);
-                    (report, outcomes)
+                    assert!(bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX);
+                    (report, Some(bytes))
                 },
                 Err(artifacts::mutants::MutantsParseError::InvalidJson(error))
                     if interrupted && error.is_eof() =>
                 {
                     tracing::warn!(%error, "mutation outcomes truncated during stop");
-                    let outcomes = (bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)
-                        .then_some(bytes);
-                    (empty(), outcomes)
+                    assert!(bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX);
+                    (empty(), Some(bytes))
                 },
                 Err(error) => return Err(BatchError::InvalidMutationReport(error.to_string())),
             }

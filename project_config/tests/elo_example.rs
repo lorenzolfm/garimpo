@@ -60,7 +60,7 @@ fn garimpo_manifest_parses_expanded_mutation_targets_and_advisory_diff() {
     assert_eq!(mutation.name(), "garimpo-mutants");
     assert_eq!(mutation.memory_mib(), 4096);
     assert!(mutation.scope().windows(2).any(|pair| pair == ["--package", "garimpo-cli"]));
-    assert!(mutation.scope().windows(2).any(|pair| pair == ["--package", "garimpo-worker"]));
+    assert!(!mutation.scope().iter().any(|argument| argument == "garimpo-worker"));
     assert!(mutation.scope().windows(2).any(|pair| pair == ["--jobs", "2"]));
     let diff = config.mutation_diff().expect("advisory mutation_diff configured");
     assert!(diff.enabled());

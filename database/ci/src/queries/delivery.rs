@@ -487,6 +487,7 @@ pub async fn list_stale_mutation_schedules(
         .filter(crate::schema::schedules::enabled.eq(true))
         .filter(crate::schema::projects::enabled.eq(true))
         .filter(crate::schema::schedules::kind.eq(crate::types::BatchKind::Mutation))
+        .filter(crate::schema::schedules::created_at.le(since))
         .filter(diesel::dsl::not(has_ended_slot))
         .select(StaleMutationSchedule::as_select())
         .order((crate::schema::projects::slug.asc(), crate::schema::schedules::id.asc()))
