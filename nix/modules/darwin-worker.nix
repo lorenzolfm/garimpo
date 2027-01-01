@@ -284,9 +284,15 @@ let
       };
   };
 
+  launchdArguments = script: [
+    "/bin/sh"
+    "-c"
+    "/bin/wait4path /nix/store && exec ${lib.getExe script}"
+  ];
+
   launchdServiceConfig = {
     Label = cfg.label;
-    ProgramArguments = [ (lib.getExe launcherScript) ];
+    ProgramArguments = launchdArguments launcherScript;
     RunAtLoad = true;
     ProcessType = res.processType;
     Nice = res.nice;
@@ -791,11 +797,7 @@ in
         garimpo-nix-daemon = {
           serviceConfig = {
             Label = "org.garimpo.nix-daemon";
-            ProgramArguments = [
-              "/bin/sh"
-              "-c"
-              "/bin/wait4path /nix/store && exec ${lib.getExe nixDaemonScript}"
-            ];
+            ProgramArguments = launchdArguments nixDaemonScript;
             RunAtLoad = true;
             KeepAlive = true;
             ProcessType = res.processType;
