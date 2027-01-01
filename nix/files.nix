@@ -95,6 +95,10 @@ let
       inherit (workspace) code manifests;
       rustfmtConfig = at "rustfmt.toml";
     };
+    imageMetadata = {
+      verifier = at "scripts/verify-image-metadata.py";
+      tests = at "scripts/test-verify-image-metadata.py";
+    };
     migrations = {
       dieselConfig = at "diesel.toml";
       migrations = at "migrations";
