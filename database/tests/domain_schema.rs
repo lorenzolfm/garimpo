@@ -343,6 +343,44 @@ async fn extended_batch_job_states_and_kind_invariants_are_enforced_in_postgres(
         .unwrap()
         .get(0);
     assert!(crash_artifact_id > 0);
+
+    let mutation_artifact_id: i64 = client
+        .query_one(
+            "INSERT INTO job_artifacts (
+               public_id, job_id, kind, relative_path, size_bytes, sha256,
+               metadata_json, acknowledged_at, created_at
+             ) VALUES (
+               uuidv7(), $1, 'mutation_report', 'projects/elo/reports/run-1/outcomes.json', 64,
+               decode(repeat('ee', 32), 'hex'), '{}'::jsonb, NULL, now()
+             ) RETURNING id",
+            &[&mutation_job_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let store_payload = async |artifact_id: i64, len: i32| {
+        client
+            .execute(
+                "INSERT INTO job_artifact_payloads (artifact_id, content)
+                 VALUES ($1, decode(repeat('00', $2), 'hex'))",
+                &[&artifact_id, &len],
+            )
+            .await
+    };
+    let crash_over = store_payload(crash_artifact_id, 16_777_217).await;
+    assert!(crash_over.is_err(), "a crash payload stays within 16 MiB");
+    store_payload(crash_artifact_id, 16_777_216).await.unwrap();
+    let mutation_over = store_payload(mutation_artifact_id, 33_554_433).await;
+    assert!(mutation_over.is_err(), "a mutation report payload stays within 32 MiB");
+    store_payload(mutation_artifact_id, 33_554_432).await.unwrap();
+    let crash_grown = client
+        .execute(
+            "UPDATE job_artifact_payloads SET content = content || '\\x00'::bytea
+              WHERE artifact_id = $1",
+            &[&crash_artifact_id],
+        )
+        .await;
+    assert!(crash_grown.is_err(), "an update can't grow a crash payload past 16 MiB");
 }
 
 #[tokio::test]

@@ -2056,7 +2056,7 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
         .into_inner()
         .schedule
         .unwrap();
-    assert_eq!(updated_sched.next_shard, Some(1));
+    assert_eq!(updated_sched.next_shard, Some(0));
     let updated_coverage = updated_sched.shard_coverage.unwrap();
     assert_eq!(updated_coverage.recent_slots_count, 1);
     assert_eq!(updated_coverage.covered_shards, vec![0]);

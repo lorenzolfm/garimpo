@@ -1449,7 +1449,7 @@ pub(crate) async fn cancel_slot_in_tx(
                 });
                 if run_terminal {
                     let completed =
-                        database::queries::schedules::complete_slot(connection, existing.id)
+                        complete_slot_and_advance_shard(connection, &existing, runs[0].state)
                             .await?
                             .unwrap_or_else(|| unreachable!());
                     let mut views = enrich_slot_views(connection, vec![completed]).await?;
@@ -1714,19 +1714,7 @@ async fn start_slot_run_in_tx(
         else {
             unreachable!("slots.schedule_id references an existing schedule");
         };
-        if let Some(shard) = schedule.mutation_shard() {
-            let advanced = database::queries::schedules::advance_schedule_next_shard(
-                connection,
-                schedule.id,
-                shard,
-            )
-            .await?;
-            assert_eq!(advanced.next_shard, Some(shard.next_index()));
-            assert_eq!(advanced.shard_count, Some(shard.count()));
-            Some(shard)
-        } else {
-            None
-        }
+        schedule.mutation_shard()
     } else {
         None
     };
@@ -1840,7 +1828,7 @@ pub async fn start_slot_now(
                 );
                 if run_terminal {
                     let completed =
-                        database::queries::schedules::complete_slot(connection, active.id).await?;
+                        complete_slot_and_advance_shard(connection, &active, run.state).await?;
                     assert!(completed.is_some());
                 } else {
                     let active_window =
@@ -2577,7 +2565,7 @@ pub(crate) async fn tick_schedules_in_tx(
             database::types::RunState::Succeeded
                 | database::types::RunState::Failed
                 | database::types::RunState::Cancelled
-        ) && database::queries::schedules::complete_slot(connection, slot.id).await?.is_some()
+        ) && complete_slot_and_advance_shard(connection, slot, run.state).await?.is_some()
         {
             summary.slots_completed = summary.slots_completed.saturating_add(1);
         }
@@ -3004,6 +2992,42 @@ pub(crate) async fn tick_schedules_in_tx(
     crate::notifications::enqueue_runs_notifications(connection, &concluded_run_ids).await?;
 
     Ok(summary)
+}
+
+async fn complete_slot_and_advance_shard(
+    connection: &mut database::WriteConnection<'_>,
+    slot: &database::queries::schedules::SlotRow,
+    run_state: database::types::RunState,
+) -> Result<Option<database::queries::schedules::SlotRow>, database::Error> {
+    let Some(completed) = database::queries::schedules::complete_slot(connection, slot.id).await?
+    else {
+        return Ok(None);
+    };
+    if run_state == database::types::RunState::Succeeded
+        && completed.kind == database::types::BatchKind::Mutation
+        && let Some(schedule_id) = completed.schedule_id
+        && let Some(shard) = completed.mutation_shard()
+        && let Some(run_id) = completed.run_id
+    {
+        let jobs = database::queries::runs::list_jobs_for_run(connection, run_id).await?;
+        let all_clean = !jobs.is_empty()
+            && jobs.iter().all(|job| job.state == database::types::JobState::Succeeded);
+        if all_clean
+            && let Some(schedule) =
+                database::queries::schedules::get_schedule_by_id(connection, schedule_id).await?
+            && schedule.mutation_shard() == Some(shard)
+        {
+            let advanced = database::queries::schedules::advance_schedule_next_shard(
+                connection,
+                schedule.id,
+                shard,
+            )
+            .await?;
+            assert_eq!(advanced.next_shard, Some(shard.next_index()));
+            assert_eq!(advanced.shard_count, Some(shard.count()));
+        }
+    }
+    Ok(Some(completed))
 }
 
 #[cfg(test)]
@@ -4014,6 +4038,10 @@ memory_mib = 4096
                 .all(|slot| slot.slot.shard_index.is_none() && slot.slot.shard_count.is_none())
         );
 
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-mut-shard", 2).await;
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(600))
+                .unwrap();
         let mut observed_shards = Vec::new();
         for night in 0_i16..8_i16 {
             let slot_public_id = materialized_slots[usize::try_from(night).unwrap()].slot.public_id;
@@ -4041,6 +4069,43 @@ memory_mib = 4096
             assert_eq!(detail.jobs[0].spec_json["shard_count"], 7);
             observed_shards.push(expected_shard);
 
+            let while_active =
+                match crate::schedules::get_schedule(&harness.pool, schedule.schedule.public_id)
+                    .await
+                    .unwrap()
+                {
+                    crate::schedules::GetScheduleOutcome::Found(view) => view,
+                    crate::schedules::GetScheduleOutcome::NotFound => panic!("schedule missing"),
+                };
+            assert_eq!(
+                while_active.schedule.next_shard.map(database::types::MutationShardIndex::get),
+                Some(expected_shard),
+            );
+
+            let leased = harness
+                .pool
+                .write(async move |connection| {
+                    database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+                })
+                .await
+                .unwrap();
+            let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+                panic!("expected mutation job leased, got {leased:?}");
+            };
+            mark_running_and_complete(
+                &harness.pool,
+                &harness.clock,
+                worker_id,
+                &leased,
+                60,
+                database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+            )
+            .await;
+
+            harness.set_now(utc(2026, time::Month::December, day, 4, 0, 0));
+            let ended = harness.tick().await;
+            assert_eq!(ended.slots_completed, 1);
+
             let expected_next = (expected_shard + 1) % 7;
             let current =
                 match crate::schedules::get_schedule(&harness.pool, schedule.schedule.public_id)
@@ -4058,10 +4123,6 @@ memory_mib = 4096
             let expected_recent = u16::try_from((night + 1).min(7)).unwrap();
             assert_eq!(coverage.recent_slots_count, expected_recent);
             assert_eq!(coverage.covered_shards.len(), usize::from(expected_recent));
-
-            harness.set_now(utc(2026, time::Month::December, day, 4, 0, 0));
-            let ended = harness.tick().await;
-            assert_eq!(ended.slots_completed, 1);
         }
 
         assert_eq!(observed_shards, vec![0, 1, 2, 3, 4, 5, 6, 0]);
@@ -4082,6 +4143,124 @@ memory_mib = 4096
             .collect();
         assert_eq!(covered, vec![0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(final_coverage.next_shard.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn mutation_sharding_keeps_next_shard_on_failed_worker_lost_incomplete_and_missed_slots()
+    {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_mutation_config(&harness).await;
+
+        let created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Mutation {
+                    shard_count: Some(database::types::MutationShardCount::new(4).unwrap()),
+                },
+                capacity_unit: "unit-mut-retry".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(2, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created { schedule, .. } = created else {
+            panic!("expected mutation schedule created");
+        };
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-mut-retry", 2).await;
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(600))
+                .unwrap();
+
+        let next_shard = async || -> Option<i16> {
+            match crate::schedules::get_schedule(&harness.pool, schedule.schedule.public_id)
+                .await
+                .unwrap()
+            {
+                crate::schedules::GetScheduleOutcome::Found(view) => {
+                    view.schedule.next_shard.map(database::types::MutationShardIndex::get)
+                },
+                crate::schedules::GetScheduleOutcome::NotFound => panic!("schedule missing"),
+            }
+        };
+
+        for (day, completion) in [
+            (
+                17_u8,
+                database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+            ),
+            (
+                18_u8,
+                database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None },
+            ),
+            (
+                19_u8,
+                database::queries::ci_runs::JobCompletion::Incomplete { summary_markdown: None },
+            ),
+        ] {
+            harness.set_now(utc(2026, time::Month::December, day, 2, 0, 0));
+            assert_eq!(harness.tick().await.slots_started, 1);
+            let leased = harness
+                .pool
+                .write(async move |connection| {
+                    database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+                })
+                .await
+                .unwrap();
+            let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+                panic!("expected mutation job leased");
+            };
+            assert_eq!(leased.job.spec_json.as_value()["shard_index"], 0);
+            mark_running_and_complete(
+                &harness.pool,
+                &harness.clock,
+                worker_id,
+                &leased,
+                60,
+                completion,
+            )
+            .await;
+            harness.set_now(utc(2026, time::Month::December, day, 3, 0, 0));
+            assert_eq!(harness.tick().await.slots_completed, 1);
+            assert_eq!(next_shard().await, Some(0));
+        }
+
+        harness.set_now(utc(2026, time::Month::December, 20, 3, 5, 0));
+        assert_eq!(harness.tick().await.slots_missed, 1);
+        assert_eq!(next_shard().await, Some(0));
+
+        harness.set_now(utc(2026, time::Month::December, 21, 2, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+        let leased = harness
+            .pool
+            .write(async move |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+            })
+            .await
+            .unwrap();
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+            panic!("expected mutation job leased");
+        };
+        assert_eq!(leased.job.spec_json.as_value()["shard_index"], 0);
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &leased,
+            60,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+        harness.set_now(utc(2026, time::Month::December, 21, 3, 0, 0));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+        assert_eq!(next_shard().await, Some(1));
     }
 
     #[tokio::test]
@@ -4179,6 +4358,37 @@ memory_mib = 4096
             mut_detail.slot.slot.shard_count.map(database::types::MutationShardCount::get),
             Some(3),
         );
+
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-mut-edge", 2).await;
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(600))
+                .unwrap();
+        let mut completed_mut = false;
+        for _ in 0..2 {
+            let leased = harness
+                .pool
+                .write(async move |connection| {
+                    database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+                })
+                .await
+                .unwrap();
+            let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+                break;
+            };
+            if leased.job.kind == database::types::JobKind::Mutation {
+                completed_mut = true;
+            }
+            mark_running_and_complete(
+                &harness.pool,
+                &harness.clock,
+                worker_id,
+                &leased,
+                60,
+                database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+            )
+            .await;
+        }
+        assert!(completed_mut);
 
         harness.set_now(utc(2026, time::Month::December, 17, 3, 0, 0));
         let ended = harness.tick().await;
@@ -4302,33 +4512,7 @@ memory_mib = 4096
     #[tokio::test]
     async fn explicit_scope_shard_omits_metadata_and_previous_job_isolates_shards() {
         let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
-        harness
-            .client
-            .batch_execute(
-                "INSERT INTO pairing_tokens (
-                   code_rule, token_sha256, labels, created_at, expires_at, consumed_at
-                 ) VALUES (
-                   'any_run', decode(repeat('44', 32), 'hex'),
-                   ARRAY[]::text[],
-                   '2026-12-16 00:00:00+00',
-                   '2026-12-16 01:00:00+00',
-                   '2026-12-16 00:05:00+00'
-                 );
-                 INSERT INTO workers (
-                   code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
-                   memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
-                   cap_docker, labels, max_concurrency, paused, accepting_work,
-                   created_at, last_heartbeat_at, revoked_at
-                 )
-                 SELECT
-                   'any_run', 'worker-shard-test', id, decode(repeat('55', 32), 'hex'),
-                   'online', 'linux',
-                   'x86_64', 8, 16384, 102400, TRUE, TRUE, TRUE, FALSE, ARRAY[]::text[],
-                   4, FALSE, TRUE, '2026-12-16 00:05:00+00', '2026-12-16 00:05:00+00', NULL
-                 FROM pairing_tokens WHERE consumed_at IS NOT NULL;",
-            )
-            .await
-            .unwrap();
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-explicit-scope", 2).await;
         let toml = r#"
 [project]
 slug = "sched-fuzz"
@@ -4414,33 +4598,21 @@ memory_mib = 4096
             assert!(pinned.spec_json.get("shard_count").is_none());
             rotated_jobs.push(rotated);
 
-            let run_id = *detail.run.unwrap().id;
-            harness
-                .client
-                .batch_execute(&format!(
-                    "UPDATE jobs
-                     SET state = 'leased',
-                         attempt = 1,
-                         worker_id = (SELECT id FROM workers WHERE name = 'worker-shard-test'),
-                         lease_id = 1,
-                         lease_expires_at = '2026-12-{day:02} 02:05:00+00',
-                         updated_at = '2026-12-{day:02} 02:01:00+00'
-                     WHERE run_id = {run_id};
-                     UPDATE jobs
-                     SET state = 'running',
-                         started_at = '2026-12-{day:02} 02:02:00+00',
-                         updated_at = '2026-12-{day:02} 02:02:00+00'
-                     WHERE run_id = {run_id};
-                     UPDATE jobs
-                     SET state = 'succeeded',
-                         lease_expires_at = NULL,
-                         finished_at = '2026-12-{day:02} 02:30:00+00',
-                         exit_code = 0,
-                         updated_at = '2026-12-{day:02} 02:30:00+00'
-                     WHERE run_id = {run_id};",
-                ))
-                .await
-                .unwrap();
+            for _ in &detail.jobs {
+                let leased = lease_fuzz_job(&harness.pool, worker_id).await;
+                let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+                    panic!("expected mutation job leased, got {leased:?}");
+                };
+                mark_running_and_complete(
+                    &harness.pool,
+                    &harness.clock,
+                    worker_id,
+                    &leased,
+                    60,
+                    database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                )
+                .await;
+            }
             harness.set_now(utc(2026, time::Month::December, day, 3, 0, 0));
             let ended = harness.tick().await;
             assert_eq!(ended.slots_completed, 1);

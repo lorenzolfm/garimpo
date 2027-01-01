@@ -9,6 +9,7 @@ pub const JOBS_PER_RUN_MAX: u16 = 256;
 pub const ARTIFACTS_PER_QUERY_MAX: u16 = 500;
 pub const ARTIFACTS_PER_JOB_MAX: i64 = 64;
 pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = 16_777_216;
+pub const MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX: usize = 33_554_432;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
 pub const MUTATION_REPORT_JOBS_BATCH_MAX: u16 = JOBS_PER_RUN_MAX;
@@ -17,6 +18,18 @@ pub const STOPPED_MUTATION_FLUSH_GRACE: time::Duration = time::Duration::seconds
 
 const _: () = assert!(ARTIFACTS_PER_JOB_MAX > 0);
 const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
+const _: () = assert!(MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX >= ARTIFACT_PAYLOAD_BYTES_MAX);
+
+#[must_use]
+pub const fn artifact_payload_bytes_max(kind: crate::types::ArtifactKind) -> usize {
+    match kind {
+        crate::types::ArtifactKind::MutationReport => MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX,
+        crate::types::ArtifactKind::Crash
+        | crate::types::ArtifactKind::CorpusSummary
+        | crate::types::ArtifactKind::JunitReport
+        | crate::types::ArtifactKind::StepArtifact => ARTIFACT_PAYLOAD_BYTES_MAX,
+    }
+}
 const _: () = assert!(STOPPED_MUTATION_FLUSH_GRACE.whole_seconds() > 0);
 const _: () = assert!(MUTATION_REPORT_JOBS_BATCH_MAX > 0);
 const _: () = assert!(MUTATION_REPORT_CHUNK_JOBS > 0);
@@ -577,7 +590,10 @@ pub async fn record_job_artifact_for_lease(
 ) -> Result<RecordJobArtifactOutcome, crate::Error> {
     assert!(input.metadata_json.is_object(), "artifact metadata_json must be a JSON object");
     if let Some(bytes) = payload {
-        assert!(bytes.len() <= ARTIFACT_PAYLOAD_BYTES_MAX, "artifact payload exceeds max bytes");
+        assert!(
+            bytes.len() <= artifact_payload_bytes_max(input.kind),
+            "artifact payload exceeds max bytes"
+        );
         assert_eq!(
             i64::try_from(bytes.len()).ok(),
             Some(*input.size_bytes),
@@ -873,7 +889,9 @@ pub async fn artifact_payload(
         .await?;
     if let Some(bytes) = payload.as_ref() {
         let len_i64 = i64::try_from(bytes.len()).ok();
-        if bytes.len() > ARTIFACT_PAYLOAD_BYTES_MAX || len_i64 != Some(*artifact.size_bytes) {
+        if bytes.len() > artifact_payload_bytes_max(artifact.kind)
+            || len_i64 != Some(*artifact.size_bytes)
+        {
             return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
                 format!(
                     "artifact {} payload length {} disagrees with size_bytes {}",

@@ -1356,8 +1356,8 @@ pub(crate) fn collect_mutation(
                 match artifacts::mutants::parse_stryker_report_json(json) {
                     Ok(report) => {
                         let total = Some(report.total());
-                        let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
-                        (report, total, outcomes)
+                        assert!(bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX);
+                        (report, total, Some(bytes))
                     },
                     Err(artifacts::mutants::MutantsParseError::InvalidJson(error))
                         if interrupted && error.is_eof() =>
@@ -1410,15 +1410,15 @@ pub(crate) fn collect_mutation(
                 .map_err(|error| BatchError::InvalidMutationReport(error.to_string()))?;
             match artifacts::mutants::parse_outcomes_json(json) {
                 Ok(report) => {
-                    let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
-                    (report, outcomes)
+                    assert!(bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX);
+                    (report, Some(bytes))
                 },
                 Err(artifacts::mutants::MutantsParseError::InvalidJson(error))
                     if interrupted && error.is_eof() =>
                 {
                     tracing::warn!(%error, "mutation outcomes truncated during stop");
-                    let outcomes = (bytes.len() <= CRASH_ARTIFACT_BYTES_MAX).then_some(bytes);
-                    (empty(), outcomes)
+                    assert!(bytes.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX);
+                    (empty(), Some(bytes))
                 },
                 Err(error) => return Err(BatchError::InvalidMutationReport(error.to_string())),
             }
@@ -1998,6 +1998,32 @@ mod tests {
             crate::batch::collect_mutation(&root, &spec, true, false),
             Err(crate::batch::BatchError::UnsafePath(_))
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mutation_outcomes_between_16_and_32_mib_are_retained_for_upload() {
+        let mut spec = sample_spec(31);
+        spec.kind = runner::RunKind::Mutation;
+        let root = std::env::temp_dir().join(spec.run_id.to_string());
+        let directory = crate::batch::validate_spec_layout(&spec).unwrap().reports;
+        let dir = root.join(directory.as_str());
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_len = crate::batch::CRASH_ARTIFACT_BYTES_MAX + 1024 * 1024;
+        let prefix = r#"{"outcomes":[]"#;
+        let suffix = "}";
+        let mut payload = String::with_capacity(target_len);
+        payload.push_str(prefix);
+        for _ in 0..(target_len - prefix.len() - suffix.len()) {
+            payload.push(' ');
+        }
+        payload.push_str(suffix);
+        assert!(payload.len() > crate::batch::CRASH_ARTIFACT_BYTES_MAX);
+        assert!(payload.len() <= artifacts::mutants::OUTCOMES_JSON_BYTES_MAX);
+        std::fs::write(dir.join("outcomes.json"), payload.as_bytes()).unwrap();
+        let collected = crate::batch::collect_mutation(&root, &spec, false, false).unwrap();
+        let uploaded = collected.outcomes.expect("outcomes.json up to 32 MiB must be retained");
+        assert_eq!(uploaded.len(), payload.len());
         std::fs::remove_dir_all(root).unwrap();
     }
 
