@@ -803,3 +803,177 @@ async fn the_firings_migration_names_earlier_runs_only_when_one_schedule_can_hav
     assert_eq!(texts(guard).await?, ["O"]);
     Ok(())
 }
+
+const FINISHED_JOBS: &str = "
+    INSERT INTO jobs (
+      public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+      spec_json, state, attempt, max_attempts, worker_id, lease_id, summary_json, exit_code,
+      created_at, started_at, finished_at, updated_at
+    )
+    SELECT uuidv7(), runs.id, finished.name, 'nix_build', ARRAY[]::text[], 'x86_64', ARRAY['nix'],
+           '{}'::jsonb, 'succeeded', 1, 3, workers.id, 1, '{}'::jsonb, 0,
+           now() - INTERVAL '20 days', now() - INTERVAL '20 days', finished.at, finished.at
+      FROM runs CROSS JOIN workers CROSS JOIN (VALUES
+        ('expired', now() - INTERVAL '15 days'),
+        ('earlier', now() - INTERVAL '16 days'),
+        ('recent', now() - INTERVAL '1 day'),
+        ('boundary', now() - INTERVAL '336 hours')
+      ) AS finished(name, at)";
+
+#[tokio::test]
+async fn job_log_retention_checks_both_ages_and_refuses_holes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_database, mut client) = setup().await?;
+    let transaction = client.transaction().await?;
+    transaction.batch_execute(FINISHED_JOBS).await?;
+    transaction
+        .batch_execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT id, 0, 'stdout', 'a', 0, now() - INTERVAL '16 days'
+               FROM jobs WHERE name IN ('expired', 'recent', 'boundary');
+             INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT id, 1, 'stdout', 'b', 1, now() - INTERVAL '336 hours'
+               FROM jobs WHERE name = 'expired';
+             INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT id, 2, 'stdout', 'c', 2, now() - INTERVAL '16 days'
+               FROM jobs WHERE name = 'expired'",
+        )
+        .await?;
+    let prune = || transaction.query_one("SELECT prune_expired_log_chunks(10)", &[]);
+    assert_eq!(prune().await?.get::<_, i32>(0), 1);
+    assert_eq!(prune().await?.get::<_, i32>(0), 0);
+
+    for statement in [
+        "UPDATE job_log_chunks SET data = 'x' WHERE job_id = (SELECT id FROM jobs
+          WHERE name = 'expired')",
+        "DELETE FROM job_log_chunks WHERE job_id = (SELECT id FROM jobs WHERE name = 'recent')",
+        "DELETE FROM job_log_chunks WHERE job_id = (SELECT id FROM jobs WHERE name = 'boundary')",
+        "DELETE FROM job_log_chunks WHERE job_id = (SELECT id FROM jobs WHERE name = 'expired')
+          AND seq = 1",
+        "DELETE FROM job_log_chunks WHERE job_id = (SELECT id FROM jobs WHERE name = 'expired')
+          AND seq = 0",
+        "TRUNCATE job_log_chunks",
+    ] {
+        transaction.batch_execute("SAVEPOINT refusal").await?;
+        let error = transaction.batch_execute(statement).await.expect_err(statement);
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+        transaction.batch_execute("ROLLBACK TO refusal").await?;
+    }
+    transaction.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn job_log_retention_skips_locked_jobs_and_keeps_each_batch_readable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (test_database, mut client) = setup().await?;
+    client.batch_execute(FINISHED_JOBS).await?;
+    let expired_job_id: i64 =
+        client.query_one("SELECT id FROM jobs WHERE name = 'expired'", &[]).await?.get(0);
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             VALUES
+               ($1, 0, 'stdout', 'chunk0', 0, now() - INTERVAL '16 days'),
+               ($1, 1, 'stdout', 'chunk1', 6, now() - INTERVAL '16 days'),
+               ($1, 2, 'stdout', 'chunk2', 12, now() - INTERVAL '16 days')",
+            &[&expired_job_id],
+        )
+        .await?;
+
+    let pool = database::testing::pool(
+        test_database.url(),
+        std::num::NonZeroU16::MIN,
+        database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+    )?;
+    let batch = std::num::NonZeroU16::new(2).unwrap();
+    let prune = || {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                database::queries::ci_runs::prune_expired_log_chunks(connection, batch).await
+            }),
+        )
+    };
+    let rerun = client.transaction().await?;
+    rerun.query_one("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", &[&expired_job_id]).await?;
+    assert_eq!(prune().await?, 0);
+    rerun.rollback().await?;
+
+    let job_id = database::types::JobId::try_from(expired_job_id)?;
+    for (deleted, bytes) in [(2, b"chunk0".as_slice()), (1, b"".as_slice()), (0, b"".as_slice())] {
+        assert_eq!(prune().await?, deleted);
+        let (chunks, tail, total_bytes, range) = database::within(
+            database::Budget::of(1),
+            pool.read(async move |connection| {
+                let chunks =
+                    database::queries::ci_runs::read_log_chunks(connection, job_id, None, batch)
+                        .await?;
+                let tail =
+                    database::queries::ci_runs::read_log_tail(connection, job_id, 1024).await?;
+                let total_bytes =
+                    database::queries::mcp_read::get_job_log_total_bytes(connection, job_id)
+                        .await?;
+                let range = database::queries::mcp_read::read_job_log_chunks_for_range(
+                    connection, job_id, 0, 1024,
+                )
+                .await?;
+                Ok((chunks, tail, total_bytes, range))
+            }),
+        )
+        .await?;
+        assert_eq!(chunks.len(), usize::from(!bytes.is_empty()));
+        assert_eq!(tail.bytes, bytes);
+        assert!(!tail.truncated);
+        assert_eq!(total_bytes, u64::try_from(bytes.len())?);
+        assert_eq!(range.len(), chunks.len());
+        if let Some(first) = range.first() {
+            assert_eq!(*first.seq, 0);
+            assert_eq!(*first.byte_offset, 0);
+            assert_eq!(first.data.as_bytes(), bytes);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_across_jobs_leaves_the_next_lease_a_contiguous_log()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_database, client) = setup().await?;
+    client.batch_execute(FINISHED_JOBS).await?;
+    client
+        .batch_execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT id, n, 'stdout', 'abc', n * 3, finished_at
+               FROM jobs CROSS JOIN generate_series(0, 2) n
+              WHERE name IN ('earlier', 'expired') ORDER BY id, n",
+        )
+        .await?;
+    let prune = || client.query_one("SELECT prune_expired_log_chunks(5)", &[]);
+    assert_eq!(prune().await?.get::<_, i32>(0), 5);
+    client
+        .batch_execute(
+            "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
+             UPDATE jobs SET state = 'queued', worker_id = NULL, started_at = NULL,
+               finished_at = NULL, exit_code = NULL WHERE name IN ('earlier', 'expired');
+             UPDATE jobs SET state = 'leased', worker_id = (SELECT id FROM workers),
+               attempt = 2, lease_id = 2, lease_expires_at = now() + INTERVAL '1 hour'
+               WHERE name IN ('earlier', 'expired');
+             INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             SELECT id, first_log_seq, 'stdout', 'def', first_log_seq * 3, now()
+               FROM jobs WHERE name IN ('earlier', 'expired')",
+        )
+        .await?;
+    assert_eq!(prune().await?.get::<_, i32>(0), 0);
+    let rows = client
+        .query(
+            "SELECT name, string_agg(convert_from(data, 'UTF8'), '' ORDER BY seq)
+               FROM jobs JOIN job_log_chunks ON jobs.id = job_id
+              WHERE state = 'leased' GROUP BY name ORDER BY name",
+            &[],
+        )
+        .await?;
+    let logs: Vec<String> = rows.iter().map(|row| row.get(1)).collect();
+    assert_eq!(logs, ["def", "abcdef"]);
+    Ok(())
+}
