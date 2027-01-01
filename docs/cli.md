@@ -31,6 +31,7 @@ token_file = "/home/user/.config/garimpo/token"
 
 [profiles.staging]
 server = "http://garimpo-staging.internal:50051"
+token_file = "/home/user/.config/garimpo/staging-token"
 ```
 
 Use an HTTP or HTTPS origin without a path or embedded credentials. HTTPS verifies
@@ -88,9 +89,18 @@ control bytes except tabs and newlines. Redirect log output to preserve raw byte
 ## Security and Deployment Requirements
 
 Control calls on `GRPC_SOCKET` require a signed-in admin, including reads and streams.
+The server checks the session when the call starts. It allows 10 seconds to receive
+the request body. This limit leaves the duration of response streams unchanged.
+
 To use your web session with the CLI, sign in to the web app for the same server and
 finish any required password change. Open the browser's developer tools, find Cookies
 under Application or Storage, and copy the value of `garimpo_session` for that site.
+
+With `GARIMPO_LOGIN=none`, the web app keeps a shared session on the server. There
+is no browser cookie to copy. The CLI still needs a session. Use a separate admin
+account and call `AdminService/SignIn` on the private `ADMIN_GRPC_SOCKET` from the
+server machine. Use the `session_token` from that response, completing `ChangePassword`
+first if required. Signing in as the shared admin would replace the web app's session.
 
 In Bash, save just the value, without the cookie name or a `Bearer` prefix. Paste it at
 the prompt and press Enter.
@@ -113,9 +123,9 @@ the prompt and press Enter.
 
 The CLI sends the value as `authorization: Bearer <token>`. Anyone with it can act as
 your admin. Keep the file private and out of version control. Signing out ends the
-shared session. If it expires or you sign in again, replace the file with the new
-cookie value. Worker credentials, pairing tokens and MCP tokens cannot authorize
-control calls.
+session. Sessions expire after 30 minutes of inactivity or 8 hours in total. If
+yours expires or you sign in again, replace the file with the new token.
+Worker credentials, pairing tokens and MCP tokens cannot authorize control calls.
 
 Keep the port private and encrypt traffic between machines. The server speaks plaintext
 gRPC, so use a trusted local connection, an encrypted tunnel or a TLS proxy. Workers and

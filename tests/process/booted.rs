@@ -10,7 +10,7 @@ pub const VERSION: &str = "1.2.3-test";
 
 pub struct Booted {
     child: tokio::process::Child,
-    test_database: Option<database::testing::TestDatabase>,
+    _test_database: Option<database::testing::TestDatabase>,
     pub grpc_address: std::net::SocketAddr,
     pub rest_address: std::net::SocketAddr,
     pub mcp_address: std::net::SocketAddr,
@@ -28,13 +28,6 @@ pub struct Ended {
 }
 
 impl Booted {
-    pub async fn signed_in(
-        &self,
-        channel: tonic::transport::Channel,
-    ) -> crate::test_admin::Channel {
-        crate::test_admin::signed_in(self.test_database.as_ref().unwrap(), channel).await
-    }
-
     pub async fn start(name: &str, database_url: &str, environment: &[(&str, &str)]) -> Self {
         Self::spawn(command(name, database_url, environment)).await
     }
@@ -105,7 +98,7 @@ impl Booted {
         crate::connect(&mut child, grpc_address).await;
         Self {
             child,
-            test_database: None,
+            _test_database: None,
             grpc_address,
             rest_address,
             mcp_address,
@@ -135,7 +128,7 @@ impl Booted {
     pub async fn start_on_its_own(name: &str, environment: &[(&str, &str)]) -> Self {
         let test_database = database::testing::test_database().await;
         let booted = Self::start(name, test_database.url(), environment).await;
-        Self { test_database: Some(test_database), ..booted }
+        Self { _test_database: Some(test_database), ..booted }
     }
 
     pub async fn line(&self, text: &str) -> String {

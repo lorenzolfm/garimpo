@@ -1086,7 +1086,9 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
         let output = command.output().await.unwrap();
         assert_eq!(output.status.code(), Some(1));
         let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.contains(message) && error.contains("--token-file"), "{error}");
+        assert!(error.contains(message), "{error}");
+        assert!(error.contains("--token-file"), "{error}");
+        assert!(error.contains("GARIMPO_TOKEN"), "{error}");
         assert!(!error.contains("stale"));
     }
 

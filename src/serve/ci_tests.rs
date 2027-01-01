@@ -159,6 +159,26 @@ type ControlClient =
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
+#[tokio::test]
+async fn control_expires_an_idle_session_before_validating_a_stream_request() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
+    let look = served.look().await.unwrap();
+    let earlier = "UPDATE admin_sessions
+                   SET created_at = created_at - interval '30 minutes',
+                       last_seen_at = last_seen_at - interval '30 minutes'
+                   WHERE ended_at IS NULL AND sign_in_attempt_id IS NULL";
+    assert_eq!(look.execute(earlier, &[]).await.unwrap(), 1);
+
+    let refused = control.watch_run(crate::proto::WatchRunRequest::default()).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    assert_eq!(refused.message(), handlers::grpc::admin::NO_SESSION);
+    let ended = "SELECT ended_by::text, token_sha256 IS NULL FROM admin_sessions";
+    let row = look.query_one(ended, &[]).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), "idle");
+    assert!(row.get::<_, bool>(1));
+}
+
 fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());

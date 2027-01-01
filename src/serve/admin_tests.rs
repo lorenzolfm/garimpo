@@ -151,12 +151,27 @@ async fn a_new_admin_changes_its_password_before_anything_else_then_signs_out() 
     assert!(!signed_in.password_must_change);
     let ended = who_am_i(&mut client, &token).await;
     assert_status(ended, tonic::Code::Unauthenticated, handlers::grpc::admin::NO_SESSION, &[]);
+    let ended = control.list_projects(with_token(list, &token)).await;
+    assert_status(
+        ended,
+        tonic::Code::Unauthenticated,
+        handlers::grpc::admin::NO_SESSION,
+        &[&token],
+    );
     let token = signed_in.session_token;
     assert_eq!(who_am_i(&mut client, &token).await.unwrap(), public_id);
+    control.list_projects(with_token(list, &token)).await.unwrap();
 
     let request = with_token(crate::proto::admin::SignOutRequest {}, &token);
     client.sign_out(request).await.unwrap();
 
+    let refused = control.list_projects(with_token(list, &token)).await;
+    assert_status(
+        refused,
+        tonic::Code::Unauthenticated,
+        handlers::grpc::admin::NO_SESSION,
+        &[&token],
+    );
     let refused = who_am_i(&mut client, &token).await;
     assert_status(refused, tonic::Code::Unauthenticated, handlers::grpc::admin::NO_SESSION, &[]);
     let request = with_token(crate::proto::admin::SignOutRequest {}, &token);

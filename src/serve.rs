@@ -131,11 +131,12 @@ async fn serve_routes(
         reflection = reflection.register_encoded_file_descriptor_set(descriptors);
     }
     let reflection = reflection.build_v1()?;
-    let complete =
-        |routes: tonic::service::Routes| routes.add_service(health_service).add_service(reflection);
     let routes = match port {
-        Port::Control(routes) => routes.finish(complete),
-        Port::Admin(routes) => complete(routes),
+        Port::Control(routes) => routes.finish(
+            tonic::service::Routes::new(health_service).add_service(reflection),
+            CLIENT_WAIT_MAX,
+        ),
+        Port::Admin(routes) => routes.add_service(health_service).add_service(reflection),
     };
 
     let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));

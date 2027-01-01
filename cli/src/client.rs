@@ -11,8 +11,7 @@ pub struct BearerInterceptor {
 }
 
 impl BearerInterceptor {
-    pub fn new(token: Option<&str>) -> Result<Self, ClientError> {
-        let token = token.ok_or(ClientError::MissingSession)?;
+    fn new(token: &str) -> Result<Self, ClientError> {
         let mut header = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
             .map_err(|_| ClientError::InvalidBearerHeader)?;
         header.set_sensitive(true);
@@ -34,7 +33,6 @@ impl tonic::service::Interceptor for BearerInterceptor {
 pub enum ClientError {
     InvalidEndpoint(String, tonic::transport::Error),
     Connect(String, tonic::transport::Error),
-    MissingSession,
     InvalidBearerHeader,
     Certificate(std::io::Error),
 }
@@ -49,10 +47,6 @@ impl std::fmt::Display for ClientError {
                 write!(f, "failed to connect to ControlService at {server}: {error}")
             },
             Self::Certificate(error) => write!(f, "cannot load TLS CA bundle: {error}"),
-            Self::MissingSession => f.write_str(
-                "missing admin session. Sign in to the web app and supply the garimpo_session \
-                 cookie with --token-file or GARIMPO_TOKEN",
-            ),
             Self::InvalidBearerHeader => {
                 f.write_str("bearer token could not be encoded as ASCII gRPC metadata")
             },
@@ -65,7 +59,7 @@ impl std::error::Error for ClientError {}
 pub async fn connect(
     connection: &crate::config::ResolvedConnection,
 ) -> Result<ControlClient, ClientError> {
-    let interceptor = BearerInterceptor::new(connection.bearer_token.as_deref())?;
+    let interceptor = BearerInterceptor::new(&connection.bearer_token)?;
     let mut endpoint = tonic::transport::Endpoint::from(connection.server.clone())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(std::time::Duration::from_secs(60))

@@ -70,7 +70,7 @@ pub struct ProfileConfig {
 pub struct ResolvedConnection {
     pub server: tonic::codegen::http::Uri,
     pub ca_file: Option<std::path::PathBuf>,
-    pub bearer_token: Option<String>,
+    pub(crate) bearer_token: String,
 }
 
 impl std::fmt::Debug for ResolvedConnection {
@@ -78,8 +78,7 @@ impl std::fmt::Debug for ResolvedConnection {
         f.debug_struct("ResolvedConnection")
             .field("server", &self.server)
             .field("ca_file", &self.ca_file)
-            .field("has_bearer_token", &self.bearer_token.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -90,6 +89,7 @@ pub enum ConfigError {
     UnknownProfile { profile: String, path: std::path::PathBuf },
     ProfileWithoutConfig(String),
     MissingServer,
+    MissingSession,
     InvalidServerUrl,
     ReadTokenFile(std::path::PathBuf, std::io::Error),
     InvalidToken(String),
@@ -117,6 +117,10 @@ impl std::fmt::Display for ConfigError {
             Self::MissingServer => f.write_str(
                 "missing remote server URL; pass --server <url>, set GARIMPO_SERVER, \
                  or configure a server in ~/.config/garimpo/cli.toml",
+            ),
+            Self::MissingSession => f.write_str(
+                "missing admin session. Supply the garimpo_session cookie value from the web \
+                 app with --token-file or GARIMPO_TOKEN. If web login is off, see docs/cli.md",
             ),
             Self::InvalidServerUrl => {
                 write!(f, "expected an HTTP or HTTPS origin without credentials, path or query")
@@ -253,38 +257,38 @@ fn resolve_token(
     profile: Option<&ProfileConfig>,
     config: Option<&ConfigFile>,
     server: &tonic::codegen::http::Uri,
-) -> Result<Option<String>, ConfigError> {
+) -> Result<String, ConfigError> {
     if let Some(path) = global.token_file.as_ref() {
-        return read_token_file(path).map(Some);
+        return read_token_file(path);
     }
     let matches_server = |url: &str| validate_server_url(url).as_ref().ok() == Some(server);
     if let Some(raw) = env.token.as_ref()
         && env.server.as_deref().is_none_or(matches_server)
     {
-        return validate_token(raw, "GARIMPO_TOKEN").map(Some);
+        return validate_token(raw, "GARIMPO_TOKEN");
     }
     let root_server = config.and_then(|root| root.server.as_deref());
     if let Some(profile) = profile
         && profile.server.as_deref().or(root_server).is_some_and(matches_server)
     {
         if let Some(path) = profile.token_file.as_ref() {
-            return read_token_file(path).map(Some);
+            return read_token_file(path);
         }
         if let Some(raw) = profile.token.as_ref() {
-            return validate_token(raw, "profile token").map(Some);
+            return validate_token(raw, "profile token");
         }
     }
     if let Some(config) = config
         && root_server.is_some_and(matches_server)
     {
         if let Some(path) = config.token_file.as_ref() {
-            return read_token_file(path).map(Some);
+            return read_token_file(path);
         }
         if let Some(raw) = config.token.as_ref() {
-            return validate_token(raw, "config token").map(Some);
+            return validate_token(raw, "config token");
         }
     }
-    Ok(None)
+    Err(ConfigError::MissingSession)
 }
 
 fn read_token_file(path: &std::path::Path) -> Result<String, ConfigError> {
@@ -339,22 +343,26 @@ mod tests {
             crate::config::resolve_connection(&crate::args::GlobalOptions::default(), &env)
                 .unwrap();
         assert_eq!(resolved.server, "http://prod:50051");
-        assert_eq!(resolved.bearer_token.as_deref(), Some("prod-token"));
+        assert_eq!(resolved.bearer_token, "prod-token");
+        assert!(!format!("{resolved:?}").contains("prod-token"));
 
         let staging = crate::args::GlobalOptions {
             profile: Some("staging".to_owned()),
             ..crate::args::GlobalOptions::default()
         };
-        let resolved = crate::config::resolve_connection(&staging, &env).unwrap();
-        assert_eq!(resolved.server, "http://staging:50051");
-        assert!(resolved.bearer_token.is_none());
+        assert!(matches!(
+            crate::config::resolve_connection(&staging, &env),
+            Err(crate::config::ConfigError::MissingSession)
+        ));
 
         let other = crate::args::GlobalOptions {
             server: Some("http://other:50051".to_owned()),
             ..crate::args::GlobalOptions::default()
         };
-        let resolved = crate::config::resolve_connection(&other, &env).unwrap();
-        assert!(resolved.bearer_token.is_none());
+        assert!(matches!(
+            crate::config::resolve_connection(&other, &env),
+            Err(crate::config::ConfigError::MissingSession)
+        ));
 
         let env_override = crate::config::EnvVars {
             server: Some("http://env:50051".to_owned()),
@@ -369,10 +377,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved_env.server, "http://env:50051");
-        assert_eq!(resolved_env.bearer_token.as_deref(), Some("env-token"));
+        assert_eq!(resolved_env.bearer_token, "env-token");
 
-        let resolved = crate::config::resolve_connection(&other, &env_override).unwrap();
-        assert!(resolved.bearer_token.is_none());
+        assert!(matches!(
+            crate::config::resolve_connection(&other, &env_override),
+            Err(crate::config::ConfigError::MissingSession)
+        ));
 
         let cli_override = crate::args::GlobalOptions {
             server: Some("http://cli:50051".to_owned()),
@@ -381,7 +391,7 @@ mod tests {
         };
         let resolved_cli = crate::config::resolve_connection(&cli_override, &env_override).unwrap();
         assert_eq!(resolved_cli.server, "http://cli:50051");
-        assert_eq!(resolved_cli.bearer_token.as_deref(), Some("cli-token"));
+        assert_eq!(resolved_cli.bearer_token, "cli-token");
 
         drop(std::fs::remove_file(&config_path));
         drop(std::fs::remove_file(&token_path));
