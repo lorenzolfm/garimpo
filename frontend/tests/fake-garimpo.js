@@ -16,8 +16,8 @@ export const token = "test-admin-token";
  */
 export async function startFakeGarimpo() {
   const rpc = new Server();
-  /** @type {string[]} */
-  const authFailures = [];
+  /** @type {Set<string>} */
+  const authFailures = new Set();
   const port = await new Promise((resolve, reject) => {
     rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) => {
       if (error) reject(error);
@@ -63,7 +63,7 @@ export async function startFakeGarimpo() {
             const valid = needsSession
               ? authorization.length === 1 && authorization[0] === `Bearer ${token}`
               : authorization.length === 0;
-            if (!valid) authFailures.push(method.name);
+            if (!valid) authFailures.add(method.name);
             assert.ok(valid, method.name);
           }
           const response = method.O.create(answer(method.name, call.request, authorization));
@@ -135,7 +135,7 @@ export async function startFakeGarimpo() {
     http.close();
     await vite.close();
     rpc.forceShutdown();
-    assert.deepEqual(authFailures, []);
+    assert.deepEqual([...authFailures], []);
   }
 
   return { vite, origin, register, page, submit, act, stop };

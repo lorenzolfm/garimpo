@@ -1,4 +1,6 @@
+use base64::Engine as _;
 use seal::Open as _;
+use sha2::Digest as _;
 
 type AdminClient =
     crate::proto::admin::admin_service_client::AdminServiceClient<tonic::transport::Channel>;
@@ -328,23 +330,26 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     assert!(!paused.enabled);
 
     let look = served.look().await.unwrap();
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&admin_token).unwrap();
+    let digest = sha2::Sha256::digest(token);
     let audit_rows = look
         .query(
-            "SELECT l.method::text, l.admin_session_id IS NOT NULL, a.code, l.body, l.commit::text
+            "SELECT l.method::text, s.token_sha256 = $1::bytea, a.code, l.body, l.commit::text
              FROM admin_logs l
+             LEFT JOIN admin_sessions s ON s.id = l.admin_session_id
              JOIN admin_log_answers a ON a.admin_log_id = l.id
              WHERE l.method::text LIKE '/garimpo.v1.SchedulesService/%'
              ORDER BY l.id",
-            &[],
+            &[&digest.as_slice()],
         )
         .await
         .unwrap();
     assert_eq!(audit_rows.len(), 4);
     for row in &audit_rows {
+        assert_eq!(row.get::<_, Option<bool>>(1), Some(true));
         assert_eq!(row.get::<_, Option<&str>>(4), Some(crate::testing::COMMIT));
     }
     assert_eq!(audit_rows[0].get::<_, String>(0), "/garimpo.v1.SchedulesService/CreateSchedule");
-    assert!(audit_rows[0].get::<_, bool>(1));
     assert_eq!(audit_rows[0].get::<_, i16>(2), 0);
     let sealed_body: Vec<u8> = audit_rows[0].get(3);
     let opened_body =

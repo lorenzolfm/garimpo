@@ -2418,6 +2418,10 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
     let list = crate::proto::ListProjectSecretsRequest { project_id: 1 };
     let denied = anonymous.list_project_secrets(list).await.unwrap_err();
     assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let mut duplicate = bearer_request(list, &token);
+    duplicate.metadata_mut().append("authorization", format!("Bearer {token}").parse().unwrap());
+    let denied = anonymous.list_project_secrets(duplicate).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
     let denied = anonymous.list_project_secrets(bearer_request(list, &revoked)).await.unwrap_err();
     assert_eq!(denied.code(), tonic::Code::Unauthenticated);
     let denied = anonymous

@@ -376,12 +376,16 @@ pub(crate) fn hash_cancelled(error: crate::admins::Cancelled) -> Error {
 
 #[derive(Debug, Clone)]
 pub struct FullSession {
-    pub(crate) id: database::types::AdminSessionId,
+    id: database::types::AdminSessionId,
     public_id: database::types::Uuidv7,
     totp_enabled: bool,
 }
 
 impl FullSession {
+    pub(crate) const fn id(&self) -> database::types::AdminSessionId {
+        self.id
+    }
+
     #[must_use]
     pub const fn public_id(&self) -> database::types::Uuidv7 {
         self.public_id

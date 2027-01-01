@@ -87,7 +87,6 @@ impl Drop for Opened {
 }
 
 pub struct Call<'a> {
-    pub token: Option<&'a crate::admin_sessions::Token>,
     pub method: database::queries::admin_logs::Method,
     pub body: &'a [u8],
     pub trace_id: Option<database::queries::admin_logs::TraceId>,
@@ -103,16 +102,14 @@ async fn open_with<T, Gate>(
 where
     Gate: AsyncFn(
         &mut database::WriteConnection<'_>,
-        Option<&database::queries::admin_sessions::TokenDigest>,
     ) -> Result<(Option<database::types::AdminSessionId>, T), database::Error>,
 {
-    let Call { token, method, body, trace_id, commit } = call;
+    let Call { method, body, trace_id, commit } = call;
     assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
-    let digest = token.map(crate::admin_sessions::Token::digest);
     let body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>> =
         if body.is_empty() { None } else { Some(cipher.seal(body).map_err(Error::Seal)?) };
     let created = database.write(async move |connection| {
-        let (admin_session_id, out) = gate(connection, digest.as_ref()).await?;
+        let (admin_session_id, out) = gate(connection).await?;
         let log = database::queries::admin_logs::NewLog {
             admin_session_id,
             method,
@@ -130,10 +127,12 @@ where
 pub async fn open(
     database: &database::Pool,
     cipher: &impl seal::Seal,
+    token: Option<&crate::admin_sessions::Token>,
     call: Call<'_>,
 ) -> Result<Opened, Error> {
-    let (opened, ()) = open_with(database, cipher, call, async |connection, digest| {
-        let admin_session_id = match digest {
+    let digest = token.map(crate::admin_sessions::Token::digest);
+    let (opened, ()) = open_with(database, cipher, call, async move |connection| {
+        let admin_session_id = match digest.as_ref() {
             None => None,
             Some(digest) => database::queries::admin_sessions::find_by_token(connection, digest)
                 .await?
@@ -148,11 +147,13 @@ pub async fn open(
 pub async fn open_permissioned(
     database: &database::Pool,
     cipher: &impl seal::Seal,
+    token: Option<&crate::admin_sessions::Token>,
     call: Call<'_>,
     permission: crate::admin_permissions::Permission,
 ) -> Result<(Opened, crate::admin_permissions::Check), Error> {
-    open_with(database, cipher, call, async move |connection, digest| {
-        let Some(digest) = digest else {
+    let digest = token.map(crate::admin_sessions::Token::digest);
+    open_with(database, cipher, call, async move |connection| {
+        let Some(digest) = digest.as_ref() else {
             return Ok((None, crate::admin_permissions::Check::NoSession));
         };
         let gated = crate::admin_permissions::gate(connection, digest, permission);
@@ -177,9 +178,8 @@ pub async fn open_authenticated(
     session: &crate::admin_sessions::FullSession,
     call: Call<'_>,
 ) -> Result<Opened, Error> {
-    let id = session.id;
-    let (opened, ()) =
-        open_with(database, cipher, call, async move |_, _| Ok((Some(id), ()))).await?;
+    let id = session.id();
+    let (opened, ()) = open_with(database, cipher, call, async move |_| Ok((Some(id), ()))).await?;
     Ok(opened)
 }
 
@@ -215,13 +215,14 @@ mod tests {
         commit: crate::admin_logs::RunningCommit,
     ) -> crate::admin_logs::Opened {
         let call = crate::admin_logs::Call {
-            token,
             method: method("WhoAmI"),
             body,
             trace_id: database::queries::admin_logs::TraceId::new([7; 16]),
             commit,
         };
-        crate::admin_logs::open(&setup.database, &seal::testing::cipher(), call).await.unwrap()
+        crate::admin_logs::open(&setup.database, &seal::testing::cipher(), token, call)
+            .await
+            .unwrap()
     }
 
     async fn open(
@@ -370,13 +371,12 @@ mod tests {
             for round in 0..ROUNDS {
                 let body = round.to_be_bytes();
                 let call = crate::admin_logs::Call {
-                    token,
                     method: method("WhoAmI"),
                     body: &body,
                     trace_id: None,
                     commit: crate::admin_logs::RunningCommit::NONE,
                 };
-                let opened = crate::admin_logs::open(database, &cipher, call).await.unwrap();
+                let opened = crate::admin_logs::open(database, &cipher, token, call).await.unwrap();
                 let code = database::queries::admin_logs::Code::Ok;
                 crate::admin_logs::answer(database, opened, code).await.unwrap();
             }

@@ -96,15 +96,19 @@ In Bash, save just the value, without the cookie name or a `Bearer` prefix. Past
 the prompt and press Enter.
 
 ```sh
-mkdir -p ~/.config/garimpo
 (
+  set +x
+  set -e
   umask 077
+  mkdir -p ~/.config/garimpo
   read -rs -p 'Session token: ' token || exit 1
   echo
-  printf '%s\n' "$token" > ~/.config/garimpo/token
-  chmod 600 ~/.config/garimpo/token
+  temporary=$(mktemp ~/.config/garimpo/token.XXXXXXXX)
+  trap 'test ! -e "$temporary" || unlink "$temporary"' EXIT
+  printf '%s\n' "$token" > "$temporary"
+  mv -f "$temporary" ~/.config/garimpo/token
+  garimpo-cli --server https://garimpo.internal:50051 --token-file ~/.config/garimpo/token run list
 )
-garimpo-cli --server https://garimpo.internal:50051 --token-file ~/.config/garimpo/token run list
 ```
 
 The CLI sends the value as `authorization: Bearer <token>`. Anyone with it can act as
