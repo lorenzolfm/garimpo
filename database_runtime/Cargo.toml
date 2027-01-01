@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-testing = []
+testing = ["tokio/rt-multi-thread"]
 
 [dependencies]
 deadpool = { workspace = true }
