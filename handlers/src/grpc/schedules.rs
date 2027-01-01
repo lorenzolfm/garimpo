@@ -377,6 +377,13 @@ enum ScheduleTarget<'a> {
 }
 
 impl<'a> ScheduleTarget<'a> {
+    const fn audit_method(self) -> database::queries::admin_logs::Method {
+        match self {
+            Self::Project { .. } => crate::grpc::audited::method!(Schedules, "CreateSchedule"),
+            Self::Schedule { .. } => crate::grpc::audited::method!(Schedules, "UpdateSchedule"),
+        }
+    }
+
     const fn field(self) -> (&'static str, &'a str) {
         match self {
             Self::Project { public_id } => ("project_public_id", public_id),
@@ -524,11 +531,11 @@ impl Schedules {
     async fn write_schedule<R>(
         &self,
         metadata: &tonic::metadata::MetadataMap,
-        method: database::queries::admin_logs::Method,
         target: ScheduleTarget<'_>,
         fields: ScheduleFields<'_>,
         build_response: impl FnOnce(crate::proto::Schedule, Vec<crate::proto::Slot>) -> R,
     ) -> Result<tonic::Response<R>, tonic::Status> {
+        let method = target.audit_method();
         let audit_body = schedule_audit_body(target, &fields);
         crate::grpc::audited::write(&self.state, metadata, method, &audit_body, || async {
             let (target_label, target_raw) = target.field();
@@ -721,7 +728,6 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         };
         self.write_schedule(
             &metadata,
-            crate::grpc::audited::method!(Schedules, "CreateSchedule"),
             ScheduleTarget::Project { public_id: &req.project_public_id },
             fields,
             |schedule, materialized_slots| crate::proto::CreateScheduleResponse {
@@ -749,7 +755,6 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         };
         self.write_schedule(
             &metadata,
-            crate::grpc::audited::method!(Schedules, "UpdateSchedule"),
             ScheduleTarget::Schedule { public_id: &req.public_id },
             fields,
             |schedule, materialized_slots| crate::proto::UpdateScheduleResponse {

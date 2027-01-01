@@ -1552,126 +1552,84 @@ memory_mib = 1024
 
 #[tokio::test]
 async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit_methods() {
+    const CREATE: &str = "/garimpo.v1.SchedulesService/CreateSchedule";
+    const UPDATE: &str = "/garimpo.v1.SchedulesService/UpdateSchedule";
+
     let served = crate::testing::Served::start().await.unwrap();
     let project = setup_project(&served.grpc_url).await;
     let (_, admin_token) = create_admin_session(&served).await;
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
     let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
 
-    let bad_create_uuid = schedules
-        .create_schedule(with_bearer(
-            crate::proto::CreateScheduleRequest {
-                project_public_id: "not-a-uuid".to_owned(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(crate::proto::DaysOfWeek::default()),
-                start_minute_of_day: 60,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: Some(2),
-            },
-            &admin_token,
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(bad_create_uuid.code(), tonic::Code::InvalidArgument);
-    assert!(bad_create_uuid.message().contains("project_public_id"), "{}", bad_create_uuid);
+    let create = |project_public_id: &str| crate::proto::CreateScheduleRequest {
+        project_public_id: project_public_id.to_owned(),
+        kind: Some(fuzz_choice()),
+        capacity_unit: "worker-shared".to_owned(),
+        days_of_week: Some(every_day()),
+        start_minute_of_day: 60,
+        time_zone: "UTC".to_owned(),
+        duration_seconds: 3_600,
+        enabled: true,
+        shard_count: None,
+    };
+    let update = |public_id: &str| crate::proto::UpdateScheduleRequest {
+        public_id: public_id.to_owned(),
+        kind: Some(fuzz_choice()),
+        capacity_unit: "worker-shared".to_owned(),
+        days_of_week: Some(every_day()),
+        start_minute_of_day: 60,
+        time_zone: "UTC".to_owned(),
+        duration_seconds: 3_600,
+        enabled: true,
+        shard_count: None,
+    };
 
-    let bad_update_uuid = schedules
-        .update_schedule(with_bearer(
-            crate::proto::UpdateScheduleRequest {
-                public_id: "not-a-uuid".to_owned(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(crate::proto::DaysOfWeek::default()),
-                start_minute_of_day: 60,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: Some(2),
-            },
-            &admin_token,
-        ))
-        .await
-        .unwrap_err();
+    let invalid_create = crate::proto::CreateScheduleRequest {
+        days_of_week: Some(crate::proto::DaysOfWeek::default()),
+        shard_count: Some(2),
+        ..create("not-a-uuid")
+    };
+    let invalid_update = crate::proto::UpdateScheduleRequest {
+        days_of_week: Some(crate::proto::DaysOfWeek::default()),
+        shard_count: Some(2),
+        ..update("not-a-uuid")
+    };
+    let unauthenticated = schedules.update_schedule(invalid_update.clone()).await.unwrap_err();
+    assert_eq!(unauthenticated.code(), tonic::Code::Unauthenticated);
+
+    let bad_create_uuid =
+        schedules.create_schedule(with_bearer(invalid_create, &admin_token)).await.unwrap_err();
+    assert_eq!(bad_create_uuid.code(), tonic::Code::InvalidArgument);
+    assert_eq!(bad_create_uuid.message(), "project_public_id: is not a uuid");
+
+    let bad_update_uuid =
+        schedules.update_schedule(with_bearer(invalid_update, &admin_token)).await.unwrap_err();
     assert_eq!(bad_update_uuid.code(), tonic::Code::InvalidArgument);
-    assert!(bad_update_uuid.message().contains("public_id"), "{}", bad_update_uuid);
+    assert_eq!(bad_update_uuid.message(), "public_id: is not a uuid");
 
     let unknown = "01950000-0000-7000-8000-000000000999";
-    let missing_project = schedules
-        .create_schedule(with_bearer(
-            crate::proto::CreateScheduleRequest {
-                project_public_id: unknown.to_owned(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
-                start_minute_of_day: 60,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
-            },
-            &admin_token,
-        ))
-        .await
-        .unwrap_err();
+    let missing_project =
+        schedules.create_schedule(with_bearer(create(unknown), &admin_token)).await.unwrap_err();
     assert_eq!(missing_project.code(), tonic::Code::NotFound);
     assert_eq!(missing_project.message(), "project not found");
 
-    let missing_schedule = schedules
-        .update_schedule(with_bearer(
-            crate::proto::UpdateScheduleRequest {
-                public_id: unknown.to_owned(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
-                start_minute_of_day: 60,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
-            },
-            &admin_token,
-        ))
-        .await
-        .unwrap_err();
+    let missing_schedule =
+        schedules.update_schedule(with_bearer(update(unknown), &admin_token)).await.unwrap_err();
     assert_eq!(missing_schedule.code(), tonic::Code::NotFound);
     assert_eq!(missing_schedule.message(), "schedule not found");
 
     let first = schedules
-        .create_schedule(with_bearer(
-            crate::proto::CreateScheduleRequest {
-                project_public_id: project.public_id.clone(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
-                start_minute_of_day: 60,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
-            },
-            &admin_token,
-        ))
+        .create_schedule(with_bearer(create(&project.public_id), &admin_token))
         .await
         .unwrap()
         .into_inner()
         .schedule
         .unwrap();
-
     let second = schedules
         .create_schedule(with_bearer(
             crate::proto::CreateScheduleRequest {
-                project_public_id: project.public_id.clone(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
                 start_minute_of_day: 240,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
+                ..create(&project.public_id)
             },
             &admin_token,
         ))
@@ -1681,101 +1639,66 @@ async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit
         .schedule
         .unwrap();
 
-    let bad_tz_create = schedules
+    let bad_zone_create = schedules
         .create_schedule(with_bearer(
             crate::proto::CreateScheduleRequest {
-                project_public_id: project.public_id.clone(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
                 start_minute_of_day: 420,
                 time_zone: "Mars/Olympus_Mons".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
+                ..create(&project.public_id)
             },
             &admin_token,
         ))
         .await
         .unwrap_err();
-    assert_eq!(bad_tz_create.code(), tonic::Code::InvalidArgument);
-    assert_eq!(bad_tz_create.message(), "time_zone: unknown IANA time zone");
+    assert_eq!(bad_zone_create.code(), tonic::Code::InvalidArgument);
+    assert_eq!(bad_zone_create.message(), "time_zone: unknown IANA time zone");
 
-    let bad_tz_update = schedules
+    let bad_zone_update = schedules
         .update_schedule(with_bearer(
             crate::proto::UpdateScheduleRequest {
-                public_id: first.public_id.clone(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
-                start_minute_of_day: 60,
                 time_zone: "Mars/Olympus_Mons".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
+                ..update(&first.public_id)
             },
             &admin_token,
         ))
         .await
         .unwrap_err();
-    assert_eq!(bad_tz_update.code(), tonic::Code::InvalidArgument);
-    assert_eq!(bad_tz_update.message(), "time_zone: unknown IANA time zone");
+    assert_eq!(bad_zone_update.code(), tonic::Code::InvalidArgument);
+    assert_eq!(bad_zone_update.message(), "time_zone: unknown IANA time zone");
 
     let conflict_create = schedules
         .create_schedule(with_bearer(
             crate::proto::CreateScheduleRequest {
-                project_public_id: project.public_id.clone(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
                 start_minute_of_day: 90,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
+                ..create(&project.public_id)
             },
             &admin_token,
         ))
         .await
         .unwrap_err();
     assert_eq!(conflict_create.code(), tonic::Code::AlreadyExists);
+    assert_eq!(
+        conflict_create.message(),
+        "capacity unit worker-shared already has an overlapping slot"
+    );
 
     let conflict_update = schedules
         .update_schedule(with_bearer(
             crate::proto::UpdateScheduleRequest {
-                public_id: second.public_id.clone(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
                 start_minute_of_day: 90,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
+                ..update(&second.public_id)
             },
             &admin_token,
         ))
         .await
         .unwrap_err();
     assert_eq!(conflict_update.code(), tonic::Code::AlreadyExists);
+    assert_eq!(conflict_update.message(), conflict_create.message());
 
     projects
-        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
-            slug: "sched-e2e".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "sched-e2e".to_owned(),
-            github_repo_id: 90_254,
-            installation_id: 42,
-            default_branch: "main".to_owned(),
-            visibility: Some(crate::proto::ProjectVisibilityChoice {
-                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
-            }),
-            trust_policy: Some(crate::proto::TrustPolicyChoice {
-                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
-            }),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: false,
+        .set_project_enabled(crate::proto::SetProjectEnabledRequest {
+            public_id: project.public_id.clone(),
+            switch: Some(crate::proto::set_project_enabled_request::Switch::Off(())),
         })
         .await
         .unwrap();
@@ -1783,15 +1706,8 @@ async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit
     let disabled_create = schedules
         .create_schedule(with_bearer(
             crate::proto::CreateScheduleRequest {
-                project_public_id: project.public_id.clone(),
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
                 start_minute_of_day: 480,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
+                ..create(&project.public_id)
             },
             &admin_token,
         ))
@@ -1803,15 +1719,8 @@ async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit
     let disabled_update = schedules
         .update_schedule(with_bearer(
             crate::proto::UpdateScheduleRequest {
-                public_id: second.public_id,
-                kind: Some(fuzz_choice()),
-                capacity_unit: "worker-shared".to_owned(),
-                days_of_week: Some(every_day()),
                 start_minute_of_day: 480,
-                time_zone: "UTC".to_owned(),
-                duration_seconds: 3_600,
-                enabled: true,
-                shard_count: None,
+                ..update(&second.public_id)
             },
             &admin_token,
         ))
@@ -1823,35 +1732,33 @@ async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit
     let look = served.look().await.unwrap();
     let audit_rows = look
         .query(
-            "SELECT l.method::text, a.code
+            "SELECT l.method::text, a.code::integer
              FROM admin_logs l
-             JOIN admin_log_answers a ON a.admin_log_id = l.id
-             WHERE l.method::text IN (
-                 '/garimpo.v1.SchedulesService/CreateSchedule',
-                 '/garimpo.v1.SchedulesService/UpdateSchedule'
-             )
+             LEFT JOIN admin_log_answers a ON a.admin_log_id = l.id
+             WHERE l.method::text LIKE '/garimpo.v1.SchedulesService/%'
              ORDER BY l.id",
             &[],
         )
         .await
         .unwrap();
-    let methods: Vec<(String, i16)> =
-        audit_rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+    let methods: Vec<(&str, tonic::Code)> =
+        audit_rows.iter().map(|row| (row.get(0), tonic::Code::from_i32(row.get(1)))).collect();
     assert_eq!(
         methods,
-        vec![
-            ("/garimpo.v1.SchedulesService/CreateSchedule".to_owned(), 3),
-            ("/garimpo.v1.SchedulesService/UpdateSchedule".to_owned(), 3),
-            ("/garimpo.v1.SchedulesService/CreateSchedule".to_owned(), 5),
-            ("/garimpo.v1.SchedulesService/UpdateSchedule".to_owned(), 5),
-            ("/garimpo.v1.SchedulesService/CreateSchedule".to_owned(), 0),
-            ("/garimpo.v1.SchedulesService/CreateSchedule".to_owned(), 0),
-            ("/garimpo.v1.SchedulesService/CreateSchedule".to_owned(), 3),
-            ("/garimpo.v1.SchedulesService/UpdateSchedule".to_owned(), 3),
-            ("/garimpo.v1.SchedulesService/CreateSchedule".to_owned(), 6),
-            ("/garimpo.v1.SchedulesService/UpdateSchedule".to_owned(), 6),
-            ("/garimpo.v1.SchedulesService/CreateSchedule".to_owned(), 9),
-            ("/garimpo.v1.SchedulesService/UpdateSchedule".to_owned(), 9),
+        [
+            (UPDATE, tonic::Code::Unauthenticated),
+            (CREATE, tonic::Code::InvalidArgument),
+            (UPDATE, tonic::Code::InvalidArgument),
+            (CREATE, tonic::Code::NotFound),
+            (UPDATE, tonic::Code::NotFound),
+            (CREATE, tonic::Code::Ok),
+            (CREATE, tonic::Code::Ok),
+            (CREATE, tonic::Code::InvalidArgument),
+            (UPDATE, tonic::Code::InvalidArgument),
+            (CREATE, tonic::Code::AlreadyExists),
+            (UPDATE, tonic::Code::AlreadyExists),
+            (CREATE, tonic::Code::FailedPrecondition),
+            (UPDATE, tonic::Code::FailedPrecondition),
         ],
     );
 }
