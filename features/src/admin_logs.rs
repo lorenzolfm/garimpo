@@ -174,28 +174,13 @@ pub async fn open_permissioned(
 pub async fn open_authenticated(
     database: &database::Pool,
     cipher: &impl seal::Seal,
+    session: &crate::admin_sessions::FullSession,
     call: Call<'_>,
-) -> Result<(Opened, crate::admin_sessions::AuthenticateOutcome), Error> {
-    open_with(database, cipher, call, async |connection, digest| {
-        let Some(digest) = digest else {
-            return Ok((None, crate::admin_sessions::AuthenticateOutcome::NoSession));
-        };
-        match crate::admin_sessions::seen(connection, digest).await? {
-            crate::admin_sessions::Seen::NoSession => {
-                Ok((None, crate::admin_sessions::AuthenticateOutcome::NoSession))
-            },
-            crate::admin_sessions::Seen::Ended(session_id) => {
-                Ok((Some(session_id), crate::admin_sessions::AuthenticateOutcome::NoSession))
-            },
-            crate::admin_sessions::Seen::Open(open) => {
-                let outcome =
-                    crate::admin_sessions::AuthenticateOutcome::from_open(connection, &open)
-                        .await?;
-                Ok((Some(open.id()), outcome))
-            },
-        }
-    })
-    .await
+) -> Result<Opened, Error> {
+    let id = session.id;
+    let (opened, ()) =
+        open_with(database, cipher, call, async move |_, _| Ok((Some(id), ()))).await?;
+    Ok(opened)
 }
 
 pub async fn answer(

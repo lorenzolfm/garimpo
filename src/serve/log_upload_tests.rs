@@ -1,5 +1,5 @@
 type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+    crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>;
 type WorkerClient =
     garimpo_worker::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
@@ -68,7 +68,7 @@ impl Server {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let channel =
             tonic::transport::Endpoint::from_shared(served.grpc_url.clone())?.connect().await?;
-        let mut control = ControlClient::new(channel.clone());
+        let mut control = ControlClient::new(served.signed_in().await);
         let mut worker = WorkerClient::new(channel);
         let issued = control
             .create_pairing_token(crate::proto::CreatePairingTokenRequest {

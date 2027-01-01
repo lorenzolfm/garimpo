@@ -374,8 +374,9 @@ pub(crate) fn hash_cancelled(error: crate::admins::Cancelled) -> Error {
     Error::HashCancelled(error.0)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FullSession {
+    pub(crate) id: database::types::AdminSessionId,
     public_id: database::types::Uuidv7,
     totp_enabled: bool,
 }
@@ -411,7 +412,7 @@ impl AuthenticateOutcome {
         let admin = open.admin();
         let totp_enabled =
             database::queries::admin_user_totps::is_enabled(connection, admin.id()).await?;
-        Ok(Self::Full(FullSession { public_id: admin.public_id(), totp_enabled }))
+        Ok(Self::Full(FullSession { id: open.id(), public_id: admin.public_id(), totp_enabled }))
     }
 }
 

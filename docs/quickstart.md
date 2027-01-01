@@ -82,9 +82,9 @@ and 3 GiB, but with a tiny build. Give a worker what the repository's largest bu
 `x86_64` Linux, garimpo itself comes ready-built from its public binary cache, which step 3 sets up.
 An `aarch64` machine or a Mac compiles it from source.
 
-**Keep the server private.** The port `50051` has no login. Whoever reaches it can read runs, start
-them, pair workers and replace secrets. That includes the steps of a worker on the server machine, so
-only let people you trust push to the repositories. Every service below listens on `127.0.0.1` only.
+**Keep the server private.** Port `50051` carries admin sessions and worker credentials in
+cleartext. Control calls require a signed-in admin. Workers and cache publishers use their own
+credentials. Ping, health and reflection are open. Every service below listens on `127.0.0.1` only.
 Tailscale then publishes each port to the private network. Only the webhook path is public.
 
 **Check:** on the server machine, both commands print a version.

@@ -457,7 +457,7 @@ async fn until_job_states(
 }
 
 struct RestartProject {
-    control: crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>,
+    control: crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>,
     git_root: std::path::PathBuf,
     state_dir: std::path::PathBuf,
     token_file: std::path::PathBuf,
@@ -466,7 +466,11 @@ struct RestartProject {
 }
 
 impl RestartProject {
-    async fn new(leader: &mut crate::booted::Booted, temp: &std::path::Path) -> Self {
+    async fn new(
+        test_database: &database::testing::TestDatabase,
+        leader: &mut crate::booted::Booted,
+        temp: &std::path::Path,
+    ) -> Self {
         let git_root = temp.join("git");
         let state_dir = temp.join("worker-state");
         std::fs::create_dir_all(&git_root).unwrap();
@@ -474,7 +478,9 @@ impl RestartProject {
         let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "reap-restart");
 
         let channel = leader.channel().await;
-        let mut control = crate::proto::control_service_client::ControlServiceClient::new(channel);
+        let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+            crate::test_admin::signed_in(test_database, channel).await,
+        );
         let project = control
             .upsert_project(crate::proto::UpsertProjectRequest {
                 slug: "reap-restart".to_owned(),
@@ -578,7 +584,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     assert_eq!((crons_before, cron_runs_before), (0, 0));
 
     let temp = crate::directory("worker_restart_reap_work");
-    let mut project = RestartProject::new(&mut leader, &temp).await;
+    let mut project = RestartProject::new(&test_database, &mut leader, &temp).await;
     project.trigger(&[("lost-requeue", 2), ("lost-default", 1)]).await;
     let grpc_url = format!("http://{}", leader.grpc_address);
     let started = temp.join("started");
@@ -658,7 +664,7 @@ async fn a_worker_renews_the_same_lease_and_delivers_logs_across_a_server_restar
     leader.line(LEADING).await;
     let address = leader.grpc_address;
     let temp = crate::directory("server_restart_work");
-    let mut project = RestartProject::new(&mut leader, &temp).await;
+    let mut project = RestartProject::new(&test_database, &mut leader, &temp).await;
     let job = project.trigger(&[("survivor", 1)]).await.jobs[0].id;
     let ttl = std::time::Duration::from_secs(18);
     let (shutdown, mut worker) = crate::worker::spawn_worker_with_ttl(
