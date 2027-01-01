@@ -5,6 +5,10 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { assertInvariant } from "$lib/invariant";
   import {
+    formatMatrixGroupToggleAnnouncement,
+    isMatrixGroupExpanded,
+  } from "$lib/run-matrix-groups";
+  import {
     formatEmbeddedWaterfallDuration,
     nextWaterfallIndex,
     waterfallParentGroupKey,
@@ -76,21 +80,15 @@
   }
 
   function isGroupExpanded(entry: WaterfallGroupEntry): boolean {
-    if (Object.hasOwn(groupOverrides, entry.family)) {
-      return groupOverrides[entry.family];
-    }
-    return (
-      entry.rollup.failedCount > 0 ||
-      entry.children.some((child) => child.row.job.id === selectedJobId)
+    return isMatrixGroupExpanded(groupOverrides, entry.family, entry.rollup.failedCount, () =>
+      entry.children.some((child) => child.row.job.id === selectedJobId),
     );
   }
 
   function toggleGroup(entry: WaterfallGroupEntry) {
     const next = !isGroupExpanded(entry);
     groupOverrides = { ...groupOverrides, [entry.family]: next };
-    onAnnounce?.(
-      `${entry.family} group ${next ? "expanded" : "collapsed"}, ${entry.children.length} jobs.`,
-    );
+    onAnnounce?.(formatMatrixGroupToggleAnnouncement(entry.family, next, entry.children.length));
   }
 
   const visibleItems = $derived.by((): VisibleWaterfallItem[] => {

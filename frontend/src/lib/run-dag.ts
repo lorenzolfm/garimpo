@@ -1,5 +1,6 @@
 import { formatDuration } from "$lib/format";
 import { assertInvariant } from "$lib/invariant";
+import { isFailingJobState } from "$lib/run-job-selection";
 import {
   groupJobsByMatrixPrefix,
   type MatrixGroupRollup,
@@ -95,14 +96,6 @@ export type JobLineage = {
 };
 
 const MAX_DAG_NODES = 1024;
-
-const FAILURE_SOURCE_STATES = new Set([
-  "failed",
-  "crashed",
-  "timed_out",
-  "worker_lost",
-  "incomplete",
-]);
 
 function insertDescendingByOrder(
   ready: JobView[],
@@ -348,7 +341,7 @@ export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
       const downstreamBlocked =
         node.job.state === "skipped" ||
         (node.job.state === "cancelled" && node.job.startedAt === null);
-      const isFailurePropagation = FAILURE_SOURCE_STATES.has(parent.job.state) && downstreamBlocked;
+      const isFailurePropagation = isFailingJobState(parent.job.state) && downstreamBlocked;
       edges.push({
         id: edgeId,
         fromJobId: parent.job.id,
