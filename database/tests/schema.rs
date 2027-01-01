@@ -1507,10 +1507,14 @@ async fn an_open_session_is_of_an_active_admin_and_its_succeeded_sign_in() {
     );
 }
 
+const RESTORE_RETIRED: &str =
+    include_str!("../../migrations/2027-01-01-124200-0000_drop_retired_tables/down.sql");
+
 #[tokio::test]
 async fn the_plain_hold_reasons_migration_leaves_no_setting_name_in_a_reason()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_test_database, client) = setup().await?;
+    client.batch_execute(RESTORE_RETIRED).await?;
     let cases = [
         ("max_suggestions_per_hour reached", "this hour's suggestions are used up"),
         ("max_suggestions_per_day reached", "today's suggestions are used up"),
@@ -1570,5 +1574,166 @@ async fn the_plain_hold_reasons_migration_leaves_no_setting_name_in_a_reason()
             client.query(reasons, &[]).await?.iter().map(|row| row.get(0)).collect();
         assert_eq!(found, cases.map(|(_, plain)| plain));
     }
+    Ok(())
+}
+
+const KEPT_ROWS: &str = "
+    INSERT INTO projects (
+      public_id, slug, github_owner, github_repo, default_branch, visibility,
+      trusted_authors_only, trusted_authors, allow_forks, default_labels,
+      enabled, created_at, updated_at
+    ) VALUES (
+      uuidv7(), 'demo', 'acme', 'demo', 'main', 'public',
+      FALSE, '{}', FALSE, '{}', TRUE, now(), now()
+    );
+    INSERT INTO insights (
+      public_id, project_id, signal_kind, metric, scope_kind, title, action,
+      evidence_json, options_json, confidence, rank_score, baseline_value,
+      baseline_window_start, baseline_window_end, baseline_sample_count,
+      threshold_ratio, reflect_window_days, reflect_min_runs, state, created_at, updated_at
+    ) SELECT uuidv7(), id, 'ci', 'run_duration_p95', 'project', 'Cut duration', 'Warm cache',
+      '{}', '[]', 0.5, 0, 240, now() - interval '30 days', now(), 60, 0.1, 7, 50, 'open',
+      now(), now() FROM projects;
+    INSERT INTO source_checks (source, checked_at) VALUES ('insights', now());
+    INSERT INTO inbox_deeds (insight_id, deed, at) SELECT id, 'heart', now() FROM insights;
+    INSERT INTO inbox_regrades (insight_id, ruled, chosen_at) SELECT id, 'low', now() FROM insights;
+    INSERT INTO fix_watches (
+      public_id, insight_id, plan_json, started_at, state, next_look_at, round
+    ) SELECT uuidv7(), id, '{}', now(), 'waiting', now(), 0 FROM insights;
+    INSERT INTO fix_events (watch_id, kind, at) SELECT id, 'checked', now() FROM fix_watches;
+    INSERT INTO fix_readings (watch_id, round, stage, position, outcome, read_at)
+      SELECT id, 0, 'before', 0, 'quiet', now() FROM fix_watches;
+    INSERT INTO mcp_tokens (public_id, name, scope, token_sha256, created_at, expires_at)
+    VALUES
+      (uuidv7(), 'reader', 'read', pg_catalog.sha256('reader'), now(), now() + interval '1 day'),
+      (uuidv7(), 'writer', 'write', pg_catalog.sha256('writer'), now(), now() + interval '1 day');
+    INSERT INTO admin_logs (method, body, at) VALUES (
+      '/garimpo.admin.v1.AdminService/McpDeleteProjectProbe', decode(rpad('0004', 62, '0'), 'hex'),
+      now()
+    );
+    INSERT INTO admin_log_answers (admin_log_id, code) SELECT id, 0 FROM admin_logs;
+    INSERT INTO crons (key, enabled, changed_at, changed_by_admin_user_id)
+      SELECT 'follow-issues', FALSE, now(), id FROM admin_users";
+
+const RETIRED_ROWS: &str = "
+    INSERT INTO mcp_observability_actions (admin_log_id, token_id, tool, at)
+      SELECT l.id, t.id, 'delete_project_probe', l.at
+      FROM admin_logs l CROSS JOIN mcp_tokens t WHERE t.scope = 'write';
+    INSERT INTO loops (
+      public_id, project_id, name, objective, cadence, reads_runs, reads_job_logs, reads_tests,
+      reads_signals, reads_insights, runs_per_week_max, tokens_per_week_max, created_at, updated_at,
+      tour_json
+    ) SELECT uuidv7(), id, 'speed', 'Cut duration', 'manual', TRUE, FALSE, FALSE, FALSE, FALSE,
+      1, 100000, now(), now(), '[]' FROM projects;
+    INSERT INTO analyses (
+      public_id, project_id, loop_id, kind, trigger, state, attempts, input_tokens, output_tokens,
+      requested_at, tour_json
+    ) SELECT uuidv7(), project_id, id, 'suggest', 'manual', 'queued', 0, 0, 0, now(), '[]'
+      FROM loops;
+    INSERT INTO mcp_tokens (
+      public_id, name, scope, token_sha256, created_at, expires_at, project_id, analysis_id
+    ) SELECT uuidv7(), 'old', 'analyst', pg_catalog.sha256('old'), now(),
+      now() + interval '1 hour', project_id, id FROM analyses;
+    INSERT INTO suggestions (
+      public_id, loop_id, project_id, analysis_id, title, problem, impact, recommended_position,
+      state, created_at, state_changed_at, comparison_json
+    ) SELECT uuidv7(), loop_id, project_id, id, 'Cache builds', 'Slow', 'high', 0,
+      'new', now(), now(), '[]' FROM analyses;
+    INSERT INTO suggestion_options (
+      suggestion_id, position, title, summary, impact, scope, risk, risk_level, brief
+    ) SELECT id, 0, 'Cache', 'Save builds', 'Fast', 'CI', 'Space', 'low', 'Cache' FROM suggestions;
+    INSERT INTO inbox_deeds (suggestion_id, deed, at)
+      SELECT id, 'heart', now() FROM suggestions;
+    INSERT INTO inbox_regrades (suggestion_id, ruled, chosen_at)
+      SELECT id, 'high', now() FROM suggestions;
+    INSERT INTO fix_watches (
+      public_id, suggestion_id, plan_json, started_at, state, next_look_at, round
+    ) SELECT uuidv7(), id, '{}', now(), 'waiting', now(), 0 FROM suggestions;
+    INSERT INTO crons (key, enabled, changed_at, changed_by_admin_user_id)
+      SELECT k, TRUE, now(), id FROM admin_users
+      CROSS JOIN (VALUES ('sentinel-sweep'), ('enqueue-analyses'), ('track-suggestions')) AS c(k);
+    INSERT INTO cron_runs (key, interval_ms, slot, started_at, deadline)
+      SELECT key, 60000, date_trunc('minute', now()), now(), now() + interval '1 minute'
+      FROM crons
+      WHERE key IN ('sentinel-sweep', 'enqueue-analyses', 'track-suggestions');
+    INSERT INTO source_checks (source, checked_at, report_json) VALUES ('sentinel', now(), '{}');
+    INSERT INTO sentinel_findings (
+      fingerprint, probe, kind, subject, severity, title, state, hold_reason, evidence_json,
+      first_seen, last_seen, absent_sweeps, updated_at
+    ) VALUES (
+      '0123456789abcdef', 'restarts', 'metric', 'api', 'warning', 'api restarted', 'held',
+      'too new', '{}', now(), now(), 0, now()
+    );
+    INSERT INTO inbox_deeds (finding_fingerprint, deed, at)
+      SELECT fingerprint, 'heart', now() FROM sentinel_findings;
+    INSERT INTO inbox_regrades (finding_fingerprint, ruled, chosen_at)
+      SELECT fingerprint, 'high', now() FROM sentinel_findings;
+    INSERT INTO fix_watches (
+      public_id, finding_fingerprint, plan_json, started_at, state, next_look_at, round
+    ) SELECT uuidv7(), fingerprint, '{}', now(), 'waiting', now(), 0 FROM sentinel_findings;
+    INSERT INTO fix_events (watch_id, kind, at)
+      SELECT id, 'checked', now() FROM fix_watches WHERE insight_id IS NULL;
+    INSERT INTO fix_readings (watch_id, round, stage, position, outcome, read_at)
+      SELECT id, 0, 'before', 0, 'quiet', now() FROM fix_watches WHERE insight_id IS NULL";
+
+#[tokio::test]
+async fn dropping_retired_tables_preserves_insights_tokens_audit_and_live_crons()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_test_database, client) = setup().await?;
+    client.batch_execute(KEPT_ROWS).await?;
+    let mut snapshots = Vec::new();
+    for table in [
+        "projects",
+        "insights",
+        "source_checks",
+        "inbox_deeds",
+        "inbox_regrades",
+        "fix_watches",
+        "fix_events",
+        "fix_readings",
+        "mcp_tokens",
+        "admin_logs",
+        "admin_log_answers",
+        "crons",
+        "cron_runs",
+    ] {
+        let sql = format!("SELECT to_jsonb(t)::text FROM {table} t ORDER BY 1");
+        let rows = client.query(&sql, &[]).await?;
+        assert!(!rows.is_empty(), "{table}");
+        let before: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+        snapshots.push((table, sql, before));
+    }
+    client.batch_execute(RESTORE_RETIRED).await?;
+    client.batch_execute(RETIRED_ROWS).await?;
+    client
+        .batch_execute(include_str!(
+            "../../migrations/2027-01-01-124200-0000_drop_retired_tables/up.sql"
+        ))
+        .await?;
+    for (table, sql, before) in snapshots {
+        let after: Vec<String> =
+            client.query(&sql, &[]).await?.iter().map(|row| row.get(0)).collect();
+        assert_eq!(before, after, "{table}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_enum_values_cannot_return_to_shared_tables()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_test_database, client) = setup().await?;
+    let analyst = [(
+        "analyst token",
+        "INSERT INTO mcp_tokens (public_id, name, scope, token_sha256, created_at, expires_at)
+         VALUES (uuidv7(), 'old', 'analyst', pg_catalog.sha256('old'), now(),
+                 now() + interval '1 hour')",
+    )];
+    let sentinel = [(
+        "sentinel check",
+        "INSERT INTO source_checks (source, checked_at) VALUES ('sentinel', now())",
+    )];
+    let mut wrong = refused_by(&client, &analyst, "mcp_tokens_supported_scope").await;
+    wrong.extend(refused_by(&client, &sentinel, "source_checks_insights_only").await);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
