@@ -2,12 +2,12 @@ use sha2::Digest as _;
 use std::os::unix::fs::PermissionsExt as _;
 
 type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+    crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 type ProjectsClient =
-    crate::proto::projects_service_client::ProjectsServiceClient<tonic::transport::Channel>;
-type RunsClient = crate::proto::runs_service_client::RunsServiceClient<tonic::transport::Channel>;
+    crate::proto::projects_service_client::ProjectsServiceClient<crate::test_admin::Channel>;
+type RunsClient = crate::proto::runs_service_client::RunsServiceClient<crate::test_admin::Channel>;
 
 const FUZZ_PROJECT_TOML: &str = r#"
 [project]
@@ -333,14 +333,9 @@ async fn read_artifact_payload(
 #[tokio::test(flavor = "multi_thread")]
 async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let (project, target) = setup_fuzz_project(&mut projects).await;
     let temp = TempDir::new("crash-and-corpus");
@@ -573,14 +568,9 @@ async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_fuzz_run_stops_container_gracefully_and_keeps_corpus() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let (project, target) = setup_fuzz_project(&mut projects).await;
     let temp = TempDir::new("cancel-corpus");
@@ -668,14 +658,9 @@ async fn cancelling_fuzz_run_stops_container_gracefully_and_keeps_corpus() {
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_shutdown_stops_fuzz_gracefully_keeps_corpus_and_requeues_job() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let (project, target) = setup_fuzz_project(&mut projects).await;
     let temp = TempDir::new("shutdown-corpus");
@@ -760,10 +745,10 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let (project, target) = setup_fuzz_project(&mut projects).await;
     let temp = TempDir::new("ci-first-and-concurrent");
@@ -1090,10 +1075,10 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let (project, target) = setup_fuzz_project(&mut projects).await;
     let (_run, triggered_job) = trigger_fuzz_run(
@@ -1287,14 +1272,9 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
 #[tokio::test(flavor = "multi_thread")]
 async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowledge() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let (project, target) = setup_fuzz_project(&mut projects).await;
     let temp = TempDir::new("fuzz-results-ui");
@@ -1598,8 +1578,8 @@ esac
 #[tokio::test(flavor = "multi_thread")]
 async fn mutation_shards_keep_survivors_until_caught_or_removed() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
     let (project, _) = setup_fuzz_project(&mut projects).await;
     let config = include_str!("../../examples/elo-garimpo.toml")
         .replace("slug = \"elo\"", "slug = \"fuzzdemo\"")
@@ -1612,13 +1592,11 @@ async fn mutation_shards_keep_survivors_until_caught_or_removed() {
         .await
         .unwrap();
     let (temp, shutdown, task) = mutation_worker(&mut control, &served).await;
-    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
-        served.grpc_url.clone(),
-    )
-    .await
-    .unwrap();
+    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::new(
+        served.signed_in().await,
+    );
     let (_, token) = super::schedules_tests::create_admin_session(&served).await;
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut runs = RunsClient::new(served.signed_in().await);
     let schedule = schedules
         .create_schedule(bearer_request(
             crate::proto::CreateScheduleRequest {
@@ -1717,14 +1695,12 @@ async fn mutation_shards_keep_survivors_until_caught_or_removed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
-        served.grpc_url.clone(),
-    )
-    .await
-    .unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
+    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::new(
+        served.signed_in().await,
+    );
     let (_, token) = super::schedules_tests::create_admin_session(&served).await;
     let (project, _) = setup_fuzz_project(&mut projects).await;
     let config = include_str!("../../examples/elo-garimpo.toml")
@@ -2108,9 +2084,9 @@ async fn trigger_mutation_diff_pr(
 #[tokio::test(flavor = "multi_thread")]
 async fn mutation_diff_runs_end_to_end_across_skip_advisory_blocking_and_timeout() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
     let (project, _) = setup_fuzz_project(&mut projects).await;
 
     let temp = TempDir::new("mutation-diff-e2e");
@@ -2534,14 +2510,12 @@ esac
 #[tokio::test(flavor = "multi_thread")]
 async fn mutation_allow_overrun_outlasts_window_and_force_kill_preserves_partial_outcomes() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
-        served.grpc_url.clone(),
-    )
-    .await
-    .unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
+    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::new(
+        served.signed_in().await,
+    );
     let (_, token) = super::schedules_tests::create_admin_session(&served).await;
     let (project, _) = setup_fuzz_project(&mut projects).await;
     let config = include_str!("../../garimpo.toml")
@@ -2890,14 +2864,9 @@ esac
 #[tokio::test]
 async fn heavy_batch_job_blocks_ci_slots_until_it_ends_and_reports_via_heartbeat() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let temp = TempDir::new("slot-weight");
     let git_root = temp.path().join("git");
@@ -3245,8 +3214,8 @@ ci_slot_weight = 3
 #[tokio::test(flavor = "multi_thread")]
 async fn get_project_fuzz_summary_matches_get_project_fuzzing_across_crash_states() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
     let (project, target) = setup_fuzz_project(&mut projects).await;
 
     let pool = database::testing::pool(
@@ -3541,8 +3510,8 @@ async fn get_project_fuzz_summary_matches_get_project_fuzzing_across_crash_state
 #[tokio::test(flavor = "multi_thread")]
 async fn get_crash_report_total_occurrence_count_exceeds_occurrences_cap() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
     let (project, target) = setup_fuzz_project(&mut projects).await;
 
     let pool = database::testing::pool(
@@ -3649,14 +3618,9 @@ async fn get_crash_report_total_occurrence_count_exceeds_occurrences_cap() {
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_recovers_interrupted_merge_and_preserves_results_over_corpus_scan_limit() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel.clone());
-    let mut runs = RunsClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let (project, target) = setup_fuzz_project(&mut projects).await;
     let temp = TempDir::new("over-limit-and-recovery");
@@ -3799,14 +3763,12 @@ async fn worker_recovers_interrupted_merge_and_preserves_results_over_corpus_sca
 #[tokio::test(flavor = "multi_thread")]
 async fn oom_killed_mutation_names_memory_limit_and_keeps_missed_mutants() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
-        served.grpc_url.clone(),
-    )
-    .await
-    .unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
+    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::new(
+        served.signed_in().await,
+    );
     let (_, token) = super::schedules_tests::create_admin_session(&served).await;
     let (project, _) = setup_fuzz_project(&mut projects).await;
     let config = r#"

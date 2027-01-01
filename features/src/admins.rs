@@ -4435,7 +4435,6 @@ mod lifecycle {
                 Action::Check { token, permission } => {
                     let session = model.session_of(token);
                     let call = crate::admin_logs::Call {
-                        token: Some(case.token(session)),
                         method: permission.rpc().method(),
                         body: b"",
                         trace_id: None,
@@ -4444,6 +4443,7 @@ mod lifecycle {
                     let opened = crate::admin_logs::open_permissioned(
                         &harness.database,
                         harness.cipher.as_ref(),
+                        Some(case.token(session)),
                         call,
                         permission.permission(),
                     );

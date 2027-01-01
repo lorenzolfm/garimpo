@@ -103,10 +103,7 @@ struct Recovery {
 impl Recovery {
     async fn start() -> Self {
         let harness = crate::serve::github_tests::WalkingHarness::start(false).await;
-        let mut control =
-            crate::serve::github_tests::ControlClient::connect(harness.grpc_url.clone())
-                .await
-                .unwrap();
+        let mut control = crate::serve::github_tests::ControlClient::new(harness.signed_in().await);
         let project = harness.register_garimpo_project(&mut control).await;
         let github = std::sync::Arc::clone(&harness.github_client);
         let sweeper = features::webhook_recovery::Sweeper::new(
@@ -835,8 +832,7 @@ async fn before_merge_reports_for_a_held_bot_and_rerequest_leaves_it_held() {
     let senders = format!("{bot},lorenzolfm").parse().unwrap();
     let harness =
         crate::serve::github_tests::WalkingHarness::start_with_senders(false, senders).await;
-    let mut control =
-        crate::serve::github_tests::ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = crate::serve::github_tests::ControlClient::new(harness.signed_in().await);
     set_before_merge(&harness, true).await;
     let head = "d".repeat(40);
     let mut payload = checklist(8, &head, "synchronize", 1, "# Before merge\n- [ ] add secret");

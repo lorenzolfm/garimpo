@@ -897,8 +897,9 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             .await;
 
     let channel = booted.channel().await;
-    let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+        booted.signed_in(channel.clone()).await,
+    );
     let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
 
     let issued = control
@@ -1201,8 +1202,9 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
     .await;
 
     let channel = booted.channel().await;
-    let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+        booted.signed_in(channel.clone()).await,
+    );
     let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
 
     let issued = control
@@ -1423,8 +1425,9 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
     let parent_id = "0123456789abcdef";
     health_check(channel.clone(), Some(&traceparent(trace_id, parent_id))).await;
 
-    let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+        booted.signed_in(channel.clone()).await,
+    );
     let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
 
     let issued = control

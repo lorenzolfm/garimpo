@@ -439,7 +439,7 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
 }
 
 type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+    crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>;
 type MachineClient = crate::proto::machine_cache_service_client::MachineCacheServiceClient<
     tonic::transport::Channel,
 >;
@@ -552,9 +552,11 @@ impl CacheGrpcHarness {
         let (client, connection) =
             tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
+        let control =
+            ControlClient::new(crate::test_admin::signed_in(&test_database, channel.clone()).await);
         Self {
             test_database,
-            control: ControlClient::new(channel.clone()),
+            control,
             worker: WorkerClient::new(channel.clone()),
             machines: MachineClient::new(channel),
             cache_router,
@@ -2913,7 +2915,7 @@ async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secre
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
     let dir = temp_cache_dir("deploy-worker");
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {

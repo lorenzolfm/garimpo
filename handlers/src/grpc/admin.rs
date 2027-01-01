@@ -491,9 +491,8 @@ impl<S: features::cron::Schedule> Admin<S> {
         let body = request.get_ref().kept().encode_to_vec();
         let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
         let AdminState { database, cipher, commit, .. } = &self.0;
-        let call =
-            features::admin_logs::Call { token, method, body: &body, trace_id, commit: *commit };
-        features::admin_logs::open(database, &**cipher, call).await.map_err(log_error)
+        let call = features::admin_logs::Call { method, body: &body, trace_id, commit: *commit };
+        features::admin_logs::open(database, &**cipher, token, call).await.map_err(log_error)
     }
 
     async fn open_permissioned_log<Q: kept::Kept>(
@@ -507,9 +506,8 @@ impl<S: features::cron::Schedule> Admin<S> {
         let body = request.get_ref().kept().encode_to_vec();
         let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
         let AdminState { database, cipher, commit, .. } = &self.0;
-        let call =
-            features::admin_logs::Call { token, method, body: &body, trace_id, commit: *commit };
-        features::admin_logs::open_permissioned(database, &**cipher, call, permission)
+        let call = features::admin_logs::Call { method, body: &body, trace_id, commit: *commit };
+        features::admin_logs::open_permissioned(database, &**cipher, token, call, permission)
             .await
             .map_err(log_error)
     }

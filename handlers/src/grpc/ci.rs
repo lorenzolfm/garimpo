@@ -250,17 +250,6 @@ impl ControlGrpc {
         }
     }
 
-    async fn require_secret_admin(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-    ) -> Result<(), tonic::Status> {
-        let bearer = extract_bearer_token(metadata)?;
-        let token = features::admin_sessions::Token::from_text(bearer)
-            .map_err(|_| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
-        crate::grpc::admin::full_session(&self.state.database, &token).await?;
-        Ok(())
-    }
-
     async fn write_project_secret(
         &self,
         request: crate::grpc::whole::public::UpsertProjectSecretRequest,
@@ -3922,14 +3911,14 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const LIST_UNDECLARED_REPOS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const SAVE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const LIST_PROJECT_SECRETS_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const DELETE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const LIST_NOTIFY_CHANNELS_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const CREATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const UPDATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
-    const DELETE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
+    const SAVE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_PROJECT_SECRETS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const DELETE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_NOTIFY_CHANNELS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const CREATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const UPDATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const DELETE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_RUN_ANNOTATIONS_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3949,9 +3938,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX);
     const HANDOFF_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const DISMISS_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const LIST_WEBHOOK_DELIVERIES_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const GET_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const REPLAY_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LIST_WEBHOOK_DELIVERIES_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const REPLAY_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     type WatchRunStream = ChannelStream<crate::proto::WatchRunResponse>;
     type StreamJobLogsStream = ChannelStream<crate::proto::StreamJobLogsResponse>;
@@ -4310,7 +4299,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::SaveProjectSecretRequest>,
     ) -> Result<tonic::Response<crate::proto::SaveProjectSecretResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let write = match request.mode {
             crate::grpc::whole::public::save_project_secret_request::Mode::Create(()) => {
@@ -4332,7 +4320,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ListProjectSecretsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListProjectSecretsResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -4361,7 +4348,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::DeleteProjectSecretRequest>,
     ) -> Result<tonic::Response<crate::proto::DeleteProjectSecretResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -4388,7 +4374,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ListNotifyChannelsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListNotifyChannelsResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -4414,7 +4399,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::CreateNotifyChannelRequest>,
     ) -> Result<tonic::Response<crate::proto::CreateNotifyChannelResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -4487,7 +4471,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::UpdateNotifyChannelRequest>,
     ) -> Result<tonic::Response<crate::proto::UpdateNotifyChannelResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -4563,7 +4546,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::DeleteNotifyChannelRequest>,
     ) -> Result<tonic::Response<crate::proto::DeleteNotifyChannelResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -4590,7 +4572,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::TestNotifyChannelRequest>,
     ) -> Result<tonic::Response<crate::proto::TestNotifyChannelResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -5673,7 +5654,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ListWebhookDeliveriesRequest>,
     ) -> Result<tonic::Response<crate::proto::ListWebhookDeliveriesResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let scope = match request.scope {
             crate::grpc::whole::public::list_webhook_deliveries_request::Scope::ProjectId(raw) => {
@@ -5764,7 +5744,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetWebhookDeliveryRequest>,
     ) -> Result<tonic::Response<crate::proto::GetWebhookDeliveryResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let delivery_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
             request.delivery_id,
@@ -5792,7 +5771,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReplayWebhookDeliveryRequest>,
     ) -> Result<tonic::Response<crate::proto::ReplayWebhookDeliveryResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let delivery_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
             request.delivery_id,

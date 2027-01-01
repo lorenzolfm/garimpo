@@ -530,14 +530,14 @@ impl ScheduleWriteOutcome {
 impl Schedules {
     async fn write_schedule<R>(
         &self,
-        metadata: &tonic::metadata::MetadataMap,
+        extensions: &tonic::codegen::http::Extensions,
         target: ScheduleTarget<'_>,
         fields: ScheduleFields<'_>,
         build_response: impl FnOnce(crate::proto::Schedule, Vec<crate::proto::Slot>) -> R,
     ) -> Result<tonic::Response<R>, tonic::Status> {
         let method = target.audit_method();
         let audit_body = schedule_audit_body(target, &fields);
-        crate::grpc::audited::write(&self.state, metadata, method, &audit_body, || async {
+        crate::grpc::audited::write(&self.state, extensions, method, &audit_body, || async {
             let (target_label, target_raw) = target.field();
             let target_id = crate::grpc::domain::parse_uuid(target_label, target_raw)?;
             let parsed = parse_schedule_fields(&fields)?;
@@ -715,7 +715,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         &self,
         request: tonic::Request<crate::grpc::whole::public::CreateScheduleRequest>,
     ) -> Result<tonic::Response<crate::proto::CreateScheduleResponse>, tonic::Status> {
-        let (metadata, _, req) = request.into_parts();
+        let (_, extensions, req) = request.into_parts();
         let fields = ScheduleFields {
             kind: parse_batch_kind(&req.kind),
             capacity_unit: &req.capacity_unit,
@@ -727,7 +727,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             shard_count: req.shard_count,
         };
         self.write_schedule(
-            &metadata,
+            &extensions,
             ScheduleTarget::Project { public_id: &req.project_public_id },
             fields,
             |schedule, materialized_slots| crate::proto::CreateScheduleResponse {
@@ -742,7 +742,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         &self,
         request: tonic::Request<crate::grpc::whole::public::UpdateScheduleRequest>,
     ) -> Result<tonic::Response<crate::proto::UpdateScheduleResponse>, tonic::Status> {
-        let (metadata, _, req) = request.into_parts();
+        let (_, extensions, req) = request.into_parts();
         let fields = ScheduleFields {
             kind: parse_batch_kind(&req.kind),
             capacity_unit: &req.capacity_unit,
@@ -754,7 +754,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             shard_count: req.shard_count,
         };
         self.write_schedule(
-            &metadata,
+            &extensions,
             ScheduleTarget::Schedule { public_id: &req.public_id },
             fields,
             |schedule, materialized_slots| crate::proto::UpdateScheduleResponse {
@@ -769,7 +769,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         &self,
         request: tonic::Request<crate::grpc::whole::public::SetScheduleEnabledRequest>,
     ) -> Result<tonic::Response<crate::proto::SetScheduleEnabledResponse>, tonic::Status> {
-        let (metadata, _, req) = request.into_parts();
+        let (_, extensions, req) = request.into_parts();
         let enabled = match req.switch {
             crate::grpc::whole::public::set_schedule_enabled_request::Switch::On(()) => true,
             crate::grpc::whole::public::set_schedule_enabled_request::Switch::Off(()) => false,
@@ -780,7 +780,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         });
         crate::grpc::audited::write(
             &self.state,
-            &metadata,
+            &extensions,
             crate::grpc::audited::method!(Schedules, "SetScheduleEnabled"),
             &audit_body,
             || async {
@@ -893,7 +893,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         &self,
         request: tonic::Request<crate::grpc::whole::public::BookSlotRequest>,
     ) -> Result<tonic::Response<crate::proto::BookSlotResponse>, tonic::Status> {
-        let (metadata, _, req) = request.into_parts();
+        let (_, extensions, req) = request.into_parts();
         let kind = parse_batch_kind(&req.kind);
         let audit_body = serde_json::json!({
             "project_public_id": req.project_public_id,
@@ -904,7 +904,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         });
         crate::grpc::audited::write(
             &self.state,
-            &metadata,
+            &extensions,
             crate::grpc::audited::method!(Schedules, "BookSlot"),
             &audit_body,
             || async {
@@ -957,7 +957,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         &self,
         request: tonic::Request<crate::grpc::whole::public::UpdateSlotRequest>,
     ) -> Result<tonic::Response<crate::proto::UpdateSlotResponse>, tonic::Status> {
-        let (metadata, _, req) = request.into_parts();
+        let (_, extensions, req) = request.into_parts();
         let kind = parse_batch_kind(&req.kind);
         let audit_body = serde_json::json!({
             "public_id": req.public_id,
@@ -968,7 +968,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         });
         crate::grpc::audited::write(
             &self.state,
-            &metadata,
+            &extensions,
             crate::grpc::audited::method!(Schedules, "UpdateSlot"),
             &audit_body,
             || async {
@@ -1023,11 +1023,11 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         &self,
         request: tonic::Request<crate::grpc::whole::public::CancelSlotRequest>,
     ) -> Result<tonic::Response<crate::proto::CancelSlotResponse>, tonic::Status> {
-        let (metadata, _, req) = request.into_parts();
+        let (_, extensions, req) = request.into_parts();
         let audit_body = serde_json::json!({ "public_id": req.public_id });
         crate::grpc::audited::write(
             &self.state,
-            &metadata,
+            &extensions,
             crate::grpc::audited::method!(Schedules, "CancelSlot"),
             &audit_body,
             || async {
@@ -1058,11 +1058,11 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         &self,
         request: tonic::Request<crate::grpc::whole::public::StartSlotNowRequest>,
     ) -> Result<tonic::Response<crate::proto::StartSlotNowResponse>, tonic::Status> {
-        let (metadata, _, req) = request.into_parts();
+        let (_, extensions, req) = request.into_parts();
         let audit_body = serde_json::json!({ "public_id": req.public_id });
         crate::grpc::audited::write(
             &self.state,
-            &metadata,
+            &extensions,
             crate::grpc::audited::method!(Schedules, "StartSlotNow"),
             &audit_body,
             || async {

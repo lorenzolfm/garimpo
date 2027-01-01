@@ -102,16 +102,13 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
 }
 
 pub(super) async fn upsert_badge_project(
-    grpc_url: &str,
+    channel: crate::test_admin::Channel,
     slug: &str,
     repo_id: i64,
     private: bool,
     default_branch: &str,
 ) -> crate::proto::DomainProject {
-    let mut projects =
-        crate::proto::projects_service_client::ProjectsServiceClient::connect(grpc_url.to_owned())
-            .await
-            .unwrap();
+    let mut projects = crate::proto::projects_service_client::ProjectsServiceClient::new(channel);
     let visibility = if private {
         crate::proto::project_visibility_choice::Visibility::Private(())
     } else {
@@ -180,9 +177,14 @@ pub(super) async fn insert_run(
 #[tokio::test]
 async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project =
-        upsert_badge_project(&served.grpc_url, "public-demo", 91_001, false, "refs/heads/main")
-            .await;
+    let project = upsert_badge_project(
+        served.signed_in().await,
+        "public-demo",
+        91_001,
+        false,
+        "refs/heads/main",
+    )
+    .await;
     assert_eq!(project.badge_token, None);
 
     let missing_suffix =
@@ -281,7 +283,7 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
 async fn private_badge_requires_valid_scoped_token_and_hides_unauthorized_projects() {
     let served = crate::testing::Served::start().await.unwrap();
     let project =
-        upsert_badge_project(&served.grpc_url, "private-demo", 91_002, true, "main").await;
+        upsert_badge_project(served.signed_in().await, "private-demo", 91_002, true, "main").await;
     let token = project.badge_token.expect("private project exposes scoped badge token");
     let db = served.look().await.unwrap();
     insert_run(

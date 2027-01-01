@@ -136,8 +136,25 @@ fn proto_run_activity(
     }
 }
 
+pub struct ControlRoutes {
+    services: tonic::service::Routes,
+    database: database::Pool,
+}
+
+impl ControlRoutes {
+    pub fn finish(
+        self,
+        complete: impl FnOnce(tonic::service::Routes) -> tonic::service::Routes,
+    ) -> tonic::service::Routes {
+        complete(self.services)
+            .into_axum_router()
+            .layer(axum::middleware::from_fn_with_state(self.database, admit))
+            .into()
+    }
+}
+
 #[must_use]
-pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
+pub fn routes(state: crate::state::AppState) -> ControlRoutes {
     let timings = features::nextest::Reports::new(state.database.clone());
     let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), timings.clone());
     let control = crate::grpc::ci::ControlGrpc::new(state.clone(), timings);
@@ -145,8 +162,9 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let runs = crate::grpc::domain::Runs { state: state.clone() };
     let schedules = crate::grpc::schedules::Schedules { state: state.clone() };
     let inbox = crate::grpc::inbox::service::Inbox { state: state.clone() };
+    let database = state.database.clone();
     let machine_cache = crate::grpc::machine_cache::MachineCache::new(state);
-    crate::grpc::whole::public::routes(
+    let services = crate::grpc::whole::public::routes(
         Ci,
         control,
         worker,
@@ -155,7 +173,51 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
         schedules,
         inbox,
         machine_cache,
-    )
+    );
+    ControlRoutes { services, database }
+}
+
+async fn admit(
+    axum::extract::State(database): axum::extract::State<database::Pool>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    match request.uri().path().rsplit_once('/') {
+        Some(
+            ("/garimpo.v1.GarimpoService", "Ping")
+            | ("/grpc.health.v1.Health", "Check" | "Watch")
+            | ("/grpc.reflection.v1.ServerReflection", "ServerReflectionInfo")
+            | ("/garimpo.v1.WorkerService" | "/garimpo.v1.MachineCacheService", _),
+        ) => {},
+        Some((
+            "/garimpo.v1.ControlService"
+            | "/garimpo.v1.ProjectsService"
+            | "/garimpo.v1.RunsService"
+            | "/garimpo.v1.SchedulesService"
+            | "/garimpo.v1.LoopsService",
+            _,
+        )) => {
+            let mut headers = request.headers().get_all("authorization").iter();
+            let token = headers
+                .next()
+                .filter(|_| headers.next().is_none())
+                .and_then(|value| value.to_str().ok())
+                .and_then(|text| text.strip_prefix(crate::grpc::admin::BEARER))
+                .and_then(|token| features::admin_sessions::Token::from_text(token).ok());
+            let Some(token) = token else {
+                return tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION).into_http();
+            };
+            let check = crate::grpc::admin::full_session(&database, &token);
+            match database::within(database::Budget::of(2), check).await {
+                Ok(session) => {
+                    request.extensions_mut().insert(session);
+                },
+                Err(status) => return status.into_http(),
+            }
+        },
+        _ => return tonic::Status::unimplemented("unknown gRPC method").into_http(),
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]

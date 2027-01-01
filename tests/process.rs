@@ -16,6 +16,8 @@ mod mcp;
 mod shutdown;
 #[path = "process/telemetry.rs"]
 mod telemetry;
+#[path = "../src/test_admin.rs"]
+mod test_admin;
 #[path = "process/webhook_recovery.rs"]
 mod webhook_recovery;
 #[path = "process/worker.rs"]

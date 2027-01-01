@@ -1,12 +1,14 @@
+use base64::Engine as _;
 use seal::Open as _;
+use sha2::Digest as _;
 
 type AdminClient =
     crate::proto::admin::admin_service_client::AdminServiceClient<tonic::transport::Channel>;
 type ProjectsClient =
-    crate::proto::projects_service_client::ProjectsServiceClient<tonic::transport::Channel>;
-type RunsClient = crate::proto::runs_service_client::RunsServiceClient<tonic::transport::Channel>;
+    crate::proto::projects_service_client::ProjectsServiceClient<crate::test_admin::Channel>;
+type RunsClient = crate::proto::runs_service_client::RunsServiceClient<crate::test_admin::Channel>;
 type SchedulesClient =
-    crate::proto::schedules_service_client::SchedulesServiceClient<tonic::transport::Channel>;
+    crate::proto::schedules_service_client::SchedulesServiceClient<crate::test_admin::Channel>;
 
 const ADMIN_EMAIL: &str = "schedules-admin@example.com";
 const ADMIN_NEW_PASSWORD: &str = "correct horse battery staple schedules";
@@ -139,8 +141,8 @@ pub(super) async fn create_admin_session(served: &crate::testing::Served) -> (St
     (must_change_token, full.session_token)
 }
 
-async fn setup_project(grpc_url: &str) -> crate::proto::DomainProject {
-    let mut projects = ProjectsClient::connect(grpc_url.to_owned()).await.unwrap();
+async fn setup_project(served: &crate::testing::Served) -> crate::proto::DomainProject {
+    let mut projects = ProjectsClient::new(served.signed_in().await);
     let upserted = projects
         .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
             slug: "sched-e2e".to_owned(),
@@ -177,10 +179,10 @@ async fn setup_project(grpc_url: &str) -> crate::proto::DomainProject {
 #[tokio::test]
 async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let project = setup_project(&served).await;
     let (ended_token, admin_token) = create_admin_session(&served).await;
-    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut schedules = SchedulesClient::new(served.signed_in().await);
+    let mut runs = RunsClient::new(served.signed_in().await);
 
     let create_req = crate::proto::CreateScheduleRequest {
         project_public_id: project.public_id.clone(),
@@ -194,7 +196,12 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
         shard_count: None,
     };
 
-    let unauth = schedules.create_schedule(create_req.clone()).await.unwrap_err();
+    let mut anonymous = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
+        served.grpc_url.clone(),
+    )
+    .await
+    .unwrap();
+    let unauth = anonymous.create_schedule(create_req.clone()).await.unwrap_err();
     assert_eq!(unauth.code(), tonic::Code::Unauthenticated);
 
     let revoked = schedules.create_schedule(with_bearer(create_req.clone(), &ended_token)).await;
@@ -323,29 +330,28 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     assert!(!paused.enabled);
 
     let look = served.look().await.unwrap();
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&admin_token).unwrap();
+    let digest = sha2::Sha256::digest(token);
     let audit_rows = look
         .query(
-            "SELECT l.method::text, l.admin_session_id IS NOT NULL, a.code, l.body, l.commit::text
+            "SELECT l.method::text, s.token_sha256 = $1::bytea, a.code, l.body, l.commit::text
              FROM admin_logs l
+             LEFT JOIN admin_sessions s ON s.id = l.admin_session_id
              JOIN admin_log_answers a ON a.admin_log_id = l.id
              WHERE l.method::text LIKE '/garimpo.v1.SchedulesService/%'
              ORDER BY l.id",
-            &[],
+            &[&digest.as_slice()],
         )
         .await
         .unwrap();
-    assert_eq!(audit_rows.len(), 6);
+    assert_eq!(audit_rows.len(), 4);
     for row in &audit_rows {
+        assert_eq!(row.get::<_, Option<bool>>(1), Some(true));
         assert_eq!(row.get::<_, Option<&str>>(4), Some(crate::testing::COMMIT));
     }
     assert_eq!(audit_rows[0].get::<_, String>(0), "/garimpo.v1.SchedulesService/CreateSchedule");
-    assert!(!audit_rows[0].get::<_, bool>(1));
-    assert_eq!(audit_rows[0].get::<_, i16>(2), 16);
-
-    assert_eq!(audit_rows[2].get::<_, String>(0), "/garimpo.v1.SchedulesService/CreateSchedule");
-    assert!(audit_rows[2].get::<_, bool>(1));
-    assert_eq!(audit_rows[2].get::<_, i16>(2), 0);
-    let sealed_body: Vec<u8> = audit_rows[2].get(3);
+    assert_eq!(audit_rows[0].get::<_, i16>(2), 0);
+    let sealed_body: Vec<u8> = audit_rows[0].get(3);
     let opened_body =
         seal::testing::cipher().open::<seal::AdminLog, Vec<u8>, _>(sealed_body.as_slice()).unwrap();
     let audit_json: serde_json::Value = serde_json::from_slice(&opened_body).unwrap();
@@ -358,11 +364,11 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
 #[tokio::test]
 async fn concurrent_overlapping_book_slot_rpcs_refuse_the_loser() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let project = setup_project(&served).await;
     let (_ended, admin_token) = create_admin_session(&served).await;
 
-    let mut client_a = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut client_b = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut client_a = SchedulesClient::new(served.signed_in().await);
+    let mut client_b = SchedulesClient::new(served.signed_in().await);
 
     let look = served.look().await.unwrap();
     let now_secs: i64 =
@@ -407,9 +413,9 @@ async fn concurrent_overlapping_book_slot_rpcs_refuse_the_loser() {
 #[tokio::test]
 async fn sub_microsecond_window_and_out_of_range_timestamps_return_invalid_argument() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let project = setup_project(&served).await;
     let (_ended, admin_token) = create_admin_session(&served).await;
-    let mut client = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut client = SchedulesClient::new(served.signed_in().await);
 
     let look = served.look().await.unwrap();
     let now_secs: i64 =
@@ -447,11 +453,11 @@ async fn sub_microsecond_window_and_out_of_range_timestamps_return_invalid_argum
 #[tokio::test]
 async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_coverage() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let project = setup_project(&served).await;
     let (_ended, admin_token) = create_admin_session(&served).await;
     let worker_token =
-        pair_batch_worker(&served.grpc_url, "worker-shard-grpc-0", Some((4_000, 4_096))).await;
-    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+        pair_batch_worker(&served, "worker-shard-grpc-0", Some((4_000, 4_096))).await;
+    let mut schedules = SchedulesClient::new(served.signed_in().await);
     let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let mutation_choice = || crate::proto::BatchKindChoice {
@@ -641,12 +647,16 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
 }
 
 type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+    crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
-async fn pair_batch_worker(grpc_url: &str, name: &str, batch_lane: Option<(u32, u32)>) -> String {
-    let mut control = ControlClient::connect(grpc_url.to_owned()).await.unwrap();
+async fn pair_batch_worker(
+    served: &crate::testing::Served,
+    name: &str,
+    batch_lane: Option<(u32, u32)>,
+) -> String {
+    let mut control = ControlClient::new(served.signed_in().await);
     let token = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
             labels: vec![name.to_owned()],
@@ -660,7 +670,7 @@ async fn pair_batch_worker(grpc_url: &str, name: &str, batch_lane: Option<(u32, 
         .unwrap()
         .into_inner()
         .token;
-    let mut worker = WorkerClient::connect(grpc_url.to_owned()).await.unwrap();
+    let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
     worker
         .pair(crate::proto::PairRequest {
             pairing_token: token,
@@ -706,10 +716,10 @@ fn with_worker_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
 #[tokio::test]
 async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let project = setup_project(&served).await;
     let (_, admin_token) = create_admin_session(&served).await;
-    let worker_token = pair_batch_worker(&served.grpc_url, "homelab-2", Some((4_000, 4_096))).await;
-    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let worker_token = pair_batch_worker(&served, "homelab-2", Some((4_000, 4_096))).await;
+    let mut schedules = SchedulesClient::new(served.signed_in().await);
     let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let created = schedules
@@ -917,9 +927,9 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
 async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedule_save() {
     let served = crate::testing::Served::start().await.unwrap();
     let (_, admin_token) = create_admin_session(&served).await;
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut schedules = SchedulesClient::new(served.signed_in().await);
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let invalid_token = control
@@ -970,7 +980,7 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
     };
     assert_eq!(invalid_pair.code(), tonic::Code::InvalidArgument);
 
-    let worker_token = pair_batch_worker(&served.grpc_url, "homelab-2", Some((2_000, 2_048))).await;
+    let worker_token = pair_batch_worker(&served, "homelab-2", Some((2_000, 2_048))).await;
     let listed_workers = control
         .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
         .await
@@ -1258,7 +1268,7 @@ memory_mib = 1536
         Some("workers_batch_lane_requires_fuzz"),
     );
 
-    let legacy_token = pair_batch_worker(&served.grpc_url, "homelab-legacy", None).await;
+    let legacy_token = pair_batch_worker(&served, "homelab-legacy", None).await;
     assert_ne!(legacy_token, "");
     let mixed_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
@@ -1322,7 +1332,7 @@ memory_mib = 512
         ))
         .await
         .unwrap();
-    pair_batch_worker(&served.grpc_url, "large-worker", Some((4_000, 4_096))).await;
+    pair_batch_worker(&served, "large-worker", Some((4_000, 4_096))).await;
     let pinned_sync_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: "elo".to_owned(),
@@ -1337,8 +1347,8 @@ memory_mib = 512
 #[tokio::test]
 async fn list_ci_schedules_returns_synced_entries_with_readiness_and_next_run() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut schedules = SchedulesClient::new(served.signed_in().await);
 
     let project = projects
         .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
@@ -1431,8 +1441,8 @@ memory_mib = 1024
 #[tokio::test]
 async fn list_ci_schedule_runs_covers_the_range_and_refuses_bad_ones() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::new(served.signed_in().await);
+    let mut schedules = SchedulesClient::new(served.signed_in().await);
     let project = projects
         .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
             slug: "ci-calendar".to_owned(),
@@ -1556,10 +1566,10 @@ async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit
     const UPDATE: &str = "/garimpo.v1.SchedulesService/UpdateSchedule";
 
     let served = crate::testing::Served::start().await.unwrap();
-    let project = setup_project(&served.grpc_url).await;
+    let project = setup_project(&served).await;
     let (_, admin_token) = create_admin_session(&served).await;
-    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
-    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut schedules = SchedulesClient::new(served.signed_in().await);
+    let mut projects = ProjectsClient::new(served.signed_in().await);
 
     let create = |project_public_id: &str| crate::proto::CreateScheduleRequest {
         project_public_id: project_public_id.to_owned(),
@@ -1594,7 +1604,12 @@ async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit
         shard_count: Some(2),
         ..update("not-a-uuid")
     };
-    let unauthenticated = schedules.update_schedule(invalid_update.clone()).await.unwrap_err();
+    let mut anonymous = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
+        served.grpc_url.clone(),
+    )
+    .await
+    .unwrap();
+    let unauthenticated = anonymous.update_schedule(invalid_update.clone()).await.unwrap_err();
     assert_eq!(unauthenticated.code(), tonic::Code::Unauthenticated);
 
     let bad_create_uuid =
@@ -1746,7 +1761,6 @@ async fn create_and_update_schedule_map_shared_errors_validation_order_and_audit
     assert_eq!(
         methods,
         [
-            (UPDATE, tonic::Code::Unauthenticated),
             (CREATE, tonic::Code::InvalidArgument),
             (UPDATE, tonic::Code::InvalidArgument),
             (CREATE, tonic::Code::NotFound),

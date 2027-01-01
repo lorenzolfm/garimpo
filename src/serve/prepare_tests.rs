@@ -1,5 +1,5 @@
 type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+    crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
@@ -49,7 +49,7 @@ struct Deploys {
 impl Deploys {
     async fn start() -> Self {
         let served = crate::testing::Served::start().await.unwrap();
-        let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+        let mut control = ControlClient::new(served.signed_in().await);
         let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
         let root = std::env::temp_dir().join(format!("garimpo-prepare-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("author")).unwrap();

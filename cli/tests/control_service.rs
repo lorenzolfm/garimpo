@@ -306,6 +306,9 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
     ) -> Result<tonic::Response<garimpo_cli::proto::GetRunResponse>, tonic::Status> {
         self.record_auth(&request);
         let run_id = request.into_inner().run_id;
+        if run_id == 401 {
+            return Err(tonic::Status::unauthenticated("no session"));
+        }
         if run_id == 404 {
             return Err(tonic::Status::not_found("run not found"));
         }
@@ -661,6 +664,13 @@ async fn start_mock_server() -> std::io::Result<(String, MockState, tokio::task:
     Ok((format!("http://{addr}"), state, handle))
 }
 
+fn signed_in() -> garimpo_cli::config::EnvVars {
+    garimpo_cli::config::EnvVars {
+        token: Some("secret-token-123".to_owned()),
+        ..garimpo_cli::config::EnvVars::default()
+    }
+}
+
 #[tokio::test]
 async fn run_list_resolves_project_slug_forwards_filters_and_attaches_bearer_token() {
     let (server, state, handle) = start_mock_server().await.unwrap();
@@ -688,10 +698,7 @@ async fn run_list_resolves_project_slug_forwards_filters_and_attaches_bearer_tok
         "99",
     ])
     .unwrap();
-    let env = garimpo_cli::config::EnvVars {
-        token: Some("secret-token-123".to_owned()),
-        ..garimpo_cli::config::EnvVars::default()
-    };
+    let env = signed_in();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let outcome = garimpo_cli::run_with_shutdown(
@@ -732,7 +739,7 @@ async fn run_view_outputs_metadata_jobs_and_json() {
     let mut stderr = Vec::new();
     let outcome = garimpo_cli::run_with_shutdown(
         &command,
-        &garimpo_cli::config::EnvVars::default(),
+        &signed_in(),
         &mut stdout,
         &mut stderr,
         std::future::pending(),
@@ -751,7 +758,7 @@ async fn run_view_outputs_metadata_jobs_and_json() {
     let mut json_out = Vec::new();
     garimpo_cli::run_with_shutdown(
         &json_cmd,
-        &garimpo_cli::config::EnvVars::default(),
+        &signed_in(),
         &mut json_out,
         &mut stderr,
         std::future::pending(),
@@ -767,7 +774,7 @@ async fn run_view_outputs_metadata_jobs_and_json() {
 #[tokio::test]
 async fn run_watch_streams_updates_and_maps_terminal_states_and_shutdown() {
     let (server, _state, handle) = start_mock_server().await.unwrap();
-    let env = garimpo_cli::config::EnvVars::default();
+    let env = signed_in();
 
     let ok_cmd =
         garimpo_cli::args::Command::parse(["run", "watch", "100", "--server", &server, "--json"])
@@ -843,7 +850,7 @@ async fn run_logs_json_timestamps_leave_legacy_chunks_and_text_alone() {
     let mut stdout = Vec::new();
     let outcome = garimpo_cli::run_with_shutdown(
         &cmd,
-        &garimpo_cli::config::EnvVars::default(),
+        &signed_in(),
         &mut stdout,
         &mut Vec::new(),
         std::future::pending(),
@@ -866,7 +873,7 @@ async fn run_logs_json_timestamps_leave_legacy_chunks_and_text_alone() {
 #[tokio::test]
 async fn run_logs_streams_stdout_stderr_system_and_exceeds_64kib_without_truncation() {
     let (server, state, handle) = start_mock_server().await.unwrap();
-    let env = garimpo_cli::config::EnvVars::default();
+    let env = signed_in();
 
     let cmd = garimpo_cli::args::Command::parse([
         "run",
@@ -940,7 +947,7 @@ async fn run_logs_streams_stdout_stderr_system_and_exceeds_64kib_without_truncat
 #[tokio::test]
 async fn mutations_trigger_cancel_rerun_and_rerun_job_work_with_json() {
     let (server, state, handle) = start_mock_server().await.unwrap();
-    let env = garimpo_cli::config::EnvVars::default();
+    let env = signed_in();
 
     let trigger_cmd = garimpo_cli::args::Command::parse([
         "run",
@@ -1070,8 +1077,22 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
     let (server, _state, handle) = start_mock_server().await.unwrap();
     let bin = env!("CARGO_BIN_EXE_garimpo-cli");
 
+    for (token, message) in [(None, "missing admin session"), (Some("stale"), "expired")] {
+        let mut command = tokio::process::Command::new(bin);
+        command.env_clear().args(["run", "view", "401", "--server", &server]);
+        if let Some(token) = token {
+            command.env("GARIMPO_TOKEN", token);
+        }
+        let output = command.output().await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(message) && error.contains("--token-file"), "{error}");
+        assert!(!error.contains("stale"));
+    }
+
     let ok_watch = tokio::process::Command::new(bin)
         .env_clear()
+        .env("GARIMPO_TOKEN", "test-session")
         .args(["run", "watch", "100", "--server", &server])
         .output()
         .await
@@ -1080,6 +1101,7 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
 
     let failed_watch = tokio::process::Command::new(bin)
         .env_clear()
+        .env("GARIMPO_TOKEN", "test-session")
         .args(["run", "watch", "101", "--server", &server])
         .output()
         .await
@@ -1088,6 +1110,7 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
 
     let not_found = tokio::process::Command::new(bin)
         .env_clear()
+        .env("GARIMPO_TOKEN", "test-session")
         .args(["run", "view", "404", "--server", &server])
         .output()
         .await
@@ -1098,6 +1121,7 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
 
     let bad_args = tokio::process::Command::new(bin)
         .env_clear()
+        .env("GARIMPO_TOKEN", "test-session")
         .args(["run", "unknown"])
         .output()
         .await
@@ -1106,6 +1130,7 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
 
     let unreachable = tokio::process::Command::new(bin)
         .env_clear()
+        .env("GARIMPO_TOKEN", "test-session")
         .args(["run", "list", "--server", "http://127.0.0.1:1"])
         .output()
         .await
@@ -1130,7 +1155,7 @@ async fn shutdown_preempts_stream_setup() {
         .unwrap();
         let outcome = garimpo_cli::run_with_shutdown(
             &args,
-            &garimpo_cli::config::EnvVars::default(),
+            &signed_in(),
             &mut Vec::new(),
             &mut Vec::new(),
             std::future::ready(()),

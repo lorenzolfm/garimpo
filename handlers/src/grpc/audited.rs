@@ -1,13 +1,3 @@
-fn bearer_token(
-    metadata: &tonic::metadata::MetadataMap,
-) -> Option<features::admin_sessions::Token> {
-    metadata
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.strip_prefix(crate::grpc::admin::BEARER))
-        .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Service {
     Schedules,
@@ -42,16 +32,6 @@ macro_rules! method {
 }
 pub(crate) use method;
 
-pub(super) async fn authorize(
-    state: &crate::state::AppState,
-    metadata: &tonic::metadata::MetadataMap,
-) -> Result<(), tonic::Status> {
-    let token = bearer_token(metadata)
-        .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
-    crate::grpc::admin::full_session(&state.database, &token).await?;
-    Ok(())
-}
-
 fn serialize_body(value: &serde_json::Value) -> Vec<u8> {
     let bytes = serde_json::to_vec(value)
         .unwrap_or_else(|error| unreachable!("serde_json::Value serialization failed: {error}"));
@@ -70,7 +50,7 @@ fn serialize_body(value: &serde_json::Value) -> Vec<u8> {
 
 pub(super) async fn write<R, F, Fut>(
     state: &crate::state::AppState,
-    metadata: &tonic::metadata::MetadataMap,
+    extensions: &tonic::codegen::http::Extensions,
     method: database::queries::admin_logs::Method,
     audit_body: &serde_json::Value,
     action: F,
@@ -79,12 +59,12 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<R, tonic::Status>>,
 {
-    write_as(state, metadata, method, audit_body, |_| action()).await
+    write_as(state, extensions, method, audit_body, |_| action()).await
 }
 
 pub(super) async fn write_as<R, F, Fut>(
     state: &crate::state::AppState,
-    metadata: &tonic::metadata::MetadataMap,
+    extensions: &tonic::codegen::http::Extensions,
     method: database::queries::admin_logs::Method,
     audit_body: &serde_json::Value,
     action: F,
@@ -93,33 +73,18 @@ where
     F: FnOnce(database::types::Uuidv7) -> Fut,
     Fut: std::future::Future<Output = Result<R, tonic::Status>>,
 {
-    let token = bearer_token(metadata);
+    let session = extensions
+        .get::<features::admin_sessions::FullSession>()
+        .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
     let body = serialize_body(audit_body);
     let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
     let rpc = format!("{}/{}", method.service(), method.name());
-    let call = features::admin_logs::Call {
-        token: token.as_ref(),
-        method,
-        body: &body,
-        trace_id,
-        commit: state.commit,
-    };
-    let (opened, auth) =
-        features::admin_logs::open_authenticated(&state.database, &*state.cipher, call)
+    let call = features::admin_logs::Call { method, body: &body, trace_id, commit: state.commit };
+    let opened =
+        features::admin_logs::open_authenticated(&state.database, &*state.cipher, session, call)
             .await
             .map_err(crate::grpc::admin::log_error)?;
-
-    let result = match auth {
-        features::admin_sessions::AuthenticateOutcome::NoSession => {
-            Err(tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))
-        },
-        features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
-            Err(tonic::Status::permission_denied(crate::grpc::admin::MUST_CHANGE))
-        },
-        features::admin_sessions::AuthenticateOutcome::Full(session) => {
-            action(session.public_id()).await.map(tonic::Response::new)
-        },
-    };
+    let result = action(session.public_id()).await.map(tonic::Response::new);
 
     let code = crate::grpc::admin::logged_code(
         result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok),

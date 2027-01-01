@@ -5,9 +5,9 @@ mod machine_minutes;
 mod webhook_recovery;
 
 type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+    crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>;
 type ProjectsClient =
-    crate::proto::projects_service_client::ProjectsServiceClient<tonic::transport::Channel>;
+    crate::proto::projects_service_client::ProjectsServiceClient<crate::test_admin::Channel>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
@@ -663,6 +663,7 @@ pub(super) fn mock_client(
 }
 
 struct WalkingHarness {
+    signed_in: tokio::sync::OnceCell<crate::test_admin::Channel>,
     close_badges: database_runtime::Closer,
     test_database: database::testing::TestDatabase,
     public_db: database_runtime::Database,
@@ -677,6 +678,10 @@ struct WalkingHarness {
 }
 
 impl WalkingHarness {
+    async fn signed_in(&self) -> crate::test_admin::Channel {
+        crate::testing::signed_in(&self.signed_in, &self.test_database, &self.grpc_url).await
+    }
+
     async fn start(fail_first_check_create: bool) -> Self {
         Self::start_with_senders(
             fail_first_check_create,
@@ -792,6 +797,7 @@ impl WalkingHarness {
 
         Self {
             close_badges,
+            signed_in: tokio::sync::OnceCell::new(),
             test_database,
             public_db,
             github_client,
@@ -911,12 +917,22 @@ fn pr_payload(
 async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
     let harness = WalkingHarness::start(false).await;
     let addr = harness.webhook_addr;
-    let public =
-        super::rest_tests::upsert_badge_project(&harness.grpc_url, "demo", 91001, false, "stable")
-            .await;
-    let private =
-        super::rest_tests::upsert_badge_project(&harness.grpc_url, "secret", 91002, true, "main")
-            .await;
+    let public = super::rest_tests::upsert_badge_project(
+        harness.signed_in().await,
+        "demo",
+        91001,
+        false,
+        "stable",
+    )
+    .await;
+    let private = super::rest_tests::upsert_badge_project(
+        harness.signed_in().await,
+        "secret",
+        91002,
+        true,
+        "main",
+    )
+    .await;
     let token = private.badge_token.unwrap();
     let (db, connection) =
         tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -1044,9 +1060,14 @@ async fn fuzz_badge_title(addr: std::net::SocketAddr) -> String {
 async fn webhook_fuzz_badge_shows_the_worst_latest_result_of_the_enabled_targets() {
     let harness = WalkingHarness::start(false).await;
     let addr = harness.webhook_addr;
-    let project =
-        super::rest_tests::upsert_badge_project(&harness.grpc_url, "demo", 91001, false, "stable")
-            .await;
+    let project = super::rest_tests::upsert_badge_project(
+        harness.signed_in().await,
+        "demo",
+        91001,
+        false,
+        "stable",
+    )
+    .await;
     let (db, connection) =
         tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
@@ -1112,12 +1133,7 @@ async fn webhook_fuzz_badge_shows_the_worst_latest_result_of_the_enabled_targets
 #[tokio::test]
 async fn webhook_listener_enforces_route_isolation_hmac_dedup_and_fail_closed_trust() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
 
     for hidden_path in ["/healthz", "/readyz", "/", "/runs"] {
@@ -1432,7 +1448,7 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
@@ -1982,7 +1998,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
@@ -2473,7 +2489,7 @@ installation_id = 777001
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
 
     let listed = control
@@ -2728,7 +2744,7 @@ github_repo_id = 620001
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
 
     {
@@ -2888,12 +2904,7 @@ github_repo_id = 630001
             .unwrap();
     let mut watch_state = initial.into_watch_state();
 
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
 
     {
         harness
@@ -3050,12 +3061,7 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
         )
     );
 
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     control
         .upsert_project(crate::proto::UpsertProjectRequest {
             slug: "cached-override".to_owned(),
@@ -3200,7 +3206,7 @@ repo = \"lorenzolfm/unseen\"
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
 
     let listed = control
@@ -3425,12 +3431,7 @@ repo = \"lorenzolfm/reinstalled\"
             .await
             .unwrap();
 
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
 
     harness
         .github_client
@@ -3548,7 +3549,7 @@ async fn shadow_project_posts_neutral_check_immediately_never_fails_and_yields_t
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
 
     let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3988,7 +3989,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
     let project_id = harness.register_garimpo_project(&mut control).await;
 
@@ -4337,11 +4338,8 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
 #[tokio::test]
 async fn domain_project_accepts_bot_authors_but_requires_a_login_for_the_owner() {
     let served = crate::testing::Served::start().await.unwrap();
-    let mut projects = crate::proto::projects_service_client::ProjectsServiceClient::connect(
-        served.grpc_url.clone(),
-    )
-    .await
-    .unwrap();
+    let mut projects =
+        crate::proto::projects_service_client::ProjectsServiceClient::new(served.signed_in().await);
     let request = |owner: &str, author: &str| crate::proto::UpsertDomainProjectRequest {
         slug: "garimpo".to_owned(),
         github_owner: owner.to_owned(),
@@ -4406,7 +4404,7 @@ default_labels = ["homelab-2"]
     .unwrap();
     assert!(matches!(outcome, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)));
 
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let pr = |head_id| {
         pr_payload(
             REPO_ID,
@@ -4585,7 +4583,7 @@ default_labels = ["homelab-2"]
     .unwrap();
     assert!(matches!(outcome, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)));
 
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let (mcp_pool, mcp_closer, _mcp_client) =
         crate::serve::mcp_tests::pool_of(&harness.test_database).await;
     let grant = database::types::mcp::McpTokenGrant::Read { ttl: "1d".parse().unwrap() };
@@ -5057,7 +5055,7 @@ async fn wait_for_superseded_checks(harness: &WalkingHarness, run_id: i64, repla
 #[tokio::test]
 async fn newer_pull_request_commit_supersedes_its_queued_run() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     let commits: Vec<String> = (1_u64..=3).map(|index| format!("185{index:037x}")).collect();
 
@@ -5092,7 +5090,7 @@ async fn newer_pull_request_commit_supersedes_its_queued_run() {
 #[tokio::test]
 async fn moving_a_pr_to_an_existing_commit_supersedes_its_previous_head() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     harness.register_garimpo_project(&mut control).await;
     let shared = "1".repeat(40);
     let main = accepted_run_id(&push_commit(&harness, "main", &shared).await);
@@ -5109,7 +5107,7 @@ async fn moving_a_pr_to_an_existing_commit_supersedes_its_previous_head() {
 #[tokio::test]
 async fn shared_run_is_superseded_only_after_both_pull_requests_move() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     harness.register_garimpo_project(&mut control).await;
     let first = "1".repeat(40);
     let second = "2".repeat(40);
@@ -5135,7 +5133,7 @@ async fn shared_run_is_superseded_only_after_both_pull_requests_move() {
 #[tokio::test]
 async fn a_pull_request_remembers_its_source_branch_across_deliveries() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     harness.register_garimpo_project(&mut control).await;
     let first = "1".repeat(40);
     let second = "2".repeat(40);
@@ -5234,7 +5232,7 @@ async fn a_delayed_push_cannot_cancel_its_successor_but_a_reset_can() {
 #[tokio::test]
 async fn a_delayed_synchronize_cannot_cancel_the_newer_pull_request_run() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project = harness.register_garimpo_project(&mut control).await;
     let repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
     let synchronize = |before: &str, after: &str| {
@@ -5262,7 +5260,7 @@ async fn a_delayed_synchronize_cannot_cancel_the_newer_pull_request_run() {
 #[tokio::test]
 async fn concurrent_pushes_supersede_exactly_one_run_and_leave_other_refs_alone() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     let other = accepted_run_id(
         &synchronize_pull_request(&harness, 1, Some("topic"), &"1".repeat(40)).await,
@@ -5320,7 +5318,7 @@ async fn superseding_a_running_pull_request_stops_the_worker_lease() {
 #[tokio::test]
 async fn a_cancelled_push_allows_a_fresh_pr_run_and_an_explicit_rerun() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     let sha = "9".repeat(40);
     let original = accepted_run_id(&push_commit(&harness, "main", &sha).await);
@@ -5359,7 +5357,7 @@ async fn a_cancelled_push_allows_a_fresh_pr_run_and_an_explicit_rerun() {
 #[tokio::test]
 async fn returning_to_a_superseded_commit_creates_a_fresh_run() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     let original_sha = "5".repeat(40);
 
@@ -5413,7 +5411,7 @@ default_branch = \"trunk\"
         .await
         .unwrap();
     drop(std::fs::remove_file(&path));
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let projects = control
         .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
         .await
@@ -5512,7 +5510,7 @@ default_branch = \"trunk\"
 #[tokio::test]
 async fn draft_pull_requests_require_opt_in_enforce_trust_and_deduplicate_ready_for_review() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     let db_project_id = database::types::ProjectId::try_from(project_id).unwrap();
 
@@ -5680,13 +5678,9 @@ fn webhook_and_outbox_spans_carry_run_id_job_id_and_project() {
     tracing::subscriber::with_default(subscriber, || {
         runtime.block_on(async {
             let harness = WalkingHarness::start(false).await;
-            let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-                .unwrap()
-                .connect()
-                .await
-                .unwrap();
-            let mut control =
-                crate::proto::control_service_client::ControlServiceClient::new(channel);
+            let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+                harness.signed_in().await,
+            );
             assert!(harness.register_garimpo_project(&mut control).await > 0);
 
             let push_body = push_payload(REPO_ID, "lorenzolfm", "main", &"a".repeat(40));
@@ -5950,7 +5944,7 @@ async fn history_step_uses_pr_target_when_pr_arrives_first() {
 
 async fn check_webhook_history(pr_first: bool) {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     harness.register_garimpo_project(&mut control).await;
     let temp = temp_e2e_dir("history");
     let git_root = temp.join("git");
@@ -6075,7 +6069,7 @@ event = ["pull_request"]
 #[tokio::test(flavor = "multi_thread")]
 async fn when_paths_queues_a_step_only_for_pull_requests_that_change_matching_files() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     harness.register_garimpo_project(&mut control).await;
     let temp = temp_e2e_dir("paths");
     let git_root = temp.join("git");
@@ -6484,12 +6478,7 @@ async fn a_flake_check_limited_to_main_shows_as_skipped_and_passes_a_pull_reques
 #[tokio::test(flavor = "multi_thread")]
 async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     assert!(harness.register_garimpo_project(&mut control).await > 0);
 
     let temp = temp_e2e_dir("refused");
@@ -6666,12 +6655,7 @@ async fn nix_daemon_loss_requeues_a_single_attempt_check_and_step_without_failin
 #[tokio::test(flavor = "multi_thread")]
 async fn nix_daemon_disconnect_mid_job_requeues_and_passes_on_next_attempt() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     assert!(harness.register_garimpo_project(&mut control).await > 0);
 
     let temp = temp_e2e_dir("drop");
@@ -6747,12 +6731,7 @@ async fn nix_daemon_disconnect_mid_job_requeues_and_passes_on_next_attempt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_failure_check_run() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     assert!(harness.register_garimpo_project(&mut control).await > 0);
 
     let temp = temp_e2e_dir("exhaust");
@@ -6836,12 +6815,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
 #[tokio::test(flavor = "multi_thread")]
 async fn failing_derivation_still_reports_failure_on_first_attempt() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     assert!(harness.register_garimpo_project(&mut control).await > 0);
 
     let temp = temp_e2e_dir("drvfail");
@@ -6912,12 +6886,7 @@ async fn failing_derivation_still_reports_failure_on_first_attempt() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_check_result() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     assert!(harness.register_garimpo_project(&mut control).await > 0);
 
     let temp = temp_e2e_dir("restart");
@@ -7198,7 +7167,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(harness.signed_in().await);
     let mut worker = WorkerClient::new(channel);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
@@ -7656,7 +7625,7 @@ github_repo_id = 7003
         elo_targets.iter().filter(|t| t.enabled).map(|t| &*t.name).collect();
     assert_eq!(elo_names, std::collections::BTreeSet::from(["block", "frame"]));
 
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let listed = control
         .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
         .await
@@ -7699,7 +7668,7 @@ github_repo_id = 7003
 #[tokio::test]
 async fn default_branch_push_webhook_syncs_garimpo_toml_via_outbox_and_ignores_feature_branch() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
 
@@ -7894,7 +7863,7 @@ memory_mib = 1024
 #[tokio::test]
 async fn apply_repo_config_skips_disabled_project_and_tolerates_same_installation_id() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id_raw = harness.register_garimpo_project(&mut control).await;
     let project_id = database::types::ProjectId::try_from(project_id_raw).unwrap();
     let pool = harness.public_db.pool();
@@ -8035,13 +8004,8 @@ fn sample_project_garimpo_toml(slug: &str, targets: &[&str]) -> String {
 #[tokio::test]
 async fn default_branch_push_syncs_garimpo_toml_retries_and_keeps_valid_config() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
+    let mut projects = ProjectsClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
 
@@ -8363,7 +8327,7 @@ async fn commit_config_sync(
 #[tokio::test]
 async fn stale_config_sync_plans_keep_newer_state_and_upsert_retries_a_failed_sync() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id =
         database::types::ProjectId::try_from(harness.register_garimpo_project(&mut control).await)
             .unwrap();
@@ -8444,13 +8408,8 @@ async fn stale_config_sync_plans_keep_newer_state_and_upsert_retries_a_failed_sy
 #[tokio::test]
 async fn out_of_order_default_branch_push_webhooks_keep_current_branch_config() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel.clone());
-    let mut projects = ProjectsClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
+    let mut projects = ProjectsClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
     assert!(project_id > 0);
 
@@ -8571,12 +8530,7 @@ async fn out_of_order_default_branch_push_webhooks_keep_current_branch_config() 
 #[tokio::test]
 async fn initial_config_sync_imports_existing_unsynced_projects_once() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut projects = ProjectsClient::new(channel);
+    let mut projects = ProjectsClient::new(harness.signed_in().await);
 
     let elo_toml = sample_project_garimpo_toml("elo", &["frame", "utxo"]);
     harness.mock_state.files.lock().await.insert(
@@ -8793,7 +8747,7 @@ fn mcp_router_with_pool(harness: &WalkingHarness, pool: database::Pool) -> axum:
 #[tokio::test]
 async fn mcp_checks_all_push_senders_but_only_for_the_requested_branch() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project = harness.register_garimpo_project(&mut control).await;
     let router = mcp_router(&harness).await;
     let writer = crate::serve::mcp_tests::mint_writer(&harness.public_db.pool(), "builder").await;
@@ -8831,7 +8785,7 @@ async fn mcp_checks_all_push_senders_but_only_for_the_requested_branch() {
 #[tokio::test]
 async fn mcp_requires_trusted_push_and_limits_concurrent_triggers_across_routers() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project = harness.register_garimpo_project(&mut control).await;
     let router = mcp_router(&harness).await;
     let writer = crate::serve::mcp_tests::mint_writer(&harness.public_db.pool(), "builder").await;
@@ -9448,7 +9402,7 @@ async fn push_to_pull_request(
 async fn a_run_says_when_its_projects_setting_raised_it() {
     let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     let pool = harness.public_db.pool();
     let router = mcp_router(&harness).await;
     let reader = crate::serve::mcp_tests::mint_writer(&pool, "person").await;
@@ -9590,7 +9544,7 @@ async fn wait_for_held_check(harness: &WalkingHarness, run_id: i64) {
 async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_it() {
     let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     declare_held_project(&harness, "gate", true).await;
     let push = async |sender: &str, digit: &str| {
         let response = push_to_pull_request(&harness, 10, sender, &digit.repeat(40)).await;
@@ -9657,7 +9611,7 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
 async fn a_run_comment_whose_transaction_conflicts_then_deadlocks_still_starts_the_run() {
     let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     declare_held_project(&harness, "gate", true).await;
     let pushed = push_to_pull_request(&harness, 10, HELD_BOT, &"1".repeat(40)).await;
     let run_id = accepted_run_id(&pushed);
@@ -9700,7 +9654,7 @@ async fn a_run_comment_whose_transaction_conflicts_then_deadlocks_still_starts_t
 async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_them() {
     let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     declare_held_project(&harness, "gate", false).await;
     let shas = ["1", "2", "3"].map(|digit| digit.repeat(40));
     let mut runs = Vec::new();
@@ -9801,7 +9755,7 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
 async fn a_person_who_reopens_a_bots_pull_request_starts_its_held_run_without_vouching() {
     let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     declare_held_project(&harness, "gate", true).await;
     let head_sha = "1".repeat(40);
     let pushed = push_to_pull_request(&harness, 10, HELD_BOT, &head_sha).await;
@@ -9826,7 +9780,7 @@ async fn a_person_who_reopens_a_bots_pull_request_starts_its_held_run_without_vo
 async fn a_held_run_of_a_shadow_project_reports_no_conclusion() {
     let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     declare_held_project(&harness, "shadow", true).await;
     let response = push_to_pull_request(&harness, 30, HELD_BOT, &"1".repeat(40)).await;
     let run_id = accepted_run_id(&response);
@@ -9840,12 +9794,7 @@ async fn a_held_run_of_a_shadow_project_reports_no_conclusion() {
 #[tokio::test]
 async fn push_webhook_with_skip_ci_directive_is_ignored_and_logged() {
     let harness = WalkingHarness::start(false).await;
-    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(harness.signed_in().await);
     let project_id = harness.register_garimpo_project(&mut control).await;
 
     let body = serde_json::to_vec(&serde_json::json!({
@@ -9916,7 +9865,7 @@ async fn check_run_retry_after_timeout_reconciles_existing_check_run_by_external
         .mock_state
         .timeout_first_check_run_create_after_creating
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::new(harness.signed_in().await);
     harness.register_garimpo_project(&mut control).await;
 
     let head_sha = "c".repeat(40);

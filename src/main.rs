@@ -23,6 +23,8 @@ mod proto {
 mod serve;
 mod shutdown;
 #[cfg(test)]
+mod test_admin;
+#[cfg(test)]
 mod testing;
 
 use tracing::Instrument as _;
