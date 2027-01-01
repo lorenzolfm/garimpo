@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { performance } from "node:perf_hooks";
 import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { compileModule } from "svelte/compiler";
+import { transformWithOxc } from "vite";
 import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
@@ -11,7 +13,49 @@ let runLog;
 let logPages;
 
 before(async () => {
-  vite = await createTestViteServer({ appType: "custom" });
+  vite = await createTestViteServer({
+    appType: "custom",
+    resolve: {
+      alias: {
+        "$lib/ansi": "test-ansi",
+        $lib: fileURLToPath(new URL("../src/lib", import.meta.url)),
+      },
+      conditions: ["browser", "development"],
+    },
+    ssr: {
+      noExternal: ["svelte"],
+      resolve: {
+        conditions: ["browser", "development"],
+        externalConditions: ["browser", "development"],
+      },
+    },
+    plugins: [
+      {
+        name: "log-view-client",
+        resolveId(id) {
+          if (id === "test-ansi") return "\0test-ansi";
+        },
+        load(id) {
+          if (id !== "\0test-ansi") return;
+          return `
+            export * from "/src/lib/ansi.ts";
+            import { stripAnsi as strip } from "/src/lib/ansi.ts";
+            export let strips = 0;
+            export function stripAnsi(text) {
+              strips++;
+              return strip(text);
+            }
+          `;
+        },
+        async transform(code, id) {
+          if (!id.endsWith(".svelte.ts")) return;
+          const { code: js } = await transformWithOxc(code, id, { lang: "ts" });
+          const compiled = compileModule(js, { filename: id, generate: "client" });
+          return { code: compiled.js.code, map: compiled.js.map };
+        },
+      },
+    ],
+  });
   logPages = /** @type {typeof import("../src/lib/log-pages")} */ (
     await vite.ssrLoadModule("/src/lib/log-pages.ts")
   );
@@ -103,6 +147,17 @@ describe("plain-text classifiers and parallel plainLines", () => {
 
     assert.deepEqual([...groupsA.values()], [...groupsB.values()]);
     assert.deepEqual([...endsA], [...endsB]);
+
+    const incomplete = plainLines.slice(1);
+    assert.throws(
+      () => runLog.appendLogLines(withPlainLines, "stdout", "next", 0, undefined, incomplete),
+      /misaligned log text/,
+    );
+    assert.throws(
+      () =>
+        runLog.scanLogGroups(withPlainLines, groupsA, { open: [], overflow: 0 }, endsA, incomplete),
+      /misaligned log text/,
+    );
   });
 });
 
@@ -205,180 +260,123 @@ describe("LogPages incremental streaming equivalence", () => {
     }
   });
 
-  it("keeps 1-line-per-flush streaming within a bounded multiple of single-batch parsing", () => {
-    const lineCount = logPages.LOG_PAGE_LINES;
-    const rawLines = buildCargoAnsiLines(lineCount);
-    const fullText = rawLines.join("");
+  it("preserves published groups and errors when a partial line changes classification", () => {
+    const segments = [{ stream: /** @type {const} */ ("stdout"), text: "::group::A\nFAILED" }];
+    const pages = new logPages.LogPages(segments);
+    const initial = pages.update();
+    const first = pages.group("group-1");
+    const snapshot = pages.read(0);
+    assert.deepEqual(initial.errorLines, [2]);
+    assert.equal(first?.hasError, true);
+    runLog.appendSegment(segments, "stdout", "_CHECK\n");
+    assert.deepEqual(pages.update().errorLines, []);
+    const next = pages.group("group-1");
+    assert.equal(next?.hasError, false);
+    runLog.appendSegment(segments, "stdout", "error: failed\n::endgroup::\n");
+    assert.deepEqual(pages.update().errorLines, [3]);
+    assert.equal(pages.group("group-1")?.closed, true);
+    assert.equal(next?.hasError, false);
+    assert.equal(next?.closed, false);
+    assert.equal(first?.hasError, true);
+    assert.deepEqual(initial.errorLines, [2]);
+    assert.equal(snapshot[1].text, "FAILED");
+    assert.equal(snapshot.length, 2);
+  });
 
-    const runBatch = () => {
-      const pages = new logPages.LogPages([{ stream: "stdout", text: fullText }]);
-      return pages.update();
-    };
-    const runStream = () => {
-      /** @type {import("../src/lib/run-log").LogSegment[]} */
-      const segments = [];
-      const pages = new logPages.LogPages(segments);
-      let summary = pages.update();
-      for (const line of rawLines) {
-        runLog.appendSegment(segments, "stdout", line);
-        summary = pages.update();
-      }
-      return summary;
-    };
+  it("strips ANSI once per completed line across single-line flushes and search", async () => {
+    const ansi = await vite.ssrLoadModule("test-ansi");
+    const before = ansi.strips;
+    const rawLines = buildCargoAnsiLines(logPages.LOG_PAGE_LINES);
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [];
+    const pages = new logPages.LogPages(segments);
+    for (const line of rawLines) {
+      runLog.appendSegment(segments, "stdout", line);
+      pages.update();
+    }
+    assert.equal(pages.update().lineCount, rawLines.length);
+    assert.equal(pages.search("error").totalMatches, 10);
+    assert.equal(ansi.strips - before, rawLines.length);
+  });
 
-    runBatch();
-    runStream();
-
-    const batchStart = performance.now();
-    const batchSummary = runBatch();
-    const batchMs = performance.now() - batchStart;
-
-    const streamStart = performance.now();
-    const streamSummary = runStream();
-    const streamMs = performance.now() - streamStart;
-
-    assert.equal(streamSummary.lineCount, batchSummary.lineCount);
-    assert.equal(streamSummary.errorCount, batchSummary.errorCount);
-    assert.deepEqual(streamSummary.errorLines, batchSummary.errorLines);
-
-    const budgetMs = Math.max(batchMs * 25, 80);
-    assert.ok(
-      streamMs <= budgetMs,
-      `1-line-per-flush streaming (${streamMs.toFixed(2)}ms) exceeded budget ` +
-        `(${budgetMs.toFixed(2)}ms; single-batch was ${batchMs.toFixed(2)}ms)`,
-    );
+  it("assembles one long line across timed segments before classifying it", async () => {
+    const ansi = await vite.ssrLoadModule("test-ansi");
+    const segments = Array.from({ length: 256 }, (_, i) => ({
+      stream: /** @type {const} */ ("stdout"),
+      text: "x".repeat(2048),
+      receivedAt: String(i),
+    }));
+    segments.push({ stream: "stdout", text: " error: failed\n", receivedAt: "end" });
+    const pages = new logPages.LogPages(segments);
+    const before = ansi.strips;
+    assert.equal(pages.update().firstError, 1);
+    assert.equal(pages.read(0)[0].receivedAt, "0");
+    assert.equal(ansi.strips - before, 1);
   });
 });
 
 describe("committed page reactive guards", () => {
-  /** @type {import("vite").ViteDevServer | undefined} */
-  let clientVite;
   /** @type {typeof import("svelte").flushSync} */
   let flushSync;
   /** @type {any} */
-  let svelteInternal;
-  /** @type {typeof import("../src/lib/log-pages")} */
-  let clientLogPages;
-  /** @type {typeof import("../src/lib/run-log")} */
-  let clientRunLog;
+  let client;
+  /** @type {typeof import("../src/lib/log-page-view.svelte").createLogPageView} */
+  let createLogPageView;
 
   before(async () => {
-    clientVite = await createTestViteServer({
-      appType: "custom",
-      resolve: { conditions: ["browser", "development"] },
-      ssr: {
-        noExternal: ["svelte"],
-        resolve: {
-          conditions: ["browser", "development"],
-          externalConditions: ["browser", "development"],
-        },
-      },
-    });
-    ({ flushSync } = await clientVite.ssrLoadModule("svelte"));
-    svelteInternal = await clientVite.ssrLoadModule("svelte/internal/client");
-    clientLogPages = /** @type {typeof import("../src/lib/log-pages")} */ (
-      await clientVite.ssrLoadModule("/src/lib/log-pages.ts")
-    );
-    clientRunLog = /** @type {typeof import("../src/lib/run-log")} */ (
-      await clientVite.ssrLoadModule("/src/lib/run-log.ts")
-    );
+    ({ flushSync } = await vite.ssrLoadModule("svelte"));
+    client = await vite.ssrLoadModule("svelte/internal/client");
+    ({ createLogPageView } = await vite.ssrLoadModule("/src/lib/log-page-view.svelte.ts"));
   });
 
-  after(async () => {
-    if (clientVite !== undefined) {
-      await clientVite.close();
+  /** @param {string} text */
+  function liveLog(text) {
+    /** @type {import("../src/lib/run-log").JobLog} */
+    const log = client.proxy({ segments: [{ stream: "stdout", text }], bytes: text.length });
+    /** @param {string} chunk */
+    function append(chunk) {
+      runLog.appendSegment(log.segments, "stdout", chunk);
+      log.bytes += chunk.length;
+      flushSync();
     }
-  });
+    return { log, append };
+  }
 
-  it("skips committed page reads and pageNodes work unless an open group spans to tail", () => {
-    const size = clientLogPages.LOG_PAGE_LINES;
-    /** @type {import("../src/lib/run-log").LogSegment[]} */
-    const segments = [{ stream: "stdout", text: "ok\n".repeat(size + 1) }];
-    const pages = new clientLogPages.LogPages(segments);
-
-    /** @type {number[]} */
-    const readPages = [];
-    const originalRead = pages.read.bind(pages);
-    pages.read = (page) => {
-      readPages.push(page);
-      return originalRead(page);
-    };
-
-    const bytesSignal = svelteInternal.state(segments[0].text.length);
-    const pinnedSignal = svelteInternal.state(/** @type {number | null} */ (0));
-
+  it("reads a pinned page once across both segment growth and new segments", () => {
+    const size = logPages.LOG_PAGE_LINES;
+    const { log, append } = liveLog("ok\n".repeat(size + 1));
+    const pinned = client.state(0);
     let linesRuns = 0;
     let pageNodesRuns = 0;
     let latestLineCount = 0;
-
-    const cleanup = svelteInternal.effect_root(() => {
-      const summary = svelteInternal.derived(() => {
-        svelteInternal.get(bytesSignal);
-        return pages.update();
-      });
-      const pageIndex = svelteInternal.derived(() => {
-        const pinned = svelteInternal.get(pinnedSignal);
-        const current = svelteInternal.get(summary);
-        return Math.min(pinned ?? current.lastPage, current.lastPage);
-      });
-      const isTailPage = svelteInternal.derived(
-        () => svelteInternal.get(pageIndex) === svelteInternal.get(summary).lastPage,
+    const cleanup = client.effect_root(() => {
+      const view = createLogPageView(
+        () => log,
+        () => client.get(pinned),
       );
-      const tailRevision = svelteInternal.derived(() =>
-        svelteInternal.get(isTailPage) ? svelteInternal.get(summary).tailRevision : -1,
-      );
-      const lines = svelteInternal.derived(() => {
-        svelteInternal.get(tailRevision);
-        linesRuns += 1;
-        return pages.read(svelteInternal.get(pageIndex));
+      client.effect(() => {
+        latestLineCount = view.lines.length;
+        linesRuns++;
       });
-      const pageHasTailGroup = svelteInternal.derived(() => {
-        if (svelteInternal.get(isTailPage)) {
-          return true;
-        }
-        void svelteInternal.get(summary).lastPage;
-        return pages.hasGroupSpanningToTail(svelteInternal.get(pageIndex));
-      });
-      const pageNodesRevision = svelteInternal.derived(() =>
-        svelteInternal.get(pageHasTailGroup) ? svelteInternal.get(summary).tailRevision : -1,
-      );
-      const pageNodes = svelteInternal.derived(() => {
-        svelteInternal.get(pageNodesRevision);
-        pageNodesRuns += 1;
-        return svelteInternal.get(lines).length;
-      });
-      svelteInternal.effect(() => {
-        latestLineCount = svelteInternal.get(pageNodes);
+      client.effect(() => {
+        void view.pageNodes;
+        pageNodesRuns++;
       });
     });
-
     try {
       flushSync();
       assert.equal(latestLineCount, size);
-      assert.deepEqual(readPages, [0]);
-      assert.equal(linesRuns, 1);
-      assert.equal(pageNodesRuns, 1);
-
-      for (let i = 0; i < 200; i += 1) {
-        const line = `live tail ${i}\n`;
-        clientRunLog.appendSegment(segments, "stdout", line);
-        svelteInternal.set(bytesSignal, svelteInternal.get(bytesSignal) + line.length);
-        flushSync();
+      for (let i = 0; i < 200; i++) {
+        append("live tail " + "x".repeat(100) + "\n");
       }
-
-      assert.deepEqual(readPages, [0]);
+      assert.ok(log.segments.length > 1);
       assert.equal(linesRuns, 1);
       assert.equal(pageNodesRuns, 1);
-
-      svelteInternal.set(pinnedSignal, null);
+      client.set(pinned, null);
       flushSync();
       assert.equal(latestLineCount, 201);
       assert.equal(linesRuns, 2);
-
-      const extra = "following tail\n";
-      clientRunLog.appendSegment(segments, "stdout", extra);
-      svelteInternal.set(bytesSignal, svelteInternal.get(bytesSignal) + extra.length);
-      flushSync();
+      append("following tail\n");
       assert.equal(latestLineCount, 202);
       assert.equal(linesRuns, 3);
     } finally {
@@ -386,99 +384,57 @@ describe("committed page reactive guards", () => {
     }
   });
 
-  it("refreshes committed pageNodes without rereading lines when a group spans into tail", () => {
-    const size = clientLogPages.LOG_PAGE_LINES;
-    /** @type {import("../src/lib/run-log").LogSegment[]} */
-    const segments = [
-      {
-        stream: "stdout",
-        text: `::group::Spanning build\n${"line\n".repeat(size - 1)}page 1 start\n`,
-      },
-    ];
-    const pages = new clientLogPages.LogPages(segments);
-
-    /** @type {number[]} */
-    const readPages = [];
-    const originalRead = pages.read.bind(pages);
-    pages.read = (page) => {
-      readPages.push(page);
-      return originalRead(page);
-    };
-
-    const bytesSignal = svelteInternal.state(segments[0].text.length);
+  it("updates group headers through closure, then skips unrelated appends", () => {
+    const size = logPages.LOG_PAGE_LINES;
+    const { log, append } = liveLog("::group::Spanning build\n" + "line\n".repeat(size));
+    let linesRuns = 0;
     let pageNodesRuns = 0;
     let observedCount = 0;
     let observedError = false;
-
-    const cleanup = svelteInternal.effect_root(() => {
-      const summary = svelteInternal.derived(() => {
-        svelteInternal.get(bytesSignal);
-        return pages.update();
-      });
-      const isTailPage = svelteInternal.derived(() => 0 === svelteInternal.get(summary).lastPage);
-      const tailRevision = svelteInternal.derived(() =>
-        svelteInternal.get(isTailPage) ? svelteInternal.get(summary).tailRevision : -1,
+    let observedClosed = false;
+    const cleanup = client.effect_root(() => {
+      const view = createLogPageView(
+        () => log,
+        () => 0,
       );
-      const lines = svelteInternal.derived(() => {
-        svelteInternal.get(tailRevision);
-        return pages.read(0);
+      client.effect(() => {
+        void view.lines;
+        linesRuns++;
       });
-      const pageHasTailGroup = svelteInternal.derived(() => {
-        if (svelteInternal.get(isTailPage)) {
-          return true;
-        }
-        void svelteInternal.get(summary).lastPage;
-        return pages.hasGroupSpanningToTail(0);
+      const group = client.derived(() => {
+        pageNodesRuns++;
+        const node = view.pageNodes[0];
+        assert.equal(node.kind, "group");
+        return node.group;
       });
-      const pageNodesRevision = svelteInternal.derived(() =>
-        svelteInternal.get(pageHasTailGroup) ? svelteInternal.get(summary).tailRevision : -1,
-      );
-      const groupSnapshot = svelteInternal.derived(() => {
-        svelteInternal.get(pageNodesRevision);
-        void svelteInternal.get(lines);
-        pageNodesRuns += 1;
-        const group = pages.group("group-1");
-        return { lineCount: group?.lineCount ?? 0, hasError: group?.hasError ?? false };
-      });
-      svelteInternal.effect(() => {
-        const snapshot = svelteInternal.get(groupSnapshot);
-        observedCount = snapshot.lineCount;
-        observedError = snapshot.hasError;
+      client.effect(() => {
+        const current = client.get(group);
+        observedCount = current.lineCount;
+        observedError = current.hasError;
+        observedClosed = current.closed;
       });
     });
 
     try {
       flushSync();
-      assert.deepEqual(readPages, [0]);
       assert.equal(observedCount, size);
       assert.equal(observedError, false);
-      assert.equal(pageNodesRuns, 1);
-
-      const errLine = "error: failure on tail page\n";
-      clientRunLog.appendSegment(segments, "stderr", errLine);
-      svelteInternal.set(bytesSignal, svelteInternal.get(bytesSignal) + errLine.length);
-      flushSync();
-
-      assert.deepEqual(readPages, [0]);
+      append("error: failure on tail page\n");
       assert.equal(observedCount, size + 1);
       assert.equal(observedError, true);
       assert.equal(pageNodesRuns, 2);
-
-      const rest = `::endgroup::\n${"after\n".repeat(size)}`;
-      clientRunLog.appendSegment(segments, "stdout", rest);
-      svelteInternal.set(bytesSignal, svelteInternal.get(bytesSignal) + rest.length);
-      flushSync();
-
-      assert.equal(pages.hasGroupSpanningToTail(0), false);
+      append("::endgroup::");
+      assert.equal(observedClosed, true);
+      append(" extra\n");
+      assert.equal(observedClosed, false);
+      assert.equal(observedCount, size + 2);
+      append("::endgroup::\n");
+      assert.equal(observedClosed, true);
       const runsAfterClose = pageNodesRuns;
-
-      const more = "page 2 line\n";
-      clientRunLog.appendSegment(segments, "stdout", more);
-      svelteInternal.set(bytesSignal, svelteInternal.get(bytesSignal) + more.length);
-      flushSync();
-
+      append("after\n");
+      append("more\n".repeat(size));
       assert.equal(pageNodesRuns, runsAfterClose);
-      assert.deepEqual(readPages, [0]);
+      assert.equal(linesRuns, 1);
     } finally {
       cleanup();
     }

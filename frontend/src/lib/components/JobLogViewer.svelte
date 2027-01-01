@@ -8,9 +8,9 @@
   import { assertInvariant } from "$lib/invariant";
   import { resolveHorizontalLogNav, resolveRovingNavKey } from "$lib/log-keyboard-nav";
   import { isLineSelected, selectJobLine, type JobLineSelection } from "$lib/log-line-links";
+  import { createLogPageView, type PageNode } from "$lib/log-page-view.svelte";
   import {
     formatErrorStepperLabel,
-    LogPages,
     pageForLine,
     resolveActiveErrorIndex,
     stepErrorIndex,
@@ -90,21 +90,7 @@
     "font-mono text-xs leading-relaxed whitespace-pre-wrap break-all " +
     "focus-visible:-outline-offset-2";
 
-  type PageLineNode = {
-    readonly kind: "line";
-    readonly line: LogLine;
-    readonly index: number;
-    readonly depth: number;
-  };
-  type PageGroupNode = {
-    readonly kind: "group";
-    readonly group: LogGroup;
-    readonly headerIndex: number | null;
-    readonly depth: number;
-    readonly children: PageNode[];
-  };
   type GroupExpansion = "none" | "expanded" | "collapsed" | "mixed";
-  type PageNode = PageLineNode | PageGroupNode | { readonly kind: "end"; readonly line: LogLine };
 
   let pane = $state<HTMLElement | undefined>(undefined);
   let searchElement = $state<HTMLInputElement | undefined>(undefined);
@@ -121,20 +107,16 @@
     log?.segments.find((segment) => segment.receivedAt)?.receivedAt ?? null,
   );
   const showTimesColumn = $derived(showTimes && firstTimedAt !== null);
-  const pages = $derived(new LogPages(log?.segments ?? []));
-  const summary = $derived.by(() => {
-    const index = pages;
-    void log?.bytes;
-    return untrack(() => index.update());
-  });
+  const view = createLogPageView(
+    () => log,
+    () => pinnedPage,
+  );
+  const pages = $derived(view.pages);
+  const summary = $derived(view.summary);
+  const pageIndex = $derived(view.pageIndex);
+  const lines = $derived(view.lines);
+  const pageNodes = $derived(view.pageNodes);
   const lineColWidth = $derived(`${Math.max(3.5, String(summary.lineCount).length + 0.5)}ch`);
-  const pageIndex = $derived(Math.min(pinnedPage ?? summary.lastPage, summary.lastPage));
-  const isTailPage = $derived(pageIndex === summary.lastPage);
-  const tailRevision = $derived(isTailPage ? summary.tailRevision : -1);
-  const lines = $derived.by(() => {
-    void tailRevision;
-    return pages.read(pageIndex);
-  });
   const groupExpansion = $derived.by<GroupExpansion>(() => {
     void summary;
     let expansion: GroupExpansion = "none";
@@ -146,56 +128,6 @@
       expansion = current;
     }
     return expansion;
-  });
-  const pageHasTailGroup = $derived.by(() => {
-    if (isTailPage) {
-      return true;
-    }
-    void summary.lastPage;
-    return pages.hasGroupSpanningToTail(pageIndex);
-  });
-  const pageNodesRevision = $derived(pageHasTailGroup ? summary.tailRevision : -1);
-  const pageNodes = $derived.by<PageNode[]>(() => {
-    void pageNodesRevision;
-    const roots: PageNode[] = [];
-    const stack: PageGroupNode[] = [];
-    const pushNode = (node: PageNode) => {
-      const parent = stack.at(-1);
-      if (parent !== undefined) {
-        parent.children.push(node);
-      } else {
-        roots.push(node);
-      }
-    };
-    const pushGroup = (group: LogGroup, headerIndex: number | null) => {
-      const node: PageGroupNode = {
-        kind: "group",
-        group,
-        headerIndex,
-        depth: stack.length,
-        children: [],
-      };
-      pushNode(node);
-      stack.push(node);
-    };
-    for (const group of pages.startGroups(pageIndex)) {
-      pushGroup(group, null);
-    }
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      while (stack.length > 0 && stack[stack.length - 1].group.endLine < line.number) {
-        stack.pop();
-      }
-      const group = pages.group(`group-${line.number}`);
-      if (group !== undefined) {
-        pushGroup(group, i);
-      } else if (pages.isGroupEnd(line.number)) {
-        pushNode({ kind: "end", line });
-      } else {
-        pushNode({ kind: "line", line, index: i, depth: stack.length });
-      }
-    }
-    return roots;
   });
   const pageRuns = $derived(parsePageAnsiRuns(lines, pages.startStyles(pageIndex)).runs);
   const pagePlainLines = $derived(pages.searchableLines(lines));

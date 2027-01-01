@@ -1,4 +1,5 @@
 import { formatTimestamp } from "$lib/format";
+import { assertInvariant } from "$lib/invariant";
 import {
   AnsiStreamParser,
   sanitizeAnsiStream,
@@ -280,6 +281,10 @@ export function appendLogLines(
   receivedAt?: string,
   plainLines?: string[],
 ): void {
+  assertInvariant(
+    plainLines === undefined || plainLines.length === lines.length,
+    "misaligned log text",
+  );
   if (text === "") {
     return;
   }
@@ -442,6 +447,8 @@ export function scanLogGroupLine(
   plain?: string,
 ): void {
   const { open } = stack;
+  assertInvariant(open.length <= LOG_GROUP_DEPTH_MAX, "group depth exceeds limit");
+  assertInvariant(stack.overflow >= 0, "negative group overflow");
   const marker =
     plain !== undefined
       ? parseLogGroupMarkerPlain(line.stream, plain)
@@ -508,13 +515,11 @@ export function scanLogGroups(
   ends: Set<number>,
   plainLines?: readonly string[],
 ): void {
+  assertInvariant(
+    plainLines === undefined || plainLines.length === lines.length,
+    "misaligned log text",
+  );
   for (let index = 0; index < lines.length; index += 1) {
-    scanLogGroupLine(
-      lines[index],
-      groups,
-      stack,
-      ends,
-      plainLines !== undefined ? plainLines[index] : undefined,
-    );
+    scanLogGroupLine(lines[index], groups, stack, ends, plainLines?.[index]);
   }
 }
