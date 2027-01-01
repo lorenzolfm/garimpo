@@ -10484,6 +10484,28 @@ pub async fn read_log_chunks(
     read_log_page(connection, job_id, after_seq, limit, None).await
 }
 
+mod log_retention {
+    #[diesel::expression::functions::declare_sql_function]
+    extern "SQL" {
+        fn prune_expired_log_chunks(
+            batch_size: crate::schema::sql_types::PositiveInteger,
+        ) -> diesel::sql_types::Integer;
+    }
+}
+
+pub async fn prune_expired_log_chunks(
+    connection: &mut crate::WriteConnection<'_>,
+    batch: std::num::NonZeroU16,
+) -> Result<usize, crate::Error> {
+    let limit = crate::types::PositiveInteger::try_from(i32::from(batch.get()))
+        .unwrap_or_else(|_| unreachable!("a nonzero u16 is a positive integer"));
+    let deleted: i32 =
+        diesel::select(log_retention::prune_expired_log_chunks(limit)).load_one(connection).await?;
+    assert!(deleted >= 0);
+    assert!(deleted <= *limit);
+    Ok(usize::try_from(deleted).unwrap_or_else(|_| unreachable!("deleted fits in u16")))
+}
+
 async fn read_log_page(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,

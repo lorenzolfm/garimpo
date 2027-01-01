@@ -142,6 +142,12 @@ worker gave back, for example because it shut down.
 
 Read a job's log in tail mode (default) or byte-range mode, strictly capped at `65536` bytes (64 KiB) per call with UTF-8 boundary alignment and paging hints.
 
+Log retention is off by default. An admin can turn on `prune-job-log-chunks` under
+**Background Crons** on `/admin`. Each hour it removes up to 200,000 chunks older than
+14 days from jobs that finished more than 14 days ago. It removes the end of each log
+first, so a log may get shorter between requests. Once all chunks are gone, `total_bytes`
+is zero. After a rerun, read from the start because byte offsets can be reused.
+
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `job_id` | string | yes | Job `public_id` (UUIDv7) or numeric job `id`. |
