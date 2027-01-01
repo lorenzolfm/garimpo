@@ -3,6 +3,7 @@
   import type { HTMLInputAttributes } from "svelte/elements";
   import FormControlWrapper from "./FormControlWrapper.svelte";
   import {
+    resolveControlHeightClasses,
     resolveTextControlSizeClass,
     TEXT_CONTROL_BASE_CLASSES,
     type FormControlSize,
@@ -52,6 +53,7 @@
   }: Props = $props();
 
   const sizeClass = $derived(resolveTextControlSizeClass(size));
+  const heightClasses = $derived(resolveControlHeightClasses(size, className));
 </script>
 
 <FormControlWrapper {id} {label} {size} {wrapperClass}>
@@ -62,6 +64,6 @@
     {type}
     {defaultValue}
     bind:value
-    class={[TEXT_CONTROL_BASE_CLASSES, sizeClass, mono && "font-mono", className]}
+    class={[TEXT_CONTROL_BASE_CLASSES, sizeClass, heightClasses, mono && "font-mono", className]}
   />
 </FormControlWrapper>

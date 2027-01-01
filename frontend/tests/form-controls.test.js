@@ -98,6 +98,74 @@ describe("accessible form controls", () => {
     assert.match(findControl(edited.body, "input", "branch"), /value=""/);
   });
 
+  it("keeps the select reset default separate from an unset binding", () => {
+    const { body } = render(SelectInput, {
+      props: {
+        id: "branch",
+        defaultValue: "main",
+        get value() {
+          return undefined;
+        },
+        set value(_value) {
+          assert.fail("server rendering must not write the default into the binding");
+        },
+        children: createRawSnippet(() => ({
+          render: () => '<option value="main">Main</option>',
+        })),
+      },
+    });
+    assert.doesNotMatch(findControl(body, "select", "branch"), /defaultvalue/i);
+  });
+
+  it("preserves caller heights without competing desktop defaults", () => {
+    const children = createRawSnippet(() => ({ render: () => "<option>All</option>" }));
+    const compact = render(SelectInput, {
+      props: { id: "filter", size: "sm", class: "min-h-11 !w-auto sm:min-h-8", children },
+    });
+    const select = findControl(compact.body, "select", "filter");
+    assert.match(select, /sm:min-h-8/);
+    assert.doesNotMatch(select, /sm:min-h-(9|10)/);
+
+    for (const className of ["min-h-11", "min-h-12.5", "min-h-100", "min-h-[64px]"]) {
+      const { body } = render(TextInput, { props: { id: "query", class: className } });
+      const input = findControl(body, "input", "query");
+      assert.ok(input.includes(className));
+      assert.doesNotMatch(input, /sm:min-h-/, className);
+    }
+    const promoted = render(CheckboxInput, { props: { label: "Include", class: "min-h-10" } });
+    assert.match(promoted.body, /<label[^>]*min-h-11 sm:min-h-10/);
+    assert.doesNotMatch(promoted.body, /sm:min-h-9/);
+  });
+
+  it("inspects only enabled pill classes and bounds nested class values", () => {
+    const props = {
+      name: "mode",
+      children: createRawSnippet(() => ({ render: () => "<span>Fast</span>" })),
+    };
+    const pill = render(ChoiceInput, {
+      props: { ...props, class: ["min-h-10", [{ "sm:!min-h-8": true, "min-h-12": false }]] },
+    });
+    assert.match(pill.body, /<label[^>]*min-h-11[^>]*sm:!min-h-8/);
+    assert.doesNotMatch(pill.body, /sm:min-h-10|min-h-12/);
+
+    const disabled = render(ChoiceInput, {
+      props: { ...props, class: [{ "sm:min-h-8": false }, ["hover:min-h-12"]] },
+    });
+    assert.match(disabled.body, /<label[^>]*min-h-11 sm:min-h-10/);
+    assert.doesNotMatch(disabled.body, /sm:min-h-8/);
+
+    const withinLimit = render(ChoiceInput, { props: { ...props, class: Array(63).fill("") } });
+    assert.match(withinLimit.body, /sm:min-h-10/);
+    assert.throws(
+      () => render(ChoiceInput, { props: { ...props, class: Array(64).fill("") } }).body,
+      /exceeded 64 nodes/,
+    );
+    assert.throws(
+      () => render(ChoiceInput, { props: { ...props, class: "min-h-9 ".repeat(65) } }).body,
+      /Too many min-height utilities/,
+    );
+  });
+
   it("renders accessible native controls on /login without outline-none", () => {
     const { body } = render(loginPage, {
       props: {
@@ -303,6 +371,9 @@ describe("accessible form controls", () => {
         `${entry.name} bare control must not render label`,
       );
       const bareControl = findControl(bare.body, entry.tag, `${entry.name}-bare`);
+      if (entry.tag !== "textarea") {
+        assert.match(bareControl, /min-h-11 sm:min-h-10/);
+      }
       assert.ok(bareControl.includes(entry.mdSizeClass), `${entry.name} default md size`);
       assert.ok(bareControl.includes("border-border-control"), `${entry.name} control border`);
       assert.ok(bareControl.includes(entry.baseFocusClass), `${entry.name} focus class`);
@@ -352,6 +423,9 @@ describe("accessible form controls", () => {
       );
       assert.match(snippetLabelSm.body, /<span class="custom-label">Custom<\/span>/);
       const smControl = findControl(snippetLabelSm.body, entry.tag, `${entry.name}-sm`);
+      if (entry.tag !== "textarea") {
+        assert.match(smControl, /min-h-11 sm:min-h-9/);
+      }
       assert.ok(smControl.includes(entry.smSizeClass), `${entry.name} sm size`);
 
       if (entry.supportsMono) {
@@ -771,6 +845,7 @@ describe("accessible form controls", () => {
       },
     });
     assert.match(cardCheckedDisabled.body, /\bhas-\[:focus-visible\]:focus-ring\b/);
+    assert.doesNotMatch(cardCheckedDisabled.body, /min-h-/);
     assert.match(cardCheckedDisabled.body, /\bhas-\[:disabled\]:cursor-not-allowed\b/);
     assert.match(cardCheckedDisabled.body, /\bhas-\[:disabled\]:opacity-60\b/);
     assert.match(cardCheckedDisabled.body, /\bborder-fg-primary bg-surface-elevated\b/);
@@ -809,6 +884,8 @@ describe("accessible form controls", () => {
       },
     });
     assert.match(checkbox.body, /\bhas-\[:disabled\]:cursor-not-allowed\b/);
+    assert.match(checkbox.body, /<label[^>]*items-start[^>]*min-h-11 sm:min-h-9/);
+    assert.match(findControl(checkbox.body, "input", "dry-run"), /mt-0\.5/);
     assert.match(checkbox.body, /\bhas-\[:disabled\]:opacity-60\b/);
     assert.match(checkbox.body, /\bhas-\[:enabled\]:hover:border-border-default\b/);
     assert.doesNotMatch(checkbox.body, /focus:ring-2/);
@@ -822,6 +899,8 @@ describe("accessible form controls", () => {
       },
     });
     const disabledCheckboxInput = findControl(checkboxDisabled.body, "input", "dry-run-disabled");
+    assert.match(checkboxDisabled.body, /<label[^>]*items-center[^>]*min-h-11 sm:min-h-9/);
+    assert.doesNotMatch(disabledCheckboxInput, /mt-0\.5/);
     assert.match(disabledCheckboxInput, /\bdisabled\b/);
     assert.doesNotMatch(disabledCheckboxInput, /\bdisabled:opacity-60\b/);
     assert.doesNotMatch(checkboxDisabled.body, /\btext-fg-secondary\b/);

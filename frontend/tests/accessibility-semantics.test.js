@@ -33,6 +33,12 @@ let measureTableScroll;
 let transitionTableTooltip;
 /** @type {typeof import("../src/lib/components/ui/DataTable.svelte").CLOSED_TABLE_TOOLTIP_STATE} */
 let closedTableTooltipState;
+/**
+ * @type {typeof import("../src/lib/components/ui/DataTable.svelte").computeTableTooltipPosition}
+ */
+let computeTableTooltipPosition;
+/** @type {typeof import("../src/lib/components/ui/DataTable.svelte").isRectVisibleInBounds} */
+let isRectVisibleInBounds;
 /** @type {import("svelte").Component<any>} */
 let statusBadge;
 
@@ -50,6 +56,8 @@ before(async () => {
   measureTableScroll = dataTableModule.measureTableScroll;
   transitionTableTooltip = dataTableModule.transitionTableTooltip;
   closedTableTooltipState = dataTableModule.CLOSED_TABLE_TOOLTIP_STATE;
+  computeTableTooltipPosition = dataTableModule.computeTableTooltipPosition;
+  isRectVisibleInBounds = dataTableModule.isRectVisibleInBounds;
   statusBadge = (await vite.ssrLoadModule("/src/lib/components/ui/StatusBadge.svelte")).default;
 });
 
@@ -354,9 +362,13 @@ describe("DataTable semantics", () => {
     assert.doesNotMatch(body, /\bsurface-card\b/);
     assert.match(body, /\boverflow-x-auto\b/);
     assert.match(body, /<caption[^>]*>\s*Slowest tests\s*<\/caption>/);
+    assert.doesNotMatch(body, /<th[^>]*\btitle=/);
     assert.match(
       body,
-      /<th[^>]*scope="col"[^>]*title="Median of up to three earlier main runs"[^>]*>/,
+      new RegExp(
+        '<span[^>]*\\brole="tooltip"[^>]*>[\\s\\S]*?' +
+          "Median of up to three earlier main runs[\\s\\S]*?<\\/span>",
+      ),
     );
     assert.match(body, /<tbody[^>]*class="[^"]*\bdivide-y\b[^"]*\bdivide-border-subtle\b[^"]*"/);
   });
@@ -504,6 +516,14 @@ describe("DataTable semantics", () => {
     assert.match(buttons[0], /\btype="button"/);
     assert.match(buttons[0], /\baria-label="Change from main median info"/);
     assert.match(buttons[0], /\baria-expanded="false"/);
+    assert.match(buttons[0], /\bh-11\b/);
+    assert.doesNotMatch(buttons[0], /-my-/);
+    assert.match(body, /<span[^>]*data-col-tooltip="1"[^>]*class="[^"]*-my-1\.5\b/);
+    assert.match(buttons[0], /\bscroll-m-1\b/);
+    assert.match(buttons[0], /\bw-11\b/);
+    assert.match(buttons[0], /\bsm:pointer-fine:h-6\b/);
+    assert.match(buttons[0], /\bsm:pointer-fine:w-6\b/);
+    assert.doesNotMatch(body, /<th[^>]*\btitle=/);
     const describedByMatch = /\baria-describedby="([^"]+)"/.exec(buttons[0]);
     assert.ok(describedByMatch !== null, "expected aria-describedby on column info button");
 
@@ -512,9 +532,124 @@ describe("DataTable semantics", () => {
       body,
       new RegExp(
         `<span[^>]*\\bid="${escapeRegExp(tooltipId)}"[^>]*\\brole="tooltip"[^>]*` +
-          `class="[^"]*\\binvisible\\b[^"]*"[^>]*>` +
+          `class="[^"]*\\bfixed\\b[^"]*\\binvisible\\b[^"]*"[^>]*>` +
           `[\\s\\S]*?Median of up to three earlier main runs[\\s\\S]*?<\\/span>`,
       ),
+    );
+  });
+
+  it("clamps fixed tooltip coordinates to the visible viewport", () => {
+    const viewport = { left: 0, top: 0, right: 1280, bottom: 720 };
+    const size = { width: 224, height: 52 };
+
+    // Left-aligned trigger with plenty of space renders below, aligned to trigger left.
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 120, right: 244, bottom: 144, left: 220 },
+        size,
+        viewport,
+        "left",
+      ),
+      { left: 220, top: 144, placement: "bottom" },
+    );
+
+    // Right-aligned trigger near right edge aligns right edge and stays within viewport margin.
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 120, right: 1276, bottom: 144, left: 1252 },
+        size,
+        viewport,
+        "right",
+      ),
+      { left: 1048, top: 144, placement: "bottom" },
+    );
+
+    // Right-aligned trigger near left edge clamps to left viewport margin (8px).
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 120, right: 64, bottom: 144, left: 40 },
+        size,
+        viewport,
+        "right",
+      ),
+      { left: 8, top: 144, placement: "bottom" },
+    );
+
+    // Trigger near bottom edge flips above the trigger.
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 680, right: 500, bottom: 704, left: 476 },
+        size,
+        viewport,
+        "right",
+      ),
+      { left: 276, top: 628, placement: "top" },
+    );
+
+    // Narrow mobile viewport (390px) clamps cleanly within 8px margins.
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 200, right: 382, bottom: 244, left: 338 },
+        size,
+        { left: 0, top: 0, right: 390, bottom: 844 },
+        "right",
+      ),
+      { left: 158, top: 244, placement: "bottom" },
+    );
+
+    // A panned, zoomed viewport starts away from the layout viewport origin.
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 290.5, right: 231, bottom: 314.5, left: 207 },
+        size,
+        { left: 180, top: 200, right: 420, bottom: 320 },
+        "right",
+      ),
+      { left: 188, top: 238.5, placement: "top" },
+    );
+
+    const trigger = { top: 126, right: 400, bottom: 170, left: 356 };
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        trigger,
+        size,
+        { left: 120, top: 80, right: 400, bottom: 202 },
+        "left",
+      ),
+      { left: 168, top: 88, placement: "top" },
+    );
+    assert.throws(
+      () => computeTableTooltipPosition(trigger, { width: 0, height: 52 }, viewport, "left"),
+      /tooltip width/,
+    );
+    assert.throws(
+      () => computeTableTooltipPosition(trigger, { width: 224, height: NaN }, viewport, "left"),
+      /tooltip height/,
+    );
+  });
+
+  it("requires positive overlap between the trigger and its visible bounds", () => {
+    const bounds = { top: 100, left: 20, right: 400, bottom: 360 };
+    const hidden = { top: 110, left: 400, right: 424, bottom: 134 };
+    assert.equal(isRectVisibleInBounds(hidden, bounds), false);
+    assert.equal(isRectVisibleInBounds({ ...hidden, left: 399.5 }, bounds), true);
+    assert.equal(isRectVisibleInBounds({ ...hidden, left: 100, right: 100 }, bounds), false);
+    assert.equal(isRectVisibleInBounds({ ...hidden, left: 100, bottom: 110 }, bounds), false);
+    assert.throws(
+      () => computeTableTooltipPosition(hidden, { width: 224, height: 52 }, bounds, "right"),
+      /trigger must be visible/,
+    );
+    assert.equal(
+      isRectVisibleInBounds({ top: 110, left: 30, right: 54, bottom: 134 }, bounds),
+      true,
+    );
+    assert.equal(
+      isRectVisibleInBounds({ top: 110, left: 410, right: 434, bottom: 134 }, bounds),
+      false,
+    );
+    assert.equal(
+      isRectVisibleInBounds({ top: 60, left: 30, right: 54, bottom: 90 }, bounds),
+      false,
     );
   });
 });

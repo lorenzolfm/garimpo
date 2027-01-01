@@ -3,22 +3,27 @@
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
   import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import { enhance } from "$app/forms";
-  import { afterNavigate, replaceState } from "$app/navigation";
+  import { afterNavigate, goto, refreshAll, replaceState } from "$app/navigation";
   import { page } from "$app/state";
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
+  import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
+  import SegmentedToggle, {
+    type SegmentedToggleOption,
+  } from "$lib/components/ui/SegmentedToggle.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     acknowledgeConfirmPrompt,
+    applyCrashAcknowledgement,
     buildFuzzingFilterUrl,
     buildFuzzingHref,
     collectCrashKinds,
     collectCrashTargets,
-    crashKindTone,
+    crashKindStatusTone,
     deltaToneClass,
     filterCrashGroups,
     formatBytes,
@@ -31,6 +36,7 @@
     shortCommit,
     shortSignature,
     shouldDismissAcknowledgeConfirmOnEscape,
+    type CrashFilterTab,
   } from "$lib/fuzz";
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { captureDeleteFocusNeighbors, deleteFocusCandidateIds } from "$lib/list-focus";
@@ -44,12 +50,14 @@
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  const urlFilters = $derived(parseCrashListFilters(page.url.searchParams));
+  const filterUrl = $derived(page.shallow?.url ?? page.url);
+  const { target: selectedTarget, kind: selectedKind } = $derived(
+    parseCrashListFilters(filterUrl.searchParams),
+  );
 
   let ackState = $state<AcknowledgeListState>({ kind: "idle" });
   let activeMutationToken = 0;
-  let selectedTarget = $state(untrack(() => urlFilters.target));
-  let selectedKind = $state(untrack(() => urlFilters.kind));
+  let crashTabContainer = $state<HTMLDivElement | null>(null);
 
   const slug = $derived(data.project.slug);
   const targets = $derived(data.fuzzing.targets);
@@ -80,6 +88,10 @@
       kind: selectedKind,
     }),
   );
+  const crashTabOptions = $derived<readonly SegmentedToggleOption<CrashFilterTab>[]>([
+    { value: "unacknowledged", label: `Unacknowledged (${unacked.length})` },
+    { value: "acknowledged", label: `Acknowledged (${acked.length})` },
+  ]);
   const bookFuzzSlotHref = $derived(`/schedule?project=${encodeURIComponent(slug)}&kind=fuzz`);
   const manageFuzzScheduleHref = $derived<InternalPath>(
     `/schedule?project=${encodeURIComponent(slug)}&kind=fuzz&book=0`,
@@ -98,18 +110,20 @@
   afterNavigate(() => {
     activeMutationToken += 1;
     ackState = { kind: "idle" };
+    if (crashTabContainer?.contains(document.activeElement)) {
+      focusSelectedCrashTab();
+    }
   });
 
-  $effect(() => {
-    selectedTarget = urlFilters.target;
-    selectedKind = urlFilters.kind;
+  onDestroy(() => {
+    activeMutationToken += 1;
   });
 
   $effect(() => {
     void showingAcked;
     void selectedTarget;
     void selectedKind;
-    if (ackState.kind === "confirming") {
+    if (untrack(() => ackState.kind) === "confirming") {
       ackState = { kind: "idle" };
     }
   });
@@ -122,20 +136,13 @@
     return `cancel-acknowledge-${artifactPublicId}`;
   }
 
-  function syncFilterUrl(nextTarget: string, nextKind: string): void {
-    const normalizedTarget = nextTarget.trim();
-    const normalizedKind = nextKind.trim().toLowerCase();
-    selectedTarget = normalizedTarget;
-    selectedKind = normalizedKind;
-    const nextUrl = buildFuzzingFilterUrl(page.url, {
-      target: normalizedTarget,
-      kind: normalizedKind,
-    });
-    if (nextUrl.href === page.url.href) {
+  async function syncFilterUrl(target: string, kind: string): Promise<void> {
+    const nextUrl = buildFuzzingFilterUrl(filterUrl, { target, kind });
+    if (nextUrl.href === filterUrl.href) {
       return;
     }
     try {
-      replaceState(nextUrl, page.state);
+      await replaceState(nextUrl, page.state);
     } catch (caught) {
       console.error("Failed to sync fuzzing filters to URL:", caught);
     }
@@ -181,7 +188,18 @@
   }
 
   function resetFilters() {
-    syncFilterUrl("", "");
+    void syncFilterUrl("", "");
+  }
+
+  function handleCrashTabChange(nextTab: CrashFilterTab): void {
+    const targetHref = nextTab === "acknowledged" ? ackedTabHref : unackedTabHref;
+    void goto(targetHref, { reset: false }).catch((caught) => {
+      console.error("Failed to change crash acknowledgement filter:", caught);
+    });
+  }
+
+  function focusSelectedCrashTab(): void {
+    crashTabContainer?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus();
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
@@ -227,11 +245,9 @@
 
   <section aria-labelledby="fuzz-targets-heading" class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <h2 id="fuzz-targets-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
-        Fuzz targets
-      </h2>
+      <SectionHeading id="fuzz-targets-heading" title="Fuzz targets" />
       <div class="flex flex-wrap items-center gap-3">
-        <span class="font-mono text-xs text-fg-muted">
+        <span class="font-mono text-xs tabular-nums text-fg-muted">
           {targets.length}
           {targets.length === 1 ? "target" : "targets"}
         </span>
@@ -274,13 +290,7 @@
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-mono text-sm font-semibold text-fg-primary">{target.name}</span>
                 {#if !target.enabled}
-                  <span
-                    class="rounded-control border border-status-neutral-border
-                           bg-status-neutral-bg px-1.5 py-0.5 font-mono text-[11px]
-                           text-status-neutral-text"
-                  >
-                    disabled
-                  </span>
+                  <StatusBadge tone="neutral" label="disabled" size="sm" live={false} />
                 {/if}
                 {#if target.admissibility?.status === "inadmissible"}
                   <StatusBadge
@@ -292,7 +302,7 @@
                   />
                 {/if}
               </div>
-              <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
+              <p class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-muted">
                 {formatTargetResources(target)}
               </p>
               {#if target.admissibility?.status === "inadmissible"}
@@ -334,7 +344,7 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs">
+            <td class="px-4 py-3 text-right align-top font-mono text-xs tabular-nums">
               {#if last}
                 <span
                   class={last.metrics.crashesFound > 0
@@ -348,7 +358,9 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-primary">
+            <td
+              class="px-4 py-3 text-right align-top font-mono text-xs tabular-nums text-fg-primary"
+            >
               {#if last}
                 <div>{formatCompactCount(last.metrics.executions)}</div>
                 {#if last.metrics.execsPerSec !== null}
@@ -361,7 +373,9 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-primary">
+            <td
+              class="px-4 py-3 text-right align-top font-mono text-xs tabular-nums text-fg-primary"
+            >
               {#if last}
                 <div>
                   {formatCount(last.metrics.coverageEdges)}
@@ -377,7 +391,9 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-primary">
+            <td
+              class="px-4 py-3 text-right align-top font-mono text-xs tabular-nums text-fg-primary"
+            >
               {#if last}
                 <div>
                   {formatCorpusSummary(last.metrics.corpusFiles, last.metrics.corpusTotalBytes)}
@@ -392,7 +408,7 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-muted">
+            <td class="px-4 py-3 text-right align-top font-mono text-xs tabular-nums text-fg-muted">
               {#if last}
                 <Timestamp iso={last.finishedAt ?? last.startedAt ?? last.createdAt} />
               {:else}
@@ -408,20 +424,18 @@
   <section aria-labelledby="crashes-heading" class="space-y-4">
     <div class="flex flex-wrap items-end justify-between gap-3">
       <div>
-        <h2 id="crashes-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
-          Crashes
-        </h2>
+        <SectionHeading id="crashes-heading" title="Crashes" />
         <p class="mt-0.5 text-xs text-fg-secondary">
           Grouped by signature so recurring crashes across nights appear once.
         </p>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
         <SelectInput
           name="target"
           aria-label="Filter by target"
           size="sm"
-          class="min-h-9"
+          class="w-auto! min-h-9 max-w-full"
           value={selectedTarget}
           onchange={(event) => syncFilterUrl(event.currentTarget.value, selectedKind)}
         >
@@ -438,7 +452,7 @@
           name="kind"
           aria-label="Filter by kind"
           size="sm"
-          class="min-h-9"
+          class="w-auto! min-h-9 max-w-full"
           value={selectedKind}
           onchange={(event) => syncFilterUrl(selectedTarget, event.currentTarget.value)}
         >
@@ -462,46 +476,35 @@
           Reset
         </Button>
 
-        <nav
-          aria-label="Crash acknowledgement filter"
-          class="inline-flex rounded-control border border-border-default bg-canvas p-0.5 text-xs"
-        >
-          <a
-            id="crashes-tab-unacknowledged"
-            href={unackedTabHref}
-            aria-current={!showingAcked ? "page" : undefined}
-            class="inline-flex min-h-8 items-center gap-1.5 rounded-control px-3 font-medium
-                   text-fg-secondary transition-colors hover:text-fg-primary
-                   aria-[current=page]:bg-surface-elevated aria-[current=page]:text-fg-primary"
-          >
-            <span>Unacknowledged</span>
-            <span
-              class={`rounded-full px-1.5 py-px font-mono text-[11px] ${
-                unacked.length > 0
-                  ? "bg-status-error-bg text-status-error-text"
-                  : "bg-surface-elevated text-fg-muted"
-              }`}
-            >
-              {unacked.length}
-            </span>
-          </a>
-          <a
-            id="crashes-tab-acknowledged"
-            href={ackedTabHref}
-            aria-current={showingAcked ? "page" : undefined}
-            class="inline-flex min-h-8 items-center gap-1.5 rounded-control px-3 font-medium
-                   text-fg-secondary transition-colors hover:text-fg-primary
-                   aria-[current=page]:bg-surface-elevated aria-[current=page]:text-fg-primary"
-          >
-            <span>Acknowledged</span>
-            <span
-              class="rounded-full bg-surface-elevated px-1.5 py-px font-mono text-[11px]
-                     text-fg-muted"
-            >
-              {acked.length}
-            </span>
-          </a>
-        </nav>
+        <div bind:this={crashTabContainer}>
+          <SegmentedToggle
+            id="crashes-tab-filter"
+            label="Crash acknowledgement filter"
+            hideLabel
+            layout="wrap"
+            class="tabular-nums [@media(scripting:none)]:hidden"
+            options={crashTabOptions}
+            bind:value={() => data.crashesTab, handleCrashTabChange}
+          />
+          <noscript>
+            <nav aria-label="Crash acknowledgement filter" class="flex flex-wrap gap-2 text-xs">
+              <a
+                href={unackedTabHref}
+                aria-current={!showingAcked ? "page" : undefined}
+                class="text-fg-primary underline underline-offset-2"
+              >
+                Unacknowledged ({unacked.length})
+              </a>
+              <a
+                href={ackedTabHref}
+                aria-current={showingAcked ? "page" : undefined}
+                class="text-fg-primary underline underline-offset-2"
+              >
+                Acknowledged ({acked.length})
+              </a>
+            </nav>
+          </noscript>
+        </div>
       </div>
     </div>
 
@@ -536,7 +539,10 @@
         </Button>
       </div>
     {:else}
-      <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle bg-surface">
+      <ul
+        class="divide-y divide-border-subtle overflow-hidden rounded-card border
+               border-border-subtle bg-surface"
+      >
         {#each visibleCrashes as crash (crash.signature)}
           {@const isConfirming =
             !showingAcked &&
@@ -546,196 +552,196 @@
           {@const isSubmittingRow =
             ackState.kind === "submitting" &&
             ackState.artifactPublicId === crash.latestArtifactPublicId}
-          <li class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-            <div class="min-w-0 flex-1 space-y-1.5">
-              <div class="flex flex-wrap items-center gap-2">
-                <span
-                  class={[
-                    "rounded-control border px-2 py-0.5 font-mono text-xs",
-                    crashKindTone(crash.kind),
-                  ]}
-                >
-                  {crash.kind}
-                </span>
-                <a
-                  href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
-                  class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
-                         hover:underline"
-                >
-                  {crash.targetName}
-                </a>
-                <span class="font-mono text-xs text-fg-muted">
-                  {shortSignature(crash.signature)}
-                </span>
-                {#if crash.occurrenceCount > 1}
-                  <span
-                    class="rounded-control border border-status-warning-border
-                           bg-status-warning-bg px-2 py-0.5 font-mono text-[11px]
-                           text-status-warning-text"
-                  >
-                    Seen {crash.occurrenceCount}×
-                  </span>
-                {/if}
-              </div>
-
-              {#if crash.errorSummary}
-                <p class="font-mono text-xs text-fg-primary break-words">{crash.errorSummary}</p>
-              {/if}
-
-              <div
-                class="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs text-fg-muted"
-              >
-                <span>
-                  commit
+          <li>
+            <div class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+              <div class="min-w-0 grow basis-64 space-y-1.5 wrap-anywhere">
+                <div class="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    tone={crashKindStatusTone(crash.kind)}
+                    label={crash.kind}
+                    size="sm"
+                    live={false}
+                  />
                   <a
-                    href={`https://github.com/${data.project.repository}` +
-                      `/commit/${crash.latestCommitSha}`}
-                    rel="noreferrer"
-                    target="_blank"
+                    href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
+                    class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
+                           hover:underline"
+                  >
+                    {crash.targetName}
+                  </a>
+                  <span class="font-mono text-xs tabular-nums text-fg-muted">
+                    {shortSignature(crash.signature)}
+                  </span>
+                  {#if crash.occurrenceCount > 1}
+                    <StatusBadge
+                      tone="warning"
+                      label={`Seen ${crash.occurrenceCount}×`}
+                      size="sm"
+                      live={false}
+                    />
+                  {/if}
+                </div>
+
+                {#if crash.errorSummary}
+                  <p class="font-mono text-xs text-fg-primary break-words">{crash.errorSummary}</p>
+                {/if}
+
+                <div
+                  class="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs tabular-nums
+                         text-fg-muted"
+                >
+                  <span>
+                    commit
+                    <a
+                      href={`https://github.com/${data.project.repository}` +
+                        `/commit/${crash.latestCommitSha}`}
+                      rel="noreferrer"
+                      target="_blank"
+                      class="text-fg-secondary hover:text-fg-primary hover:underline"
+                    >
+                      {shortCommit(crash.latestCommitSha)}
+                    </a>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <a
+                    href={`/runs/${crash.latestRunId}#job-${crash.latestJobId}`}
                     class="text-fg-secondary hover:text-fg-primary hover:underline"
                   >
-                    {shortCommit(crash.latestCommitSha)}
+                    Run #{crash.latestRunId}
                   </a>
-                </span>
-                <span aria-hidden="true">·</span>
-                <a
-                  href={`/runs/${crash.latestRunId}#job-${crash.latestJobId}`}
-                  class="text-fg-secondary hover:text-fg-primary hover:underline"
+                  <span aria-hidden="true">·</span>
+                  <span>{formatBytes(crash.sizeBytes)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>last seen <Timestamp iso={crash.lastSeenAt} /></span>
+                  {#if crash.occurrenceCount > 1 && crash.firstSeenAt}
+                    <span aria-hidden="true">·</span>
+                    <span>first seen <Timestamp iso={crash.firstSeenAt} /></span>
+                  {/if}
+                  {#if crash.acknowledgedAt}
+                    <span aria-hidden="true">·</span>
+                    <span class="text-status-ok-text">
+                      acknowledged <Timestamp iso={crash.acknowledgedAt} />
+                    </span>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="flex max-w-full flex-wrap items-center gap-2">
+                <Button
+                  href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
+                  variant="secondary"
+                  size="sm"
+                  class="min-h-9"
+                  aria-label={`Inspect and reproduce ${crash.targetName} ${crash.kind} crash`}
                 >
-                  Run #{crash.latestRunId}
-                </a>
-                <span aria-hidden="true">·</span>
-                <span>{formatBytes(crash.sizeBytes)}</span>
-                <span aria-hidden="true">·</span>
-                <span>last seen <Timestamp iso={crash.lastSeenAt} /></span>
-                {#if crash.occurrenceCount > 1 && crash.firstSeenAt}
-                  <span aria-hidden="true">·</span>
-                  <span>first seen <Timestamp iso={crash.firstSeenAt} /></span>
-                {/if}
-                {#if crash.acknowledgedAt}
-                  <span aria-hidden="true">·</span>
-                  <span class="text-status-ok-text">
-                    acknowledged <Timestamp iso={crash.acknowledgedAt} />
-                  </span>
+                  Inspect &amp; reproduce
+                </Button>
+                {#if !showingAcked}
+                  <Button
+                    id={ackTriggerId(crash.latestArtifactPublicId)}
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    class="min-h-9"
+                    aria-expanded={isConfirming}
+                    disabled={isSubmittingAny || isConfirming}
+                    aria-label={`Acknowledge ${crash.targetName} ${crash.kind} crash`}
+                    onclick={() => openConfirm(crash.latestArtifactPublicId)}
+                  >
+                    Acknowledge
+                  </Button>
                 {/if}
               </div>
             </div>
 
-            <div class="flex shrink-0 flex-wrap items-center gap-2">
-              <Button
-                href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
-                variant="secondary"
-                size="sm"
-                class="min-h-9"
-                aria-label={`Inspect and reproduce ${crash.targetName} ${crash.kind} crash`}
+            {#if isConfirming}
+              <div
+                role="group"
+                aria-labelledby="acknowledge-prompt"
+                class="flex flex-wrap items-center justify-between gap-3 border-t
+                       border-border-subtle bg-surface-subtle px-5 py-3"
               >
-                Inspect &amp; reproduce
-              </Button>
-              {#if isConfirming}
-                <span class="text-xs text-fg-secondary">
+                <span id="acknowledge-prompt" class="text-xs font-medium text-fg-primary">
                   {acknowledgeConfirmPrompt(crash.occurrenceCount)}
                 </span>
-                <form
-                  method="POST"
-                  action="?/acknowledge"
-                  use:enhance={({ cancel }) => {
-                    if (ackState.kind === "submitting") {
-                      cancel();
-                      return;
-                    }
-                    const deletingId = crash.latestArtifactPublicId;
-                    const token = ++activeMutationToken;
-                    const submittedSlug = slug;
-                    const neighbors = captureDeleteFocusNeighbors(
-                      visibleCrashes.map((item) => item.latestArtifactPublicId),
-                      deletingId,
-                    );
-                    ackState = { kind: "submitting", artifactPublicId: deletingId };
-                    return async ({ result, update }) => {
-                      try {
-                        if (token !== activeMutationToken || slug !== submittedSlug) {
-                          return;
-                        }
-                        await update();
-                      } finally {
-                        if (token === activeMutationToken && slug === submittedSlug) {
-                          ackState = { kind: "idle" };
-                        }
-                      }
-                      if (
-                        result.type === "redirect" ||
-                        token !== activeMutationToken ||
-                        slug !== submittedSlug
-                      ) {
+                <div class="flex flex-wrap items-center gap-2">
+                  <form
+                    method="POST"
+                    action="?/acknowledge"
+                    use:enhance={({ cancel }) => {
+                      if (ackState.kind === "submitting") {
+                        cancel();
                         return;
                       }
-                      await tick();
-                      if (
-                        typeof document === "undefined" ||
-                        token !== activeMutationToken ||
-                        slug !== submittedSlug
-                      ) {
-                        return;
-                      }
-                      const candidateIds = deleteFocusCandidateIds(
-                        neighbors,
-                        result.type === "success" ? "deleted" : "retained",
-                        visibleCrashes[0]?.latestArtifactPublicId ?? null,
+                      const deletingId = crash.latestArtifactPublicId;
+                      const token = ++activeMutationToken;
+                      const submittedSlug = slug;
+                      const neighbors = captureDeleteFocusNeighbors(
+                        visibleCrashes.map((item) => item.latestArtifactPublicId),
+                        deletingId,
                       );
-                      for (const candidateId of candidateIds) {
-                        const trigger = document.getElementById(ackTriggerId(candidateId));
-                        if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
-                          trigger.focus();
+                      ackState = { kind: "submitting", artifactPublicId: deletingId };
+                      const isCurrent = () =>
+                        token === activeMutationToken && slug === submittedSlug;
+                      return async ({ result, update }) => {
+                        await applyCrashAcknowledgement({
+                          result,
+                          isCurrent,
+                          refreshAll,
+                          update,
+                          finish: () => {
+                            ackState = { kind: "idle" };
+                          },
+                        });
+                        if (result.type === "redirect" || !isCurrent()) {
                           return;
                         }
-                      }
-                      const fallbackTab = document.getElementById(
-                        showingAcked ? "crashes-tab-acknowledged" : "crashes-tab-unacknowledged",
-                      );
-                      if (fallbackTab instanceof HTMLElement) {
-                        fallbackTab.focus();
-                      }
-                    };
-                  }}
-                >
-                  <HiddenInput name="artifactPublicId" value={crash.latestArtifactPublicId} />
+                        await tick();
+                        if (!isCurrent()) {
+                          return;
+                        }
+                        const candidateIds = deleteFocusCandidateIds(
+                          neighbors,
+                          result.type === "success" ? "deleted" : "retained",
+                          visibleCrashes[0]?.latestArtifactPublicId ?? null,
+                        );
+                        for (const candidateId of candidateIds) {
+                          const trigger = document.getElementById(ackTriggerId(candidateId));
+                          if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
+                            trigger.focus();
+                            return;
+                          }
+                        }
+                        focusSelectedCrashTab();
+                      };
+                    }}
+                  >
+                    <HiddenInput name="artifactPublicId" value={crash.latestArtifactPublicId} />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      class="min-h-9"
+                      disabled={isSubmittingAny}
+                      aria-label={`Confirm acknowledge ${crash.targetName} ${crash.kind} crash`}
+                    >
+                      {isSubmittingRow ? "Acknowledging…" : "Confirm acknowledge"}
+                    </Button>
+                  </form>
                   <Button
-                    type="submit"
-                    variant="primary"
+                    id={ackCancelId(crash.latestArtifactPublicId)}
+                    type="button"
+                    variant="secondary"
                     size="sm"
                     class="min-h-9"
                     disabled={isSubmittingAny}
-                    aria-label={`Confirm acknowledge ${crash.targetName} ${crash.kind} crash`}
+                    onclick={() => cancelConfirm(crash.latestArtifactPublicId)}
                   >
-                    {isSubmittingRow ? "Acknowledging…" : "Confirm acknowledge"}
+                    Cancel
                   </Button>
-                </form>
-                <Button
-                  id={ackCancelId(crash.latestArtifactPublicId)}
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  class="min-h-9"
-                  disabled={isSubmittingAny}
-                  onclick={() => cancelConfirm(crash.latestArtifactPublicId)}
-                >
-                  Cancel
-                </Button>
-              {:else if !showingAcked}
-                <Button
-                  id={ackTriggerId(crash.latestArtifactPublicId)}
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  class="min-h-9"
-                  disabled={isSubmittingAny}
-                  aria-label={`Acknowledge ${crash.targetName} ${crash.kind} crash`}
-                  onclick={() => openConfirm(crash.latestArtifactPublicId)}
-                >
-                  Acknowledge
-                </Button>
-              {/if}
-            </div>
+                </div>
+              </div>
+            {/if}
           </li>
         {/each}
       </ul>
