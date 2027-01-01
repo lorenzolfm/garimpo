@@ -826,6 +826,7 @@
             live = null;
             liveAnnotations = null;
           }
+          lastSeq.clear();
           paused = false;
           streamGeneration += 1;
           statusAnnouncement =

@@ -144,8 +144,6 @@ async fn reflect_on_ci(context: &crate::cron::Context) -> Result<(), crate::cron
     Ok(())
 }
 
-pub const JOB_LOG_CHUNKS_RETENTION: std::time::Duration = std::time::Duration::from_hours(14 * 24);
-
 pub const PRUNE_JOB_LOG_CHUNKS_BATCH_ROWS_MAX: std::num::NonZeroU16 =
     std::num::NonZeroU16::new(1000).unwrap();
 
@@ -161,10 +159,8 @@ pub const PRUNE_JOB_LOG_CHUNKS: crate::cron::Cron = crate::cron::Cron::new(
         Box::pin(async move {
             let batch = || {
                 context.database.write(async |connection| {
-                    let before = connection.now().get() - JOB_LOG_CHUNKS_RETENTION;
                     database::queries::ci_runs::prune_expired_log_chunks(
                         connection,
-                        before,
                         PRUNE_JOB_LOG_CHUNKS_BATCH_ROWS_MAX,
                     )
                     .await
