@@ -399,9 +399,11 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
+    PAYLOAD_MISSING_REASON,
     WEBHOOK_STATUS_OPTIONS,
     formatPayloadBytes,
     formatWebhookPayload,
+    inspectDisabledReason,
     replayDisabledReason,
     resolveWebhookEventOptions,
     shortSha,
@@ -703,6 +705,7 @@
         {@const meta = webhookStatusMeta(delivery.status)}
         {@const runId = linkedRunId(delivery)}
         {@const disabledReason = replayDisabledReason(delivery)}
+        {@const inspectBlockedReason = inspectDisabledReason(delivery)}
         {@const sha = shortSha(delivery.headSha)}
         {@const isInspected = visibleInspectedDelivery?.delivery.deliveryId === delivery.deliveryId}
         {@const isInspecting = isDeliveryInspecting(inspectSubmissions, delivery.deliveryId)}
@@ -789,7 +792,7 @@
                     const deliveryId = delivery.deliveryId;
                     if (
                       destroyed ||
-                      disabledReason !== null ||
+                      inspectBlockedReason !== null ||
                       isDeliveryInspecting(inspectSubmissions, deliveryId) ||
                       inspectSubmissions.pendingTokens.size >= INSPECT_SUBMISSIONS_MAX
                     ) {
@@ -842,8 +845,8 @@
                     type="submit"
                     variant="secondary"
                     size="sm"
-                    disabled={disabledReason !== null || isInspecting}
-                    title={disabledReason ?? "Inspect stored webhook payload"}
+                    disabled={inspectBlockedReason !== null || isInspecting}
+                    title={inspectBlockedReason ?? "Inspect stored webhook payload"}
                     aria-expanded={isInspected}
                     aria-controls={isInspected ? payloadPanelId(delivery.deliveryId) : undefined}
                     aria-label={isInspecting
@@ -999,7 +1002,7 @@
                            text-fg-primary">{inspectedPrettyJson}</pre>
                 {:else}
                   <p class="text-xs text-fg-secondary">
-                    {disabledReason ?? "No raw payload is stored for this delivery."}
+                    {disabledReason ?? PAYLOAD_MISSING_REASON}
                   </p>
                 {/if}
               </div>

@@ -72,12 +72,26 @@ describe("webhook delivery helpers", () => {
 
   it("resolves webhook event options without duplicating presets", () => {
     assert.deepEqual(webhooks.resolveWebhookEventOptions(null), webhooks.WEBHOOK_EVENT_OPTIONS);
-    assert.deepEqual(webhooks.resolveWebhookEventOptions("   "), webhooks.WEBHOOK_EVENT_OPTIONS);
     assert.deepEqual(webhooks.resolveWebhookEventOptions("push"), webhooks.WEBHOOK_EVENT_OPTIONS);
     assert.deepEqual(webhooks.resolveWebhookEventOptions("workflow_run"), [
       ...webhooks.WEBHOOK_EVENT_OPTIONS,
       "workflow_run",
     ]);
+    assert.throws(() => webhooks.resolveWebhookEventOptions(" workflow_run "), /parsed filter/);
+    assert.throws(() => webhooks.resolveWebhookEventOptions(""), /parsed filter/);
+  });
+
+  it("blocks inspection only when no payload is stored", () => {
+    const stored = { status: "accepted", payloadAvailable: true, payloadExpired: false };
+    assert.equal(webhooks.inspectDisabledReason(stored), null);
+    assert.equal(
+      webhooks.inspectDisabledReason({ ...stored, payloadAvailable: false, payloadExpired: true }),
+      "Stored payload expired: the newest 500 are kept, for up to 7 days.",
+    );
+    assert.equal(
+      webhooks.inspectDisabledReason({ ...stored, payloadAvailable: false }),
+      webhooks.PAYLOAD_MISSING_REASON,
+    );
   });
 
   it("keeps the active filters in page links and bounds the cursor", () => {
