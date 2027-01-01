@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import { assertInvariant } from "$lib/invariant";
 
 export type WebhookDeliveryStatusName =
   | "accepted"
@@ -69,6 +70,20 @@ export const WEBHOOK_EVENT_OPTIONS: ReadonlyArray<string> = [
   "check_suite",
   "ping",
 ];
+
+export function resolveWebhookEventOptions(selectedEvent: string | null): ReadonlyArray<string> {
+  if (selectedEvent === null) {
+    return WEBHOOK_EVENT_OPTIONS;
+  }
+  assertInvariant(
+    parseWebhookEventFilter(selectedEvent) === selectedEvent,
+    `selected webhook event must be a parsed filter: ${JSON.stringify(selectedEvent)}`,
+  );
+  if (WEBHOOK_EVENT_OPTIONS.includes(selectedEvent)) {
+    return WEBHOOK_EVENT_OPTIONS;
+  }
+  return [...WEBHOOK_EVENT_OPTIONS, selectedEvent];
+}
 
 const VALID_STATUS_SET = new Set<string>(WEBHOOK_STATUS_OPTIONS.map((o) => o.value));
 
@@ -162,12 +177,26 @@ export function formatPayloadBytes(bytes: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+const PAYLOAD_EXPIRED_REASON = "Stored payload expired: the newest 500 are kept, for up to 7 days.";
+
+export const PAYLOAD_MISSING_REASON = "No raw payload is stored for this delivery.";
+
+export function inspectDisabledReason(delivery: WebhookDeliveryView): string | null {
+  if (delivery.payloadAvailable) {
+    return null;
+  }
+  if (delivery.payloadExpired) {
+    return PAYLOAD_EXPIRED_REASON;
+  }
+  return PAYLOAD_MISSING_REASON;
+}
+
 export function replayDisabledReason(delivery: WebhookDeliveryView): string | null {
   if (delivery.status === "invalid_signature") {
     return "Unverified payloads are never stored and cannot be replayed.";
   }
   if (delivery.payloadExpired) {
-    return "Stored payload expired: the newest 500 are kept, for up to 7 days.";
+    return PAYLOAD_EXPIRED_REASON;
   }
   if (!delivery.payloadAvailable) {
     return "Payload is not available for replay.";
