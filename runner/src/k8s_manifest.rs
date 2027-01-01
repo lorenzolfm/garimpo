@@ -78,7 +78,7 @@ pub struct K8sRunnerConfig {
     pub namespace: String,
     pub node_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority_class_name: Option<String>,
+    pub priority_class_name: Option<crate::spec::PriorityClassName>,
     pub pvc_name: String,
     pub run_as_user: std::num::NonZeroU32,
     pub run_as_group: std::num::NonZeroU32,
@@ -128,14 +128,6 @@ impl K8sRunnerConfig {
         if let Err(reason) = crate::spec::validate_dns_label(&self.pvc_name) {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "pvc_name",
-                reason: reason.to_owned(),
-            });
-        }
-        if let Some(name) = &self.priority_class_name
-            && let Err(reason) = crate::spec::validate_dns_subdomain(name)
-        {
-            return Err(crate::error::RunnerError::InvalidConfig {
-                field: "priority_class_name",
                 reason: reason.to_owned(),
             });
         }
@@ -568,6 +560,20 @@ mod tests {
     }
 
     #[test]
+    fn priority_class_uses_the_kubernetes_subdomain_limit_for_the_whole_name() {
+        let mut config = serde_json::to_value(crate::K8sRunnerConfig::default()).unwrap();
+        assert!(config.get("priority_class_name").is_none());
+        let name = "a".repeat(253);
+        config["priority_class_name"] = serde_json::json!(name);
+        let parsed: crate::K8sRunnerConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), config);
+        for invalid in ["batch-".to_owned(), "a".repeat(254)] {
+            config["priority_class_name"] = serde_json::json!(invalid);
+            assert!(serde_json::from_value::<crate::K8sRunnerConfig>(config.clone()).is_err());
+        }
+    }
+
+    #[test]
     fn priority_class_is_optional_for_both_kinds_of_batch_pod() {
         for kind in [crate::spec::RunKind::Fuzz, crate::spec::RunKind::Mutation] {
             let mut spec = sample_spec();
@@ -576,7 +582,7 @@ mod tests {
             let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
             assert!(manifest["spec"]["template"]["spec"].get("priorityClassName").is_none());
 
-            config.priority_class_name = Some("batch.low".to_owned());
+            config.priority_class_name = Some("batch.low".to_owned().try_into().unwrap());
             let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
             assert_eq!(manifest["spec"]["template"]["spec"]["priorityClassName"], "batch.low");
         }
@@ -669,15 +675,6 @@ mod tests {
             ..crate::k8s_manifest::K8sRunnerConfig::default()
         };
         assert!(bad_ns.validate().is_err());
-
-        let bad_priority = crate::k8s_manifest::K8sRunnerConfig {
-            priority_class_name: Some("batch-".to_owned()),
-            ..crate::k8s_manifest::K8sRunnerConfig::default()
-        };
-        assert!(matches!(
-            bad_priority.validate(),
-            Err(crate::error::RunnerError::InvalidConfig { field: "priority_class_name", .. })
-        ));
 
         let max_ttl = crate::k8s_manifest::K8sRunnerConfig {
             ttl_seconds_after_finished: crate::k8s_manifest::TTL_SECONDS_AFTER_FINISHED_MAX,

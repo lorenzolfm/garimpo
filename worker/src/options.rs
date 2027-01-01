@@ -1142,11 +1142,10 @@ fn parse_batch_config(
                     reason: "must not be empty",
                 });
             }
-            if let Some(name) = &batch_priority_class {
-                runner::spec::validate_dns_subdomain(name).map_err(|reason| {
-                    OptionError::Invalid { flag: "--batch-priority-class", reason }
-                })?;
-            }
+            let priority_class_name =
+                batch_priority_class.map(runner::PriorityClassName::try_from).transpose().map_err(
+                    |reason| OptionError::Invalid { flag: "--batch-priority-class", reason },
+                )?;
             if batch_image_pull_secrets.len() > runner::k8s_manifest::IMAGE_PULL_SECRETS_MAX {
                 return Err(OptionError::Invalid {
                     flag: "--batch-image-pull-secret",
@@ -1163,7 +1162,7 @@ fn parse_batch_config(
                 namespace,
                 node_name,
                 pvc_name,
-                priority_class_name: batch_priority_class,
+                priority_class_name,
                 image_pull_secrets: batch_image_pull_secrets,
             }
         },
@@ -1388,6 +1387,7 @@ mod tests {
             })
         );
 
+        let priority_class = format!("ci-batch.{}", "a".repeat(64));
         let mut k8s_args = REQUIRED.to_vec();
         k8s_args.extend([
             "--batch-backend",
@@ -1399,7 +1399,7 @@ mod tests {
             "--batch-pvc-name",
             "fuzz-pvc",
             "--batch-priority-class",
-            "ci-batch.low",
+            priority_class.as_str(),
             "--batch-image-pull-secret",
             "ghcr-pull",
             "--batch-image-pull-secret",
@@ -1413,7 +1413,7 @@ mod tests {
                     namespace: "fuzz-ns".to_owned(),
                     node_name: "worker-node-1".to_owned(),
                     pvc_name: "fuzz-pvc".to_owned(),
-                    priority_class_name: Some("ci-batch.low".to_owned()),
+                    priority_class_name: Some(priority_class.try_into().unwrap()),
                     image_pull_secrets: vec!["ghcr-pull".to_owned(), "mirror-pull".to_owned()],
                 },
                 data_dir: std::path::PathBuf::from("/var/lib/w/batch-data"),

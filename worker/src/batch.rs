@@ -140,7 +140,7 @@ impl BatchRunner {
                     namespace,
                     node_name,
                     pvc_name,
-                    priority_class_name.as_deref(),
+                    priority_class_name.as_ref(),
                     image_pull_secrets,
                 );
                 config.budget = budget;
@@ -252,7 +252,7 @@ pub enum BatchBackend {
         namespace: String,
         node_name: String,
         pvc_name: String,
-        priority_class_name: Option<String>,
+        priority_class_name: Option<runner::PriorityClassName>,
         image_pull_secrets: Vec<String>,
     },
     Podman {
@@ -265,14 +265,14 @@ fn k8s_config(
     namespace: &str,
     node_name: &str,
     pvc_name: &str,
-    priority_class_name: Option<&str>,
+    priority_class_name: Option<&runner::PriorityClassName>,
     image_pull_secrets: &[String],
 ) -> runner::K8sRunnerConfig {
     runner::K8sRunnerConfig {
         namespace: namespace.to_owned(),
         node_name: node_name.to_owned(),
         pvc_name: pvc_name.to_owned(),
-        priority_class_name: priority_class_name.map(str::to_owned),
+        priority_class_name: priority_class_name.cloned(),
         image_pull_secrets: image_pull_secrets.to_vec(),
         ..runner::K8sRunnerConfig::default()
     }
@@ -346,7 +346,7 @@ pub async fn run_batch_command(
                 namespace,
                 node_name,
                 pvc_name,
-                priority_class_name.as_deref(),
+                priority_class_name.as_ref(),
                 image_pull_secrets,
             );
             let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
