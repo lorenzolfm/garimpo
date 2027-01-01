@@ -593,7 +593,7 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
 
 pub(crate) async fn run_nix_capture(
     nix_binary: &str,
-    args: &[String],
+    args: &[impl AsRef<std::ffi::OsStr>],
     cwd: &std::path::Path,
     env: &[(String, String)],
     max_stdout: usize,
@@ -649,6 +649,56 @@ pub(crate) async fn run_nix_capture(
     }
 }
 
+#[derive(Clone, Copy)]
+enum NixQuery {
+    EvalChecks { impure: bool, expression: &'static str },
+    BuildOutputs { impure: bool },
+    Closure,
+    DumpPath,
+}
+
+fn build_nix_args<'a>(
+    query: NixQuery,
+    store_uri: Option<&'a str>,
+    positional: &'a [String],
+) -> Vec<&'a str> {
+    assert_ne!(positional.len(), 0);
+    let (flags, impure, apply): (&[&str], _, _) = match query {
+        NixQuery::EvalChecks { impure, expression } => (
+            &["nix-command flakes", "eval", "--json", "--no-write-lock-file"],
+            impure,
+            Some(expression),
+        ),
+        NixQuery::BuildOutputs { impure } => {
+            (&["nix-command flakes", "path-info", "--json", "--no-write-lock-file"], impure, None)
+        },
+        NixQuery::Closure => (&["nix-command", "path-info", "--recursive", "--json"], false, None),
+        NixQuery::DumpPath => (&["nix-command", "store", "dump-path"], false, None),
+    };
+    let capacity = 2
+        + flags.len()
+        + usize::from(impure)
+        + store_uri.map_or(0, |_| 2)
+        + apply.map_or(0, |_| 2)
+        + positional.len();
+    let mut args = Vec::with_capacity(capacity);
+    args.push("--extra-experimental-features");
+    args.extend_from_slice(flags);
+    if impure {
+        args.push("--impure");
+    }
+    if let Some(uri) = store_uri {
+        args.extend(["--store", uri]);
+    }
+    if let Some(expression) = apply {
+        args.extend(["--apply", expression]);
+    }
+    args.push("--");
+    args.extend(positional.iter().map(String::as_str));
+    assert_eq!(args.len(), capacity);
+    args
+}
+
 pub async fn discover_output_paths(
     source: &std::path::Path,
     command: &[String],
@@ -696,12 +746,9 @@ pub async fn discover_output_paths(
                 (format!("{flake_ref}#checks.{target_system}"), CHECKS_OUTPUTS_APPLY_EXPR)
             };
             let args = build_nix_args(
-                "nix-command flakes",
-                &["eval", "--json", "--no-write-lock-file"],
-                invocation.impure,
+                NixQuery::EvalChecks { impure: invocation.impure, expression: expr },
                 invocation.store_uri.as_deref(),
-                &["--apply", expr],
-                &[attr.as_str()],
+                std::slice::from_ref(&attr),
             );
 
             let (status, stdout, stderr) = run_nix_capture(
@@ -762,11 +809,8 @@ pub async fn discover_output_paths(
             }
             if paths.is_empty() && !installables.is_empty() {
                 let args = build_nix_args(
-                    "nix-command flakes",
-                    &["path-info", "--json", "--no-write-lock-file"],
-                    invocation.impure,
+                    NixQuery::BuildOutputs { impure: invocation.impure },
                     invocation.store_uri.as_deref(),
-                    &[],
                     installables,
                 );
                 let (status, stdout, stderr) = run_nix_capture(
@@ -824,14 +868,7 @@ pub async fn query_closure_info(
         if shutdown.is_cancelled() {
             return Err("cancelled by worker shutdown".to_owned());
         }
-        let args = build_nix_args(
-            "nix-command",
-            &["path-info", "--recursive", "--json"],
-            false,
-            invocation.store_uri.as_deref(),
-            &[],
-            batch,
-        );
+        let args = build_nix_args(NixQuery::Closure, invocation.store_uri.as_deref(), batch);
 
         let (status, stdout, stderr) = run_nix_capture(
             &invocation.nix_binary,
@@ -1143,37 +1180,6 @@ fn compress_nar_blocking(
     Ok(CompressedNar { temp_file: file_guard, file_sha256, file_size })
 }
 
-fn build_nix_args(
-    experimental_features: &str,
-    subcommand_args: &[&str],
-    impure: bool,
-    store_uri: Option<&str>,
-    extra_args: &[&str],
-    positional: &[impl AsRef<str>],
-) -> Vec<String> {
-    let capacity = 3
-        + subcommand_args.len()
-        + usize::from(impure)
-        + store_uri.map_or(0, |_| 2)
-        + extra_args.len()
-        + positional.len();
-    let mut args = Vec::with_capacity(capacity);
-    args.push("--extra-experimental-features".to_owned());
-    args.push(experimental_features.to_owned());
-    args.extend(subcommand_args.iter().map(|arg| (*arg).to_owned()));
-    if impure {
-        args.push("--impure".to_owned());
-    }
-    if let Some(uri) = store_uri {
-        args.push("--store".to_owned());
-        args.push(uri.to_owned());
-    }
-    args.extend(extra_args.iter().map(|arg| (*arg).to_owned()));
-    args.push("--".to_owned());
-    args.extend(positional.iter().map(|arg| arg.as_ref().to_owned()));
-    args
-}
-
 async fn select_until_shutdown_or_deadline<T>(
     shutdown: &tokio_util::sync::CancellationToken,
     deadline: tokio::time::Instant,
@@ -1217,17 +1223,11 @@ async fn dump_and_compress(
     assert!(info.nar_size > 0);
     assert!(info.nar_size <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
 
-    let args = build_nix_args(
-        "nix-command",
-        &["store", "dump-path"],
-        false,
-        store_uri,
-        &[],
-        &[info.store_path.as_str()],
-    );
+    let args =
+        build_nix_args(NixQuery::DumpPath, store_uri, std::slice::from_ref(&info.store_path));
     let mut command = tokio::process::Command::new(nix_binary);
     command
-        .args(&args)
+        .args(args)
         .env_clear()
         .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
         .stdin(std::process::Stdio::null())
@@ -3524,17 +3524,15 @@ mod tests {
 
     #[test]
     fn build_nix_args_preserves_exact_flag_and_positional_order() {
+        let attribute = [".#checks.x86_64-linux".to_owned()];
         let eval_args = super::build_nix_args(
-            "nix-command flakes",
-            &["eval", "--json", "--no-write-lock-file"],
-            true,
+            super::NixQuery::EvalChecks { impure: true, expression: "x: x" },
             Some("local?root=/tmp/store"),
-            &["--apply", "x: x"],
-            &[".#checks.x86_64-linux"],
+            &attribute,
         );
         assert_eq!(
             eval_args,
-            vec![
+            [
                 "--extra-experimental-features",
                 "nix-command flakes",
                 "eval",
@@ -3550,18 +3548,15 @@ mod tests {
             ]
         );
 
-        let installables = vec![".#a".to_owned(), ".#b".to_owned()];
+        let installables = [".#a".to_owned(), "--impure".to_owned()];
         let build_args = super::build_nix_args(
-            "nix-command flakes",
-            &["path-info", "--json", "--no-write-lock-file"],
-            false,
+            super::NixQuery::BuildOutputs { impure: false },
             None,
-            &[],
             &installables,
         );
         assert_eq!(
             build_args,
-            vec![
+            [
                 "--extra-experimental-features",
                 "nix-command flakes",
                 "path-info",
@@ -3569,22 +3564,15 @@ mod tests {
                 "--no-write-lock-file",
                 "--",
                 ".#a",
-                ".#b",
+                "--impure",
             ]
         );
 
-        let batch = vec!["/nix/store/11111111111111111111111111111111-a".to_owned()];
-        let closure_args = super::build_nix_args(
-            "nix-command",
-            &["path-info", "--recursive", "--json"],
-            false,
-            Some("daemon"),
-            &[],
-            &batch,
-        );
+        let batch = ["/nix/store/11111111111111111111111111111111-a".to_owned()];
+        let closure_args = super::build_nix_args(super::NixQuery::Closure, Some("daemon"), &batch);
         assert_eq!(
             closure_args,
-            vec![
+            [
                 "--extra-experimental-features",
                 "nix-command",
                 "path-info",
@@ -3597,17 +3585,11 @@ mod tests {
             ]
         );
 
-        let dump_args = super::build_nix_args(
-            "nix-command",
-            &["store", "dump-path"],
-            false,
-            None,
-            &[],
-            &["/nix/store/22222222222222222222222222222222-b"],
-        );
+        let path = ["/nix/store/22222222222222222222222222222222-b".to_owned()];
+        let dump_args = super::build_nix_args(super::NixQuery::DumpPath, None, &path);
         assert_eq!(
             dump_args,
-            vec![
+            [
                 "--extra-experimental-features",
                 "nix-command",
                 "store",
@@ -3618,7 +3600,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn select_until_shutdown_or_deadline_handles_completion_shutdown_and_timeout() {
         let store_path = "/nix/store/11111111111111111111111111111111-demo";
         let shutdown = tokio_util::sync::CancellationToken::new();
@@ -3633,27 +3615,27 @@ mod tests {
         .await;
         assert_eq!(completed, Ok(42));
 
-        let cancelled = tokio_util::sync::CancellationToken::new();
-        cancelled.cancel();
-        let cancelled_err = super::select_until_shutdown_or_deadline(
-            &cancelled,
-            deadline,
-            store_path,
-            "compressing NAR",
-            async { 42_u32 },
-        )
-        .await;
-        assert_eq!(cancelled_err, Err(super::CANCELLED_ERROR.to_owned()));
-
-        let expired = tokio::time::Instant::now();
         let timeout_err = super::select_until_shutdown_or_deadline(
             &shutdown,
-            expired,
+            deadline,
             store_path,
             "finalizing compressed NAR",
             std::future::pending::<()>(),
         )
         .await;
         assert_eq!(timeout_err, Err(format!("{store_path}: finalizing compressed NAR timed out")));
+
+        let ready = || {
+            super::select_until_shutdown_or_deadline(
+                &shutdown,
+                deadline,
+                store_path,
+                "compressing NAR",
+                std::future::ready(()),
+            )
+        };
+        assert_eq!(ready().await, Err(format!("{store_path}: compressing NAR timed out")));
+        shutdown.cancel();
+        assert_eq!(ready().await, Err(super::CANCELLED_ERROR.to_owned()));
     }
 }
