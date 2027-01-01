@@ -216,6 +216,7 @@ fn sample_k8s_spec() -> runner::RunSpec {
         deadline_seconds: nonzero(3_600),
         data_mount_path: "/data".to_owned(),
         seed_corpus_dir: None,
+        dictionary: None,
     }
 }
 

@@ -1,0 +1,8 @@
+StorePath: /nix/store/bad
+URL: nar/notvalid.nar.zst
+NarHash: sha256:zzzz
+NarSize: -5
+References: invalid_ref
+Deriver: not-a-drv
+CA: invalid
+Sig: bad

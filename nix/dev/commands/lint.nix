@@ -24,6 +24,7 @@ let
   unscanned = {
     extensions = [
       "css"
+      "dict"
       "html"
       "js"
       "json"

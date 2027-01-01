@@ -809,6 +809,7 @@ mod tests {
             deadline_seconds: std::num::NonZeroU32::new(30).unwrap(),
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: None,
+            dictionary: None,
         };
         let handle1 = local.submit(&spec1).await.unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);

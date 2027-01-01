@@ -66,6 +66,10 @@ pub fn run(data: &[u8]) {
                     assert!(dir.starts_with('/'));
                     assert!(dir.len() <= project_config::CONTAINER_PATH_MAX_LEN);
                 }
+                if let Some(dict) = target.dictionary() {
+                    assert!(dict.starts_with('/'));
+                    assert!(dict.len() <= project_config::CONTAINER_PATH_MAX_LEN);
+                }
                 if let Some(max_len) = target.max_len() {
                     assert!(max_len >= project_config::MAX_LEN_MIN);
                     assert!(max_len <= project_config::MAX_LEN_MAX);

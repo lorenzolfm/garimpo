@@ -1,3 +1,4 @@
+pub mod protocol;
 mod read;
 mod write;
 pub use self::read::AgendaSlotSummary;

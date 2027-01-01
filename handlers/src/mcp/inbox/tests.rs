@@ -87,7 +87,8 @@ fn every_state_of_the_page_can_be_asked_for_by_its_own_name() {
         let Ok(state) = crate::proto::InboxState::try_from(raw) else { break };
         states.push(state.as_str_name().trim_start_matches("INBOX_STATE_").to_lowercase());
     }
-    let mut names = features::inbox::item::State::ALL.map(crate::mcp::inbox::state_name);
+    let mut names =
+        features::inbox::item::State::ALL.map(features::mcp::protocol::inbox::state_name);
     names.sort_unstable();
     states.sort_unstable();
     assert_eq!(names[..], states[..]);
@@ -95,15 +96,11 @@ fn every_state_of_the_page_can_be_asked_for_by_its_own_name() {
 
 #[test]
 fn a_state_chooses_its_tray_and_a_wrong_tray_is_refused() {
-    let asked = |raw: serde_json::Value| {
-        let arguments =
-            crate::mcp::inbox::arguments(raw).unwrap_or_else(|_| panic!("the arguments parse"));
-        crate::mcp::inbox::parse_list(&arguments)
-    };
+    let asked = features::mcp::protocol::inbox::parse_list;
     let tray = |raw| asked(raw).map(|asked| asked.tray).ok();
     assert_eq!(tray(serde_json::json!({})), Some(features::inbox::item::Tray::NeedsYou));
     for state in features::inbox::item::State::ALL {
-        let name = crate::mcp::inbox::state_name(state);
+        let name = features::mcp::protocol::inbox::state_name(state);
         assert_eq!(tray(serde_json::json!({ "state": name })), Some(state.tray()));
     }
     let both = serde_json::json!({ "state": "filed", "tray": "in_flight" });
@@ -119,7 +116,7 @@ fn a_state_chooses_its_tray_and_a_wrong_tray_is_refused() {
         ),
         (serde_json::json!({ "limit": 51 }), "limit must be in 1..=50"),
     ] {
-        let Err(crate::mcp::tools::ToolCallError::InvalidArguments(found)) = asked(raw) else {
+        let Err(found) = asked(raw) else {
             panic!("{message}");
         };
         assert_eq!(found, message);

@@ -1,0 +1,17 @@
+[project]
+slug = "BAD SLUG"
+repo_url = "http://insecure.example/repo"
+default_branch = ""
+
+[[triggers.schedules]]
+cron = "* * * * *"
+time_zone = "Invalid/Zone"
+
+[[fuzz_targets]]
+name = "dup"
+image = "-bad"
+binary = "relative/bin"
+seed_corpus_dir = "/corpus/../escape"
+default_duration_seconds = 1
+cpu_millicores = 1
+memory_mib = 1

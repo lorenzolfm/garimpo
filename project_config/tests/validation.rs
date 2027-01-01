@@ -882,6 +882,7 @@ image = "https://ghcr.io/org/app:main"
 binary = "relative/path"
 nix_flake_attr = "has space"
 seed_corpus_dir = "/corpus/../escape"
+dictionary = "dict/relative.dict"
 default_duration_seconds = 60
 cpu_millicores = 500
 memory_mib = 256
@@ -937,6 +938,10 @@ memory_mib = 256
             project_config::ValidationError::InvalidSeedCorpusDir {
                 path: String::from("fuzz_targets[0].seed_corpus_dir"),
                 value: String::from("/corpus/../escape"),
+            },
+            project_config::ValidationError::InvalidDictionaryPath {
+                path: String::from("fuzz_targets[0].dictionary"),
+                value: String::from("dict/relative.dict"),
             },
             project_config::ValidationError::InvalidTargetName {
                 path: String::from("mutation_targets[0].name"),

@@ -24,9 +24,9 @@ pub const SWEEP_ALL_TRANSACTIONS_MAX: u16 =
 const RECENT_DAYS_MAX: u16 = 7;
 const CARGO_SCAN_CHECKS_MAX: usize = 16;
 const CARGO_LOG_SCAN_BYTES_MAX: usize = 512 * 1024;
-const CARGO_LOG_LINE_BYTES_MAX: usize = 4_096;
+pub const CARGO_LOG_LINE_BYTES_MAX: usize = 4_096;
 const CARGO_LOG_BUILDS_MAX: usize = 64;
-const CARGO_LOG_COMMANDS_MAX: usize = 256;
+pub const CARGO_LOG_COMMANDS_MAX: usize = 256;
 
 const CHECK_BUDGET_SECONDS: f64 = 300.0;
 const LOW: database::types::insights::OptionEffort = database::types::insights::OptionEffort::Low;
@@ -1468,10 +1468,110 @@ fn parse_finished_seconds(body: &str) -> Option<f64> {
 }
 
 #[derive(Default)]
-struct CargoScan {
-    restored: Vec<CargoCommandRun>,
-    slowest: Option<(String, f64)>,
-    builds: derivations::BuildLog,
+pub struct CargoScan {
+    pub restored: Vec<CargoCommandRun>,
+    pub slowest: Option<(String, f64)>,
+    pub builds: derivations::BuildLog,
+}
+
+pub struct CargoLogScanner {
+    remaining_bytes: usize,
+    completed_commands: usize,
+    tails: std::collections::BTreeMap<database::types::JobLogStream, String>,
+    builds: std::collections::BTreeMap<String, CargoBuildState>,
+    scan: CargoScan,
+    ended_at: Option<time::OffsetDateTime>,
+}
+
+impl Default for CargoLogScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CargoLogScanner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            remaining_bytes: CARGO_LOG_SCAN_BYTES_MAX,
+            completed_commands: 0,
+            tails: std::collections::BTreeMap::new(),
+            builds: std::collections::BTreeMap::new(),
+            scan: CargoScan::default(),
+            ended_at: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.remaining_bytes == 0 || self.completed_commands >= CARGO_LOG_COMMANDS_MAX
+    }
+
+    pub fn append_text(&mut self, stream: database::types::JobLogStream, raw: &str) {
+        self.append(stream, raw, time::OffsetDateTime::UNIX_EPOCH);
+    }
+
+    fn append(
+        &mut self,
+        stream: database::types::JobLogStream,
+        raw: &str,
+        at: time::OffsetDateTime,
+    ) {
+        if self.is_full() {
+            return;
+        }
+        self.ended_at = Some(at);
+        let slice_len = raw.len().min(self.remaining_bytes);
+        let cut = raw.floor_char_boundary(slice_len);
+        self.remaining_bytes -= slice_len;
+        let mut buffer = self.tails.remove(&stream).unwrap_or_default();
+        buffer.push_str(&raw[..cut]);
+
+        let mut start = 0;
+        while start < buffer.len() && self.completed_commands < CARGO_LOG_COMMANDS_MAX {
+            let Some(rel_end) = buffer[start..].find('\n') else {
+                break;
+            };
+            let end = start + rel_end;
+            process_cargo_log_line(
+                stream,
+                &buffer[start..end],
+                at,
+                &mut self.builds,
+                &mut self.completed_commands,
+                &mut self.scan,
+            );
+            start = end + 1;
+        }
+        let remainder = &buffer[start..];
+        if !remainder.is_empty() {
+            let keep = remainder.ceil_char_boundary(CARGO_LOG_LINE_BYTES_MAX + 1);
+            assert!(keep <= CARGO_LOG_LINE_BYTES_MAX + 4);
+            assert_eq!(keep > CARGO_LOG_LINE_BYTES_MAX, remainder.len() > CARGO_LOG_LINE_BYTES_MAX);
+            self.tails.insert(stream, remainder[..keep].to_owned());
+        }
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> CargoScan {
+        for (stream, tail) in self.tails {
+            if let Some(ended_at) = self.ended_at
+                && !tail.is_empty()
+            {
+                process_cargo_log_line(
+                    stream,
+                    &tail,
+                    ended_at,
+                    &mut self.builds,
+                    &mut self.completed_commands,
+                    &mut self.scan,
+                );
+            }
+        }
+        assert!(self.builds.len() <= CARGO_LOG_BUILDS_MAX);
+        assert!(self.scan.restored.len() <= CARGO_LOG_COMMANDS_MAX);
+        self.scan
+    }
 }
 
 fn process_cargo_log_line(
@@ -1573,71 +1673,15 @@ fn process_cargo_log_line(
 }
 
 fn scan_cargo_log(chunks: &[database::queries::insights::JobLogChunkForScan]) -> CargoScan {
-    let mut remaining_bytes = CARGO_LOG_SCAN_BYTES_MAX;
-    let mut completed_commands: usize = 0;
-    let mut tails: std::collections::BTreeMap<database::types::JobLogStream, String> =
-        std::collections::BTreeMap::new();
-    let mut builds: std::collections::BTreeMap<String, CargoBuildState> =
-        std::collections::BTreeMap::new();
-    let mut scan = CargoScan::default();
-    let mut ended_at = None;
-
+    let mut scanner = CargoLogScanner::new();
     for chunk in chunks {
-        if remaining_bytes == 0 || completed_commands >= CARGO_LOG_COMMANDS_MAX {
+        if scanner.is_full() {
             break;
         }
-        ended_at = Some(chunk.created_at);
         let raw = String::from_utf8_lossy(chunk.data.as_bytes());
-        let slice_len = raw.len().min(remaining_bytes);
-        let mut cut = slice_len;
-        while cut > 0 && !raw.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        remaining_bytes -= cut;
-        let mut buffer = tails.remove(&chunk.stream).unwrap_or_default();
-        buffer.push_str(&raw[..cut]);
-
-        let mut start = 0;
-        while start < buffer.len() && completed_commands < CARGO_LOG_COMMANDS_MAX {
-            let Some(rel_end) = buffer[start..].find('\n') else {
-                break;
-            };
-            let end = start + rel_end;
-            process_cargo_log_line(
-                chunk.stream,
-                &buffer[start..end],
-                chunk.created_at,
-                &mut builds,
-                &mut completed_commands,
-                &mut scan,
-            );
-            start = end + 1;
-        }
-        let remainder = &buffer[start..];
-        let keep = remainder.len().min(CARGO_LOG_LINE_BYTES_MAX + 1);
-        let mut keep_cut = keep;
-        while keep_cut > 0 && !remainder.is_char_boundary(keep_cut) {
-            keep_cut -= 1;
-        }
-        tails.insert(chunk.stream, remainder[..keep_cut].to_owned());
+        scanner.append(chunk.stream, &raw, chunk.created_at);
     }
-    for (stream, tail) in tails {
-        if let Some(ended_at) = ended_at
-            && !tail.is_empty()
-        {
-            process_cargo_log_line(
-                stream,
-                &tail,
-                ended_at,
-                &mut builds,
-                &mut completed_commands,
-                &mut scan,
-            );
-        }
-    }
-    assert!(builds.len() <= CARGO_LOG_BUILDS_MAX);
-    assert!(scan.restored.len() <= CARGO_LOG_COMMANDS_MAX);
-    scan
+    scanner.finish()
 }
 
 fn longest_checks(
@@ -2594,6 +2638,22 @@ mod tests {
             super::recheck::judge_check(&inputs, &findings, &confirmed, &card),
             database::queries::insights::RecheckVerdict::Confirmed
         );
+    }
+
+    #[test]
+    fn cargo_log_limits_count_bytes_even_across_a_split_utf8_character() {
+        let stream = database::types::JobLogStream::Stderr;
+        let mut scanner = super::CargoLogScanner::new();
+        let command = format!("{:width$}🦀", "cargo test", width = super::CARGO_LOG_LINE_BYTES_MAX);
+        scanner.append_text(stream, &command);
+        scanner.append_text(stream, "\nFinished `test` profile [debug] target(s) in 1s\n");
+        assert_eq!(scanner.finish().slowest, None);
+
+        let mut scanner = super::CargoLogScanner::new();
+        scanner.append_text(stream, &"a".repeat(super::CARGO_LOG_SCAN_BYTES_MAX - 1));
+        assert!(!scanner.is_full());
+        scanner.append_text(stream, "é");
+        assert!(scanner.is_full());
     }
 
     #[test]

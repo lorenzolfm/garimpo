@@ -21,25 +21,6 @@ pub(crate) enum InboxTool {
     Get,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListInboxArgs {
-    project: Option<String>,
-    kind: Option<String>,
-    grade: Option<String>,
-    tray: Option<String>,
-    state: Option<String>,
-    offset: Option<u32>,
-    limit: Option<u32>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GetInboxItemArgs {
-    kind: String,
-    id: String,
-}
-
 #[derive(serde::Serialize)]
 pub(crate) struct InboxItemOutput {
     pub(crate) kind: &'static str,
@@ -287,48 +268,6 @@ pub(crate) struct GetInboxItemOutput {
     pub(crate) fix: Option<InboxFixOutput>,
 }
 
-const fn kind_name(kind: features::inbox::item::Kind) -> &'static str {
-    match kind {
-        features::inbox::item::Kind::Insight => "insight",
-    }
-}
-
-const fn grade_name(grade: features::grade::Grade) -> &'static str {
-    match grade {
-        features::grade::Grade::Low => "low",
-        features::grade::Grade::Medium => "medium",
-        features::grade::Grade::High => "high",
-        features::grade::Grade::Critical => "critical",
-    }
-}
-
-const fn tray_name(tray: features::inbox::item::Tray) -> &'static str {
-    match tray {
-        features::inbox::item::Tray::NeedsYou => "needs_you",
-        features::inbox::item::Tray::InFlight => "in_flight",
-        features::inbox::item::Tray::Snoozed => "snoozed",
-        features::inbox::item::Tray::Done => "done",
-    }
-}
-
-pub(crate) const fn state_name(state: features::inbox::item::State) -> &'static str {
-    match state {
-        features::inbox::item::State::GotWorse => "got_worse",
-        features::inbox::item::State::NotFixed => "not_fixed",
-        features::inbox::item::State::CheckNow => "check_now",
-        features::inbox::item::State::CantTell => "cant_tell",
-        features::inbox::item::State::Suggested => "suggested",
-        features::inbox::item::State::Filed => "filed",
-        features::inbox::item::State::Measuring => "measuring",
-        features::inbox::item::State::Verifying => "verifying",
-        features::inbox::item::State::Fixed => "fixed",
-        features::inbox::item::State::Snoozed => "snoozed",
-        features::inbox::item::State::Stopped => "stopped",
-        features::inbox::item::State::Resolved => "resolved",
-        features::inbox::item::State::Dismissed => "dismissed",
-    }
-}
-
 const fn origin_name(origin: features::inbox::detail::Origin) -> &'static str {
     match origin {
         features::inbox::detail::Origin::Rules => "rules",
@@ -390,7 +329,10 @@ pub(crate) const fn summary(tool: InboxTool) -> &'static str {
 }
 
 pub(crate) fn tool_input_schema(tool: InboxTool) -> serde_json::Value {
-    let kinds = features::inbox::item::Kind::ALL.map(kind_name);
+    let kinds = features::inbox::item::Kind::ALL.map(features::mcp::protocol::inbox::kind_name);
+    let grades = features::grade::Grade::ALL.map(features::mcp::protocol::inbox::grade_name);
+    let trays = features::inbox::item::Tray::ALL.map(features::mcp::protocol::inbox::tray_name);
+    let states = features::inbox::item::State::ALL.map(features::mcp::protocol::inbox::state_name);
     match tool {
         InboxTool::List => serde_json::json!({
             "type": "object",
@@ -407,17 +349,17 @@ pub(crate) fn tool_input_schema(tool: InboxTool) -> serde_json::Value {
                 },
                 "grade": {
                     "type": "string",
-                    "enum": features::grade::Grade::ALL.map(grade_name),
+                    "enum": grades,
                     "description": "Filter by grade."
                 },
                 "tray": {
                     "type": "string",
-                    "enum": features::inbox::item::Tray::ALL.map(tray_name),
+                    "enum": trays,
                     "description": "Tray to list (default needs_you, or the tray of state)."
                 },
                 "state": {
                     "type": "string",
-                    "enum": features::inbox::item::State::ALL.map(state_name),
+                    "enum": states,
                     "description": "Filter by state. Each state belongs to one tray."
                 },
                 "offset": {
@@ -450,73 +392,6 @@ pub(crate) fn tool_input_schema(tool: InboxTool) -> serde_json::Value {
             }
         }),
     }
-}
-
-fn invalid(message: impl Into<String>) -> crate::mcp::tools::ToolCallError {
-    crate::mcp::tools::ToolCallError::InvalidArguments(message.into())
-}
-
-fn one_of<T: Copy, const N: usize>(
-    field: &str,
-    all: [T; N],
-    name: fn(T) -> &'static str,
-    raw: &str,
-) -> Result<T, crate::mcp::tools::ToolCallError> {
-    all.into_iter()
-        .find(|value| name(*value) == raw)
-        .ok_or_else(|| invalid(format!("{field} must be one of: {}", all.map(name).join(", "))))
-}
-
-fn parse_kind(raw: &str) -> Result<features::inbox::item::Kind, crate::mcp::tools::ToolCallError> {
-    one_of("kind", features::inbox::item::Kind::ALL, kind_name, raw)
-}
-
-fn parse_list(
-    args: &ListInboxArgs,
-) -> Result<features::inbox::Asked, crate::mcp::tools::ToolCallError> {
-    let kind = args.kind.as_deref().map(parse_kind).transpose()?;
-    let grade = args
-        .grade
-        .as_deref()
-        .map(|raw| one_of("grade", features::grade::Grade::ALL, grade_name, raw))
-        .transpose()?;
-    let state = args
-        .state
-        .as_deref()
-        .map(|raw| one_of("state", features::inbox::item::State::ALL, state_name, raw))
-        .transpose()?;
-    let tray = args
-        .tray
-        .as_deref()
-        .map(|raw| one_of("tray", features::inbox::item::Tray::ALL, tray_name, raw))
-        .transpose()?;
-    let tray = match (tray, state) {
-        (Some(tray), Some(state)) if state.tray() != tray => {
-            return Err(invalid(format!(
-                "state {} is in the tray {}, not in {}",
-                state_name(state),
-                tray_name(state.tray()),
-                tray_name(tray)
-            )));
-        },
-        (Some(tray), _) => tray,
-        (None, Some(state)) => state.tray(),
-        (None, None) => features::inbox::item::Tray::NeedsYou,
-    };
-    let project =
-        args.project.as_deref().map(crate::mcp::tools::parse_project_filter).transpose()?;
-    let skip = usize::try_from(args.offset.unwrap_or_default())
-        .map_err(|_| invalid("offset is too large"))?;
-    let take = crate::mcp::tools::parse_page_limit(args.limit)?.get().into();
-    Ok(features::inbox::Asked { tray, project, kind, grade, state, skip, take })
-}
-
-fn parse_id(
-    args: &GetInboxItemArgs,
-) -> Result<features::inbox::item::ItemId, crate::mcp::tools::ToolCallError> {
-    let kind = parse_kind(&args.kind)?;
-    features::inbox::item::ItemId::parse(kind, &args.id)
-        .ok_or_else(|| invalid(format!("id isn't an id of the kind {}", kind_name(kind))))
 }
 
 pub(crate) fn short(text: String) -> String {
@@ -568,14 +443,14 @@ fn absolute(base_url: Option<&str>, url: &str) -> String {
 
 fn map_item(item: features::inbox::item::Item, base_url: Option<&str>) -> InboxItemOutput {
     InboxItemOutput {
-        kind: kind_name(item.id.kind()),
+        kind: features::mcp::protocol::inbox::kind_name(item.id.kind()),
         url: absolute(base_url, &item.id.path()),
         id: item.id.text(),
         title: item.title,
         project: item.project,
-        grade: grade_name(item.grade),
+        grade: features::mcp::protocol::inbox::grade_name(item.grade),
         grade_reason: item.reason,
-        state: state_name(item.state),
+        state: features::mcp::protocol::inbox::state_name(item.state),
         state_note: item.note,
         started_at: crate::mcp::tools::format_timestamp(item.started_at),
         issue_url: item.issue_url,
@@ -585,11 +460,11 @@ fn map_item(item: features::inbox::item::Item, base_url: Option<&str>) -> InboxI
 
 fn map_member(item: &features::inbox::item::Item) -> InboxMemberOutput {
     InboxMemberOutput {
-        kind: kind_name(item.id.kind()),
+        kind: features::mcp::protocol::inbox::kind_name(item.id.kind()),
         id: item.id.text(),
         title: short(item.title.clone()),
         project: item.project.clone(),
-        state: state_name(item.state),
+        state: features::mcp::protocol::inbox::state_name(item.state),
     }
 }
 
@@ -603,7 +478,7 @@ fn map_row(row: features::inbox::view::Row, base_url: Option<&str>) -> InboxRowO
     InboxRowOutput {
         item: InboxItemOutput {
             title: short(row.title),
-            grade: grade_name(row.grade),
+            grade: features::mcp::protocol::inbox::grade_name(row.grade),
             grade_reason: short(row.reason),
             state_note: head.state_note.map(short),
             started_at: crate::mcp::tools::format_timestamp(row.started_at),
@@ -626,14 +501,17 @@ pub(crate) fn map_inbox(
     };
     ListInboxOutput {
         notice: NOTICE,
-        tray: tray_name(tray),
+        tray: features::mcp::protocol::inbox::tray_name(tray),
         counts: InboxCountsOutput {
             needs_you: count(features::inbox::item::Tray::NeedsYou),
             in_flight: count(features::inbox::item::Tray::InFlight),
             snoozed: count(features::inbox::item::Tray::Snoozed),
             done: count(features::inbox::item::Tray::Done),
         },
-        failed_sources: missing.into_iter().map(kind_name).collect(),
+        failed_sources: missing
+            .into_iter()
+            .map(features::mcp::protocol::inbox::kind_name)
+            .collect(),
         sources_truncated: is_cut,
         act_now_total: view.act_now_total,
         act_now: view.act_now.into_iter().map(|row| map_row(row, base_url)).collect(),
@@ -973,12 +851,6 @@ pub(crate) fn map_detail(
     }
 }
 
-fn arguments<Args: serde::de::DeserializeOwned>(
-    raw: serde_json::Value,
-) -> Result<Args, crate::mcp::tools::ToolCallError> {
-    serde_json::from_value(raw).map_err(|error| invalid(format!("invalid arguments: {error}")))
-}
-
 pub(crate) async fn execute(
     state: &crate::mcp::McpState,
     tool: InboxTool,
@@ -988,7 +860,8 @@ pub(crate) async fn execute(
     let around = state.inbox.around();
     match tool {
         InboxTool::List => {
-            let asked = parse_list(&arguments(raw)?)?;
+            let asked = features::mcp::protocol::inbox::parse_list(raw)
+                .map_err(crate::mcp::tools::ToolCallError::InvalidArguments)?;
             let tray = asked.tray;
             match Box::pin(features::inbox::list(pool, asked))
                 .await
@@ -1005,7 +878,8 @@ pub(crate) async fn execute(
             }
         },
         InboxTool::Get => {
-            let id = parse_id(&arguments(raw)?)?;
+            let id = features::mcp::protocol::inbox::parse_id(raw)
+                .map_err(crate::mcp::tools::ToolCallError::InvalidArguments)?;
             match Box::pin(features::inbox::detail::get_alone(pool, around, id))
                 .await
                 .map_err(crate::mcp::tools::ToolCallError::Database)?

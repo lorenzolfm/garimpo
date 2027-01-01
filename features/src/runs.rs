@@ -218,6 +218,12 @@ pub(crate) fn enrich_batch_spec(
                 serde_json::Value::String(seed_dir.to_owned()),
             );
         }
+        if missing_or_null(&object, "dictionary")
+            && let Some(dictionary) = config.dictionary()
+        {
+            object
+                .insert("dictionary".to_owned(), serde_json::Value::String(dictionary.to_owned()));
+        }
         if missing_or_null(&object, "max_len")
             && let Some(max_len) = config.max_len()
         {

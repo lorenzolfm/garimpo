@@ -174,6 +174,8 @@ pub struct FuzzTarget {
     pub(crate) binary: String,
     pub(crate) nix_flake_attr: Option<String>,
     pub(crate) seed_corpus_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dictionary: Option<String>,
     pub(crate) max_len: Option<u32>,
     pub(crate) timeout_seconds: Option<u32>,
     pub(crate) default_duration_seconds: u32,
@@ -209,6 +211,11 @@ impl FuzzTarget {
     #[must_use]
     pub fn seed_corpus_dir(&self) -> Option<&str> {
         self.seed_corpus_dir.as_deref()
+    }
+
+    #[must_use]
+    pub fn dictionary(&self) -> Option<&str> {
+        self.dictionary.as_deref()
     }
 
     #[must_use]
@@ -525,6 +532,7 @@ pub(crate) struct RawFuzzTarget {
     pub(crate) binary: String,
     pub(crate) nix_flake_attr: Option<String>,
     pub(crate) seed_corpus_dir: Option<String>,
+    pub(crate) dictionary: Option<String>,
     pub(crate) max_len: Option<u32>,
     pub(crate) timeout_seconds: Option<u32>,
     pub(crate) default_duration_seconds: u32,
