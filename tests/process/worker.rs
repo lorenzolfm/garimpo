@@ -57,6 +57,29 @@ pub(super) fn spawn_named_worker(
     tokio_util::sync::CancellationToken,
     tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
 ) {
+    spawn_worker_with_ttl(
+        name,
+        grpc_url,
+        state_dir,
+        token_file,
+        git_root,
+        command,
+        std::time::Duration::from_secs(3),
+    )
+}
+
+pub(super) fn spawn_worker_with_ttl(
+    name: &str,
+    grpc_url: &str,
+    state_dir: &std::path::Path,
+    token_file: Option<std::path::PathBuf>,
+    git_root: &std::path::Path,
+    command: Vec<String>,
+    lease_ttl: std::time::Duration,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
+) {
     let options = garimpo_worker::options::RunOptions {
         role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
@@ -69,7 +92,7 @@ pub(super) fn spawn_named_worker(
         labels: Vec::new(),
         command,
         git_base_url: format!("file://{}", git_root.display()),
-        lease_ttl: std::time::Duration::from_secs(3),
+        lease_ttl,
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
