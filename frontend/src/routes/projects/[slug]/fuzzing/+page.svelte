@@ -3,9 +3,9 @@
   import ScheduledRunsSection from "$lib/components/schedule/ScheduledRunsSection.svelte";
   import type { InternalPath } from "$lib/components/schedule/scheduled-runs-section";
   import { enhance } from "$app/forms";
-  import { afterNavigate, goto, replaceState } from "$app/navigation";
+  import { afterNavigate, goto, refreshAll, replaceState } from "$app/navigation";
   import { page } from "$app/state";
-  import { tick, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
@@ -18,6 +18,7 @@
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
     acknowledgeConfirmPrompt,
+    applyCrashAcknowledgement,
     buildFuzzingFilterUrl,
     buildFuzzingHref,
     collectCrashKinds,
@@ -49,13 +50,14 @@
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  const urlFilters = $derived(parseCrashListFilters(page.url.searchParams));
+  const filterUrl = $derived(page.shallow?.url ?? page.url);
+  const { target: selectedTarget, kind: selectedKind } = $derived(
+    parseCrashListFilters(filterUrl.searchParams),
+  );
 
   let ackState = $state<AcknowledgeListState>({ kind: "idle" });
   let activeMutationToken = 0;
   let crashTabContainer = $state<HTMLDivElement | null>(null);
-  let selectedTarget = $state(untrack(() => urlFilters.target));
-  let selectedKind = $state(untrack(() => urlFilters.kind));
 
   const slug = $derived(data.project.slug);
   const targets = $derived(data.fuzzing.targets);
@@ -86,7 +88,6 @@
       kind: selectedKind,
     }),
   );
-  const crashTabValue = $derived<CrashFilterTab>(showingAcked ? "acknowledged" : "unacknowledged");
   const crashTabOptions = $derived<readonly SegmentedToggleOption<CrashFilterTab>[]>([
     { value: "unacknowledged", label: `Unacknowledged (${unacked.length})` },
     { value: "acknowledged", label: `Acknowledged (${acked.length})` },
@@ -109,11 +110,13 @@
   afterNavigate(() => {
     activeMutationToken += 1;
     ackState = { kind: "idle" };
+    if (crashTabContainer?.contains(document.activeElement)) {
+      focusSelectedCrashTab();
+    }
   });
 
-  $effect(() => {
-    selectedTarget = urlFilters.target;
-    selectedKind = urlFilters.kind;
+  onDestroy(() => {
+    activeMutationToken += 1;
   });
 
   $effect(() => {
@@ -133,20 +136,13 @@
     return `cancel-acknowledge-${artifactPublicId}`;
   }
 
-  function syncFilterUrl(nextTarget: string, nextKind: string): void {
-    const normalizedTarget = nextTarget.trim();
-    const normalizedKind = nextKind.trim().toLowerCase();
-    selectedTarget = normalizedTarget;
-    selectedKind = normalizedKind;
-    const nextUrl = buildFuzzingFilterUrl(page.url, {
-      target: normalizedTarget,
-      kind: normalizedKind,
-    });
-    if (nextUrl.href === page.url.href) {
+  async function syncFilterUrl(target: string, kind: string): Promise<void> {
+    const nextUrl = buildFuzzingFilterUrl(filterUrl, { target, kind });
+    if (nextUrl.href === filterUrl.href) {
       return;
     }
     try {
-      replaceState(nextUrl, page.state);
+      await replaceState(nextUrl, page.state);
     } catch (caught) {
       console.error("Failed to sync fuzzing filters to URL:", caught);
     }
@@ -192,12 +188,18 @@
   }
 
   function resetFilters() {
-    syncFilterUrl("", "");
+    void syncFilterUrl("", "");
   }
 
   function handleCrashTabChange(nextTab: CrashFilterTab): void {
     const targetHref = nextTab === "acknowledged" ? ackedTabHref : unackedTabHref;
-    void goto(targetHref);
+    void goto(targetHref, { reset: false }).catch((caught) => {
+      console.error("Failed to change crash acknowledgement filter:", caught);
+    });
+  }
+
+  function focusSelectedCrashTab(): void {
+    crashTabContainer?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus();
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
@@ -428,12 +430,12 @@
         </p>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
         <SelectInput
           name="target"
           aria-label="Filter by target"
           size="sm"
-          class="w-auto! min-h-9"
+          class="w-auto! min-h-9 max-w-full"
           value={selectedTarget}
           onchange={(event) => syncFilterUrl(event.currentTarget.value, selectedKind)}
         >
@@ -450,7 +452,7 @@
           name="kind"
           aria-label="Filter by kind"
           size="sm"
-          class="w-auto! min-h-9"
+          class="w-auto! min-h-9 max-w-full"
           value={selectedKind}
           onchange={(event) => syncFilterUrl(selectedTarget, event.currentTarget.value)}
         >
@@ -480,20 +482,27 @@
             label="Crash acknowledgement filter"
             hideLabel
             layout="wrap"
-            class="tabular-nums"
+            class="tabular-nums [@media(scripting:none)]:hidden"
             options={crashTabOptions}
-            value={crashTabValue}
-            onchange={handleCrashTabChange}
+            bind:value={() => data.crashesTab, handleCrashTabChange}
           />
           <noscript>
-            <div class="mt-1 flex flex-wrap gap-2 text-xs">
-              <a href={unackedTabHref} class="text-fg-primary underline underline-offset-2">
+            <nav aria-label="Crash acknowledgement filter" class="flex flex-wrap gap-2 text-xs">
+              <a
+                href={unackedTabHref}
+                aria-current={!showingAcked ? "page" : undefined}
+                class="text-fg-primary underline underline-offset-2"
+              >
                 Unacknowledged ({unacked.length})
               </a>
-              <a href={ackedTabHref} class="text-fg-primary underline underline-offset-2">
+              <a
+                href={ackedTabHref}
+                aria-current={showingAcked ? "page" : undefined}
+                class="text-fg-primary underline underline-offset-2"
+              >
                 Acknowledged ({acked.length})
               </a>
-            </div>
+            </nav>
           </noscript>
         </div>
       </div>
@@ -545,7 +554,7 @@
             ackState.artifactPublicId === crash.latestArtifactPublicId}
           <li>
             <div class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-              <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="min-w-0 grow basis-64 space-y-1.5 wrap-anywhere">
                 <div class="flex flex-wrap items-center gap-2">
                   <StatusBadge
                     tone={crashKindStatusTone(crash.kind)}
@@ -617,7 +626,7 @@
                 </div>
               </div>
 
-              <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <div class="flex max-w-full flex-wrap items-center gap-2">
                 <Button
                   href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
                   variant="secondary"
@@ -647,10 +656,12 @@
 
             {#if isConfirming}
               <div
+                role="group"
+                aria-labelledby="acknowledge-prompt"
                 class="flex flex-wrap items-center justify-between gap-3 border-t
                        border-border-subtle bg-surface-subtle px-5 py-3"
               >
-                <span class="text-xs font-medium text-fg-primary">
+                <span id="acknowledge-prompt" class="text-xs font-medium text-fg-primary">
                   {acknowledgeConfirmPrompt(crash.occurrenceCount)}
                 </span>
                 <div class="flex flex-wrap items-center gap-2">
@@ -670,30 +681,23 @@
                         deletingId,
                       );
                       ackState = { kind: "submitting", artifactPublicId: deletingId };
+                      const isCurrent = () =>
+                        token === activeMutationToken && slug === submittedSlug;
                       return async ({ result, update }) => {
-                        try {
-                          if (token !== activeMutationToken || slug !== submittedSlug) {
-                            return;
-                          }
-                          await update();
-                        } finally {
-                          if (token === activeMutationToken && slug === submittedSlug) {
+                        await applyCrashAcknowledgement({
+                          result,
+                          isCurrent,
+                          refreshAll,
+                          update,
+                          finish: () => {
                             ackState = { kind: "idle" };
-                          }
-                        }
-                        if (
-                          result.type === "redirect" ||
-                          token !== activeMutationToken ||
-                          slug !== submittedSlug
-                        ) {
+                          },
+                        });
+                        if (result.type === "redirect" || !isCurrent()) {
                           return;
                         }
                         await tick();
-                        if (
-                          typeof document === "undefined" ||
-                          token !== activeMutationToken ||
-                          slug !== submittedSlug
-                        ) {
+                        if (!isCurrent()) {
                           return;
                         }
                         const candidateIds = deleteFocusCandidateIds(
@@ -708,12 +712,7 @@
                             return;
                           }
                         }
-                        const fallbackTab = crashTabContainer?.querySelector<HTMLButtonElement>(
-                          'button[aria-pressed="true"]',
-                        );
-                        if (fallbackTab instanceof HTMLElement) {
-                          fallbackTab.focus();
-                        }
+                        focusSelectedCrashTab();
                       };
                     }}
                   >

@@ -1,4 +1,6 @@
+import type { ActionResult } from "$app/forms";
 import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import type { GuardedEnhanceUpdateOptions } from "$lib/form-submit";
 import { formatDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { isStrictUuid as isValidUuid } from "$lib/uuid";
@@ -273,6 +275,31 @@ export function buildFuzzingFilterUrl(
   return next;
 }
 
+export async function applyCrashAcknowledgement(input: {
+  result: ActionResult;
+  isCurrent: () => boolean;
+  refreshAll: () => Promise<void>;
+  update: (options: GuardedEnhanceUpdateOptions) => Promise<void>;
+  finish: () => void;
+}): Promise<void> {
+  if (!input.isCurrent()) {
+    return;
+  }
+  try {
+    if (input.result.type === "success") {
+      await input.refreshAll();
+      if (!input.isCurrent()) {
+        return;
+      }
+    }
+    await input.update({ navigate: false, refreshAll: false });
+  } finally {
+    if (input.isCurrent()) {
+      input.finish();
+    }
+  }
+}
+
 export function shouldDismissAcknowledgeConfirmOnEscape(input: {
   ackState: AcknowledgeStateKind;
   key: string;
@@ -463,7 +490,13 @@ export function deltaToneClass(tone: MetricDeltaTone): string {
   }
 }
 
-export function crashKindStatusTone(kind: CrashKindName): StatusTone {
+const crashToneClasses = {
+  error: "border-status-error-border bg-status-error-bg text-status-error-text",
+  warning: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
+  info: "border-status-info-border bg-status-info-bg text-status-info-text",
+} satisfies Partial<Record<StatusTone, string>>;
+
+export function crashKindStatusTone(kind: CrashKindName): keyof typeof crashToneClasses {
   switch (kind) {
     case "panic":
     case "asan":
@@ -481,18 +514,7 @@ export function crashKindStatusTone(kind: CrashKindName): StatusTone {
 }
 
 export function crashKindTone(kind: CrashKindName): string {
-  switch (kind) {
-    case "panic":
-    case "asan":
-    case "crash":
-      return "border-status-error-border bg-status-error-bg text-status-error-text";
-    case "oom":
-    case "timeout":
-    case "leak":
-      return "border-status-warning-border bg-status-warning-bg text-status-warning-text";
-    case "slow_unit":
-      return "border-status-info-border bg-status-info-bg text-status-info-text";
-  }
+  return crashToneClasses[crashKindStatusTone(kind)];
 }
 
 export function collectCrashTargets(

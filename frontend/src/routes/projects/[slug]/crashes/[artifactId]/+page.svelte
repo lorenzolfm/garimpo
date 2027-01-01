@@ -1,8 +1,8 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
-  import { afterNavigate } from "$app/navigation";
-  import { tick, untrack } from "svelte";
+  import { afterNavigate, refreshAll } from "$app/navigation";
+  import { onDestroy, tick, untrack } from "svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import CopyButton from "$lib/components/ui/CopyButton.svelte";
@@ -12,6 +12,7 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import {
     acknowledgeConfirmPrompt,
+    applyCrashAcknowledgement,
     crashKindStatusTone,
     formatBytes,
     formatCount,
@@ -62,6 +63,10 @@
   afterNavigate(() => {
     activeMutationToken += 1;
     ackState = "idle";
+  });
+
+  onDestroy(() => {
+    activeMutationToken += 1;
   });
 
   $effect(() => {
@@ -162,7 +167,12 @@
     </AlertBanner>
   {/if}
 
-  <SurfaceCard as="section" ariaLabelledby="crash-title" padding="none" class="overflow-hidden">
+  <SurfaceCard
+    as="section"
+    ariaLabelledby="crash-title"
+    padding="none"
+    class="overflow-hidden wrap-anywhere"
+  >
     <div class="flex flex-wrap items-start justify-between gap-4 p-6 pb-4 sm:px-7 sm:pt-7 sm:pb-4">
       <div class="space-y-2">
         <div class="flex flex-wrap items-center gap-2.5">
@@ -182,11 +192,11 @@
           {/if}
         </div>
         {#if report.errorSummary}
-          <p class="font-mono text-xs text-status-error-text break-words">{report.errorSummary}</p>
+          <p class="font-mono text-xs text-status-error-text">{report.errorSummary}</p>
         {/if}
       </div>
 
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
+      <div class="flex max-w-full flex-wrap items-center gap-2">
         {#if shareableSummary}
           <CopyButton
             value={shareableSummary}
@@ -232,10 +242,12 @@
 
     {#if !groupAcknowledged && ackState !== "idle"}
       <div
+        role="group"
+        aria-labelledby="acknowledge-prompt"
         class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle
                bg-surface-subtle px-6 py-3 sm:px-7"
       >
-        <span class="text-xs font-medium text-fg-primary">
+        <span id="acknowledge-prompt" class="text-xs font-medium text-fg-primary">
           {acknowledgeConfirmPrompt(occurrenceCount)}
         </span>
         <div class="flex flex-wrap items-center gap-2">
@@ -250,30 +262,23 @@
               const token = ++activeMutationToken;
               const submittedArtifactId = artifactPublicId;
               ackState = "submitting";
+              const isCurrent = () =>
+                token === activeMutationToken && artifactPublicId === submittedArtifactId;
               return async ({ result, update }) => {
-                try {
-                  if (token !== activeMutationToken || artifactPublicId !== submittedArtifactId) {
-                    return;
-                  }
-                  await update();
-                } finally {
-                  if (token === activeMutationToken && artifactPublicId === submittedArtifactId) {
+                await applyCrashAcknowledgement({
+                  result,
+                  isCurrent,
+                  refreshAll,
+                  update,
+                  finish: () => {
                     ackState = "idle";
-                  }
-                }
-                if (
-                  result.type === "redirect" ||
-                  token !== activeMutationToken ||
-                  artifactPublicId !== submittedArtifactId
-                ) {
+                  },
+                });
+                if (result.type === "redirect" || !isCurrent()) {
                   return;
                 }
                 await tick();
-                if (
-                  typeof document === "undefined" ||
-                  token !== activeMutationToken ||
-                  artifactPublicId !== submittedArtifactId
-                ) {
+                if (!isCurrent()) {
                   return;
                 }
                 if (result.type === "success") {
@@ -389,7 +394,7 @@
   </SurfaceCard>
 
   <SurfaceCard as="section" ariaLabelledby="reproduce-heading" class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 wrap-anywhere">
       <div>
         <SectionHeading id="reproduce-heading" title="Reproduce locally" />
         <p class="mt-1 text-xs text-fg-secondary">
