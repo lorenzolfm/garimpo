@@ -39,7 +39,7 @@ import { JobState, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
 import { enumName, iso, requireProjectMode } from "$lib/server/proto";
 
-const ARTIFACT_PAYLOAD_BYTES_MAX = 16_777_216;
+const ARTIFACT_PAYLOAD_BYTES_MAX = 33_554_432;
 const ARTIFACT_CHUNKS_MAX = 4_096;
 const ARTIFACT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
