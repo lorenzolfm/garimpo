@@ -9,6 +9,7 @@ use diesel::query_dsl::QueryDsl as _;
 pub const PAGE_LIMIT_DEFAULT: u16 = 25;
 pub const PAGE_LIMIT_MAX: u16 = 50;
 pub const LOG_CHUNKS_SCAN_MAX: u16 = 1024;
+pub const LOG_RANGES_MAX: usize = 64;
 pub const LOG_CHUNKS_BATCH_SCAN_MAX: u16 = 8192;
 pub const ACTIVE_JOBS_PER_PAGE_MAX: u16 = 2048;
 
@@ -118,8 +119,28 @@ pub struct LogChunkRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobLogRange {
     pub job_id: crate::types::JobId,
-    pub start_byte: u64,
-    pub end_byte: u64,
+    start_byte: crate::types::NonNegativeInteger,
+    end_byte: crate::types::NonNegativeInteger,
+}
+
+impl JobLogRange {
+    #[must_use]
+    pub fn try_new(job_id: crate::types::JobId, bytes: std::ops::Range<u64>) -> Option<Self> {
+        let start = i32::try_from(bytes.start).ok()?;
+        let end = i32::try_from(bytes.end).ok()?;
+        if start >= end || end > crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX {
+            return None;
+        }
+        Some(Self { job_id, start_byte: start.try_into().ok()?, end_byte: end.try_into().ok()? })
+    }
+
+    #[must_use]
+    pub fn bytes(self) -> std::ops::Range<u64> {
+        let bytes = |offset: crate::types::NonNegativeInteger| {
+            u64::try_from(*offset).unwrap_or_else(|_| unreachable!("a log offset is nonnegative"))
+        };
+        bytes(self.start_byte)..bytes(self.end_byte)
+    }
 }
 
 #[derive(
@@ -539,28 +560,17 @@ fn coalesce_job_log_ranges(
     crate::types::JobId,
     Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)>,
 > {
-    let chunk_max_minus_one = u64::try_from(crate::types::ci::JOB_LOG_CHUNK_BYTES_MAX - 1)
-        .unwrap_or_else(|_| unreachable!("JOB_LOG_CHUNK_BYTES_MAX fits in u64"));
+    let chunk_max_minus_one = i32::try_from(crate::types::ci::JOB_LOG_CHUNK_BYTES_MAX - 1)
+        .unwrap_or_else(|_| unreachable!("JOB_LOG_CHUNK_BYTES_MAX fits in i32"));
     let mut by_job: std::collections::BTreeMap<
         crate::types::JobId,
         Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)>,
     > = std::collections::BTreeMap::new();
     for range in ranges {
-        if range.start_byte >= range.end_byte {
-            continue;
-        }
-        if i32::try_from(range.start_byte).is_err() {
-            continue;
-        }
-        let lower_bound = range.start_byte.saturating_sub(chunk_max_minus_one);
-        let start_raw = i32::try_from(lower_bound)
-            .unwrap_or_else(|_| unreachable!("saturating_sub of valid i32 fits in i32"));
-        let min_offset = crate::types::NonNegativeInteger::try_from(start_raw)
-            .unwrap_or_else(|_| unreachable!("u64 narrowed to i32 is non-negative"));
-        let end_i32 = i32::try_from(range.end_byte).unwrap_or(i32::MAX);
-        let end_offset = crate::types::NonNegativeInteger::try_from(end_i32)
-            .unwrap_or_else(|_| unreachable!("positive end_byte fits in NonNegativeInteger"));
-        by_job.entry(range.job_id).or_default().push((min_offset, end_offset));
+        let lower_bound = (*range.start_byte - chunk_max_minus_one).max(0);
+        let min_offset = crate::types::NonNegativeInteger::try_from(lower_bound)
+            .unwrap_or_else(|_| unreachable!("the lower bound is clamped to zero"));
+        by_job.entry(range.job_id).or_default().push((min_offset, range.end_byte));
     }
     for intervals in by_job.values_mut() {
         intervals.sort_unstable_by_key(|&(start, end)| (*start, *end));
@@ -585,9 +595,7 @@ pub async fn read_job_log_chunks_for_ranges(
     connection: &mut crate::ReadConnection<'_>,
     ranges: &[JobLogRange],
 ) -> Result<std::collections::BTreeMap<crate::types::JobId, Vec<LogChunkRow>>, crate::Error> {
-    if ranges.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
+    assert!(ranges.len() <= LOG_RANGES_MAX);
     let coalesced = coalesce_job_log_ranges(ranges);
     if coalesced.is_empty() {
         return Ok(std::collections::BTreeMap::new());
@@ -626,18 +634,15 @@ pub async fn read_job_log_chunks_for_ranges(
         }
         return Ok(by_job);
     }
+    drop(rows);
     let mut deduped: std::collections::BTreeMap<
         crate::types::JobId,
         std::collections::BTreeMap<crate::types::NonNegativeBigint, LogChunkRow>,
     > = std::collections::BTreeMap::new();
     for range in ranges {
-        let chunks = read_job_log_chunks_for_range(
-            connection,
-            range.job_id,
-            range.start_byte,
-            range.end_byte,
-        )
-        .await?;
+        let bytes = range.bytes();
+        let chunks =
+            read_job_log_chunks_for_range(connection, range.job_id, bytes.start, bytes.end).await?;
         let job_chunks = deduped.entry(range.job_id).or_default();
         for chunk in chunks {
             job_chunks.insert(chunk.seq, chunk);
@@ -1183,16 +1188,29 @@ pub async fn list_insights_filtered(
 
 #[cfg(test)]
 mod tests {
+    fn range(job_id: i64, start: u64, end: u64) -> Option<super::JobLogRange> {
+        super::JobLogRange::try_new(job_id.try_into().unwrap(), start..end)
+    }
+
     #[test]
-    fn coalesce_job_log_ranges_merges_overlapping_and_skips_empty() {
+    fn ranges_must_fit_a_job_log() {
+        let limit = u64::try_from(crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX).unwrap();
+        assert_eq!(range(1, limit - 1, limit).unwrap().bytes(), limit - 1..limit);
+        assert!(range(1, 100, 100).is_none());
+        assert!(range(1, 2, 1).is_none());
+        assert!(range(1, 0, limit + 1).is_none());
+        assert!(range(1, 0, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn coalesce_job_log_ranges_merges_overlaps_per_job() {
         let job_1 = crate::types::JobId::try_from(1).unwrap();
         let job_2 = crate::types::JobId::try_from(2).unwrap();
         let coalesced = super::coalesce_job_log_ranges(&[
-            super::JobLogRange { job_id: job_1, start_byte: 100, end_byte: 100 },
-            super::JobLogRange { job_id: job_1, start_byte: 200_000, end_byte: 201_000 },
-            super::JobLogRange { job_id: job_1, start_byte: 10, end_byte: 50 },
-            super::JobLogRange { job_id: job_1, start_byte: 40, end_byte: 90 },
-            super::JobLogRange { job_id: job_2, start_byte: 5, end_byte: 20 },
+            range(1, 200_000, 201_000).unwrap(),
+            range(1, 10, 50).unwrap(),
+            range(1, 40, 90).unwrap(),
+            range(2, 5, 20).unwrap(),
         ]);
         let job_1_intervals = coalesced.get(&job_1).unwrap();
         assert_eq!(job_1_intervals.len(), 2);
