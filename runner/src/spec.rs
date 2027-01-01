@@ -633,6 +633,13 @@ impl<'de> serde::Deserialize<'de> for JobHandle {
 }
 
 pub(crate) fn validate_dns_label(raw: &str) -> Result<(), &'static str> {
+    if raw.len() > DNS_LABEL_MAX_LEN {
+        return Err("must be at most 63 characters");
+    }
+    validate_dns_label_syntax(raw)
+}
+
+fn validate_dns_label_syntax(raw: &str) -> Result<(), &'static str> {
     let bytes = raw.as_bytes();
     let Some(&first) = bytes.first() else {
         return Err("must not be empty");
@@ -640,9 +647,6 @@ pub(crate) fn validate_dns_label(raw: &str) -> Result<(), &'static str> {
     let Some(&last) = bytes.last() else {
         return Err("must not be empty");
     };
-    if bytes.len() > DNS_LABEL_MAX_LEN {
-        return Err("must be at most 63 characters");
-    }
     if !is_lower_alnum(first) || !is_lower_alnum(last) {
         return Err("must start and end with a lowercase ASCII letter or digit");
     }
@@ -652,7 +656,27 @@ pub(crate) fn validate_dns_label(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String")]
+pub struct PriorityClassName(String);
+
+impl TryFrom<String> for PriorityClassName {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        validate_subdomain(&raw, validate_dns_label_syntax)?;
+        Ok(Self(raw))
+    }
+}
+
 pub(crate) fn validate_dns_subdomain(raw: &str) -> Result<(), &'static str> {
+    validate_subdomain(raw, validate_dns_label)
+}
+
+fn validate_subdomain(
+    raw: &str,
+    validate_label: fn(&str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     if raw.is_empty() {
         return Err("must not be empty");
     }
@@ -660,7 +684,7 @@ pub(crate) fn validate_dns_subdomain(raw: &str) -> Result<(), &'static str> {
         return Err("must be at most 253 characters");
     }
     for label in raw.split('.') {
-        validate_dns_label(label)?;
+        validate_label(label)?;
     }
     Ok(())
 }
@@ -832,6 +856,8 @@ mod tests {
         {
             assert!(crate::spec::validate_dns_subdomain(bad).is_err(), "{bad}");
         }
+        assert!(crate::spec::validate_dns_subdomain(&"a".repeat(63)).is_ok());
+        assert!(crate::spec::validate_dns_subdomain(&"a".repeat(64)).is_err());
         let max_subdomain =
             format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
         assert_eq!(max_subdomain.len(), 253);

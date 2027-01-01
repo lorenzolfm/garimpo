@@ -129,8 +129,20 @@ impl BatchRunner {
             ..runner::ResourceBudget::default()
         };
         match &batch.backend {
-            BatchBackend::Kubernetes { namespace, node_name, pvc_name, image_pull_secrets } => {
-                let mut config = k8s_config(namespace, node_name, pvc_name, image_pull_secrets);
+            BatchBackend::Kubernetes {
+                namespace,
+                node_name,
+                pvc_name,
+                priority_class_name,
+                image_pull_secrets,
+            } => {
+                let mut config = k8s_config(
+                    namespace,
+                    node_name,
+                    pvc_name,
+                    priority_class_name.as_ref(),
+                    image_pull_secrets,
+                );
                 config.budget = budget;
                 let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
                 Ok(Self::Kubernetes(client))
@@ -240,6 +252,7 @@ pub enum BatchBackend {
         namespace: String,
         node_name: String,
         pvc_name: String,
+        priority_class_name: Option<runner::PriorityClassName>,
         image_pull_secrets: Vec<String>,
     },
     Podman {
@@ -252,12 +265,14 @@ fn k8s_config(
     namespace: &str,
     node_name: &str,
     pvc_name: &str,
+    priority_class_name: Option<&runner::PriorityClassName>,
     image_pull_secrets: &[String],
 ) -> runner::K8sRunnerConfig {
     runner::K8sRunnerConfig {
         namespace: namespace.to_owned(),
         node_name: node_name.to_owned(),
         pvc_name: pvc_name.to_owned(),
+        priority_class_name: priority_class_name.cloned(),
         image_pull_secrets: image_pull_secrets.to_vec(),
         ..runner::K8sRunnerConfig::default()
     }
@@ -320,8 +335,20 @@ pub async fn run_batch_command(
     let schedule = PollSchedule::for_backend(backend);
 
     match backend {
-        BatchBackend::Kubernetes { namespace, node_name, pvc_name, image_pull_secrets } => {
-            let config = k8s_config(namespace, node_name, pvc_name, image_pull_secrets);
+        BatchBackend::Kubernetes {
+            namespace,
+            node_name,
+            pvc_name,
+            priority_class_name,
+            image_pull_secrets,
+        } => {
+            let config = k8s_config(
+                namespace,
+                node_name,
+                pvc_name,
+                priority_class_name.as_ref(),
+                image_pull_secrets,
+            );
             let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
             execute_batch_job_with_schedule(&client, &spec, data_dir, schedule).await
         },
@@ -2033,6 +2060,7 @@ mod tests {
                 namespace: "garimpo".to_owned(),
                 node_name: "homelab-2".to_owned(),
                 pvc_name: "garimpo-data".to_owned(),
+                priority_class_name: None,
                 image_pull_secrets: Vec::new(),
             },
         ]
@@ -2831,6 +2859,23 @@ mod tests {
         let run = run_scripted_backend(&backend, &mutation_spec(), stopper).await;
         assert_eq!(run.result.unwrap_err().to_string(), UNANSWERED);
         assert_eq!(run.elapsed, shutdown_after);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_node_cancels_the_waiting_job_with_the_scheduler_reason_after_two_minutes() {
+        let block = runner::StartBlock::new("Unschedulable", Some("0/1 nodes: Insufficient cpu"));
+        let mut polls = vec![runner::JobState::Pending];
+        polls.extend(std::iter::repeat_n(runner::JobState::Blocked(block.clone()), 200));
+
+        let (result, log, elapsed, cancelled) = run_scripted(polls, 400).await;
+
+        assert!(matches!(
+            result,
+            Err(crate::batch::BatchError::NeverStarted(cause)) if cause == block
+        ));
+        assert!(log.contains("Unschedulable: 0/1 nodes: Insufficient cpu"));
+        assert_eq!(elapsed, std::time::Duration::from_secs(121));
+        assert!(cancelled);
     }
 
     #[tokio::test(start_paused = true)]

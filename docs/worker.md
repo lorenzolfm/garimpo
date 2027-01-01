@@ -538,6 +538,22 @@ retries. A fetch that fails inside a Nix build, like a crate or a source tarball
 and isn't tried again in place, but its [cause](ci-insights.md#why-jobs-failed) can still be
 `network`, and then the job is retried.
 
+### Kubernetes priority for fuzz and mutation runs
+
+With `--batch-backend k8s`, the worker creates Jobs in `--batch-namespace` and selects the node
+with `--batch-node-name`. Use `--batch-priority-class <name>` to set `priorityClassName` on every
+fuzz and mutation pod. The name must be a DNS subdomain and refer to an existing PriorityClass.
+Without the flag the worker leaves the field out, so Kubernetes assigns the default priority.
+
+Choose a class whose value is no higher than the deploy worker's (`ci-runner-low` in the example
+below). Otherwise, when the node is full, Kubernetes can evict the deploy worker to make room for
+a batch pod and interrupt a deploy. A class with `preemptionPolicy: Never` lets batch pods wait
+without evicting any running pods.
+
+If a pod stays `Pending` and the scheduler reports `Unschedulable` continuously for two minutes,
+the worker cancels the Job and reports that the run never started. The failure includes the
+scheduler's reason, such as `Insufficient cpu`. It counts as neither a crash nor a finding.
+
 ### Status of fuzz and mutation runs
 
 While a fuzz or mutation run is active, the worker keeps asking Kubernetes or Podman for its state.

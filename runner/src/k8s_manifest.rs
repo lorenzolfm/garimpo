@@ -77,6 +77,8 @@ impl ImagePullPolicy {
 pub struct K8sRunnerConfig {
     pub namespace: String,
     pub node_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_class_name: Option<crate::spec::PriorityClassName>,
     pub pvc_name: String,
     pub run_as_user: std::num::NonZeroU32,
     pub run_as_group: std::num::NonZeroU32,
@@ -95,6 +97,7 @@ impl Default for K8sRunnerConfig {
         Self {
             namespace: DEFAULT_NAMESPACE.to_owned(),
             node_name: DEFAULT_NODE_NAME.to_owned(),
+            priority_class_name: None,
             pvc_name: DEFAULT_PVC_NAME.to_owned(),
             run_as_user: DEFAULT_RUN_AS_USER,
             run_as_group: DEFAULT_RUN_AS_GROUP,
@@ -330,7 +333,7 @@ pub fn build_job_manifest(
         config.image_pull_secrets.iter().map(|name| serde_json::json!({ "name": name })).collect();
     assert!(image_pull_secrets.len() <= IMAGE_PULL_SECRETS_MAX);
 
-    Ok(serde_json::json!({
+    let mut manifest = serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
@@ -392,7 +395,11 @@ pub fn build_job_manifest(
                 },
             },
         },
-    }))
+    });
+    if let Some(name) = &config.priority_class_name {
+        manifest["spec"]["template"]["spec"]["priorityClassName"] = serde_json::json!(name);
+    }
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -550,6 +557,35 @@ mod tests {
         assert!(sanitized.len() <= 63);
         assert!(sanitized.chars().next().unwrap().is_ascii_alphanumeric());
         assert!(sanitized.chars().last().unwrap().is_ascii_alphanumeric());
+    }
+
+    #[test]
+    fn priority_class_uses_the_kubernetes_subdomain_limit_for_the_whole_name() {
+        let mut config = serde_json::to_value(crate::K8sRunnerConfig::default()).unwrap();
+        assert!(config.get("priority_class_name").is_none());
+        let name = "a".repeat(253);
+        config["priority_class_name"] = serde_json::json!(name);
+        let parsed: crate::K8sRunnerConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), config);
+        for invalid in ["batch-".to_owned(), "a".repeat(254)] {
+            config["priority_class_name"] = serde_json::json!(invalid);
+            assert!(serde_json::from_value::<crate::K8sRunnerConfig>(config.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn priority_class_is_optional_for_both_kinds_of_batch_pod() {
+        for kind in [crate::spec::RunKind::Fuzz, crate::spec::RunKind::Mutation] {
+            let mut spec = sample_spec();
+            spec.kind = kind;
+            let mut config = crate::k8s_manifest::K8sRunnerConfig::default();
+            let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
+            assert!(manifest["spec"]["template"]["spec"].get("priorityClassName").is_none());
+
+            config.priority_class_name = Some("batch.low".to_owned().try_into().unwrap());
+            let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
+            assert_eq!(manifest["spec"]["template"]["spec"]["priorityClassName"], "batch.low");
+        }
     }
 
     #[test]

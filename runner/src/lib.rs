@@ -25,6 +25,7 @@ pub use crate::podman::build_podman_run_args;
 pub use crate::spec::JobHandle;
 pub use crate::spec::JobState;
 pub use crate::spec::LogChunk;
+pub use crate::spec::PriorityClassName;
 pub use crate::spec::ResourceBudget;
 pub use crate::spec::RunKind;
 pub use crate::spec::RunSpec;
