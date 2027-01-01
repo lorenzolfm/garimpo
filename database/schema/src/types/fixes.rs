@@ -54,13 +54,6 @@ crate::types::diesel_macros::sql_enum! {
     }
 }
 
-crate::types::diesel_macros::sql_enum! {
-    pub MetricGoal as crate::schema::sql_types::MetricGoal, "metric_goal" {
-        Lower => "lower",
-        Higher => "higher",
-    }
-}
-
 crate::types::diesel_macros::validated_text_domain!(
     RunningVersion as "running_version" over RunningVersion,
     check: check_running_version

@@ -88,5 +88,6 @@ migrations = [
   "2026-12-30-194113-0000_retire_loops",
   "2026-12-31-220000-0000_mutation_artifact_payload_limit",
   "2027-01-01-015800-0000_job_log_chunks_retention",
-  "2027-01-01-030000-0000_matrix_controls",
+  "2027-01-01-124200-0000_drop_retired_tables",
+  "2027-01-01-131500-0000_matrix_controls",
 ]

@@ -178,6 +178,11 @@ sets neither, because macOS has no cgroups.
 
 Add `garimpo` as a flake input and import `garimpo.darwinModules.garimpo-worker`.
 
+At boot, `launchd` can start the job before macOS mounts the Nix volume. In both daemon and agent
+mode, `launchd` starts `/bin/sh` from the system volume. The shell runs `/bin/wait4path /nix/store`,
+then uses `exec` to replace itself with the launcher. The worker keeps the same PID so it receives
+`SIGTERM` from `launchd` and can drain running jobs.
+
 Every macOS worker checks for full wake before requesting a lease. During Dark Wake, a sleep
 transition or a failed power check, the worker reports a power veto and waits for a fresh reading.
 A long HID idle time alone cannot open the gate. With no gate command, the worker checks again

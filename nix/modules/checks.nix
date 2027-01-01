@@ -562,11 +562,29 @@ let
     })
   ) badBudgets;
 
+  darwinLauncher =
+    service:
+    let
+      args = service.ProgramArguments;
+      prefix = "/bin/wait4path /nix/store && exec ";
+      launcher = lib.removePrefix prefix (lib.last args);
+    in
+    assert lib.assertMsg (
+      args == [
+        "/bin/sh"
+        "-c"
+        "${prefix}${launcher}"
+      ]
+      && lib.hasPrefix "/nix/store/" launcher
+      && lib.hasSuffix "/bin/garimpo-worker-darwin-launch" launcher
+    ) "launchd must wait for /nix/store and exec the worker launcher";
+    launcher;
+
   darwinBudgetedCfg = darwinBudgetedEval.config;
   darwinBudgetedSvc = darwinBudgetedCfg.launchd.user.agents.garimpo-worker.serviceConfig;
   darwinBudgetedNix = darwinBudgetedCfg.launchd.daemons.garimpo-nix-daemon.serviceConfig;
   darwinBudgetedGate = darwinBudgetedCfg.services.garimpo-worker.availabilityGate;
-  darwinBudgetedLaunch = builtins.head darwinBudgetedSvc.ProgramArguments;
+  darwinBudgetedLaunch = darwinLauncher darwinBudgetedSvc;
   darwinActivation = darwinBudgetedDaemonEval.config.system.activationScripts.postActivation.text;
   darwinNixRemote = "unix:///var/run/garimpo-nix-daemon/socket";
   darwinBudgetedCtl = lib.getExe (builtins.head darwinBudgetedCfg.environment.systemPackages);
@@ -744,12 +762,11 @@ let
       && resolvedApp == lib.getExe darwinCustomAppGate
       && builtins.getContext resolvedApp != { }
     ) "resolveCustomGateExecutable must copy paths with store context and resolve mainProgram";
-    assert lib.assertMsg (
-      let
-        args = darwinCustomOnlyGateEval.config.launchd.user.agents.garimpo-worker.serviceConfig;
-      in
-      builtins.length args.ProgramArguments == 1
-    ) "custom-only darwin gate must produce a valid launcher ProgramArguments";
+    assert lib.all (service: builtins.hasContext (darwinLauncher service)) [
+      darwinAgentSvc
+      darwinDaemonSvc
+      darwinCustomOnlyGateEval.config.launchd.user.agents.garimpo-worker.serviceConfig
+    ];
     assert lib.assertMsg (
       darwinDedicatedCfg.services.garimpo-worker.mode == "daemon"
       && darwinDedicatedCfg.services.garimpo-worker.alwaysOn == true
@@ -894,23 +911,23 @@ let
     };
   });
 
-  darwinDedicatedLauncher = builtins.head darwinDedicatedSvc.ProgramArguments;
-  darwinDedicatedOverrideLauncher = builtins.head darwinDedicatedOverrideSvc.ProgramArguments;
+  darwinDedicatedLauncher = darwinLauncher darwinDedicatedSvc;
+  darwinDedicatedOverrideLauncher = darwinLauncher darwinDedicatedOverrideSvc;
   darwinAlwaysOnLauncher =
     let
       agent = darwinAlwaysOnEval.config.launchd.user.agents.garimpo-worker;
     in
-    builtins.head agent.serviceConfig.ProgramArguments;
+    darwinLauncher agent.serviceConfig;
   darwinMissingCaffeinateLauncher =
     let
       agent = darwinMissingCaffeinateEval.config.launchd.user.agents.garimpo-worker;
     in
-    builtins.head agent.serviceConfig.ProgramArguments;
+    darwinLauncher agent.serviceConfig;
   darwinDirCaffeinateLauncher =
     let
       agent = darwinDirCaffeinateEval.config.launchd.user.agents.garimpo-worker;
     in
-    builtins.head agent.serviceConfig.ProgramArguments;
+    darwinLauncher agent.serviceConfig;
 
   mockPmset = pkgs.writeShellScript "mock-pmset" ''
     if [ -e "$GARIMPO_TEST_DIR/pmset.fail" ]; then
@@ -968,7 +985,7 @@ let
     let
       agent = darwinGateHarnessEval.config.launchd.user.agents.garimpo-worker;
     in
-    builtins.head agent.serviceConfig.ProgramArguments;
+    darwinLauncher agent.serviceConfig;
 
   darwinOffClusterEval = assertAllPassed "darwin-off-cluster" (evalDarwin {
     services.garimpo-worker = {
@@ -990,7 +1007,7 @@ let
     let
       agent = darwinOffClusterEval.config.launchd.user.agents.garimpo-worker;
     in
-    builtins.head agent.serviceConfig.ProgramArguments;
+    darwinLauncher agent.serviceConfig;
 
   darwinModuleCheck =
     assert darwinStaticAssertions;
@@ -1234,7 +1251,7 @@ let
           fi
         done
 
-        workstation_launcher=${builtins.head darwinWorkstationSvc.ProgramArguments}
+        workstation_launcher=${darwinLauncher darwinWorkstationSvc}
         grep -qF -- '--caffeinate-per-job' "$workstation_launcher"
         grep -qF -- '/usr/bin/caffeinate' "$workstation_launcher"
         workstation_gate_cmd="$(
