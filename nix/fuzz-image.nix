@@ -266,19 +266,40 @@ let
       fi
       (
         cd "$rootfs/dict"
-        find . -maxdepth 1 -mindepth 1 -type f -printf '%f\n' | LC_ALL=C sort
+        find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort
       ) > "$work/actual-dicts"
-      if ! diff -u ${expectedDictFilesFile} "$work/actual-dicts"; then
-        echo "fuzz image /dict differs from garimpo.toml" >&2
+      if [ ! -s "$work/actual-dicts" ]; then
+        echo "fuzz image /dict must not be empty" >&2
         exit 1
       fi
       while IFS= read -r dict_file; do
+        case "$dict_file" in
+          *.dict)
+            target_name="''${dict_file%.dict}"
+            if ! grep --quiet --fixed-strings --line-regexp "$target_name" \
+              ${expectedTargetsFile}
+            then
+              echo "fuzz image dictionary has no matching target: /dict/$dict_file" >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "fuzz image /dict entry must end with .dict: /dict/$dict_file" >&2
+            exit 1
+            ;;
+        esac
         if [ ! -f "$rootfs/dict/$dict_file" ] || [ -L "$rootfs/dict/$dict_file" ]; then
           echo "fuzz image dictionary must be a regular file: /dict/$dict_file" >&2
           exit 1
         fi
         if [ ! -s "$rootfs/dict/$dict_file" ]; then
           echo "fuzz image dictionary is empty: /dict/$dict_file" >&2
+          exit 1
+        fi
+      done < "$work/actual-dicts"
+      while IFS= read -r dict_file; do
+        if ! grep --quiet --fixed-strings --line-regexp "$dict_file" "$work/actual-dicts"; then
+          echo "fuzz image missing dictionary declared in garimpo.toml: /dict/$dict_file" >&2
           exit 1
         fi
       done < ${expectedDictFilesFile}

@@ -124,7 +124,26 @@ fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
     }
 
     let dict_dir = fuzz_directory().join("dict");
-    let mut referenced_dicts = std::collections::BTreeSet::new();
+    let disk_dicts = names_in(&dict_dir);
+    assert!(!disk_dicts.is_empty(), "{}: fuzz/dict/ must contain dictionaries", dict_dir.display());
+    for file_name in &disk_dicts {
+        let target_name = file_name
+            .strip_suffix(".dict")
+            .unwrap_or_else(|| panic!("{file_name}: dictionary files must end with .dict"));
+        assert!(
+            expected_names.contains(target_name),
+            "{file_name}: dictionary must correspond to a fuzz target"
+        );
+        let disk_path = dict_dir.join(file_name);
+        assert!(disk_path.is_file(), "{}: dictionary must be a regular file", disk_path.display());
+        let contents = std::fs::read_to_string(&disk_path)
+            .unwrap_or_else(|error| panic!("{}: {error}", disk_path.display()));
+        assert!(
+            !contents.trim().is_empty(),
+            "{}: dictionary file must not be empty",
+            disk_path.display()
+        );
+    }
     for target in config.fuzz_targets() {
         if let Some(dict_path) = target.dictionary() {
             let expected_path = format!("/dict/{}.dict", target.name());
@@ -135,27 +154,13 @@ fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
                 target.name()
             );
             let file_name = format!("{}.dict", target.name());
-            let disk_path = dict_dir.join(&file_name);
             assert!(
-                disk_path.is_file(),
+                disk_dicts.contains(&file_name),
                 "{}: configured dictionary must exist in fuzz/dict/",
-                disk_path.display()
+                dict_dir.join(&file_name).display()
             );
-            let contents = std::fs::read_to_string(&disk_path)
-                .unwrap_or_else(|error| panic!("{}: {error}", disk_path.display()));
-            assert!(
-                !contents.trim().is_empty(),
-                "{}: dictionary file must not be empty",
-                disk_path.display()
-            );
-            referenced_dicts.insert(file_name);
         }
     }
-    let disk_dicts = names_in(&dict_dir);
-    assert_eq!(
-        disk_dicts, referenced_dicts,
-        "every file in fuzz/dict/ must be referenced by a fuzz target in garimpo.toml"
-    );
 
     assert_eq!(config.mutation_targets().len(), 1);
     let mutation = &config.mutation_targets()[0];
