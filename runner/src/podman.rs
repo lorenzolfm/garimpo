@@ -718,8 +718,10 @@ impl crate::spec::Runner for PodmanRunner {
         offset: u64,
         max_bytes: usize,
     ) -> Result<crate::spec::LogChunk, crate::error::RunnerError> {
-        if let Some(cached) = self.log_cache.get(handle) {
-            return Ok(crate::spec::slice_log_buffer(&cached, offset, max_bytes, true));
+        if let Some(chunk) =
+            self.log_cache.get(handle).and_then(|window| window.read(offset, max_bytes))
+        {
+            return Ok(chunk);
         }
 
         let stream_ended = match self.live_logs.read(handle, offset, max_bytes) {
@@ -742,7 +744,8 @@ impl crate::spec::Runner for PodmanRunner {
 
         let payload = bytes::Bytes::from(self.read_merged_logs(handle).await?);
         if is_terminal {
-            self.log_cache.insert(handle.clone(), payload.clone());
+            self.log_cache
+                .insert(handle.clone(), crate::log_cache::LogWindow::new(0, payload.clone(), true));
         }
         Ok(crate::spec::slice_log_buffer(&payload, offset, max_bytes, is_terminal))
     }

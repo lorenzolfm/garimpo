@@ -1088,7 +1088,7 @@ async fn collect_garbage_when_idle(context: &Context) -> bool {
         .await
 }
 
-async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
+pub(crate) async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
     while !context.shutdown.is_cancelled() {
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
             context.prepares.stop(crate::prepare::StopReason::Draining);
@@ -1122,7 +1122,6 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             || !context.gate.check_before_lease(&context.heartbeat_wake).await
         {
             drop(turn);
-            drop(permit);
             pause(&context, context.poll_every).await;
             continue;
         }
@@ -1185,7 +1184,6 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             },
             Ok(crate::proto::LeaseJobResponse { assignment: None, prepares }) => {
                 drop(turn);
-                drop(permit);
                 if context.options.is_deploy_worker()
                     && let Some(waiting) = prepares
                 {
@@ -1195,7 +1193,6 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             },
             Err(status) => {
                 drop(turn);
-                drop(permit);
                 tracing::warn!(slot, %status, "leasing a job failed; trying again");
                 pause(&context, RETRY_AFTER).await;
             },

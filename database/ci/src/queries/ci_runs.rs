@@ -2291,6 +2291,23 @@ pub struct CreateRunInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedWebhookRun {
+    pub run: RunRecord,
+    pub jobs: Vec<JobRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum CreateWebhookRunOutcome {
+    Created(Box<CreatedWebhookRun>),
+    ProjectNotFound,
+    ProjectDisabled,
+    AppNotInstalled,
+    InvalidTriggerRef,
+    InvalidDag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum CreateRunOutcome {
     Created(Box<RunWithJobs>),
@@ -3120,15 +3137,45 @@ pub async fn create_run(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
 ) -> Result<CreateRunOutcome, crate::Error> {
-    insert_run(connection, input, crate::types::WebhookRole::Independent).await
+    let CreatedWebhookRun { run, jobs } =
+        match insert_run_core(connection, input, crate::types::WebhookRole::Independent).await? {
+            CreateWebhookRunOutcome::Created(created) => *created,
+            CreateWebhookRunOutcome::ProjectNotFound => {
+                return Ok(CreateRunOutcome::ProjectNotFound);
+            },
+            CreateWebhookRunOutcome::ProjectDisabled => {
+                return Ok(CreateRunOutcome::ProjectDisabled);
+            },
+            CreateWebhookRunOutcome::AppNotInstalled => {
+                return Ok(CreateRunOutcome::AppNotInstalled);
+            },
+            CreateWebhookRunOutcome::InvalidTriggerRef => {
+                return Ok(CreateRunOutcome::InvalidTriggerRef);
+            },
+            CreateWebhookRunOutcome::InvalidDag => return Ok(CreateRunOutcome::InvalidDag),
+        };
+    let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+    let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
+    let (measured_sizes, expected_sizes) =
+        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
+    Ok(CreateRunOutcome::Created(Box::new(RunWithJobs {
+        run,
+        jobs,
+        deploy_waits,
+        wait_reasons,
+        measured_sizes,
+        expected_sizes,
+        annotations: Vec::new(),
+        earlier_attempts: crate::queries::retries::EarlierAttempts::new(),
+    })))
 }
 
 pub async fn create_webhook_run(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
-) -> Result<CreateRunOutcome, crate::Error> {
+) -> Result<CreateWebhookRunOutcome, crate::Error> {
     assert!(input.trigger.event().is_github_webhook());
-    insert_run(connection, input, crate::types::WebhookRole::Primary).await.map_err(|error| {
+    insert_run_core(connection, input, crate::types::WebhookRole::Primary).await.map_err(|error| {
         match error {
             crate::Error::Query(diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::UniqueViolation,
@@ -3144,18 +3191,18 @@ pub async fn create_webhook_run(
     })
 }
 
-async fn insert_run(
+async fn insert_run_core(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
     webhook_role: crate::types::WebhookRole,
-) -> Result<CreateRunOutcome, crate::Error> {
+) -> Result<CreateWebhookRunOutcome, crate::Error> {
     if matches!(input.trigger, RunTrigger::PullRequest { .. })
         && !input.ref_name.as_str().starts_with("refs/pull/")
     {
-        return Ok(CreateRunOutcome::InvalidTriggerRef);
+        return Ok(CreateWebhookRunOutcome::InvalidTriggerRef);
     }
     if input.jobs.iter().any(NewJobSpec::is_planned_skip) || !validate_dag(&[], &input.jobs) {
-        return Ok(CreateRunOutcome::InvalidDag);
+        return Ok(CreateWebhookRunOutcome::InvalidDag);
     }
     let project_state: Option<ProjectRunEligibilityRow> = crate::schema::projects::table
         .filter(crate::schema::projects::id.eq(input.project_id))
@@ -3163,15 +3210,15 @@ async fn insert_run(
         .load_at_most_one(connection)
         .await?;
     let hold = match project_state {
-        None => return Ok(CreateRunOutcome::ProjectNotFound),
+        None => return Ok(CreateWebhookRunOutcome::ProjectNotFound),
         Some(ProjectRunEligibilityRow { enabled: false, .. }) => {
-            return Ok(CreateRunOutcome::ProjectDisabled);
+            return Ok(CreateWebhookRunOutcome::ProjectDisabled);
         },
         Some(
             ProjectRunEligibilityRow { enabled: true, installation_id: None, .. }
             | ProjectRunEligibilityRow { enabled: true, github_repo_id: None, .. },
         ) => {
-            return Ok(CreateRunOutcome::AppNotInstalled);
+            return Ok(CreateWebhookRunOutcome::AppNotInstalled);
         },
         Some(ProjectRunEligibilityRow {
             enabled: true,
@@ -3242,21 +3289,8 @@ async fn insert_run(
         assert_ne!(run.priority, crate::types::ci::RunPriority::Low);
     }
     let jobs = insert_jobs(connection, run.id, &input.jobs, None).await?;
-    let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
-    let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
-    let (measured_sizes, expected_sizes) =
-        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
     notify_run_changed(connection, run.id).await?;
-    Ok(CreateRunOutcome::Created(Box::new(RunWithJobs {
-        run,
-        jobs,
-        deploy_waits,
-        wait_reasons,
-        measured_sizes,
-        expected_sizes,
-        annotations: Vec::new(),
-        earlier_attempts: crate::queries::retries::EarlierAttempts::new(),
-    })))
+    Ok(CreateWebhookRunOutcome::Created(Box::new(CreatedWebhookRun { run, jobs })))
 }
 
 pub async fn find_matching_webhook_run(
@@ -7902,8 +7936,16 @@ pub enum ReleaseLeaseMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ReleaseLeaseOutcome {
-    Requeued { job: Box<JobRecord>, run: Box<RunRecord> },
-    WorkerLost { job: Box<JobRecord>, run: Box<RunRecord>, cascaded: Vec<TerminatedJobRef> },
+    Requeued {
+        job: Box<JobRecord>,
+        run: Box<RunRecord>,
+        retried: Option<crate::queries::retries::RetriedAttempt>,
+    },
+    WorkerLost {
+        job: Box<JobRecord>,
+        run: Box<RunRecord>,
+        cascaded: Vec<TerminatedJobRef>,
+    },
     RefundUnsupported,
     StaleLease,
 }
@@ -8164,8 +8206,33 @@ pub async fn release_lease_with_gate(
             *job.attempt,
             job.max_attempts.get(),
         );
+        let retried = if mode == ReleaseLeaseMode::ConsumeAttempt {
+            let line = crate::types::NonEmptyText::try_from(GIVEN_BACK_SUMMARY.to_owned())
+                .unwrap_or_else(|_| unreachable!("static given back summary is non-empty"));
+            let retry = crate::queries::retries::NewRetry {
+                job_id,
+                attempt: active.attempt,
+                kind: crate::types::RetryKind::GivenBack,
+                cause: crate::types::FailureCause::Infrastructure,
+                line: Some(line),
+                worker_id,
+            };
+            crate::queries::retries::record(connection, &[retry]).await?;
+            Some(crate::queries::retries::RetriedAttempt {
+                job_id,
+                run_id: job.run_id,
+                job_name: job.name.clone(),
+                state: crate::types::TerminalJobState::WorkerLost,
+                cause: crate::types::FailureCause::Infrastructure,
+                kind: crate::types::RetryKind::GivenBack,
+                worker_id,
+                retried_at: now.get(),
+            })
+        } else {
+            None
+        };
         let run = bump_run_version_locked(connection, &run_row, annotations).await?;
-        Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run) })
+        Ok(ReleaseLeaseOutcome::Requeued { job: Box::new(job), run: Box::new(run), retried })
     } else {
         assert!(
             stopping
@@ -10247,6 +10314,28 @@ pub async fn read_log_chunks(
     read_log_page(connection, job_id, after_seq, limit, None).await
 }
 
+mod log_retention {
+    #[diesel::expression::functions::declare_sql_function]
+    extern "SQL" {
+        fn prune_expired_log_chunks(
+            batch_size: crate::schema::sql_types::PositiveInteger,
+        ) -> diesel::sql_types::Integer;
+    }
+}
+
+pub async fn prune_expired_log_chunks(
+    connection: &mut crate::WriteConnection<'_>,
+    batch: std::num::NonZeroU16,
+) -> Result<usize, crate::Error> {
+    let limit = crate::types::PositiveInteger::try_from(i32::from(batch.get()))
+        .unwrap_or_else(|_| unreachable!("a nonzero u16 is a positive integer"));
+    let deleted: i32 =
+        diesel::select(log_retention::prune_expired_log_chunks(limit)).load_one(connection).await?;
+    assert!(deleted >= 0);
+    assert!(deleted <= *limit);
+    Ok(usize::try_from(deleted).unwrap_or_else(|_| unreachable!("deleted fits in u16")))
+}
+
 async fn read_log_page(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
@@ -10453,6 +10542,7 @@ pub struct RunCheckContext {
     pub jobs: Vec<JobRecord>,
     pub deploy_waits: DeployWaits,
     pub wait_reasons: JobWaitReasons,
+    pub earlier_attempts: crate::queries::retries::EarlierAttempts,
 }
 
 pub async fn get_run_check_context(
@@ -10471,6 +10561,7 @@ pub async fn get_run_check_context(
         jobs: run_with_jobs.jobs,
         deploy_waits: run_with_jobs.deploy_waits,
         wait_reasons: run_with_jobs.wait_reasons,
+        earlier_attempts: run_with_jobs.earlier_attempts,
     }))
 }
 
@@ -10483,6 +10574,7 @@ pub struct JobCheckContext {
     pub test_report_json: Option<serde_json::Value>,
     pub waits_for_deploy_worker: bool,
     pub wait_reason: Option<String>,
+    pub earlier_attempts: Vec<crate::queries::retries::EarlierAttempt>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -10521,6 +10613,7 @@ pub async fn get_job_check_context(
     } else {
         None
     };
+    let earlier_attempts = crate::queries::retries::of_job(connection, job.id).await?;
     Ok(Some(JobCheckContext {
         project,
         run,
@@ -10529,6 +10622,7 @@ pub async fn get_job_check_context(
         test_report_json,
         waits_for_deploy_worker,
         wait_reason,
+        earlier_attempts,
     }))
 }
 

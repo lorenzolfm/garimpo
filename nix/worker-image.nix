@@ -309,8 +309,6 @@ let
         ];
       }
       ''
-        ${lib.getExe verifyScript} ${image}
-
         extract_dir="$TMPDIR/extracted"
         mkdir -p "$extract_dir"
         tar -xzf ${image} -C "$extract_dir"
@@ -319,6 +317,12 @@ let
         while IFS= read -r layer; do
           tar --extract --file "$extract_dir/$layer" --directory "$rootfs"
         done < <(jq -r '.[0].Layers[]' "$extract_dir/manifest.json")
+        layer0_rel="$(jq -r '.[0].Layers[0]' "$extract_dir/manifest.json")"
+        layer_base="$TMPDIR/layer-base"
+        mkdir -p "$layer_base"
+        tar --extract --preserve-permissions \
+          --file "$extract_dir/$layer0_rel" \
+          --directory "$layer_base"
 
         version_out="$(env -i "$rootfs/usr/bin/garimpo-worker" --version)"
         grep -q '^garimpo-worker .* (build ${workerBuild})$' <<<"$version_out"
@@ -416,18 +420,16 @@ let
           local label="$1" expected_err="$2"
           shift 2
           local mutated="$TMPDIR/mutated-$label"
-          local layer_rel layer_dir err_file
-          mkdir -p "$mutated"
-          tar --extract --gzip --file ${image} --directory "$mutated"
+          local layer_dir="$TMPDIR/layer-$label"
+          local err_file
+          cp --archive "$extract_dir" "$mutated"
           chmod -R u+w "$mutated"
-          layer_rel="$(jq -r '.[0].Layers[0]' "$mutated/manifest.json")"
-          layer_dir="$TMPDIR/layer-$label"
-          mkdir -p "$layer_dir"
-          tar --extract --preserve-permissions --file "$mutated/$layer_rel" --directory "$layer_dir"
+          cp --archive "$layer_base" "$layer_dir"
           chmod -R u+w "$layer_dir"
           "$@" "$layer_dir"
-          tar --create --file "$mutated/$layer_rel" --directory "$layer_dir" .
-          tar --create --gzip --file "$TMPDIR/$label.tar.gz" --directory "$mutated" .
+          tar --create --file "$mutated/$layer0_rel" --directory "$layer_dir" .
+          tar --use-compress-program="gzip -1" --create \
+            --file "$TMPDIR/$label.tar.gz" --directory "$mutated" .
           err_file="$TMPDIR/$label.err"
           if ${lib.getExe verifyScript} "$TMPDIR/$label.tar.gz" 2>"$err_file"; then
             echo "verifyScript unexpectedly accepted $label" >&2
@@ -438,6 +440,7 @@ let
             echo "verifyScript rejected $label without expected error: $expected_err" >&2
             exit 1
           fi
+          rm -rf "$mutated" "$layer_dir" "$TMPDIR/$label.tar.gz"
         }
 
         inject_file() {

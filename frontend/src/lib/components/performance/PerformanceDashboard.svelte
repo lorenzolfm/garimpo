@@ -229,21 +229,21 @@
 
   const CHECK_COLUMNS: DataTableColumns = [
     { label: "check" },
-    { label: "runs" },
-    { label: "p50" },
-    { label: "p95" },
-    { label: "infra fails" },
-    { label: "code fails" },
-    { label: "flaky" },
+    { label: "runs", align: "right" },
+    { label: "p50", align: "right" },
+    { label: "p95", align: "right" },
+    { label: "infra fails", align: "right" },
+    { label: "code fails", align: "right" },
+    { label: "flaky", align: "right" },
     { label: "action", align: "right" },
   ];
 
   const WORKER_COLUMNS: DataTableColumns = [
     { label: "machine" },
     { label: "status" },
-    { label: "slots" },
-    { label: "busy time" },
-    { label: "utilisation" },
+    { label: "slots", align: "right" },
+    { label: "busy time", align: "right" },
+    { label: "utilisation", align: "right" },
     { label: "action", align: "right" },
   ];
 
@@ -264,22 +264,22 @@
   <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
     <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Run duration</div>
-      <div class="mt-2 font-mono text-lg font-semibold text-fg-primary">
+      <div class="mt-2 font-mono text-lg font-semibold text-fg-primary tabular-nums">
         {formatSeconds(perf.summary.runP50Seconds)}
         <span class="text-xs font-normal text-fg-secondary">p50</span>
       </div>
-      <div class="mt-0.5 font-mono text-xs text-fg-secondary">
+      <div class="mt-0.5 font-mono text-xs text-fg-secondary tabular-nums">
         p95 {formatSeconds(perf.summary.runP95Seconds)} · {perf.summary.totalRuns} runs
       </div>
     </SurfaceCard>
 
     <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Queue wait</div>
-      <div class="mt-2 font-mono text-lg font-semibold text-fg-primary">
+      <div class="mt-2 font-mono text-lg font-semibold text-fg-primary tabular-nums">
         {formatSeconds(perf.summary.queueWaitP50Seconds)}
         <span class="text-xs font-normal text-fg-secondary">p50</span>
       </div>
-      <div class="mt-0.5 font-mono text-xs text-fg-secondary">
+      <div class="mt-0.5 font-mono text-xs text-fg-secondary tabular-nums">
         p95 {formatSeconds(perf.summary.queueWaitP95Seconds)}
       </div>
     </SurfaceCard>
@@ -288,11 +288,11 @@
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
         Infra vs code fails
       </div>
-      <div class="mt-2 font-mono text-lg font-semibold text-status-warning-text">
+      <div class="mt-2 font-mono text-lg font-semibold text-status-warning-text tabular-nums">
         {formatPercent(perf.summary.infraFailureRate)}
         <span class="text-xs font-normal text-fg-secondary">infra</span>
       </div>
-      <div class="mt-0.5 font-mono text-xs text-status-error-text">
+      <div class="mt-0.5 font-mono text-xs text-status-error-text tabular-nums">
         {formatPercent(perf.summary.codeFailureRate)} code ({perf.summary.infraFailures}/
         {perf.summary.codeFailures} of {perf.summary.totalTerminalJobs})
       </div>
@@ -300,10 +300,10 @@
 
     <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Flaky checks</div>
-      <div class="mt-2 font-mono text-lg font-semibold text-category-text">
+      <div class="mt-2 font-mono text-lg font-semibold text-category-text tabular-nums">
         {formatPercent(perf.summary.flakyRate)}
       </div>
-      <div class="mt-0.5 font-mono text-xs text-fg-secondary">
+      <div class="mt-0.5 font-mono text-xs text-fg-secondary tabular-nums">
         {perf.summary.flakyPairs} / {perf.summary.evaluatedPairs} check commits
       </div>
     </SurfaceCard>
@@ -312,10 +312,10 @@
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
         Tracked insights
       </div>
-      <div class="mt-2 font-mono text-lg font-semibold text-fg-primary">
+      <div class="mt-2 font-mono text-lg font-semibold text-fg-primary tabular-nums">
         {insights.length}
       </div>
-      <div class="mt-0.5 font-mono text-xs text-fg-secondary">
+      <div class="mt-0.5 font-mono text-xs text-fg-secondary tabular-nums">
         {insights.filter((i) => i.state === "improved").length} improved ·
         {insights.filter((i) => i.state === "worse").length} worse
       </div>
@@ -438,36 +438,55 @@
                   size="sm"
                   aria-pressed={isActive}
                   onclick={() => onSelectCheck(check.checkName)}
-                  class="text-left font-mono aria-pressed:font-semibold"
+                  class="text-left font-mono aria-pressed:border-fg-primary
+                         aria-pressed:bg-surface-elevated aria-pressed:font-semibold"
                 >
                   {check.checkName}
                 </Button>
                 {#if isActive}
                   <span
                     class="rounded border border-border-strong bg-surface px-1.5 py-0.5
-                           font-mono text-[10px] text-fg-primary"
+                           font-mono text-xs whitespace-nowrap text-fg-primary tabular-nums"
                   >
                     rank {idx + 1}
                   </span>
                 {/if}
               </div>
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-fg-secondary tabular-nums"
+            >
               {check.sampleCount}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-status-info-text">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-status-info-text tabular-nums"
+            >
               {formatSeconds(check.p50Seconds)}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-status-warning-text tabular-nums"
+            >
               {formatSeconds(check.p95Seconds)}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-status-warning-text tabular-nums"
+            >
               {check.infraFailures}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-status-error-text">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-status-error-text tabular-nums"
+            >
               {check.codeFailures}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-category-text">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-category-text tabular-nums"
+            >
               {#if check.flakyCommits > 0}
                 {check.flakyCommits}/{check.evaluatedCommits} ({formatPercent(
                   check.evaluatedCommits > 0 ? check.flakyCommits / check.evaluatedCommits : 0,
@@ -477,32 +496,18 @@
               {/if}
             </td>
             <td class="px-4 py-2.5 text-right">
-              <div class="inline-flex items-center justify-end gap-1.5">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  class="aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
-                         aria-pressed:font-semibold"
-                  aria-pressed={isActive}
-                  aria-label={`Inspect ${check.checkName}`}
-                  onclick={() => onSelectCheck(check.checkName)}
-                >
-                  Inspect
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  aria-label={`Track ${check.checkName}`}
-                  onclick={() => {
-                    onSelectCheck(check.checkName);
-                    openDrawer("job_duration_p95", `check:${check.checkName}`);
-                  }}
-                >
-                  Track
-                </Button>
-              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                aria-label={`Track ${check.checkName}`}
+                onclick={() => {
+                  onSelectCheck(check.checkName);
+                  openDrawer("job_duration_p95", `check:${check.checkName}`);
+                }}
+              >
+                Track
+              </Button>
             </td>
           </tr>
         {/each}
@@ -559,13 +564,22 @@
                 live={false}
               />
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-fg-secondary tabular-nums"
+            >
               {worker.maxConcurrency}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-fg-secondary tabular-nums"
+            >
               {formatSeconds(worker.totalBusySeconds)}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-status-ok-text">
+            <td
+              class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap
+                   text-status-ok-text tabular-nums"
+            >
               {formatPercent(worker.overallUtilisation)}
             </td>
             <td class="px-4 py-2.5 text-right">
@@ -573,6 +587,7 @@
                 type="button"
                 variant="secondary"
                 size="sm"
+                aria-label={`Track ${worker.workerName}`}
                 onclick={() => {
                   openDrawer("worker_utilisation", `machine:${worker.workerName}`);
                 }}
@@ -654,11 +669,13 @@
                   href={issueUrl(perf.project.repository, insight.githubIssueNumber)}
                   target="_blank"
                   rel="noreferrer"
-                  class="inline-flex min-h-6 items-center rounded-control border
+                  class="inline-flex min-h-11 items-center gap-1 rounded-control border
                        border-border-control bg-surface-subtle px-2.5 py-1 font-mono text-xs
-                       text-fg-primary hover:border-fg-primary"
+                       text-fg-primary hover:border-fg-primary sm:min-h-9"
                 >
-                  #{insight.githubIssueNumber}
+                  <span>#{insight.githubIssueNumber}</span>
+                  <span aria-hidden="true">↗</span>
+                  <span class="sr-only"> (opens in a new tab)</span>
                 </a>
               {/if}
             </div>
@@ -667,23 +684,23 @@
 
             <div
               class="grid grid-cols-1 gap-2 rounded-lg border border-border-subtle
-                   bg-surface-elevated/60 p-3 font-mono text-xs sm:grid-cols-3"
+                   bg-surface-elevated/60 p-3 font-mono text-xs tabular-nums sm:grid-cols-3"
             >
               <div>
-                <div class="text-[10px] uppercase tracking-wider text-fg-muted">Before</div>
+                <div class="text-xs uppercase tracking-wider text-fg-muted">Before</div>
                 <div class="mt-0.5 text-sm font-semibold text-fg-primary">
                   {formatMetricValue(insight.metric, insight.baselineValue)}
                 </div>
-                <div class="text-[10px] text-fg-muted">
+                <div class="text-xs text-fg-muted">
                   {insight.baselineSampleCount} samples
                 </div>
               </div>
               <div>
-                <div class="text-[10px] uppercase tracking-wider text-fg-muted">After</div>
+                <div class="text-xs uppercase tracking-wider text-fg-muted">After</div>
                 <div class="mt-0.5 text-sm font-semibold text-fg-primary">
                   {formatMetricValue(insight.metric, evaluation?.resultValue ?? null)}
                 </div>
-                <div class="text-[10px] text-fg-muted">
+                <div class="text-xs text-fg-muted">
                   {#if evaluation !== null}
                     {evaluation.sampleCount} samples
                   {:else if insight.state === "tracking"}
@@ -694,7 +711,7 @@
                 </div>
               </div>
               <div>
-                <div class="text-[10px] uppercase tracking-wider text-fg-muted">Delta</div>
+                <div class="text-xs uppercase tracking-wider text-fg-muted">Delta</div>
                 <div class="mt-0.5 text-sm font-semibold text-fg-primary">
                   {formatDeltaPercent(
                     insight.baselineValue,
@@ -702,7 +719,7 @@
                     insight.metric,
                   )}
                 </div>
-                <div class="text-[10px] text-fg-muted">
+                <div class="text-xs text-fg-muted">
                   ±{formatPercent(insight.thresholdRatio)} threshold
                 </div>
               </div>

@@ -993,10 +993,11 @@ pub enum RetryKind {
     Automatic,
     Setting,
     Manual,
+    GivenBack,
 }
 
 impl RetryKind {
-    pub const ALL: &[Self] = &[Self::Automatic, Self::Setting, Self::Manual];
+    pub const ALL: &[Self] = &[Self::Automatic, Self::Setting, Self::Manual, Self::GivenBack];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -1004,6 +1005,7 @@ impl RetryKind {
             Self::Automatic => "automatic",
             Self::Setting => "setting",
             Self::Manual => "manual",
+            Self::GivenBack => "given_back",
         }
     }
 }

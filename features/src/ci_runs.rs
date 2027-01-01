@@ -1310,12 +1310,26 @@ pub async fn release_lease(
             )
             .await?;
             let (project_slug, events) = match &outcome {
-                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run } => {
+                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run, retried } => {
                     report_deploy_waits(connection, [(run.id, job.name.clone())]).await?;
-                    let slug =
-                        database::queries::metrics::get_project_slug(connection, run.project_id)
-                            .await?;
-                    (Some(slug), Vec::new())
+                    let events = match retried {
+                        Some(attempt) => {
+                            crate::metrics::resolve_retried_events(
+                                connection,
+                                std::slice::from_ref(attempt),
+                            )
+                            .await?
+                        },
+                        None => Vec::new(),
+                    };
+                    let slug = match events.first() {
+                        Some(event) => event.project_slug.clone(),
+                        None => {
+                            database::queries::metrics::get_project_slug(connection, run.project_id)
+                                .await?
+                        },
+                    };
+                    (Some(slug), events)
                 },
                 database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
                     job,

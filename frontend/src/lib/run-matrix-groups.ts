@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui/StatusBadge.svelte";
+import { assertInvariant } from "$lib/invariant";
 import { jobStateLabel } from "$lib/labels";
 import { isFailingJobState, isRunningJobState } from "$lib/run-job-selection";
 import { stateTone, type JobView } from "$lib/runs";
@@ -227,4 +228,28 @@ export function flattenGroupedJobs(entries: readonly GroupedJobEntry[]): JobView
     }
   }
   return result;
+}
+
+export function isMatrixGroupExpanded(
+  overrides: Readonly<Record<string, boolean>>,
+  groupKey: string,
+  failedCount: number,
+  hasSelectedJob: () => boolean,
+): boolean {
+  assertInvariant(Number.isSafeInteger(failedCount), "failedCount must be a safe integer");
+  assertInvariant(failedCount >= 0, "failedCount must be non-negative");
+  if (Object.hasOwn(overrides, groupKey)) {
+    return overrides[groupKey];
+  }
+  return failedCount > 0 || hasSelectedJob();
+}
+
+export function formatMatrixGroupToggleAnnouncement(
+  family: string,
+  expanded: boolean,
+  jobCount: number,
+): string {
+  assertInvariant(Number.isSafeInteger(jobCount), "jobCount must be a safe integer");
+  assertInvariant(jobCount > 0, "jobCount must be positive");
+  return `${family} group ${expanded ? "expanded" : "collapsed"}, ${jobCount} jobs.`;
 }

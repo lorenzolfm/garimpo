@@ -54,7 +54,7 @@ struct OneMissed {
 impl features::webhook_recovery::HookDeliveries for OneMissed {
     fn list_hook_deliveries<'a>(
         &'a self,
-        cursor: Option<&'a str>,
+        cursor: Option<&'a database::queries::github_webhook_deliveries::WebhookRecoveryCursor>,
     ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
     {
         assert_eq!(cursor, None);
@@ -407,7 +407,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         delivered_at: pool.now().get(),
         payload: pr_bytes.clone(),
     });
-    let mut sweeper = features::webhook_recovery::Sweeper::new(
+    let sweeper = features::webhook_recovery::Sweeper::new(
         pool.clone(),
         github,
         std::sync::Arc::new(trusted.clone()),
@@ -954,6 +954,26 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
     .unwrap();
     assert!(matches!(retried, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
 
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased: again, .. } =
+        features::ci_runs::lease_job(&pool, std::sync::Arc::clone(&cipher), worker.id, lease_ttl)
+            .await
+            .unwrap()
+    else {
+        panic!("expected the retried job");
+    };
+    assert_eq!(again.job.id, leased_jobs[2].job.id);
+    let given_back = features::ci_runs::release_lease(
+        &pool,
+        worker.id,
+        again.job.id,
+        again.lease_id,
+        database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(given_back, database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }));
+
     let revoked = features::ci_workers::revoke_worker(&pool, worker.id).await.unwrap();
     assert!(matches!(revoked, database::queries::ci_workers::RevokeWorkerOutcome::Revoked(_)));
 
@@ -1017,18 +1037,20 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
             "missing completed count for {check_name} in {state}: {completed_counts:?}"
         );
     }
-    assert_eq!(
-        completed_counts.get(&bt(&[
-            (features::metrics::ATTR_PROJECT_SLUG, "elo"),
-            (features::metrics::ATTR_CHECK_NAME, leased_jobs[2].job.name.as_str()),
-            (features::metrics::ATTR_JOB_STATE, "worker_lost"),
-            (features::metrics::ATTR_FAILURE_CAUSE, "infrastructure"),
-            (features::metrics::ATTR_JOB_RETRIED, "automatic"),
-            (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
-        ])),
-        Some(&1),
-        "{completed_counts:?}"
-    );
+    for retried in ["automatic", "given_back"] {
+        assert_eq!(
+            completed_counts.get(&bt(&[
+                (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                (features::metrics::ATTR_CHECK_NAME, leased_jobs[2].job.name.as_str()),
+                (features::metrics::ATTR_JOB_STATE, "worker_lost"),
+                (features::metrics::ATTR_FAILURE_CAUSE, "infrastructure"),
+                (features::metrics::ATTR_JOB_RETRIED, retried),
+                (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
+            ])),
+            Some(&1),
+            "{completed_counts:?}"
+        );
+    }
 
     let durations: std::collections::BTreeMap<_, _> =
         f64_histogram_points(&snapshot, features::metrics::JOB_RUN_DURATION)

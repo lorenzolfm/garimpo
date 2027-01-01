@@ -135,11 +135,18 @@ running: its log, worker and measured size are in that run.
 
 `earlier_attempts` has the failed attempts that the job was retried after, oldest first. `retry` is
 `automatic` for a retry [because of the cause](worker.md#automatic-retries), `setting` for one that
-`retries` or `max_attempts` allowed, and `manual` for a rerun.
+`retries` or `max_attempts` allowed, `manual` for a rerun, and `given_back` for an attempt that the
+worker gave back, for example because it shut down.
 
 ### `job_log`
 
 Read a job's log in tail mode (default) or byte-range mode, strictly capped at `65536` bytes (64 KiB) per call with UTF-8 boundary alignment and paging hints.
+
+Log retention is off by default. An admin can turn on `prune-job-log-chunks` under
+**Background Crons** on `/admin`. Each hour it removes up to 200,000 chunks older than
+14 days from jobs that finished more than 14 days ago. It removes the end of each log
+first, so a log may get shorter between requests. Once all chunks are gone, `total_bytes`
+is zero. After a rerun, read from the start because byte offsets can be reused.
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |

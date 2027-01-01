@@ -13,6 +13,10 @@
     type DagNode,
     type ResolvedDagEdge,
   } from "$lib/run-dag";
+  import {
+    formatMatrixGroupToggleAnnouncement,
+    isMatrixGroupExpanded,
+  } from "$lib/run-matrix-groups";
   import { jobStatusBadge, type JobView } from "$lib/runs";
   import { horizontalScrollFades, NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
   import { STATUS_DOT_CLASSES, STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
@@ -59,21 +63,15 @@
   }
 
   function isGroupExpanded(entry: DagGroupEntry): boolean {
-    if (Object.hasOwn(groupOverrides, entry.id)) {
-      return groupOverrides[entry.id];
-    }
-    return (
-      entry.rollup.failedCount > 0 ||
-      entry.nodes.some((child) => child.node.job.id === selectedJobId)
+    return isMatrixGroupExpanded(groupOverrides, entry.id, entry.rollup.failedCount, () =>
+      entry.nodes.some((child) => child.node.job.id === selectedJobId),
     );
   }
 
   function toggleGroup(entry: DagGroupEntry) {
     const next = !isGroupExpanded(entry);
     groupOverrides = { ...groupOverrides, [entry.id]: next };
-    onAnnounce?.(
-      `${entry.family} group ${next ? "expanded" : "collapsed"}, ${entry.nodes.length} jobs.`,
-    );
+    onAnnounce?.(formatMatrixGroupToggleAnnouncement(entry.family, next, entry.nodes.length));
   }
 
   $effect(() => {

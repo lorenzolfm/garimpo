@@ -22,7 +22,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     UPLOAD_ARTIFACT_CHUNKS_MAX * features::runs::ARTIFACT_CHUNK_BYTES_MAX
-        >= features::runs::ARTIFACT_PAYLOAD_BYTES_MAX
+        >= features::runs::MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX
 );
 
 #[expect(
@@ -1557,6 +1557,7 @@ const fn proto_retry_kind(kind: database::types::RetryKind) -> crate::proto::Job
         database::types::RetryKind::Automatic => crate::proto::JobRetryKind::Automatic,
         database::types::RetryKind::Setting => crate::proto::JobRetryKind::Setting,
         database::types::RetryKind::Manual => crate::proto::JobRetryKind::Manual,
+        database::types::RetryKind::GivenBack => crate::proto::JobRetryKind::GivenBack,
     }
 }
 
@@ -2707,7 +2708,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .await
             .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
-                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
+                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run, .. }
                 | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
                     job, run, ..
                 } => Ok(tonic::Response::new(crate::proto::ReleaseLeaseResponse {
@@ -3421,8 +3422,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
 
         let payload = if meta.has_payload {
-            let max_bytes = u64::try_from(features::runs::ARTIFACT_PAYLOAD_BYTES_MAX)
-                .unwrap_or_else(|_| unreachable!("ARTIFACT_PAYLOAD_BYTES_MAX fits in u64"));
+            let max_bytes = u64::try_from(features::runs::artifact_payload_bytes_max(kind))
+                .unwrap_or_else(|_| unreachable!("artifact payload max fits in u64"));
             if meta.size_bytes > max_bytes {
                 return Err(tonic::Status::resource_exhausted(format!(
                     "artifact payload exceeds maximum of {max_bytes} bytes"

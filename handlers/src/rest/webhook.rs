@@ -21,9 +21,7 @@ async fn reject_badge_body(
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, crate::rest::Refusal> {
     use axum::body::HttpBody as _;
-    if crate::rest::matched_route(request.extensions()) == Some(crate::rest::badges::ROUTE)
-        && !request.body().is_end_stream()
-    {
+    if crate::rest::badges::is_badge_path(request.uri().path()) && !request.body().is_end_stream() {
         return Err(crate::rest::Refusal::new(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
             "badges take no request body",
