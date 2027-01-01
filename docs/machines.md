@@ -18,8 +18,9 @@ one-time pairing token and enabling `services.garimpo-worker` with a role preset
 | NixOS `schedule.enable` | `false` | `false` (retries via availability gate timer) |
 | macOS `mode` | `"daemon"` (`launchd.daemons`) | `"agent"` (`launchd.user.agents`) |
 | macOS `alwaysOn` | `true` (`caffeinate -s -i`) | `false` |
+| macOS `caffeinatePerJob` | `false` | `true` |
 | macOS QoS & Nix caps | `Standard`, `Nice = 0`, uncapped Nix | `Background`, `Nice = 19`, `LowPriorityIO`, `nixCores = 4`, `nixMaxJobs = 1` |
-| macOS gate defaults | disabled | AC power (`pmset`), 10m idle (`ioreg`), 80% lease / 85% stop disk |
+| macOS gate defaults | full wake | full wake, AC, 10m idle, 80% lease / 85% stop disk |
 | With `ownerBudgets.away` | not needed | `CPUWeight = 10`, own Nix daemon, no disk or idle gate |
 
 Leave `preset = null` (the default) to keep every option at its plain module default.
@@ -177,6 +178,15 @@ sets neither, because macOS has no cgroups.
 
 Add `garimpo` as a flake input and import `garimpo.darwinModules.garimpo-worker`.
 
+Every macOS worker checks for full wake before requesting a lease. During Dark Wake, a sleep
+transition or a failed power check, the worker reports a power veto and waits for a fresh reading.
+A long HID idle time alone cannot open the gate. With no gate command, the worker checks again
+every 15 seconds. With a gate command, its polling interval and hysteresis apply.
+
+`availabilityGate.requireFullWake` also checks wake state in the standalone gate used by
+`garimpo-worker-ctl`. Turning it off leaves the worker’s own lease check in place. A wake veto
+blocks new leases. Other gate checks, such as battery power, can still stop running jobs.
+
 ### Dedicated MacBook or Mac mini
 
 `preset = "dedicated"` defaults to `mode = "daemon"` and `alwaysOn = true`. Set
@@ -209,9 +219,10 @@ services.garimpo-worker = {
 };
 ```
 
-`ownerBudgets`, `pressure`, `owner` and `garimpo-worker-ctl` work as on NixOS. The gate then keeps
-only the AC power check. Builds go through a second `nix-daemon` that launchd runs at background
-priority. macOS can't cap the memory of builds, so keep the budgets well below the Mac's memory.
+`ownerBudgets`, `pressure`, `owner` and `garimpo-worker-ctl` work as on NixOS. With owner budgets,
+the gate keeps the AC power and full wake checks. Builds go through a second `nix-daemon` that
+launchd runs at background priority. macOS can't cap the memory of builds, so keep the budgets well
+below the Mac's memory.
 
 ### Off-cluster workstation options
 
@@ -253,10 +264,10 @@ services.garimpo-worker = {
   (macOS) or `SO_BINDTODEVICE` (Linux) and the configured local IP, failing closed without falling
   back to the default route if the interface or address is unavailable. A variable that is set but
   empty stops the worker at start, so a launcher that finds no tunnel can't connect outside it.
-- **Per-job idle sleep inhibition (`caffeinatePerJob`)**: macOS-only, off by default. When enabled,
-  the worker spawns `caffeinate -i` (`--caffeinate-per-job <caffeinatePath>`) only while a job is
-  running, until its logs and result are reported, so battery-powered laptops can sleep between
-  jobs. It ends with the worker if the worker is killed, and leaves `alwaysOn` unchanged.
+- **Per-job sleep inhibition (`caffeinatePerJob`)** defaults to true on macOS workstations and
+  false elsewhere. The worker runs `caffeinate -i -w <worker-pid>` for each job until it reports
+  the result. It adds `-s` when `pmset` confirms AC power. The assertion ends if the worker exits.
+  Set `caffeinatePerJob = false` to opt out. The separate `alwaysOn` setting is unchanged.
 
 Rebuild with `sudo darwin-rebuild switch` and confirm the host appears on `/machines`.
 

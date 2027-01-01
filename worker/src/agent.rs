@@ -993,7 +993,7 @@ async fn pause(context: &Context, duration: std::time::Duration) {
     }
 }
 
-async fn gate_monitor(context: std::sync::Arc<Context>) {
+pub(crate) async fn gate_monitor(context: std::sync::Arc<Context>) {
     let Some(interval) = context.gate.interval() else {
         return;
     };

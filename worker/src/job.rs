@@ -3447,12 +3447,23 @@ struct SleepInhibitGuard {
 }
 
 impl SleepInhibitGuard {
-    fn start(caffeinate_path: Option<&std::path::Path>) -> Self {
+    async fn start(caffeinate_path: Option<&std::path::Path>) -> Self {
         let Some(path) = caffeinate_path else {
             return Self { child: None };
         };
+        let on_ac_power =
+            cfg!(target_os = "macos") && crate::macos_power::check_ac_power().await == Some(true);
+        Self::start_with_ac_power(path, on_ac_power)
+    }
+
+    fn start_with_ac_power(path: &std::path::Path, on_ac_power: bool) -> Self {
+        assert!(path.is_absolute());
         let mut cmd = tokio::process::Command::new(path);
-        cmd.args(["-i", "-w", &std::process::id().to_string()])
+        cmd.arg("-i");
+        if on_ac_power {
+            cmd.arg("-s");
+        }
+        cmd.args(["-w", &std::process::id().to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -3470,10 +3481,11 @@ impl SleepInhibitGuard {
         }
     }
 
-    async fn stop(mut self) {
-        if let Some(mut child) = self.child.take() {
-            drop(child.start_kill());
-            drop(child.wait().await);
+    async fn stop(self) {
+        if let Some(mut child) = self.child
+            && let Err(error) = child.kill().await
+        {
+            tracing::warn!(%error, "could not stop per-job caffeinate");
         }
     }
 }
@@ -7978,7 +7990,6 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             }
             return RunOutcome::Finished;
         }
-        let sleep_inhibit = SleepInhibitGuard::start(context.options.caffeinate_per_job.as_deref());
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
         let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
         let (logs, uploaded) = backend.start_logs(job.id, lease_id, delivery);
@@ -7996,6 +8007,8 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             keeper,
         )
         .with_gate_cancel(gate_cancel.token());
+        let sleep_inhibit =
+            SleepInhibitGuard::start(context.options.caffeinate_per_job.as_deref()).await;
         let is_batch =
             matches!(job.kind(), crate::proto::JobKind::Fuzz | crate::proto::JobKind::Mutation);
         let settled = settle_prepare(
@@ -9894,42 +9907,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sleep_inhibit_guard_spawns_caffeinate_with_i_and_stops_on_completion() {
+    async fn sleep_inhibit_guard_only_requests_system_sleep_prevention_on_ac() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir =
-            std::env::temp_dir().join(format!("garimpo-sleep-inhibit-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("started");
-        let script = dir.join("fake-caffeinate");
+        let dir = crate::nix::TempDirGuard::create("garimpo-sleep-inhibit").unwrap();
+        let marker = dir.path().join("started");
+        let script = dir.path().join("fake-caffeinate");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nprintf '%s' \"$*\" > {}\nexec sleep 60\n", marker.display()),
+            r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+printf '%s' "$*" > args
+mv args started
+exec sleep 60
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let noop = crate::job::SleepInhibitGuard::start(None);
+        let noop = crate::job::SleepInhibitGuard::start(None).await;
         assert!(noop.child.is_none());
         noop.stop().await;
 
-        let guard = crate::job::SleepInhibitGuard::start(Some(&script));
-        let pid = guard.child.as_ref().and_then(tokio::process::Child::id).unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !marker.exists() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        for (on_ac, flags) in [(true, "-i -s"), (false, "-i")] {
+            let guard = crate::job::SleepInhibitGuard::start_with_ac_power(&script, on_ac);
+            let pid = guard.child.as_ref().and_then(tokio::process::Child::id).unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !marker.exists() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                format!("{flags} -w {}", std::process::id())
+            );
+            guard.stop().await;
+            let pid = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            assert_eq!(rustix::process::test_kill_process(pid), Err(rustix::io::Errno::SRCH));
+            std::fs::remove_file(&marker).unwrap();
         }
-        assert_eq!(
-            std::fs::read_to_string(&marker).unwrap(),
-            format!("-i -w {}", std::process::id())
-        );
-
-        guard.stop().await;
-        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
-        if std::path::Path::new("/proc").exists() {
-            assert!(!proc_dir.exists(), "expected caffeinate child {pid} to be stopped");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15547,6 +15563,10 @@ image = "alpine:3.21"
     ) -> std::sync::Arc<crate::agent::Context> {
         let mut context = test_context(scratch, String::new(), String::new(), String::new());
         context.client = harness.client.clone();
+        context.gate =
+            std::sync::Arc::new(crate::gate::GateController::with_power_check(None, || {
+                crate::macos_power::MacosPowerState::FullWake
+            }));
         context.poll_every = crate::agent::POLL_EVERY;
         context.options.max_concurrency = std::num::NonZeroU16::new(2).unwrap();
         let pollers = std::num::NonZeroU16::new(crate::options::BUDGET_MAX_JOBS_MAX).unwrap();
@@ -15556,6 +15576,40 @@ image = "alpine:3.21"
             batch,
         );
         std::sync::Arc::new(context)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dark_wake_blocks_leasing_until_the_power_monitor_observes_full_wake() {
+        let harness = spawn_mock_artifact_server().await;
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-dark-wake").unwrap();
+        let mut context = polling_context(scratch.path(), &harness, false);
+        let sleeping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let probe = std::sync::Arc::clone(&sleeping);
+        std::sync::Arc::get_mut(&mut context).unwrap().gate =
+            std::sync::Arc::new(crate::gate::GateController::with_power_check(None, move || {
+                if probe.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::macos_power::MacosPowerState::DarkWake
+                } else {
+                    crate::macos_power::MacosPowerState::FullWake
+                }
+            }));
+        assert!(context.gate.is_configured());
+        let monitor = tokio::spawn(crate::agent::gate_monitor(std::sync::Arc::clone(&context)));
+        let slot = tokio::spawn(crate::agent::slot(std::sync::Arc::clone(&context), 0));
+        tokio::time::sleep(context.poll_every).await;
+
+        let state = context.gate.current_veto().unwrap().to_proto();
+        assert_eq!(state.kind, i32::from(crate::proto::WorkerGateKind::Power));
+        assert!(state.reason.contains("Dark Wake"));
+        assert_eq!(harness.state.lease_count(), 0);
+
+        sleeping.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(crate::gate::GATE_INTERVAL_DEFAULT).await;
+        assert!(!context.gate.is_vetoed());
+        assert!(harness.state.lease_count() > 0);
+        context.shutdown.cancel();
+        slot.await.unwrap().unwrap();
+        monitor.await.unwrap();
     }
 
     async fn check_slot_polling(fail: bool, interval: std::time::Duration) {
