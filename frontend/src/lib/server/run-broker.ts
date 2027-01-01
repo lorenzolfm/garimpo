@@ -1,3 +1,4 @@
+import { hashSessionToken } from "$lib/server/session-cache";
 import type {
   GetJobTestTimingsRequest,
   GetJobTestTimingsResponse,
@@ -60,6 +61,7 @@ const TERMINAL_JOB_STATES = new Set<JobState>([
 ]);
 
 export interface RunStreamClient {
+  readonly token: string;
   watchRun(request: WatchRunRequest): ClientReadableStream<WatchRunResponse>;
   streamJobLogs(request: StreamJobLogsRequest): ClientReadableStream<StreamJobLogsResponse>;
   getJobTestTimings?: (request: GetJobTestTimingsRequest) => Promise<GetJobTestTimingsResponse>;
@@ -816,19 +818,19 @@ export class RunBrokerRegistry {
     return this.brokers.size;
   }
 
-  activeCallCount(runId: bigint): number {
-    return this.brokers.get(runId.toString())?.activeCallCount ?? 0;
+  activeCallCount(runId: bigint, token: string): number {
+    return this.brokers.get(`${runId}:${hashSessionToken(token)}`)?.activeCallCount ?? 0;
   }
 
-  subscriberCount(runId: bigint): number {
-    return this.brokers.get(runId.toString())?.subscriberCount ?? 0;
+  subscriberCount(runId: bigint, token: string): number {
+    return this.brokers.get(`${runId}:${hashSessionToken(token)}`)?.subscriberCount ?? 0;
   }
 
   openEventStream(runId: bigint, request: Request, client: RunStreamClient): Response {
     if (this.subscribers >= SUBSCRIBERS_MAX) {
       return new Response(": busy\n\n", { headers: EVENT_HEADERS });
     }
-    const key = runId.toString();
+    const key = `${runId}:${hashSessionToken(client.token)}`;
     const headerLastEventId = request.headers.get("last-event-id");
     const resumeCursors = parseLastEventId(
       headerLastEventId?.trim() || new URL(request.url).searchParams.get("lastEventId"),

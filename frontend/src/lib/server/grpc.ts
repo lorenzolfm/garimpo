@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as env from "$app/env/private";
 import {
   type BackendConnectedStatus,
@@ -367,13 +368,24 @@ function extractBearerToken(metadata: Metadata): string | null {
   return token.length > 0 ? token : null;
 }
 
+export const controlSession = new AsyncLocalStorage<string>();
+
+export function controlMetadata(): Metadata {
+  const token = controlSession.getStore();
+  return token === undefined ? new Metadata() : authMetadata(token);
+}
+
 export function unary<Client, Req, Res>(
   client: Client,
   method: UnaryMethod<Req, Res>,
   request: Req,
   options: { metadata?: Metadata; timeoutMs?: number } = {},
 ): Promise<Res> {
-  const metadata = options.metadata ?? new Metadata();
+  const metadata =
+    options.metadata ??
+    (client instanceof AdminServiceClient || client instanceof GarimpoServiceClient
+      ? new Metadata()
+      : controlMetadata());
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS_DEFAULT;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > TIMEOUT_MS_MAX) {
     return Promise.reject(

@@ -36,7 +36,7 @@ import type {
 } from "$lib/proto/garimpo/v1/runs";
 import { CrashKind } from "$lib/proto/garimpo/v1/runs";
 import { JobState, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
+import { controlMetadata, InvalidResponseError, runs, unary } from "$lib/server/grpc";
 import { enumName, iso, requireProjectMode } from "$lib/server/proto";
 
 const ARTIFACT_PAYLOAD_BYTES_MAX = 33_554_432;
@@ -397,10 +397,9 @@ export type ArtifactPayloadDownload = {
 
 export function fetchArtifactPayload(artifactPublicId: string): Promise<ArtifactPayloadDownload> {
   const client = runs();
-  const stream = client.getArtifactPayload(
-    { artifactPublicId },
-    { deadline: Date.now() + ARTIFACT_DOWNLOAD_TIMEOUT_MS },
-  );
+  const stream = client.getArtifactPayload({ artifactPublicId }, controlMetadata(), {
+    deadline: Date.now() + ARTIFACT_DOWNLOAD_TIMEOUT_MS,
+  });
   return new Promise((resolve, reject) => {
     let settled = false;
     let filename: string | null = null;

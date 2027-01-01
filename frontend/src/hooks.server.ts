@@ -6,7 +6,7 @@ import {
   whoAmI,
   whoAmICached,
 } from "$lib/server/auth";
-import { describeGrpcError } from "$lib/server/grpc";
+import { controlSession, describeGrpcError } from "$lib/server/grpc";
 import {
   foreignRequest,
   isLoginOff,
@@ -169,7 +169,9 @@ const handleWithoutLogin: Handle = async ({ event, resolve }) => {
     }
     error(status, message);
   }
-  const response = withNoStore(await resolve(event));
+  const response = withNoStore(
+    await controlSession.run(event.locals.session.token, () => resolve(event)),
+  );
   // Inside another website's frame, a click there would come from this origin.
   response.headers.set("x-frame-options", "DENY");
   return useCache ? verifyCachedRead(event.locals.session, response) : response;
@@ -277,7 +279,9 @@ export const handle: Handle = async ({ event, resolve }) => {
     redirect(303, next);
   }
 
-  const response = withNoStore(await resolve(event));
+  const response = withNoStore(
+    await controlSession.run(event.locals.session.token, () => resolve(event)),
+  );
   return useCache ? verifyCachedRead(event.locals.session, response) : response;
 };
 

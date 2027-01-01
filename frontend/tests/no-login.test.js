@@ -73,9 +73,7 @@ before(async () => {
     ControlService,
     (name, _request, authorization) => {
       calls.push(name);
-      if (name.endsWith("ProjectSecrets") || name.endsWith("ProjectSecret")) {
-        requireLive(authorization);
-      }
+      requireLive(authorization);
       return {};
     },
     "any",
