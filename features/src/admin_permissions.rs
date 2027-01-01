@@ -753,15 +753,19 @@ pub(crate) mod tests {
         name: &str,
     ) -> crate::admin_permissions::Check {
         let call = crate::admin_logs::Call {
-            token: Some(token),
             method: rpc(name).method(),
             body: b"",
             trace_id: None,
             commit: crate::admin_logs::RunningCommit::NONE,
         };
         let cipher = seal::testing::cipher();
-        let opened =
-            crate::admin_logs::open_permissioned(&setup.database, &cipher, call, permission(name));
+        let opened = crate::admin_logs::open_permissioned(
+            &setup.database,
+            &cipher,
+            Some(token),
+            call,
+            permission(name),
+        );
         let (opened, check) = opened.await.unwrap();
         let code = database::queries::admin_logs::Code::Ok;
         crate::admin_logs::answer(&setup.database, opened, code).await.unwrap();

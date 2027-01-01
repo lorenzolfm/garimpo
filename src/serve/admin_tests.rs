@@ -130,24 +130,48 @@ async fn a_new_admin_changes_its_password_before_anything_else_then_signs_out() 
     let refused = who_am_i(&mut client, &token).await;
     let must_change = handlers::grpc::admin::MUST_CHANGE;
     assert_status(refused, tonic::Code::PermissionDenied, must_change, &[&token]);
+    let mut control = crate::proto::control_service_client::ControlServiceClient::connect(
+        served.grpc_url.clone(),
+    )
+    .await
+    .unwrap();
+    let list = crate::proto::ListProjectsRequest::default();
+    let refused = control.list_projects(with_token(list, &token)).await;
+    assert_status(refused, tonic::Code::PermissionDenied, must_change, &[&token]);
     let change = crate::proto::admin::ChangePasswordRequest {
         current_password: password.clone(),
         new_password: NEW.to_owned(),
         second_factor: NO_FACTOR_TO_CHANGE,
     };
     client.change_password(with_token(change, &token)).await.unwrap();
+    control.list_projects(with_token(list, &token)).await.unwrap();
     let public_id = who_am_i(&mut client, &token).await.unwrap();
     assert_eq!(uuid::Uuid::parse_str(&public_id).unwrap().get_version_num(), 7);
     let signed_in = sign_in(&mut client, EMAIL, NEW).await.unwrap();
     assert!(!signed_in.password_must_change);
     let ended = who_am_i(&mut client, &token).await;
     assert_status(ended, tonic::Code::Unauthenticated, handlers::grpc::admin::NO_SESSION, &[]);
+    let ended = control.list_projects(with_token(list, &token)).await;
+    assert_status(
+        ended,
+        tonic::Code::Unauthenticated,
+        handlers::grpc::admin::NO_SESSION,
+        &[&token],
+    );
     let token = signed_in.session_token;
     assert_eq!(who_am_i(&mut client, &token).await.unwrap(), public_id);
+    control.list_projects(with_token(list, &token)).await.unwrap();
 
     let request = with_token(crate::proto::admin::SignOutRequest {}, &token);
     client.sign_out(request).await.unwrap();
 
+    let refused = control.list_projects(with_token(list, &token)).await;
+    assert_status(
+        refused,
+        tonic::Code::Unauthenticated,
+        handlers::grpc::admin::NO_SESSION,
+        &[&token],
+    );
     let refused = who_am_i(&mut client, &token).await;
     assert_status(refused, tonic::Code::Unauthenticated, handlers::grpc::admin::NO_SESSION, &[]);
     let request = with_token(crate::proto::admin::SignOutRequest {}, &token);

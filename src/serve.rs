@@ -72,9 +72,8 @@ async fn grpc(
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let routes = handlers::grpc::routes(state);
-    serve_routes(listener, handlers::proto::FILE_DESCRIPTOR_SET, routes, None, draining, shutdown)
-        .await
+    let routes = Port::Control(handlers::grpc::routes(state));
+    serve_routes(listener, routes, draining, shutdown).await
 }
 
 pub(crate) async fn admin_grpc(
@@ -83,23 +82,29 @@ pub(crate) async fn admin_grpc(
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
-    let descriptors = handlers::proto::admin::FILE_DESCRIPTOR_SET;
-    let streams = Some(handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX);
     handlers::grpc::admin::routes(state)
-        .serve_with(|routes| {
-            serve_routes(listener, descriptors, routes, streams, draining, shutdown)
-        })
+        .serve_with(|routes| serve_routes(listener, Port::Admin(routes), draining, shutdown))
         .await
+}
+
+enum Port {
+    Control(handlers::grpc::ControlRoutes),
+    Admin(tonic::service::Routes),
 }
 
 async fn serve_routes(
     listener: tokio::net::TcpListener,
-    descriptors: &'static [u8],
-    routes: tonic::service::Routes,
-    streams_per_connection_max: Option<std::num::NonZeroU32>,
+    port: Port,
     draining: stop::Draining,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), stop::Error> {
+    let (descriptors, streams_per_connection_max) = match &port {
+        Port::Control(_) => (handlers::proto::FILE_DESCRIPTOR_SET, None),
+        Port::Admin(_) => (
+            handlers::proto::admin::FILE_DESCRIPTOR_SET,
+            Some(handlers::grpc::admin::STREAMS_PER_CONNECTION_MAX),
+        ),
+    };
     let reflected = [descriptors, tonic_health::pb::FILE_DESCRIPTOR_SET];
     let service_names: Vec<_> = services(descriptors).into_iter().map(|(name, _)| name).collect();
     assert!(!service_names.is_empty(), "the protos define this project's services");
@@ -126,7 +131,13 @@ async fn serve_routes(
         reflection = reflection.register_encoded_file_descriptor_set(descriptors);
     }
     let reflection = reflection.build_v1()?;
-    let routes = routes.add_service(health_service).add_service(reflection);
+    let routes = match port {
+        Port::Control(routes) => routes.finish(
+            tonic::service::Routes::new(health_service).add_service(reflection),
+            CLIENT_WAIT_MAX,
+        ),
+        Port::Admin(routes) => routes.add_service(health_service).add_service(reflection),
+    };
 
     let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
 

@@ -1,7 +1,183 @@
+#[tokio::test]
+async fn every_control_method_requires_a_session_before_decoding() {
+    use tower::ServiceExt as _;
+
+    enum Access {
+        Admin,
+        Machine,
+        Open,
+    }
+
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Channel::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let descriptors = [handlers::proto::FILE_DESCRIPTOR_SET, tonic_health::pb::FILE_DESCRIPTOR_SET];
+    for method in crate::serve::methods(&descriptors) {
+        let (service, name) = method.split_once('/').unwrap();
+        let access = match (service, name) {
+            (
+                "garimpo.v1.ControlService",
+                "CancelRun"
+                | "CreateInsight"
+                | "CreateNotifyChannel"
+                | "CreatePairingToken"
+                | "DeleteNotifyChannel"
+                | "DeleteProjectSecret"
+                | "DismissInsight"
+                | "GetDispatchInputs"
+                | "GetFailureTrend"
+                | "GetJobTestTimings"
+                | "GetProjectPerformance"
+                | "GetRun"
+                | "GetWebhookDelivery"
+                | "HandoffInsight"
+                | "ListCacheMachines"
+                | "ListInsights"
+                | "ListNotifyChannels"
+                | "ListProjectSecrets"
+                | "ListProjects"
+                | "ListRunAnnotations"
+                | "ListRuns"
+                | "ListUndeclaredRepos"
+                | "ListWebhookDeliveries"
+                | "ListWorkers"
+                | "ReplayWebhookDelivery"
+                | "RerunJob"
+                | "RerunRun"
+                | "RevokeWorker"
+                | "SaveProjectSecret"
+                | "StreamJobLogs"
+                | "SweepInsights"
+                | "TestNotifyChannel"
+                | "TriggerRun"
+                | "UpdateNotifyChannel"
+                | "UpdateWorker"
+                | "UpsertProject"
+                | "UpsertProjectSecret"
+                | "WatchRun",
+            )
+            | (
+                "garimpo.v1.LoopsService",
+                "AnswerFixIssue" | "ArchiveInboxItem" | "CheckFixNow" | "CountActNow"
+                | "GetInboxItem" | "GetInboxSummary" | "ListInbox" | "ListSourceChecks"
+                | "OverruleFix" | "SetInboxGrade" | "SetInboxHeart" | "SnoozeInboxItem"
+                | "StartInboxItem",
+            )
+            | (
+                "garimpo.v1.ProjectsService",
+                "GetProject"
+                | "ListDomainProjects"
+                | "SetProjectEnabled"
+                | "SetTargetEnabled"
+                | "SyncProjectConfig"
+                | "UpsertDomainProject",
+            )
+            | (
+                "garimpo.v1.RunsService",
+                "AcknowledgeCrash"
+                | "CancelRun"
+                | "GetArtifactPayload"
+                | "GetCrashReport"
+                | "GetMutationReport"
+                | "GetProjectFuzzSummary"
+                | "GetProjectFuzzing"
+                | "GetRun"
+                | "GetRunFuzzSummary"
+                | "ListArtifacts"
+                | "ListMutationJobs"
+                | "ListRuns"
+                | "TriggerRun",
+            )
+            | (
+                "garimpo.v1.SchedulesService",
+                "BookSlot" | "CancelSlot" | "CreateSchedule" | "GetSchedule" | "GetSlot"
+                | "ListCiScheduleRuns" | "ListCiSchedules" | "ListSchedules" | "ListSlots"
+                | "SetScheduleEnabled" | "StartSlotNow" | "UpdateSchedule" | "UpdateSlot",
+            ) => Access::Admin,
+            (
+                "garimpo.v1.MachineCacheService",
+                "GetCacheMachine" | "QueryMachinePaths" | "UploadMachineNar",
+            )
+            | (
+                "garimpo.v1.WorkerService",
+                "CompleteJob"
+                | "GetFlakeInput"
+                | "GetPrepare"
+                | "GetUpstreamArtifact"
+                | "Heartbeat"
+                | "LeaseJob"
+                | "ListUpstreamArtifacts"
+                | "Pair"
+                | "QueryMissingPaths"
+                | "ReleaseLease"
+                | "RenewLease"
+                | "ReportEvalJobs"
+                | "ReportRunFlakeChecks"
+                | "StreamLogs"
+                | "UploadJobArtifact"
+                | "UploadNar"
+                | "UpsertRunAnnotations",
+            ) => Access::Machine,
+            ("garimpo.v1.GarimpoService", "Ping")
+            | ("grpc.health.v1.Health", "Check" | "Watch")
+            | ("grpc.reflection.v1.ServerReflection", "ServerReflectionInfo") => Access::Open,
+            _ => panic!("decide who can call {method}"),
+        };
+        let path = format!("/{method}");
+        if matches!(access, Access::Admin) {
+            let malformed = axum::body::Body::from(vec![0, 0, 0, 0, 1, 0xff]);
+            let request = axum::http::Request::post(path)
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .body(tonic::body::Body::new(malformed))
+                .unwrap();
+            let response = channel.clone().oneshot(request).await.unwrap();
+            let denied = tonic::Status::from_header_map(response.headers())
+                .unwrap_or_else(|| panic!("{method} accepted the request body"));
+            assert_eq!(denied.code(), tonic::Code::Unauthenticated, "{method}");
+            assert_eq!(denied.message(), handlers::grpc::admin::NO_SESSION, "{method}");
+        } else {
+            let mut grpc = tonic::client::Grpc::new(channel.clone());
+            grpc.ready().await.unwrap();
+            let codec = tonic_prost::ProstCodec::<(), ()>::default();
+            let result =
+                grpc.server_streaming(tonic::Request::new(()), path.parse().unwrap(), codec).await;
+            if let Err(status) = result {
+                assert!(matches!(access, Access::Machine), "{method}: {status}");
+                assert_ne!(status.message(), handlers::grpc::admin::NO_SESSION, "{method}");
+                assert_ne!(status.code(), tonic::Code::Unimplemented, "{method}");
+            }
+        }
+    }
+}
+
 type ControlClient =
-    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+    crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
+
+#[tokio::test]
+async fn control_expires_an_idle_session_before_validating_a_stream_request() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
+    let look = served.look().await.unwrap();
+    let earlier = "UPDATE admin_sessions
+                   SET created_at = created_at - interval '30 minutes',
+                       last_seen_at = last_seen_at - interval '30 minutes'
+                   WHERE ended_at IS NULL AND sign_in_attempt_id IS NULL";
+    assert_eq!(look.execute(earlier, &[]).await.unwrap(), 1);
+
+    let refused = control.watch_run(crate::proto::WatchRunRequest::default()).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    assert_eq!(refused.message(), handlers::grpc::admin::NO_SESSION);
+    let ended = "SELECT ended_by::text, token_sha256 IS NULL FROM admin_sessions";
+    let row = look.query_one(ended, &[]).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), "idle");
+    assert!(row.get::<_, bool>(1));
+}
 
 fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
@@ -17,7 +193,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -586,12 +762,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 #[tokio::test]
 async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watch_cap() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
 
     let project = control
         .upsert_project(crate::proto::UpsertProjectRequest {
@@ -709,7 +880,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -906,7 +1077,7 @@ async fn git_managed_projects_are_read_only_over_grpc_and_machine_bound_tokens_e
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let (database, close_pool) = database_runtime::Database::build(
@@ -1062,7 +1233,7 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -1283,7 +1454,7 @@ async fn control_grpc_says_why_a_run_failed_and_counts_it_in_the_trend() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -1467,7 +1638,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -1821,7 +1992,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -1986,12 +2157,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
 #[tokio::test]
 async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitted() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
 
     let defaulted = control
         .upsert_project(crate::proto::UpsertProjectRequest {
@@ -2119,12 +2285,7 @@ async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitt
 #[tokio::test]
 async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
 
     for invalid_before_id in [0, -1] {
         let rejected = control
@@ -2272,9 +2433,14 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
         .await
         .unwrap();
     let (revoked, token) = super::schedules_tests::create_admin_session(&served).await;
-    let mut anonymous = ControlClient::new(channel.clone());
+    let mut anonymous =
+        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
     let list = crate::proto::ListProjectSecretsRequest { project_id: 1 };
     let denied = anonymous.list_project_secrets(list).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let mut duplicate = bearer_request(list, &token);
+    duplicate.metadata_mut().append("authorization", format!("Bearer {token}").parse().unwrap());
+    let denied = anonymous.list_project_secrets(duplicate).await.unwrap_err();
     assert_eq!(denied.code(), tonic::Code::Unauthenticated);
     let denied = anonymous.list_project_secrets(bearer_request(list, &revoked)).await.unwrap_err();
     assert_eq!(denied.code(), tonic::Code::Unauthenticated);
@@ -2286,13 +2452,15 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
         .await
         .unwrap_err();
     assert_eq!(denied.code(), tonic::Code::Unauthenticated);
-    let mut control =
-        ControlClient::with_interceptor(channel, move |mut request: tonic::Request<()>| {
+    let mut control = crate::proto::control_service_client::ControlServiceClient::with_interceptor(
+        channel,
+        move |mut request: tonic::Request<()>| {
             request
                 .metadata_mut()
                 .insert("authorization", format!("Bearer {token}").parse().unwrap());
             Ok(request)
-        });
+        },
+    );
 
     let bad_list = control
         .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: 0 })
@@ -2520,7 +2688,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -2867,9 +3035,12 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
 #[tokio::test]
 async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_clears_on_release() {
     let served = crate::testing::Served::start().await.unwrap();
-    let channel =
-        tonic::transport::Endpoint::from_shared(served.grpc_url).unwrap().connect().await.unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let pairing = control
@@ -3268,9 +3439,12 @@ async fn a_worker_reports_the_memory_of_its_nix_daemon_and_each_job_that_ran_out
         opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
     opentelemetry::global::set_meter_provider(meters.clone());
     let served = crate::testing::Served::start().await.unwrap();
-    let channel =
-        tonic::transport::Endpoint::from_shared(served.grpc_url).unwrap().connect().await.unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let pairing = control
@@ -3518,7 +3692,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -3742,7 +3916,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control
@@ -4144,7 +4318,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let pairing = control
@@ -4402,7 +4576,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let pair_worker = |name: &str, labels: Vec<String>| {
@@ -4903,12 +5077,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     use std::os::unix::fs::PermissionsExt as _;
 
     let served = crate::testing::Served::start().await.unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
 
     let temp_root = std::env::temp_dir().join(format!(
         "garimpo-gate-e2e-{}-{}",
@@ -5308,12 +5477,7 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
     })
     .await
     .unwrap();
-    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let mut control = ControlClient::new(channel);
+    let mut control = ControlClient::new(served.signed_in().await);
     let project = control
         .upsert_project(crate::proto::UpsertProjectRequest {
             slug: "nodedemo".to_owned(),
@@ -5487,7 +5651,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
     let project = control
         .upsert_project(crate::proto::UpsertProjectRequest {
@@ -5999,7 +6163,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let project = control
@@ -6467,7 +6631,7 @@ async fn watch_run_announces_the_annotations_version_that_list_run_annotations_s
         .connect()
         .await
         .unwrap();
-    let mut control = ControlClient::new(channel.clone());
+    let mut control = ControlClient::new(served.signed_in().await);
     let mut worker_client = WorkerClient::new(channel);
 
     let issued = control

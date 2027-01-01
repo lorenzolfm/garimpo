@@ -26,6 +26,7 @@ const DEFAULTS: Base<'static> =
     Base { sql: "", connections_max: std::num::NonZeroU16::MIN, idle_max: IDLE_MAX };
 
 pub(crate) struct Served {
+    signed_in: tokio::sync::OnceCell<crate::test_admin::Channel>,
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
@@ -37,7 +38,29 @@ pub(crate) struct Served {
     draining: stop::Draining,
 }
 
+pub(crate) async fn signed_in(
+    cached: &tokio::sync::OnceCell<crate::test_admin::Channel>,
+    test_database: &database::testing::TestDatabase,
+    grpc_url: &str,
+) -> crate::test_admin::Channel {
+    cached
+        .get_or_init(|| async {
+            let channel = tonic::transport::Endpoint::from_shared(grpc_url.to_owned())
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            crate::test_admin::signed_in(test_database, channel).await
+        })
+        .await
+        .clone()
+}
+
 impl Served {
+    pub(crate) async fn signed_in(&self) -> crate::test_admin::Channel {
+        crate::testing::signed_in(&self.signed_in, &self.test_database, &self.grpc_url).await
+    }
+
     pub(crate) async fn start() -> Result<Self, Box<dyn std::error::Error>> {
         Self::start_behind(features::forwarded::TrustedProxies::none()).await
     }
@@ -133,6 +156,7 @@ impl Served {
             crate::serve::spawn_drained(&mut tasks, listeners, state.clone(), admin.clone());
         let router = handlers::rest::router(state, draining.clone());
         Ok(Self {
+            signed_in: tokio::sync::OnceCell::new(),
             test_database,
             grpc_url,
             admin_url,

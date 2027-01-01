@@ -136,8 +136,35 @@ fn proto_run_activity(
     }
 }
 
+pub struct ControlRoutes {
+    services: tonic::service::Routes,
+    database: database::Pool,
+}
+
+#[derive(Clone)]
+struct Admission {
+    database: database::Pool,
+    client_wait_max: std::time::Duration,
+}
+
+impl ControlRoutes {
+    pub fn finish(
+        self,
+        extra: tonic::service::Routes,
+        client_wait_max: std::time::Duration,
+    ) -> tonic::service::Routes {
+        assert!(!client_wait_max.is_zero());
+        let admission = Admission { database: self.database, client_wait_max };
+        self.services
+            .into_axum_router()
+            .merge(extra.into_axum_router().reset_fallback())
+            .layer(axum::middleware::from_fn_with_state(admission, admit))
+            .into()
+    }
+}
+
 #[must_use]
-pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
+pub fn routes(state: crate::state::AppState) -> ControlRoutes {
     let timings = features::nextest::Reports::new(state.database.clone());
     let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), timings.clone());
     let control = crate::grpc::ci::ControlGrpc::new(state.clone(), timings);
@@ -145,8 +172,9 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let runs = crate::grpc::domain::Runs { state: state.clone() };
     let schedules = crate::grpc::schedules::Schedules { state: state.clone() };
     let inbox = crate::grpc::inbox::service::Inbox { state: state.clone() };
+    let database = state.database.clone();
     let machine_cache = crate::grpc::machine_cache::MachineCache::new(state);
-    crate::grpc::whole::public::routes(
+    let services = crate::grpc::whole::public::routes(
         Ci,
         control,
         worker,
@@ -155,11 +183,131 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
         schedules,
         inbox,
         machine_cache,
-    )
+    );
+    ControlRoutes { services, database }
+}
+
+async fn admit(
+    axum::extract::State(admission): axum::extract::State<Admission>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    match request.uri().path().rsplit_once('/') {
+        Some(
+            ("/garimpo.v1.GarimpoService", "Ping")
+            | ("/grpc.health.v1.Health", "Check" | "Watch")
+            | ("/grpc.reflection.v1.ServerReflection", "ServerReflectionInfo")
+            | ("/garimpo.v1.WorkerService" | "/garimpo.v1.MachineCacheService", _),
+        ) => {},
+        Some((
+            "/garimpo.v1.ControlService"
+            | "/garimpo.v1.ProjectsService"
+            | "/garimpo.v1.RunsService"
+            | "/garimpo.v1.SchedulesService"
+            | "/garimpo.v1.LoopsService",
+            _,
+        )) => {
+            let Some(token) = take_token(request.headers_mut()) else {
+                return tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION).into_http();
+            };
+            let check = crate::grpc::admin::full_session(&admission.database, &token);
+            match database::within(database::Budget::of(2), check).await {
+                Ok(session) => {
+                    let previous = request.extensions_mut().insert(session);
+                    assert!(previous.is_none(), "only admission sets the control session");
+                    request =
+                        request.map(|body| ControlBody::bounded(body, admission.client_wait_max));
+                },
+                Err(status) => return status.into_http(),
+            }
+        },
+        _ => return tonic::Status::unimplemented("unknown gRPC method").into_http(),
+    }
+    next.run(request).await
+}
+
+struct ControlBody {
+    data: axum::body::BodyDataStream,
+    deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl ControlBody {
+    fn bounded(body: axum::body::Body, client_wait_max: std::time::Duration) -> axum::body::Body {
+        axum::body::Body::from_stream(Self {
+            data: body.into_data_stream(),
+            deadline: Some(Box::pin(tokio::time::sleep(client_wait_max))),
+        })
+    }
+}
+
+impl tonic::codegen::tokio_stream::Stream for ControlBody {
+    type Item = Result<axum::body::Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let Some(deadline) = self.deadline.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        if deadline.as_mut().poll(context).is_ready() {
+            self.deadline = None;
+            let status = tonic::Status::deadline_exceeded("control request body took too long");
+            return std::task::Poll::Ready(Some(Err(axum::Error::new(status))));
+        }
+        let next = std::pin::Pin::new(&mut self.data).poll_next(context);
+        if matches!(next, std::task::Poll::Ready(None | Some(Err(_)))) {
+            self.deadline = None;
+        }
+        next
+    }
+}
+
+fn take_token(headers: &mut axum::http::HeaderMap) -> Option<features::admin_sessions::Token> {
+    if headers.get_all(axum::http::header::AUTHORIZATION).iter().nth(1).is_some() {
+        return None;
+    }
+    let value = headers.remove(axum::http::header::AUTHORIZATION)?;
+    let token = value.to_str().ok()?.strip_prefix(crate::grpc::admin::BEARER)?;
+    features::admin_sessions::Token::from_text(token).ok()
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn control_body_deadline_does_not_restart_after_a_chunk() {
+        use tonic::codegen::tokio_stream::StreamExt as _;
+
+        let wait = std::time::Duration::from_secs(10);
+        let data = axum::body::Body::from("first").into_data_stream();
+        let stalled = data.chain(tonic::codegen::tokio_stream::pending());
+        let body = axum::body::Body::from_stream(stalled);
+        let mut stream = super::ControlBody::bounded(body, wait).into_data_stream();
+        let start = tokio::time::Instant::now();
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        assert_eq!(stream.next().await.unwrap().unwrap(), "first");
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(start.elapsed(), wait);
+        let status = tonic::Status::from_error(error.into_inner());
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn control_admission_consumes_exactly_one_bearer_header() {
+        let token = "A".repeat(features::admin_sessions::TOKEN_TEXT_BYTES);
+        let header = axum::http::HeaderValue::try_from(format!("Bearer {token}")).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(super::take_token(&mut headers).is_none());
+        headers.insert(axum::http::header::AUTHORIZATION, header.clone());
+        let parsed = super::take_token(&mut headers).unwrap();
+        assert_eq!(parsed.to_text().as_str(), token);
+        assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+        headers.append(axum::http::header::AUTHORIZATION, header.clone());
+        headers.append(axum::http::header::AUTHORIZATION, header);
+        assert!(super::take_token(&mut headers).is_none());
+    }
+
     #[test]
     fn batch_dictionary_overrides_are_validated_before_the_job_is_queued() {
         let fuzz = database::types::JobKind::Fuzz;

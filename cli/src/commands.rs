@@ -26,6 +26,13 @@ impl std::fmt::Display for CliError {
         match self {
             Self::Config(error) => std::fmt::Display::fmt(error, f),
             Self::Client(error) => std::fmt::Display::fmt(error, f),
+            Self::Rpc { rpc, status } if status.code() == tonic::Code::Unauthenticated => {
+                write!(
+                    f,
+                    "{rpc} failed. The admin session expired or is invalid. \
+                    Sign in again and update --token-file or GARIMPO_TOKEN"
+                )
+            },
             Self::Rpc { rpc, status } => {
                 write!(f, "{rpc} failed ({}): {}", status.code(), status.message())
             },

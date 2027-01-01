@@ -7,21 +7,14 @@ pub type ControlClient = crate::proto::control_service_client::ControlServiceCli
 
 #[derive(Clone)]
 pub struct BearerInterceptor {
-    header: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
+    header: tonic::metadata::AsciiMetadataValue,
 }
 
 impl BearerInterceptor {
-    pub fn new(token: Option<&str>) -> Result<Self, ClientError> {
-        let header = match token {
-            Some(token) => {
-                let raw = format!("Bearer {token}");
-                let mut value = tonic::metadata::MetadataValue::try_from(raw)
-                    .map_err(|_| ClientError::InvalidBearerHeader)?;
-                value.set_sensitive(true);
-                Some(value)
-            },
-            None => None,
-        };
+    fn new(token: &str) -> Result<Self, ClientError> {
+        let mut header = tonic::metadata::MetadataValue::try_from(format!("Bearer {token}"))
+            .map_err(|_| ClientError::InvalidBearerHeader)?;
+        header.set_sensitive(true);
         Ok(Self { header })
     }
 }
@@ -31,9 +24,7 @@ impl tonic::service::Interceptor for BearerInterceptor {
         &mut self,
         mut request: tonic::Request<()>,
     ) -> Result<tonic::Request<()>, tonic::Status> {
-        if let Some(value) = self.header.as_ref() {
-            request.metadata_mut().insert("authorization", value.clone());
-        }
+        request.metadata_mut().insert("authorization", self.header.clone());
         Ok(request)
     }
 }
@@ -68,6 +59,7 @@ impl std::error::Error for ClientError {}
 pub async fn connect(
     connection: &crate::config::ResolvedConnection,
 ) -> Result<ControlClient, ClientError> {
+    let interceptor = BearerInterceptor::new(&connection.bearer_token)?;
     let mut endpoint = tonic::transport::Endpoint::from(connection.server.clone())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(std::time::Duration::from_secs(60))
@@ -104,7 +96,6 @@ pub async fn connect(
         .await
         .map_err(|error| ClientError::Connect(connection.server.to_string(), error))?;
 
-    let interceptor = BearerInterceptor::new(connection.bearer_token.as_deref())?;
     Ok(crate::proto::control_service_client::ControlServiceClient::with_interceptor(
         channel,
         interceptor,

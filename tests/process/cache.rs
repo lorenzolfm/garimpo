@@ -822,7 +822,7 @@ struct PushServer {
     booted: crate::booted::Booted,
     substituter: String,
     git_root: std::path::PathBuf,
-    control: crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>,
+    control: crate::proto::control_service_client::ControlServiceClient<crate::test_admin::Channel>,
     client: tokio_postgres::Client,
     request: crate::proto::TriggerRunRequest,
 }
@@ -868,8 +868,9 @@ impl PushServer {
         let substituter = format!("http://{}/cache/main", cache_address_from_line(&listening));
         let git_root = work.path().join("git");
         let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "demo");
-        let mut control =
-            crate::proto::control_service_client::ControlServiceClient::new(booted.channel().await);
+        let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+            crate::test_admin::signed_in(&test_database, booted.channel().await).await,
+        );
         let project = control
             .upsert_project(crate::proto::UpsertProjectRequest {
                 slug: "demo".to_owned(),

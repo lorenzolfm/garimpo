@@ -146,7 +146,7 @@ with subtest("3. the server, Postgres and the web app"):
     )
     assert unsigned.strip() == "401", unsigned
     created = follow("garimpo admin create")
-    print(created)
+    password = re.findall(r"^password: (\S+)$", created, re.M)[0]
     admin_id = re.findall(r"^public id: (\S+)$", created, re.M)[0]
     assert web_status("/runs") == "303"
 
@@ -222,11 +222,21 @@ with subtest("5. a deploy step with a secret"):
     missing = " ".join(quoted.split())
     assert says(missing)(failed), failed
 
+    admin = f"grpcurl -plaintext -import-path {PROTO} -proto garimpo/admin/v1/admin.proto"
+    address = "127.0.0.1:50052 garimpo.admin.v1.AdminService"
+    login = json.dumps({"email": "you@example.com", "password": password, "none": {}})
+    signed_in = server.succeed(f"{admin} -d {shlex.quote(login)} {address}/SignIn")
+    session = json.loads(signed_in)["sessionToken"]
+    header = f"-H 'authorization: Bearer {session}'"
+    change = json.dumps({"currentPassword": password, "newPassword": "quickstart demo passphrase",
+                         "none": {}})
+    server.succeed(f"{admin} {header} -d {shlex.quote(change)} {address}/ChangePassword")
+
     projects = json.dumps({"project_id": 1, "name": "DEPLOY_TOKEN", "branch_pattern": "refs/heads/main",
                            "plaintext_value": "c2VjcmV0LW9mLXRoZS10ZXN0"})
     server.succeed(
         f"grpcurl -plaintext -import-path {PROTO} -proto garimpo/v1/control.proto "
-        f"-d {shlex.quote(projects)} 127.0.0.1:50051 "
+        f"{header} -d {shlex.quote(projects)} 127.0.0.1:50051 "
         "garimpo.v1.ControlService/UpsertProjectSecret >&2"
     )
     server.succeed("echo more >> /root/demo/README.md")

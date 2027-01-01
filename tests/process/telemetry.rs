@@ -892,13 +892,18 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str())];
-    let mut booted =
-        crate::booted::Booted::start_on_its_own("worker_stats_travel_over_grpc", &environment)
-            .await;
+    let test_database = database::testing::test_database().await;
+    let mut booted = crate::booted::Booted::start(
+        "worker_stats_travel_over_grpc",
+        test_database.url(),
+        &environment,
+    )
+    .await;
 
     let channel = booted.channel().await;
-    let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+        crate::test_admin::signed_in(&test_database, channel.clone()).await,
+    );
     let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
 
     let issued = control
@@ -1194,15 +1199,18 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
 
 #[tokio::test]
 async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects() {
-    let mut booted = crate::booted::Booted::start_on_its_own(
+    let test_database = database::testing::test_database().await;
+    let mut booted = crate::booted::Booted::start(
         "report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects",
+        test_database.url(),
         &[],
     )
     .await;
 
     let channel = booted.channel().await;
-    let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+        crate::test_admin::signed_in(&test_database, channel.clone()).await,
+    );
     let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
 
     let issued = control
@@ -1415,16 +1423,22 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
     let collector = crate::collector::Collector::start().await;
     let endpoint = collector.endpoint();
     let environment = [("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()), ("LOG_FORMAT", "json")];
-    let mut booted =
-        crate::booted::Booted::start_on_its_own("json_log_format_and_ci_spans", &environment).await;
+    let test_database = database::testing::test_database().await;
+    let mut booted = crate::booted::Booted::start(
+        "json_log_format_and_ci_spans",
+        test_database.url(),
+        &environment,
+    )
+    .await;
 
     let channel = booted.channel().await;
     let trace_id = "0123456789abcdef0123456789abcdef";
     let parent_id = "0123456789abcdef";
     health_check(channel.clone(), Some(&traceparent(trace_id, parent_id))).await;
 
-    let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(channel.clone());
+    let mut control = crate::proto::control_service_client::ControlServiceClient::new(
+        crate::test_admin::signed_in(&test_database, channel.clone()).await,
+    );
     let mut worker_client = crate::proto::worker_service_client::WorkerServiceClient::new(channel);
 
     let issued = control
