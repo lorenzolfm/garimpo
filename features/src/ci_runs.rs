@@ -656,15 +656,27 @@ pub struct Reaped {
     pub expired_leases: usize,
 }
 
+async fn mark_stale_workers_offline(
+    connection: &mut database::WriteConnection<'_>,
+) -> Result<usize, database::Error> {
+    database::queries::ci_workers::mark_stale_workers_offline(
+        connection,
+        database::queries::ci_workers::WORKER_OFFLINE_AFTER_DEFAULT,
+        REAP_BATCH,
+    )
+    .await
+}
+
+pub async fn reap_stale_workers(pool: &database::Pool) -> Result<Reaped, database::Error> {
+    let offline_workers = pool.write(mark_stale_workers_offline).await?;
+    assert!(offline_workers <= usize::from(REAP_BATCH.get()));
+    Ok(Reaped { offline_workers, expired_leases: 0 })
+}
+
 pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error> {
     let (reaped, expired_details, expired_ids, events, retried) = pool
         .write(async move |connection| {
-            let offline_workers = database::queries::ci_workers::mark_stale_workers_offline(
-                connection,
-                database::queries::ci_workers::WORKER_OFFLINE_AFTER_DEFAULT,
-                REAP_BATCH,
-            )
-            .await?;
+            let offline_workers = mark_stale_workers_offline(connection).await?;
             let expired =
                 database::queries::ci_runs::expire_stale_leases_detailed(connection, REAP_BATCH)
                     .await?;
