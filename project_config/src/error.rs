@@ -214,7 +214,8 @@ impl std::fmt::Display for ValidationError {
                 "{path} {:?} must be a valid OCI image reference",
                 preview_value(value),
             ),
-            Self::InvalidBinaryPath { path, value } => write!(
+            Self::InvalidBinaryPath { path, value }
+            | Self::InvalidDictionaryPath { path, value } => write!(
                 formatter,
                 "{path} {:?} must be an absolute container file path",
                 preview_value(value),
@@ -222,11 +223,6 @@ impl std::fmt::Display for ValidationError {
             Self::InvalidSeedCorpusDir { path, value } => write!(
                 formatter,
                 "{path} {:?} must be an absolute container directory path",
-                preview_value(value),
-            ),
-            Self::InvalidDictionaryPath { path, value } => write!(
-                formatter,
-                "{path} {:?} must be an absolute container file path",
                 preview_value(value),
             ),
             Self::InvalidNixFlakeAttr { path, value } => write!(

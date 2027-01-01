@@ -526,50 +526,6 @@ pub(crate) fn tools_list_json(scope: database::types::mcp::McpTokenScope) -> ser
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListProjectsArgs {
-    #[serde(default)]
-    include_disabled: bool,
-    after: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListRunsArgs {
-    project: Option<String>,
-    branch: Option<String>,
-    state: Option<String>,
-    before_id: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GetRunArgs {
-    run_id: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListWorkersArgs {
-    #[serde(default)]
-    online_only: bool,
-    #[serde(default)]
-    include_revoked: bool,
-    after_id: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListCrashesArgs {
-    project: Option<String>,
-    before_id: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ListSchedulesArgs {
     project: Option<String>,
     capacity_unit: Option<String>,
@@ -1401,18 +1357,12 @@ pub(crate) fn parse_args<T: serde::de::DeserializeOwned>(
         .map_err(|error| ToolCallError::InvalidArguments(format!("invalid arguments: {error}")))
 }
 
-#[cfg(test)]
-fn parse_write_args<T: serde::de::DeserializeOwned>(
-    arguments: &serde_json::Value,
-) -> Result<T, Option<String>> {
-    serde_json::from_value(arguments.clone()).map_err(|error| Some(error.to_string()))
-}
-
 fn parse_optional_positive_id<Id: TryFrom<i64, Error = database::types::NotPositive>>(
     raw: Option<i64>,
     field: &'static str,
 ) -> Result<Option<Id>, ToolCallError> {
-    features::mcp::protocol::parse_optional_positive_id(raw, field)
+    raw.map(|value| features::mcp::protocol::parse_positive_id(value, field))
+        .transpose()
         .map_err(ToolCallError::InvalidArguments)
 }
 
@@ -1556,7 +1506,7 @@ async fn execute_json(
     match kind {
         ToolKind::Write(_) | ToolKind::Inbox(_) => unreachable!("already dispatched"),
         ToolKind::ListProjects => {
-            let args: ListProjectsArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::ListProjectsArgs = parse_args(arguments)?;
             let after = parse_optional_positive_id(args.after, "after")?;
             let limit = parse_page_limit(args.limit)?;
             let page = features::mcp::list_projects(pool, args.include_disabled, after, limit)
@@ -1602,7 +1552,7 @@ async fn execute_json(
             Ok(encode_output(output))
         },
         ToolKind::ListRuns => {
-            let args: ListRunsArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::ListRunsArgs = parse_args(arguments)?;
             let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let ref_name = args.branch.as_deref().map(parse_branch_ref).transpose()?;
             let state = args
@@ -1638,7 +1588,7 @@ async fn execute_json(
             }
         },
         ToolKind::GetRun => {
-            let args: GetRunArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::GetRunArgs = parse_args(arguments)?;
             let lookup = parse_run_lookup(&args.run_id)?;
             match features::mcp::get_run(pool, lookup).await.map_err(ToolCallError::Database)? {
                 features::mcp::GetRunOutcome::NotFound => {
@@ -1801,7 +1751,7 @@ async fn execute_json(
             }
         },
         ToolKind::ListWorkers => {
-            let args: ListWorkersArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::ListWorkersArgs = parse_args(arguments)?;
             let visibility = features::mcp::protocol::parse_worker_visibility(
                 args.online_only,
                 args.include_revoked,
@@ -1952,7 +1902,7 @@ async fn execute_json(
             Ok(encode_output(output))
         },
         ToolKind::ListCrashes => {
-            let args: ListCrashesArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::ListCrashesArgs = parse_args(arguments)?;
             let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
@@ -2675,18 +2625,32 @@ mod tests {
     }
 
     #[test]
+    fn the_fuzzer_recognizes_each_registered_write_tool() {
+        for spec in super::TOOLS {
+            let expected = match spec.kind {
+                super::ToolKind::Write(tool) => Some(tool),
+                _ => None,
+            };
+            assert_eq!(features::mcp::protocol::parse_write_tool_name(spec.name), expected);
+        }
+        assert_eq!(features::mcp::protocol::parse_write_tool_name("unknown"), None);
+    }
+
+    #[test]
     fn parse_args_and_parse_write_args_preserve_error_prefix_difference() {
         let bad = serde_json::json!({ "unknown": true });
-        match super::parse_args::<super::ListProjectsArgs>(bad.clone()) {
+        match super::parse_args::<features::mcp::protocol::ListProjectsArgs>(bad.clone()) {
             Err(super::ToolCallError::InvalidArguments(message)) => {
                 assert!(message.starts_with("invalid arguments: "), "got {message}");
             },
             _ => panic!("expected InvalidArguments"),
         }
 
-        let write_err = super::parse_write_args::<features::mcp::protocol::CancelSlotArgs>(&bad)
-            .expect_err("unknown field should fail");
-        let write_message = write_err.expect("write error should include detail");
+        let Err(Some(write_message)) =
+            super::parse_write(features::mcp::WriteTool::CancelSlot, &bad)
+        else {
+            panic!("unknown field should fail with detail");
+        };
         assert!(
             !write_message.starts_with("invalid arguments: "),
             "write error should not include read prefix: {write_message}"

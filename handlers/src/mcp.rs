@@ -367,7 +367,7 @@ async fn handle_post(
         Ok(features::mcp::protocol::JsonRpcEnvelope::Request { id, method, params }) => {
             (id, method, params)
         },
-        Err((features::mcp::protocol::JsonRpcEnvelopeError::NotObject, _)) => {
+        Err(features::mcp::protocol::JsonRpcEnvelopeError::NotObject) => {
             return jsonrpc_error(
                 axum::http::StatusCode::BAD_REQUEST,
                 &serde_json::Value::Null,
@@ -375,7 +375,7 @@ async fn handle_post(
                 "JSON-RPC request must be a JSON object",
             );
         },
-        Err((features::mcp::protocol::JsonRpcEnvelopeError::InvalidVersion, _)) => {
+        Err(features::mcp::protocol::JsonRpcEnvelopeError::InvalidVersion) => {
             return jsonrpc_error(
                 axum::http::StatusCode::BAD_REQUEST,
                 &serde_json::Value::Null,
@@ -383,7 +383,7 @@ async fn handle_post(
                 "jsonrpc must be \"2.0\"",
             );
         },
-        Err((features::mcp::protocol::JsonRpcEnvelopeError::MissingMethod, _)) => {
+        Err(features::mcp::protocol::JsonRpcEnvelopeError::MissingMethod) => {
             return jsonrpc_error(
                 axum::http::StatusCode::BAD_REQUEST,
                 &serde_json::Value::Null,
@@ -391,7 +391,7 @@ async fn handle_post(
                 "method must be a string",
             );
         },
-        Err((features::mcp::protocol::JsonRpcEnvelopeError::InvalidId, _)) => {
+        Err(features::mcp::protocol::JsonRpcEnvelopeError::InvalidId) => {
             return jsonrpc_error(
                 axum::http::StatusCode::BAD_REQUEST,
                 &serde_json::Value::Null,
@@ -399,10 +399,10 @@ async fn handle_post(
                 "id must be a string, number, or null",
             );
         },
-        Err((features::mcp::protocol::JsonRpcEnvelopeError::InvalidParams, id)) => {
+        Err(features::mcp::protocol::JsonRpcEnvelopeError::InvalidParams { id }) => {
             return jsonrpc_error(
                 axum::http::StatusCode::OK,
-                id.unwrap_or(&serde_json::Value::Null),
+                id,
                 JSONRPC_INVALID_PARAMS,
                 "params must be a JSON object",
             );

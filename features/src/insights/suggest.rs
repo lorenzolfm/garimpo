@@ -23,9 +23,9 @@ pub const SWEEP_ALL_TRANSACTIONS_MAX: u16 =
     4 + SWEEP_PROJECT_TRANSACTIONS_MAX * database::types::insights::INSIGHT_PROJECTS_MAX;
 const RECENT_DAYS_MAX: u16 = 7;
 const CARGO_SCAN_CHECKS_MAX: usize = 16;
-pub const CARGO_LOG_SCAN_BYTES_MAX: usize = 512 * 1024;
+const CARGO_LOG_SCAN_BYTES_MAX: usize = 512 * 1024;
 pub const CARGO_LOG_LINE_BYTES_MAX: usize = 4_096;
-pub const CARGO_LOG_BUILDS_MAX: usize = 64;
+const CARGO_LOG_BUILDS_MAX: usize = 64;
 pub const CARGO_LOG_COMMANDS_MAX: usize = 256;
 
 const CHECK_BUDGET_SECONDS: f64 = 300.0;
@@ -1511,7 +1511,7 @@ impl CargoLogScanner {
         self.append(stream, raw, time::OffsetDateTime::UNIX_EPOCH);
     }
 
-    pub fn append(
+    fn append(
         &mut self,
         stream: database::types::JobLogStream,
         raw: &str,
@@ -1522,11 +1522,8 @@ impl CargoLogScanner {
         }
         self.ended_at = Some(at);
         let slice_len = raw.len().min(self.remaining_bytes);
-        let mut cut = slice_len;
-        while cut > 0 && !raw.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        self.remaining_bytes -= cut;
+        let cut = raw.floor_char_boundary(slice_len);
+        self.remaining_bytes -= slice_len;
         let mut buffer = self.tails.remove(&stream).unwrap_or_default();
         buffer.push_str(&raw[..cut]);
 
@@ -1547,13 +1544,11 @@ impl CargoLogScanner {
             start = end + 1;
         }
         let remainder = &buffer[start..];
-        let keep = remainder.len().min(CARGO_LOG_LINE_BYTES_MAX + 4);
-        let mut keep_cut = keep;
-        while keep_cut > 0 && !remainder.is_char_boundary(keep_cut) {
-            keep_cut -= 1;
-        }
-        if keep_cut > 0 {
-            self.tails.insert(stream, remainder[..keep_cut].to_owned());
+        if !remainder.is_empty() {
+            let keep = remainder.ceil_char_boundary(CARGO_LOG_LINE_BYTES_MAX + 1);
+            assert!(keep <= CARGO_LOG_LINE_BYTES_MAX + 4);
+            assert_eq!(keep > CARGO_LOG_LINE_BYTES_MAX, remainder.len() > CARGO_LOG_LINE_BYTES_MAX);
+            self.tails.insert(stream, remainder[..keep].to_owned());
         }
     }
 
@@ -2643,6 +2638,22 @@ mod tests {
             super::recheck::judge_check(&inputs, &findings, &confirmed, &card),
             database::queries::insights::RecheckVerdict::Confirmed
         );
+    }
+
+    #[test]
+    fn cargo_log_limits_count_bytes_even_across_a_split_utf8_character() {
+        let stream = database::types::JobLogStream::Stderr;
+        let mut scanner = super::CargoLogScanner::new();
+        let command = format!("{:width$}🦀", "cargo test", width = super::CARGO_LOG_LINE_BYTES_MAX);
+        scanner.append_text(stream, &command);
+        scanner.append_text(stream, "\nFinished `test` profile [debug] target(s) in 1s\n");
+        assert_eq!(scanner.finish().slowest, None);
+
+        let mut scanner = super::CargoLogScanner::new();
+        scanner.append_text(stream, &"a".repeat(super::CARGO_LOG_SCAN_BYTES_MAX - 1));
+        assert!(!scanner.is_full());
+        scanner.append_text(stream, "é");
+        assert!(scanner.is_full());
     }
 
     #[test]

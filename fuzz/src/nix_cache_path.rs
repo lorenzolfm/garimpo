@@ -367,6 +367,23 @@ mod tests {
     }
 
     #[test]
+    fn nixbase32_seed_decodes_the_hash_and_signature_fields() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpus/nix_cache_path/arbitrary_hashes_nixbase32");
+        let data = std::fs::read(path).unwrap();
+        let super::Input::Hashes { raw, public_key, fingerprint, signature } =
+            super::arbitrary_input(&data).unwrap()
+        else {
+            panic!("expected a hash input");
+        };
+        assert_eq!(raw, format!("sha256:{}", "0".repeat(52)));
+        assert!(features::nix_cache::parse_nix_sha256(raw).is_ok());
+        assert!(public_key.starts_with("garimpo:"));
+        assert!(fingerprint.starts_with("1;/nix/store/"));
+        assert!(signature.starts_with("garimpo:"));
+    }
+
+    #[test]
     fn the_fallback_still_reaches_the_hash_checks() {
         let fixture = super::signing_fixture();
         let fingerprint = "1;fingerprint";

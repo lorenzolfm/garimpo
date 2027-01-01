@@ -223,6 +223,12 @@ impl RunSpec {
             validate_container_path("seed_corpus_dir", seed_dir)?;
         }
         if let Some(dictionary) = self.dictionary.as_deref() {
+            if self.kind != RunKind::Fuzz {
+                return Err(crate::error::RunnerError::InvalidSpec {
+                    field: "dictionary",
+                    reason: "only supported for fuzz jobs".to_owned(),
+                });
+            }
             validate_container_path("dictionary", dictionary)?;
         }
         validate_command_and_args(&self.command, &self.args)?;
@@ -984,6 +990,8 @@ mod tests {
         let mut valid_dict = base.clone();
         valid_dict.dictionary = Some("/dict/cbor.dict".to_owned());
         assert!(valid_dict.validate_common(&budget).is_ok());
+        valid_dict.kind = super::RunKind::Mutation;
+        assert!(valid_dict.validate_common(&budget).is_err());
 
         for bad_dict in ["dict/cbor.dict", "/", "/dict/../cbor.dict", "/dict/cbor .dict"] {
             let mut invalid_dict = base.clone();

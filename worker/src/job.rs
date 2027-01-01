@@ -13233,6 +13233,7 @@ command = \"true\"
         assert!(podman_args.contains(&"--cpus=1.500".to_owned()));
         assert!(podman_args.contains(&"--memory=2048m".to_owned()));
         assert!(podman_args.contains(&"GARIMPO_SEED_CORPUS_DIR=/seeds/cbor_reader".to_owned()));
+        assert!(podman_args.contains(&"GARIMPO_DICT_PATH=/dict/cbor_reader.dict".to_owned()));
 
         let k8s_manifest =
             runner::build_job_manifest(&spec, &runner::K8sRunnerConfig::default()).unwrap();
@@ -13250,6 +13251,9 @@ command = \"true\"
         assert_eq!(container["resources"]["limits"]["cpu"], "1500m");
         assert_eq!(container["resources"]["limits"]["memory"], "2048Mi");
         let env = container["env"].as_array().unwrap();
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "GARIMPO_DICT_PATH" && entry["value"] == "/dict/cbor_reader.dict"
+        }));
         assert!(env.iter().any(|entry| {
             entry["name"] == "GARIMPO_SEED_CORPUS_DIR" && entry["value"] == "/seeds/cbor_reader"
         }));

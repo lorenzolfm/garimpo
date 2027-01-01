@@ -3,7 +3,7 @@ const CHUNKS_MAX: usize = 64;
 const COMBINED_BYTES_MAX: usize = features::insights::suggest::CARGO_LOG_LINE_BYTES_MAX;
 
 const _: () = assert!(SEGMENTS_MAX > 0);
-const _: () = assert!(CHUNKS_MAX > 0);
+const _: () = assert!(CHUNKS_MAX >= SEGMENTS_MAX);
 const _: () = assert!(COMBINED_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, arbitrary::Arbitrary)]
@@ -31,10 +31,17 @@ struct Segment<'text> {
 
 #[derive(Debug, arbitrary::Arbitrary)]
 struct Input<'text> {
+    #[arbitrary(with = bounded_segments)]
     segments: Vec<Segment<'text>>,
-    chunk_chars: u8,
+    chunk_bytes: u8,
     truncated_before_read: bool,
     markdown_budget: u16,
+}
+
+fn bounded_segments<'text>(
+    input: &mut arbitrary::Unstructured<'text>,
+) -> arbitrary::Result<Vec<Segment<'text>>> {
+    input.arbitrary_iter()?.take(SEGMENTS_MAX).collect()
 }
 
 fn verify_scan(scan: &features::insights::suggest::CargoScan) {
@@ -51,12 +58,23 @@ fn verify_scan(scan: &features::insights::suggest::CargoScan) {
     }
 }
 
+fn scan_text(text: &str) -> features::insights::suggest::CargoScan {
+    let mut scanner = features::insights::suggest::CargoLogScanner::new();
+    let mut stderr = text;
+    if text.starts_with("[garimpo-worker] ")
+        && let Some(end) = text.find('\n')
+    {
+        let (header, body) = text.split_at(end + 1);
+        scanner.append_text(database::types::JobLogStream::System, header);
+        stderr = body;
+    }
+    scanner.append_text(database::types::JobLogStream::Stderr, stderr);
+    scanner.finish()
+}
+
 pub fn run(data: &[u8]) {
     if let Ok(text) = std::str::from_utf8(data) {
-        let mut scanner = features::insights::suggest::CargoLogScanner::new();
-        scanner.append_text(database::types::JobLogStream::Stderr, text);
-        let scan = scanner.finish();
-        verify_scan(&scan);
+        verify_scan(&scan_text(text));
 
         let stripped = features::github::strip_ansi(text);
         assert_eq!(features::github::strip_ansi(&stripped), stripped);
@@ -101,36 +119,42 @@ pub fn run(data: &[u8]) {
         return;
     };
 
+    verify_segments(&input);
+}
+
+fn verify_segments(input: &Input<'_>) -> usize {
+    assert!(input.segments.len() <= SEGMENTS_MAX);
     let mut whole = features::insights::suggest::CargoLogScanner::new();
     let mut chunked = features::insights::suggest::CargoLogScanner::new();
-    let requested_step = usize::from(input.chunk_chars).max(1);
+    let requested_step = usize::from(input.chunk_bytes).max(1);
     let mut combined = String::new();
     let mut remaining_chunks = CHUNKS_MAX;
 
-    for segment in input.segments.iter().take(SEGMENTS_MAX) {
+    for (index, segment) in input.segments.iter().enumerate() {
         let stream = segment.stream.to_job_log_stream();
         whole.append_text(stream, segment.text);
         let mut rest = segment.text;
-        let step = requested_step.max(rest.len().div_ceil(remaining_chunks.max(1))).max(1);
-        while !rest.is_empty() {
-            let split = if remaining_chunks <= 1 || rest.len() <= step {
-                rest.len()
-            } else {
-                let mut end = rest.floor_char_boundary(step);
-                if end == 0 {
-                    end = rest.ceil_char_boundary(step);
-                }
-                end
-            };
+        let later_segments = input.segments.len() - index - 1;
+        let available = remaining_chunks - later_segments;
+        assert!(available > 0);
+        let step = requested_step.max(rest.len().div_ceil(available));
+        for _ in 0..available {
+            if rest.is_empty() {
+                break;
+            }
+            let split = rest.ceil_char_boundary(step);
             let (piece, tail) = rest.split_at(split);
+            assert_ne!(piece, "");
             chunked.append_text(stream, piece);
-            remaining_chunks = remaining_chunks.saturating_sub(1);
+            remaining_chunks -= 1;
             rest = tail;
         }
-        if combined.len() < COMBINED_BYTES_MAX {
-            combined.push_str(segment.text);
-        }
+        assert_eq!(rest, "");
+        assert!(remaining_chunks >= later_segments);
+        let space = COMBINED_BYTES_MAX - combined.len();
+        combined.push_str(&segment.text[..segment.text.floor_char_boundary(space)]);
     }
+    assert!(combined.len() <= COMBINED_BYTES_MAX);
 
     let whole_scan = whole.finish();
     let chunked_scan = chunked.finish();
@@ -138,6 +162,7 @@ pub fn run(data: &[u8]) {
     verify_scan(&chunked_scan);
     assert_eq!(whole_scan.restored, chunked_scan.restored);
     assert_eq!(whole_scan.slowest, chunked_scan.slowest);
+    assert_eq!(whole_scan.builds, chunked_scan.builds);
 
     let budget = usize::from(input.markdown_budget);
     let markdown = features::github::format_log_tail_markdown(
@@ -146,4 +171,36 @@ pub fn run(data: &[u8]) {
         budget,
     );
     assert!(markdown.len() <= budget);
+    CHUNKS_MAX - remaining_chunks
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn worker_seed_tracks_the_command_across_streams() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("corpus/cargo_log/worker_running_and_minutes");
+        let text = std::fs::read_to_string(path).unwrap();
+        let (command, seconds) = super::scan_text(&text).slowest.unwrap();
+        assert_eq!(command, "cargo test --workspace");
+        assert!((seconds - 83.45).abs() < 1e-9);
+    }
+
+    #[test]
+    fn every_segment_fits_in_the_chunk_budget_even_with_a_long_first_segment() {
+        let long = "🦀".repeat(super::COMBINED_BYTES_MAX);
+        let segments = (0..super::SEGMENTS_MAX)
+            .map(|index| super::Segment {
+                stream: super::Stream::Stderr,
+                text: if index == 0 { &long } else { "cargo test\n" },
+            })
+            .collect();
+        let chunks = super::verify_segments(&super::Input {
+            segments,
+            chunk_bytes: 1,
+            truncated_before_read: false,
+            markdown_budget: 128,
+        });
+        assert_eq!(chunks, super::CHUNKS_MAX);
+    }
 }

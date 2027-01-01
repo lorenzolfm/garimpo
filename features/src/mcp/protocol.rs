@@ -1,14 +1,16 @@
-pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+pub mod inbox;
+
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JsonRpcEnvelopeError {
+pub enum JsonRpcEnvelopeError<'json> {
     NotObject,
     InvalidVersion,
     MissingMethod,
     InvalidId,
-    InvalidParams,
+    InvalidParams { id: &'json serde_json::Value },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -25,27 +27,27 @@ pub enum JsonRpcEnvelope<'json> {
 
 pub fn parse_jsonrpc_envelope(
     parsed: &serde_json::Value,
-) -> Result<JsonRpcEnvelope<'_>, (JsonRpcEnvelopeError, Option<&serde_json::Value>)> {
+) -> Result<JsonRpcEnvelope<'_>, JsonRpcEnvelopeError<'_>> {
     let Some(object) = parsed.as_object() else {
-        return Err((JsonRpcEnvelopeError::NotObject, None));
+        return Err(JsonRpcEnvelopeError::NotObject);
     };
     if object.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
-        return Err((JsonRpcEnvelopeError::InvalidVersion, None));
+        return Err(JsonRpcEnvelopeError::InvalidVersion);
     }
     let Some(method) = object.get("method").and_then(serde_json::Value::as_str) else {
-        return Err((JsonRpcEnvelopeError::MissingMethod, None));
+        return Err(JsonRpcEnvelopeError::MissingMethod);
     };
     let id = match object.get("id") {
         None => return Ok(JsonRpcEnvelope::Notification { method }),
         Some(value) if value.is_string() || value.is_number() || value.is_null() => value,
-        Some(_) => return Err((JsonRpcEnvelopeError::InvalidId, None)),
+        Some(_) => return Err(JsonRpcEnvelopeError::InvalidId),
     };
     let params = object.get("params");
     if let Some(value) = params
         && !value.is_object()
         && !value.is_null()
     {
-        return Err((JsonRpcEnvelopeError::InvalidParams, Some(id)));
+        return Err(JsonRpcEnvelopeError::InvalidParams { id });
     }
     Ok(JsonRpcEnvelope::Request { id, method, params })
 }
@@ -126,45 +128,42 @@ pub struct ListCrashesArgs {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CreateScheduleArgs {
-    pub project: String,
-    pub kind: String,
-    pub capacity_unit: String,
-    pub days_of_week: i16,
-    pub start_minute_of_day: i16,
-    pub time_zone: String,
-    pub duration_seconds: i32,
+struct CreateScheduleArgs {
+    project: String,
+    kind: String,
+    capacity_unit: String,
+    days_of_week: i16,
+    start_minute_of_day: i16,
+    time_zone: String,
+    duration_seconds: i32,
     #[serde(default = "default_true")]
-    pub enabled: bool,
+    enabled: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct BookSlotArgs {
-    pub project: String,
-    pub kind: String,
-    pub capacity_unit: String,
-    pub starts_at: String,
-    pub ends_at: String,
+struct BookSlotArgs {
+    project: String,
+    kind: String,
+    capacity_unit: String,
+    starts_at: String,
+    ends_at: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CancelSlotArgs {
-    pub slot_id: String,
+struct CancelSlotArgs {
+    slot_id: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SetScheduleEnabledArgs {
-    pub public_id: String,
-    pub enabled: bool,
+struct SetScheduleEnabledArgs {
+    public_id: String,
+    enabled: bool,
 }
 
-pub fn parse_rfc3339_timestamp(
-    field: &'static str,
-    raw: &str,
-) -> Result<time::OffsetDateTime, String> {
+fn parse_rfc3339_timestamp(field: &'static str, raw: &str) -> Result<time::OffsetDateTime, String> {
     time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
         .map_err(|error| format!("{field} must be a valid RFC 3339 timestamp: {error}"))
 }
@@ -195,12 +194,11 @@ pub fn parse_branch_ref(raw: &str) -> Result<database::types::GitRefName, String
     candidate.parse::<database::types::GitRefName>().map_err(|error| format!("branch: {error}"))
 }
 
-pub fn parse_optional_positive_id<Id: TryFrom<i64, Error = database::types::NotPositive>>(
-    raw: Option<i64>,
+pub fn parse_positive_id<Id: TryFrom<i64, Error = database::types::NotPositive>>(
+    raw: i64,
     field: &'static str,
-) -> Result<Option<Id>, String> {
-    raw.map(|value| Id::try_from(value).map_err(|_| format!("{field} must be positive")))
-        .transpose()
+) -> Result<Id, String> {
+    Id::try_from(raw).map_err(|_| format!("{field} must be positive"))
 }
 
 fn parse_uuid_or_id<Id: TryFrom<i64, Error = database::types::NotPositive>, Out>(
@@ -228,10 +226,7 @@ pub fn parse_job_lookup(raw: &str) -> Result<crate::mcp::JobLookup, String> {
     parse_uuid_or_id(raw, "job_id", crate::mcp::JobLookup::PublicId, crate::mcp::JobLookup::Id)
 }
 
-pub fn parse_positive_bytes(
-    value: u64,
-    field: &'static str,
-) -> Result<std::num::NonZeroUsize, String> {
+fn parse_positive_bytes(value: u64, field: &'static str) -> Result<std::num::NonZeroUsize, String> {
     if value == 0 {
         return Err(format!("{field} must be at least 1"));
     }
@@ -278,17 +273,18 @@ pub fn parse_worker_visibility(
 
 #[must_use]
 pub fn parse_write_tool_name(name: &str) -> Option<crate::mcp::WriteTool> {
-    match name {
-        "trigger_run" => Some(crate::mcp::WriteTool::TriggerRun),
-        "rerun_job" => Some(crate::mcp::WriteTool::RerunJob),
-        "cancel_run" => Some(crate::mcp::WriteTool::CancelRun),
-        "acknowledge_crash" => Some(crate::mcp::WriteTool::AcknowledgeCrash),
-        "create_schedule" => Some(crate::mcp::WriteTool::CreateSchedule),
-        "book_slot" => Some(crate::mcp::WriteTool::BookSlot),
-        "cancel_slot" => Some(crate::mcp::WriteTool::CancelSlot),
-        "set_schedule_enabled" => Some(crate::mcp::WriteTool::SetScheduleEnabled),
-        _ => None,
-    }
+    [
+        crate::mcp::WriteTool::TriggerRun,
+        crate::mcp::WriteTool::RerunJob,
+        crate::mcp::WriteTool::CancelRun,
+        crate::mcp::WriteTool::AcknowledgeCrash,
+        crate::mcp::WriteTool::CreateSchedule,
+        crate::mcp::WriteTool::BookSlot,
+        crate::mcp::WriteTool::CancelSlot,
+        crate::mcp::WriteTool::SetScheduleEnabled,
+    ]
+    .into_iter()
+    .find(|tool| tool.name() == name)
 }
 
 fn parse_write_args<T: serde::de::DeserializeOwned>(
@@ -454,5 +450,26 @@ pub fn parse_write_request(
                 _ => Err(None),
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn invalid_params_keep_the_request_id_and_notifications_have_no_id() {
+        for id in [serde_json::json!("a"), serde_json::json!(42), serde_json::Value::Null] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "method": "tools/call", "id": id, "params": []
+            });
+            assert_eq!(
+                super::parse_jsonrpc_envelope(&request).unwrap_err(),
+                super::JsonRpcEnvelopeError::InvalidParams { id: &id }
+            );
+        }
+        let notification = serde_json::json!({"jsonrpc": "2.0", "method": "ping"});
+        assert!(matches!(
+            super::parse_jsonrpc_envelope(&notification),
+            Ok(super::JsonRpcEnvelope::Notification { method: "ping" })
+        ));
     }
 }

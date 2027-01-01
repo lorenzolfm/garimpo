@@ -78,9 +78,11 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
                 return;
             };
             observe(args.include_disabled);
-            observe(features::mcp::protocol::parse_optional_positive_id::<
-                database::types::ProjectId,
-            >(args.after, "after"));
+            if let Some(value) = args.after {
+                observe(features::mcp::protocol::parse_positive_id::<database::types::ProjectId>(
+                    value, "after",
+                ));
+            }
             if let Ok(limit) = features::mcp::protocol::parse_page_limit(args.limit) {
                 assert!(limit.get().get() >= 1);
                 assert!(limit.get().get() <= features::mcp::PAGE_LIMIT_MAX);
@@ -106,41 +108,27 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
                     Ok(parsed_state)
                 );
             }
-            observe(features::mcp::protocol::parse_optional_positive_id::<database::types::RunId>(
-                args.before_id,
-                "before_id",
-            ));
+            if let Some(value) = args.before_id {
+                observe(features::mcp::protocol::parse_positive_id::<database::types::RunId>(
+                    value,
+                    "before_id",
+                ));
+            }
             observe(features::mcp::protocol::parse_page_limit(args.limit));
         },
         "list_inbox" => {
-            let filters = ["project", "kind", "grade", "tray", "state", "offset", "limit"];
-            if !arguments.keys().all(|key| filters.contains(&key.as_str())) {
-                return;
+            if let Ok(asked) = features::mcp::protocol::inbox::parse_list(normalized) {
+                if let Some(state) = asked.state {
+                    assert_eq!(asked.tray, state.tray());
+                }
+                assert!(asked.take.get() <= usize::from(features::mcp::PAGE_LIMIT_MAX));
             }
-            if let Some(project) = arguments.get("project").and_then(serde_json::Value::as_str) {
-                observe(features::mcp::protocol::parse_project_filter(project));
-            }
-            let raw_limit = arguments
-                .get("limit")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            observe(features::mcp::protocol::parse_page_limit(raw_limit));
         },
         "get_inbox_item" => {
-            if !arguments.keys().all(|key| matches!(key.as_str(), "kind" | "id")) {
-                return;
-            }
-            let Some(id) = arguments.get("id").and_then(serde_json::Value::as_str) else {
-                return;
-            };
-            for kind in features::inbox::item::Kind::ALL {
-                let Some(parsed) = features::inbox::item::ItemId::parse(kind, id) else {
-                    continue;
-                };
-                assert_eq!(parsed.kind(), kind);
+            if let Ok(parsed) = features::mcp::protocol::inbox::parse_id(normalized) {
                 assert!(parsed.path().ends_with(&parsed.text()));
                 assert_eq!(
-                    features::inbox::item::ItemId::parse(kind, &parsed.text()),
+                    features::inbox::item::ItemId::parse(parsed.kind(), &parsed.text()),
                     Some(parsed)
                 );
             }
@@ -175,12 +163,11 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
                 args.online_only,
                 args.include_revoked,
             ));
-            observe(
-                features::mcp::protocol::parse_optional_positive_id::<database::types::WorkerId>(
-                    args.after_id,
-                    "after_id",
-                ),
-            );
+            if let Some(value) = args.after_id {
+                observe(features::mcp::protocol::parse_positive_id::<database::types::WorkerId>(
+                    value, "after_id",
+                ));
+            }
             observe(features::mcp::protocol::parse_page_limit(args.limit));
         },
         "list_crashes" => {
@@ -192,9 +179,14 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
             if let Some(project) = args.project.as_deref() {
                 observe(features::mcp::protocol::parse_project_filter(project));
             }
-            observe(features::mcp::protocol::parse_optional_positive_id::<
-                database::types::JobArtifactId,
-            >(args.before_id, "before_id"));
+            if let Some(value) = args.before_id {
+                observe(
+                    features::mcp::protocol::parse_positive_id::<database::types::JobArtifactId>(
+                        value,
+                        "before_id",
+                    ),
+                );
+            }
             observe(features::mcp::protocol::parse_page_limit(args.limit));
         },
         _ => {},

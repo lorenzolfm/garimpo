@@ -31,6 +31,29 @@ impl From<crate::parse::FieldError> for tonic::Status {
     }
 }
 
+fn validate_batch_dictionary(
+    kind: database::types::JobKind,
+    spec: &serde_json::Value,
+) -> Result<(), tonic::Status> {
+    let dictionary = &spec["dictionary"];
+    if dictionary.is_null() {
+        return Ok(());
+    }
+    match kind {
+        database::types::JobKind::Mutation => Err(tonic::Status::invalid_argument(
+            "spec_json.dictionary is not supported for mutation jobs",
+        )),
+        database::types::JobKind::Fuzz
+            if !dictionary.as_str().is_some_and(project_config::is_valid_container_path) =>
+        {
+            Err(tonic::Status::invalid_argument(
+                "spec_json.dictionary must be an absolute container file path",
+            ))
+        },
+        _ => Ok(()),
+    }
+}
+
 fn database_status(error: &database::Error) -> tonic::Status {
     tracing::error!(%error, "database error");
     failure_status(crate::failure::DatabaseFailure::classify(error))
@@ -137,6 +160,26 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_dictionary_overrides_are_validated_before_the_job_is_queued() {
+        let fuzz = database::types::JobKind::Fuzz;
+        for spec in [
+            serde_json::json!({}),
+            serde_json::json!({"dictionary": null}),
+            serde_json::json!({"dictionary": "/dict/target.dict"}),
+        ] {
+            assert!(super::validate_batch_dictionary(fuzz, &spec).is_ok());
+        }
+        for bad in [serde_json::json!(true), serde_json::json!("/dict/../other")] {
+            let spec = serde_json::json!({"dictionary": bad});
+            let error = super::validate_batch_dictionary(fuzz, &spec).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        }
+        let mutation = database::types::JobKind::Mutation;
+        let spec = serde_json::json!({"dictionary": "/dict/target.dict"});
+        assert!(super::validate_batch_dictionary(mutation, &spec).is_err());
+    }
+
     fn refused(kind: diesel::result::DatabaseErrorKind) -> diesel::result::Error {
         diesel::result::Error::DatabaseError(kind, Box::new("refused on table crons".to_owned()))
     }

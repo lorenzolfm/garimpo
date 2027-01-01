@@ -70,6 +70,7 @@ let
 
   onlyFuzzReads = [
     "test-without-corpus"
+    "test-without-dict"
     "test-without-fuzzTargets"
   ];
 

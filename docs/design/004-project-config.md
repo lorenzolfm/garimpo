@@ -51,7 +51,9 @@ CI pipeline (for example, `lorenzolfm/elo` builds `.#elo-fuzz-image` via `nix bu
   pinned commit when no prebuilt OCI tag exists.
 - Fuzz targets point directly to their compiled binary path inside the image (`binary`, e.g.,
   `/targets/machines`) and optional baked-in seed corpus directory (`seed_corpus_dir`, e.g.,
-  `/corpus/machines`).
+  `/corpus/machines`). A target can also supply a libFuzzer token dictionary such as
+  `dictionary = "/dict/machines.dict"`. Include the file and the updated `garimpo-job-run` in
+  the image before enabling it.
 - Mutation targets specify `tool` (`cargo_mutants`), optional Cargo `package`, and optional extra
   `scope` arguments passed to the tool.
 
@@ -138,6 +140,7 @@ checks them against the `garimpo.toml` of the commit that it runs.
 | `binary` | `string` | Required. Absolute container path, `2..=512` bytes, no `..`. |
 | `nix_flake_attr` | `string` | Optional. Dot-separated `[A-Za-z0-9_][A-Za-z0-9_-]*` (`<= 256` B). |
 | `seed_corpus_dir` | `string` | Optional. Absolute container path, `2..=512` bytes, no `..`. |
+| `dictionary` | `string` | Optional. Absolute container file path, `2..=512` bytes, no `..`. |
 | `max_len` | `u32` | Optional. LibFuzzer `-max_len` in bytes, `1..=16_777_216`. |
 | `timeout_seconds` | `u32` | Optional. LibFuzzer `-timeout` in seconds, `1..=3_600`. |
 | `default_duration_seconds` | `u32` | Required. `10..=86_400` seconds. |

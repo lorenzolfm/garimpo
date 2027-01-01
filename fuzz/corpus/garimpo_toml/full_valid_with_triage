@@ -22,6 +22,7 @@ image = "ghcr.io/example/sample-fuzz:main"
 binary = "/targets/parser"
 nix_flake_attr = "fuzzImage"
 seed_corpus_dir = "/corpus/parser"
+dictionary = "/dict/parser.dict"
 max_len = 4096
 timeout_seconds = 10
 default_duration_seconds = 900

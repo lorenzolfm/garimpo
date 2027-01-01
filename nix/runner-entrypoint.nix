@@ -258,6 +258,11 @@ let
         local arg
         for arg in "$@"; do
           case "$arg" in
+            -dict | -dict=*)
+              if [ -n "$dict_path" ]; then
+                die 64 "do not pass -dict when GARIMPO_DICT_PATH is set"
+              fi
+              ;;
             -artifact_prefix | -artifact_prefix=* | -exact_artifact_path | -exact_artifact_path=* \
               | -max_total_time | -max_total_time=*)
               die 64 "do not pass $arg; garimpo-job-run manages budget and artifact_prefix"
@@ -972,10 +977,17 @@ let
       fi
       dict_path=""
       if [ -n "$dict_path_raw" ]; then
+        if [ "$kind" != "fuzz" ]; then
+          die 64 "GARIMPO_DICT_PATH is only allowed for fuzz runs"
+        fi
         if [[ "$dict_path_raw" == */ ]]; then
           die 64 "GARIMPO_DICT_PATH must not end with '/': $dict_path_raw"
         fi
         dict_path="$(normalize_abs_dir "GARIMPO_DICT_PATH" "$dict_path_raw")"
+        verify_no_symlink_ancestors "" "''${dict_path#/}" 64
+        if [ ! -f "$dict_path" ] || [ ! -r "$dict_path" ] || [ ! -s "$dict_path" ]; then
+          die 64 "GARIMPO_DICT_PATH must be a readable nonempty regular file: $dict_path"
+        fi
       fi
 
       commit=""
@@ -1245,10 +1257,6 @@ let
           fi
         fi
         if [ -n "$dict_path" ]; then
-          verify_no_symlink_ancestors "" "''${dict_path#/}" 64
-          if [ -L "$dict_path" ] || [ ! -f "$dict_path" ]; then
-            die 64 "GARIMPO_DICT_PATH must be a regular file and not a symlink: $dict_path"
-          fi
           fuzzer_args+=("-dict=$dict_path")
         fi
         fuzzer_args+=(
@@ -1896,6 +1904,7 @@ let
             garimpo-job-run ${mockFuzz} -max_len=4096 || status=$?
 
           assert_eq "$status" "0" "fuzz normal exit code"
+          grep --quiet --line-regexp "dict=" "$args_log" || fail "unexpected dictionary"
           grep --quiet --fixed-strings "budget=41" "$args_log" || fail "missing max_total_time"
           grep --quiet --extended-regexp "^prefix=$tmp/garimpo-run\.[^/]+/crashes/$" "$args_log" ||
             fail "missing isolated artifact_prefix"
@@ -2882,61 +2891,48 @@ let
             || fail "stryker SIGTERM did not persist report"
         }
 
-        test_fuzz_dictionary_validation_and_forwarding() {
-          local root data tmp dict_dir dict_file dict_link dir_link args_log status
+        test_fuzz_dictionary_validation_and_forwarding() (
+          local root dict_dir dict_file args_log status bad_dict
           root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-dict.XXXXXX")"
-          data="$root/data"
-          tmp="$root/tmp"
+          root="$(realpath "$root")"
           dict_dir="$root/dict"
           dict_file="$dict_dir/target.dict"
-          dict_link="$dict_dir/link.dict"
-          dir_link="$root/dict-link"
           args_log="$root/args.log"
-          mkdir --parents "$data" "$tmp" "$dict_dir"
+          mkdir --parents "$root/data" "$root/tmp" "$dict_dir"
           printf '"token"\n' > "$dict_file"
-          ln --symbolic "$dict_file" "$dict_link"
-          ln --symbolic "$dict_dir" "$dir_link"
+          touch "$dict_dir/empty.dict"
+          ln --symbolic "$dict_file" "$dict_dir/link.dict"
+          ln --symbolic "$dict_dir" "$root/dict-link"
 
-          status=0
-          TMPDIR="$tmp" \
-          GARIMPO_RUN_ID="dict-ok" \
-          GARIMPO_PROJECT="elo" \
-          GARIMPO_TARGET="machines" \
-          GARIMPO_KIND="fuzz" \
-          GARIMPO_COMMIT_SHA="a1b2c3d4" \
-          GARIMPO_DATA_DIR="$data" \
-          GARIMPO_TIME_BUDGET_SECONDS="45" \
-          GARIMPO_DICT_PATH="$dict_file" \
-          MOCK_MODE="normal" \
-          MOCK_ARGS_LOG="$args_log" \
-            garimpo-job-run ${mockFuzz} -max_len=4096 || status=$?
-          assert_eq "$status" "0" "valid dictionary exit code"
-          grep --quiet --fixed-strings "dict=$dict_file" "$args_log" ||
+          export TMPDIR="$root/tmp" GARIMPO_DATA_DIR="$root/data"
+          export GARIMPO_RUN_ID=dict-test GARIMPO_PROJECT=elo GARIMPO_TARGET=machines
+          export GARIMPO_KIND=fuzz GARIMPO_COMMIT_SHA=a1b2c3d4 GARIMPO_TIME_BUDGET_SECONDS=45
+          export MOCK_MODE=normal MOCK_ARGS_LOG="$args_log" GARIMPO_DICT_PATH="$dict_file"
+
+          garimpo-job-run ${mockFuzz} -max_len=4096
+          grep --quiet --fixed-strings --line-regexp "dict=$dict_file" "$args_log" ||
             fail "missing -dict argument"
 
-          local bad_dict
+          status=0
+          garimpo-job-run ${mockFuzz} "-dict=$dict_dir/link.dict" 2>/dev/null || status=$?
+          assert_eq "$status" "64" "a second -dict must not override GARIMPO_DICT_PATH"
+          status=0
+          GARIMPO_KIND=mutation garimpo-job-run ${mockFuzz} 2>/dev/null || status=$?
+          assert_eq "$status" "64" "mutation jobs cannot use a dictionary"
+
           for bad_dict in \
             "relative.dict" \
             "$dict_file/" \
-            "$dict_link" \
-            "$dir_link/target.dict" \
+            "$dict_dir/link.dict" \
+            "$root/dict-link/target.dict" \
             "$dict_dir" \
+            "$dict_dir/empty.dict" \
             "$dict_dir/missing.dict"; do
             status=0
-            TMPDIR="$tmp" \
-            GARIMPO_RUN_ID="dict-bad" \
-            GARIMPO_PROJECT="elo" \
-            GARIMPO_TARGET="machines" \
-            GARIMPO_KIND="fuzz" \
-            GARIMPO_COMMIT_SHA="a1b2c3d4" \
-            GARIMPO_DATA_DIR="$data" \
-            GARIMPO_TIME_BUDGET_SECONDS="45" \
-            GARIMPO_DICT_PATH="$bad_dict" \
-            MOCK_MODE="normal" \
-              garimpo-job-run ${mockFuzz} -max_len=4096 2>/dev/null || status=$?
+            GARIMPO_DICT_PATH="$bad_dict" garimpo-job-run ${mockFuzz} 2>/dev/null || status=$?
             assert_eq "$status" "64" "invalid dictionary must exit 64: $bad_dict"
           done
-        }
+        )
 
         test_fuzz_normal_and_corpus_merge
         test_fuzz_dictionary_validation_and_forwarding

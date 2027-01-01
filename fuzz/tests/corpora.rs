@@ -91,6 +91,15 @@ fn each_target_has_a_corpus_and_a_libfuzzer_binary_and_nothing_else_does() {
 }
 
 #[test]
+fn full_manifest_seed_exercises_dictionary_and_triage() {
+    let path = fuzz_directory().join("corpus/garimpo_toml/full_valid_with_triage");
+    let raw = std::fs::read_to_string(path).unwrap();
+    let config = project_config::parse(&raw).unwrap();
+    assert_eq!(config.fuzz_targets()[0].dictionary(), Some("/dict/parser.dict"));
+    assert_eq!(config.mutation_triage().priority_path_prefixes(), ["src/auth", "src/parser"]);
+}
+
+#[test]
 fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
     let manifest_path = fuzz_directory().join("..").join("garimpo.toml");
     let raw = std::fs::read_to_string(&manifest_path)

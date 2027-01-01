@@ -20,6 +20,7 @@ name = "cbor_reader"
 image = "ghcr.io/lorenzolfm/fuzzdemo:latest"
 binary = "/usr/local/bin/fuzz_cbor_reader"
 seed_corpus_dir = "/seeds/cbor_reader"
+dictionary = "/dict/cbor_reader.dict"
 max_len = 4096
 timeout_seconds = 10
 default_duration_seconds = 30
@@ -360,6 +361,7 @@ async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
         &format!(
             "#!/bin/sh\n\
              set -eu\n\
+             test \"$GARIMPO_DICT_PATH\" = /dict/cbor_reader.dict\n\
              CORPUS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/corpus/$GARIMPO_TARGET\"\n\
              CRASHES=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/crashes/$GARIMPO_RUN_ID\"\n\
              mkdir -p \"$CORPUS\" \"$CRASHES\"\n\
@@ -405,6 +407,7 @@ async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
     assert_eq!(enriched_spec["memory_mib"], 2048);
     assert_eq!(enriched_spec["image"], "ghcr.io/lorenzolfm/fuzzdemo:latest");
     assert_eq!(enriched_spec["seed_corpus_dir"], "/seeds/cbor_reader");
+    assert_eq!(enriched_spec["dictionary"], "/dict/cbor_reader.dict");
 
     let first_run_final =
         wait_for_run_terminal(&mut runs, &first_run.public_id, std::time::Duration::from_secs(20))
@@ -1103,6 +1106,7 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
             "binary": null,
             "duration_seconds": null,
             "seed_corpus_dir": null,
+            "dictionary": null,
         }),
     )
     .await;
@@ -1111,6 +1115,7 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
     assert_eq!(enriched_nulls["binary"], "/usr/local/bin/fuzz_cbor_reader");
     assert_eq!(enriched_nulls["duration_seconds"], 30);
     assert_eq!(enriched_nulls["seed_corpus_dir"], "/seeds/cbor_reader");
+    assert_eq!(enriched_nulls["dictionary"], "/dict/cbor_reader.dict");
 
     let token = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {

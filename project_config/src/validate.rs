@@ -1101,7 +1101,8 @@ pub fn is_forbidden_mutation_scope_arg(tool: crate::schema::MutationTool, arg: &
     }
 }
 
-fn is_valid_container_path(value: &str) -> bool {
+#[must_use]
+pub fn is_valid_container_path(value: &str) -> bool {
     if value.len() > CONTAINER_PATH_MAX_LEN {
         return false;
     }

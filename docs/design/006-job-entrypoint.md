@@ -49,6 +49,7 @@ segment **before** touching `/data` or spawning the target executable.
 | `GARIMPO_COMMIT_SHA` | Yes\* | `GARIMPO_COMMIT_REF` | Segment; 7..=40 hex in `fuzz`, <=255 B. |
 | `GARIMPO_DATA_DIR` | No | `/data` | Abs path (`<=4096` B), not `/`, disjoint from `TMPDIR`. |
 | `GARIMPO_TIME_BUDGET_SECONDS` | Fuzz only | - | Positive integer (`^[1-9][0-9]*$`, <= 9 digits). |
+| `GARIMPO_DICT_PATH` | Fuzz only, optional | - | Absolute path to a libFuzzer dictionary. |
 | `GARIMPO_SEED_CORPUS_DIR` | No | - | Optional baked-in seed corpus dir; normalized abs path. |
 | `GARIMPO_MUTATION_TOOL` | No | `cargo_mutants` | Mutation only: `cargo_mutants` or `stryker`. |
 | `GARIMPO_MUTATION_DIR` | No | - | Stryker only: relative dir (`<= 256` B, no leading `/` or `..`). |
@@ -82,6 +83,7 @@ garimpo-job-run [--] <target-command> [target-args...]
 
    ```text
    <binary> <work-corpus> <persistent-corpus> [<seed-corpus>] \
+     [-dict=<dictionary>] \
      -max_total_time=<fuzz_budget> \
      -artifact_prefix=$TMPDIR/garimpo-run.XXXXXX/crashes/ \
      [extra-args...]
@@ -89,6 +91,10 @@ garimpo-job-run [--] <target-command> [target-args...]
 
    LibFuzzer reads seeds from `<persistent-corpus>` (and optional `<seed-corpus>` if present and
    distinct) while writing newly discovered inputs only to `<work-corpus>` in ephemeral `/tmp`.
+   If the target sets `dictionary`, the runner supplies `GARIMPO_DICT_PATH`. The path must lead
+   to a readable, nonempty regular file without symlinks in any component. A second `-dict`
+   argument or an invalid path causes the entrypoint to exit with status 64.
+
    A watchdog enforces the time budget if the fuzzer outlives `fuzz_budget + grace` by sending
    `SIGTERM` and, if still alive after a short kill grace, `SIGKILL`, while stopping immediately
    when the child exits on its own. It bounds the run even when libFuzzer overruns
