@@ -143,13 +143,6 @@ let
             ".cargo/mutants.toml"
             ".config/nextest.toml"
           ];
-      readFiles = [ "/workspace/.cargo/config.toml" ];
-      fileContains = [
-        {
-          path = "/workspace/.cargo/config.toml";
-          substring = "[source.crates-io]";
-        }
-      ];
       cargoVendorCheck = {
         configPath = "/workspace/.cargo/config.toml";
         envVar = "GARIMPO_CARGO_VENDOR";

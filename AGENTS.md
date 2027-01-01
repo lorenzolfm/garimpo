@@ -82,6 +82,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   - `fmtRust`: `dev fmt --check` (`cargo fmt --all --check`)
   - `formatter`, `installGitHooks` and `preCommitHook`: `shellcheck` on the `garimpo-fmt` wrapper,
     the git hook installer and the `pre-commit` hook
+  - `imageMetadata` runs `python3 -I scripts/test-verify-image-metadata.py` on synthetic images
   - `lineWidth`: `dev fmt --check` (100-char UTF-8 line width on tracked files)
   - `selectExpressionsAreOneValue`: forbids tuple `select_expression = (...)` in `.rs`
   - `shellcheck`: `dev lint` (`shellcheck` on `scripts/*.sh`)

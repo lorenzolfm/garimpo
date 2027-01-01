@@ -1,3 +1,5 @@
+import bz2
+import gzip
 import io
 import json
 import os
@@ -112,13 +114,6 @@ def base_spec() -> dict:
                     ".config/nextest.toml",
                 ]
             ],
-            "readFiles": ["/workspace/.cargo/config.toml"],
-            "fileContains": [
-                {
-                    "path": "/workspace/.cargo/config.toml",
-                    "substring": "[source.crates-io]",
-                }
-            ],
             "cargoVendorCheck": {
                 "configPath": "/workspace/.cargo/config.toml",
                 "envVar": "GARIMPO_CARGO_VENDOR",
@@ -204,6 +199,7 @@ class VerifyImageMetadataTests(unittest.TestCase):
         manifest_override: object | None = None,
         config_name: str = "config.json",
         extra_outer: list[dict] | None = None,
+        truncate: int = 0,
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as td:
             spec_path = os.path.join(td, "spec.json")
@@ -220,6 +216,8 @@ class VerifyImageMetadataTests(unittest.TestCase):
                 config_name=config_name,
                 extra_outer=extra_outer,
             )
+            if truncate:
+                os.truncate(tar_path, os.path.getsize(tar_path) - truncate)
             env = dict(os.environ)
             env["TMPDIR"] = work_tmp
             proc = subprocess.run(
@@ -425,6 +423,209 @@ class VerifyImageMetadataTests(unittest.TestCase):
             base_spec(), base_config(), [("l0/layer.tar", make_layer_tar(entries))]
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_rejects_unresolved_hardlink_even_with_executable_mode(self) -> None:
+        entries = base_layer_entries()
+        cargo = next(e for e in entries if e["name"].endswith("/cargo"))
+        for target in ("missing", "workspace", cargo["name"]):
+            with self.subTest(target=target):
+                cargo.update(kind="hardlink", linkname=target)
+                proc = self.run_verifier(
+                    base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("invalid hardlink", proc.stderr)
+
+    def test_hardlink_preserves_original_file_after_replacement(self) -> None:
+        entries = base_layer_entries()
+        config = next(e for e in entries if e["name"] == "workspace/.cargo/config.toml")
+        entries.insert(0, {"name": "original", "data": config.pop("data")})
+        config.update(kind="hardlink", linkname="original")
+        replacement = make_layer_tar([{"name": "original", "data": b"invalid"}])
+        proc = self.run_verifier(
+            base_spec(), base_config(),
+            [("first.tar", make_layer_tar(entries)), ("second.tar", replacement)],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_rejects_file_under_non_directory(self) -> None:
+        entries = [{"name": "workspace/keytext"}, *base_layer_entries()]
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not a directory", proc.stderr)
+
+    def test_symlink_must_traverse_existing_directories(self) -> None:
+        entries = base_layer_entries()
+        protoc = next(e for e in entries if e["name"].endswith("/protoc"))
+        for target in ("missing/../protoc-real", "cargo/../protoc-real", "protoc-real/"):
+            with self.subTest(target=target):
+                protoc["linkname"] = target
+                proc = self.run_verifier(
+                    base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("PATH missing executable tool: protoc", proc.stderr)
+
+    def test_job_run_shares_one_hop_limit_with_bin(self) -> None:
+        entries = base_layer_entries()
+        job = next(e for e in entries if e["name"] == "bin/garimpo-job-run")
+        job["name"] = "tools/garimpo-job-run"
+        for index in range(40):
+            source = "bin" if index == 0 else f"dir{index}"
+            target = "tools" if index == 39 else f"dir{index + 1}"
+            entries.append({"name": source, "kind": "symlink", "linkname": target})
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("symlink chain exceeds 40 hops", proc.stderr)
+
+    def test_relative_path_is_not_root_relative(self) -> None:
+        config = base_config()
+        config["config"]["Env"][0] = f"PATH={TOOLCHAIN_BIN.lstrip('/')}"
+        proc = self.run_verifier(
+            base_spec(), config, [("layer.tar", make_layer_tar(base_layer_entries()))]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("PATH", proc.stderr)
+
+    def test_rejects_conflicting_environment(self) -> None:
+        config = base_config()
+        config["config"]["Env"].append("CARGO_NET_OFFLINE=false")
+        proc = self.run_verifier(
+            base_spec(), config, [("layer.tar", make_layer_tar(base_layer_entries()))]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("duplicate Env entry: CARGO_NET_OFFLINE", proc.stderr)
+
+    def test_requires_actual_crates_io_replacement(self) -> None:
+        entries = base_layer_entries()
+        config = next(e for e in entries if e["name"] == "workspace/.cargo/config.toml")
+        original = config["data"]
+        for data in (
+            original.replace(b"[source.crates-io]", b"# [source.crates-io]"),
+            original.replace(b"source.vendored-sources", b"source.unrelated"),
+            original.replace(b"/crates", b"/../other/crates"),
+        ):
+            with self.subTest(data=data):
+                config["data"] = data
+                proc = self.run_verifier(
+                    base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("vendor", proc.stderr)
+
+    def test_rejects_ambiguous_archive_members(self) -> None:
+        layer = make_layer_tar(base_layer_entries())
+        for duplicate in ("./layer.tar", "./config.json"):
+            with self.subTest(duplicate=duplicate):
+                data = layer if duplicate.endswith(".tar") else json.dumps(base_config()).encode()
+                proc = self.run_verifier(
+                    base_spec(), base_config(), [("layer.tar", layer)],
+                    extra_outer=[{"name": duplicate, "data": data}],
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("duplicate archive entry", proc.stderr)
+
+    def test_rejects_duplicate_layer_member(self) -> None:
+        entries = base_layer_entries() + [{"name": "./workspace/Cargo.toml"}]
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("duplicate layer entry", proc.stderr)
+
+    def test_rejects_truncated_gzip_footer(self) -> None:
+        layer = make_layer_tar(base_layer_entries())
+        proc = self.run_verifier(base_spec(), base_config(), [("layer.tar", layer)], truncate=8)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("tarball is invalid", proc.stderr)
+
+    def test_rejects_corrupt_header_after_required_entries(self) -> None:
+        entries = base_layer_entries() + [{"name": "last-member"}]
+        layer = bytearray(make_layer_tar(entries))
+        layer[layer.index(b"last-member")] ^= 1
+        proc = self.run_verifier(base_spec(), base_config(), [("layer.tar", bytes(layer))])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("tarball is invalid", proc.stderr)
+
+    def test_compressed_layer_and_manifest_order(self) -> None:
+        base = gzip.compress(make_layer_tar(base_layer_entries()))
+        whiteout = make_layer_tar([{"name": "workspace/.wh.Cargo.toml"}])
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("remove.tar", whiteout), ("base.tar.gz", base)],
+            manifest_override=[{"Config": "config.json", "Layers": ["base.tar.gz", "remove.tar"]}],
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("missing /workspace/Cargo.toml", proc.stderr)
+
+    def test_repeated_reference_reapplies_the_same_layer(self) -> None:
+        base = bz2.compress(make_layer_tar(base_layer_entries()))
+        whiteout = make_layer_tar([{"name": "workspace/.wh.Cargo.toml"}])
+        manifest = [{"Config": "config.json", "Layers": ["base", "remove.tar", "base"]}]
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("base", base), ("remove.tar", whiteout)],
+            manifest_override=manifest,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_cargo_source_uses_toml_and_follows_vendor_symlink(self) -> None:
+        entries = base_layer_entries()
+        config = next(e for e in entries if e["name"] == "workspace/.cargo/config.toml")
+        config["data"] = config["data"].replace(b"directory = ", b"directory=")
+        sample = next(e for e in entries if e["name"].endswith("/sample-0.1.0/Cargo.toml"))
+        sample["name"] = "registry/sample-0.1.0/Cargo.toml"
+        entries.append({
+            "name": f"{VENDOR_ROOT.lstrip('/')}/crates",
+            "kind": "symlink",
+            "linkname": "/registry",
+        })
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_rejects_oversized_inspected_file(self) -> None:
+        entries = base_layer_entries()
+        config = next(e for e in entries if e["name"] == "workspace/.cargo/config.toml")
+        config["data"] = config["data"].ljust(4 * 1024 * 1024 + 1)
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("layer.tar", make_layer_tar(entries))]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("inspected file exceeds size limit", proc.stderr)
+
+    def test_rejects_oversized_json_instead_of_parsing_a_prefix(self) -> None:
+        config = base_config()
+        config["padding"] = " " * (16 * 1024 * 1024)
+        proc = self.run_verifier(
+            base_spec(), config, [("layer.tar", make_layer_tar(base_layer_entries()))]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("metadata exceeds size limit", proc.stderr)
+
+    def test_rejects_excess_archive_entries(self) -> None:
+        proc = self.run_verifier(
+            base_spec(), base_config(), [("layer.tar", make_layer_tar(base_layer_entries()))],
+            extra_outer=[{"name": f"extra-{index}"} for index in range(1022)],
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("exceeds archive member limit", proc.stderr)
+
+    def test_file_contains_checks_final_layer_content(self) -> None:
+        spec = base_spec()
+        spec["metadataChecks"]["fileContains"] = [
+            {"path": "/workspace/Cargo.toml", "substring": "[workspace]"}
+        ]
+        base = make_layer_tar(base_layer_entries())
+        replacement = make_layer_tar([{"name": "workspace/Cargo.toml", "data": b""}])
+        proc = self.run_verifier(
+            spec, base_config(), [("base.tar", base), ("replacement.tar", replacement)]
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("does not configure [workspace]", proc.stderr)
 
     def test_rejects_archive_escaping_layer_path(self) -> None:
         l0 = make_layer_tar(base_layer_entries())

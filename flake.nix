@@ -1804,6 +1804,11 @@
                 weeklyScript
                 ;
               formatter = shellProgram formatter;
+              imageMetadata = {
+                src = sources.imageMetadata;
+                tools = [ pkgs.python3 ];
+                text = "python3 -I scripts/test-verify-image-metadata.py";
+              };
               installGitHooks = shellProgram installGitHooks;
               lineWidth = lineWidthCheck;
               preCommitHook = shellProgram preCommitHook;

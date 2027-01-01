@@ -96,6 +96,10 @@ let
       inherit (workspace) code manifests;
       rustfmtConfig = at "rustfmt.toml";
     };
+    imageMetadata = {
+      verifier = at "scripts/verify-image-metadata.py";
+      tests = at "scripts/test-verify-image-metadata.py";
+    };
     migrations = {
       dieselConfig = at "diesel.toml";
       migrations = at "migrations";
@@ -158,7 +162,6 @@ let
     "scripts/fake-control-plane.py"
     "scripts/fake-github.py"
     "scripts/test-quickstart.py"
-    "scripts/verify-image-metadata.py"
     "vulnix.toml"
   ];
   unread = fileset.difference (present [
@@ -176,7 +179,6 @@ let
     "licenses"
     "llms.txt"
     "scripts/publish.py"
-    "scripts/test-verify-image-metadata.py"
     "sgconfig.yml"
     "site"
   ]) (fileset.union readByNix siteFavicon);
