@@ -13,6 +13,14 @@ let
 
   isHttpUrl = matches "https?://[^[:space:]/][^[:space:]]*";
 
+  isHttpOrigin = matches "https?://[^/?#@[:space:]]+/?";
+
+  isInterfaceName = value: isSafeIdentifier value && builtins.stringLength value <= 15;
+
+  isIpLiteral = matches "[0-9A-Fa-f:.]+";
+
+  isConcreteBindAddress = addr: isIpLiteral addr && addr != "0.0.0.0" && addr != "::";
+
   cacheName = "[a-z0-9]+([._-][a-z0-9]+)*";
 
   isSafeIdentifier = matches "[A-Za-z0-9_][A-Za-z0-9._-]*";
@@ -257,6 +265,41 @@ let
         default = null;
         example = "https://garimpo.tail174781.ts.net";
         description = "Base URL of the garimpo control-plane server.";
+      };
+
+      cacheUrl = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "https://cache.tail174781.ts.net";
+        description = ''
+          Optional HTTP(S) origin override (scheme and host[:port], without path,
+          credentials, query, or fragment) for leased binary cache and served
+          machine cache URLs. Use on off-cluster workers that cannot resolve the
+          cluster-internal cache address.
+        '';
+      };
+
+      bindInterface = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "utun4";
+        description = ''
+          Optional network interface name to bind outbound gRPC sockets to
+          (IP_BOUND_IF on macOS, SO_BINDTODEVICE on Linux). Fails closed when
+          unavailable. Can also be supplied at runtime via
+          GARIMPO_WORKER_BIND_INTERFACE.
+        '';
+      };
+
+      bindAddress = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "100.64.0.10";
+        description = ''
+          Optional local IPv4 or IPv6 address to bind outbound gRPC sockets to.
+          Fails closed when unavailable or mismatched in address family. Can also
+          be supplied at runtime via GARIMPO_WORKER_BIND_ADDRESS.
+        '';
       };
 
       name = lib.mkOption {
@@ -630,6 +673,27 @@ let
         message = ''
           services.garimpo-worker.serverUrl must be an http:// or https:// URL
           without whitespace.
+        '';
+      }
+      {
+        assertion = cfg.cacheUrl == null || isHttpOrigin cfg.cacheUrl;
+        message = ''
+          services.garimpo-worker.cacheUrl must be an http:// or https:// origin
+          without credentials, path, query, or fragment.
+        '';
+      }
+      {
+        assertion = cfg.bindInterface == null || isInterfaceName cfg.bindInterface;
+        message = ''
+          services.garimpo-worker.bindInterface must be 1..=15 ASCII characters
+          matching [A-Za-z0-9_][A-Za-z0-9._-]*.
+        '';
+      }
+      {
+        assertion = cfg.bindAddress == null || isConcreteBindAddress cfg.bindAddress;
+        message = ''
+          services.garimpo-worker.bindAddress must be a concrete local IPv4 or
+          IPv6 address (not 0.0.0.0 or ::).
         '';
       }
       {
@@ -1317,6 +1381,16 @@ let
         ${tokenBlock}
 
         args+=(--pause-file ${pauseFileExpr})
+        ${lib.optionalString (cfg.cacheUrl != null) ''
+          export GARIMPO_WORKER_CACHE_URL=${lib.escapeShellArg cfg.cacheUrl}
+          args+=(--cache-url ${lib.escapeShellArg cfg.cacheUrl})
+        ''}
+        ${lib.optionalString (cfg.bindInterface != null) ''
+          args+=(--bind-interface ${lib.escapeShellArg cfg.bindInterface})
+        ''}
+        ${lib.optionalString (cfg.bindAddress != null) ''
+          args+=(--bind-address ${lib.escapeShellArg cfg.bindAddress})
+        ''}
         ${lib.concatMapStringsSep "\n" (arg: "args+=(${lib.escapeShellArg arg})") workstationArgs}
 
         ${lib.optionalString (gatePath != null) ''

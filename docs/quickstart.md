@@ -892,7 +892,8 @@ Wait, or go back to the previous `flake.lock`. The cache keeps about a week of v
 ## 8. The five commonest failures
 
 Start with `list_runs`, then `get_run`, then `job_log` for the job that failed. On GitHub, the summary
-of `garimpo / all` says why a job failed. Only `get_run` says why a queued job finds no worker.
+of `garimpo / all` says why a job failed. The summary can also say why a job was still queued when
+garimpo last updated the check, but only `get_run` says why a job waits now.
 
 ### A held bot run
 

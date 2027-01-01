@@ -1,5 +1,5 @@
 {
-  description = "garimpo: self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
+  description = "garimpo: self-hosted CI, fuzzing, and binary cache platform";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
@@ -280,7 +280,7 @@
               doCheck = false;
 
               meta = {
-                description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
+                description = "Self-hosted CI, fuzzing, and binary cache platform";
                 homepage = "https://github.com/lorenzolfm/garimpo";
                 license = pkgs.lib.licenses.asl20;
                 mainProgram = "garimpo";

@@ -207,48 +207,145 @@ async fn remove_orphans(
     remove_unreferenced(pool, store, hashes).await
 }
 
+fn is_lowercase_hex_byte(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Shard(u8);
+
+impl Shard {
+    fn parse(name: &str) -> Option<Self> {
+        if name.len() != 2 || !name.bytes().all(is_lowercase_hex_byte) {
+            return None;
+        }
+        u8::from_str_radix(name, 16).ok().map(Self)
+    }
+
+    fn dir_name(self) -> String {
+        format!("{:02x}", self.0)
+    }
+}
+
+struct NarDirs {
+    has_tmp: bool,
+    shards: std::collections::BTreeSet<Shard>,
+}
+
+fn list_nar_dirs(nar_root: &std::path::Path) -> std::io::Result<NarDirs> {
+    let mut has_tmp = false;
+    let mut shards = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(nar_root)? {
+        let dir = entry?;
+        let name = dir.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let shard = Shard::parse(name);
+        if shard.is_none() && name != ".tmp" {
+            continue;
+        }
+        let Some(file_type) = ignore_missing(dir.file_type())? else { continue };
+        if !file_type.is_dir() {
+            continue;
+        }
+        if let Some(shard) = shard {
+            shards.insert(shard);
+        } else {
+            has_tmp = true;
+        }
+    }
+    Ok(NarDirs { has_tmp, shards })
+}
+
+fn clean_stale_tmp(tmp_dir: &std::path::Path, cutoff: time::OffsetDateTime) -> std::io::Result<()> {
+    let Some(entries) = ignore_missing(std::fs::read_dir(tmp_dir))? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let file = entry?;
+        let filename = file.file_name();
+        let Some(filename) = filename.to_str() else { continue };
+        if !filename.starts_with("nar.")
+            || std::path::Path::new(filename).extension().is_none_or(|ext| ext != "tmp")
+        {
+            continue;
+        }
+        let Some(meta) = ignore_missing(file.metadata())? else { continue };
+        if time::OffsetDateTime::from(meta.modified()?) < cutoff {
+            ignore_missing(std::fs::remove_file(file.path()))?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_shard_nar_filename(shard: Shard, filename: &str) -> Option<database::types::Sha256Digest> {
+    let hex = filename.strip_suffix(".nar.zst")?;
+    if !hex.bytes().all(is_lowercase_hex_byte) {
+        return None;
+    }
+    let hash = database::types::nix_cache::decode_hex_sha256(hex).ok()?;
+    (hash.as_bytes()[0] == shard.0).then_some(hash)
+}
+
+fn scan_shard(
+    nar_root: &std::path::Path,
+    shard: Shard,
+) -> std::io::Result<Vec<database::types::Sha256Digest>> {
+    let Some(entries) = ignore_missing(std::fs::read_dir(nar_root.join(shard.dir_name())))? else {
+        return Ok(Vec::new());
+    };
+    let mut hashes = Vec::new();
+    for entry in entries {
+        let file = entry?;
+        let filename = file.file_name();
+        let Some(filename) = filename.to_str() else { continue };
+        if let Some(hash) = parse_shard_nar_filename(shard, filename) {
+            hashes.push(hash);
+        }
+    }
+    Ok(hashes)
+}
+
+async fn reconcile_nar_dir<F, Fut>(
+    nar_root: &std::path::Path,
+    cutoff: time::OffsetDateTime,
+    mut on_batch: F,
+) -> Result<(), stop::Error>
+where
+    F: FnMut(Vec<database::types::Sha256Digest>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), stop::Error>>,
+{
+    let batch_size = usize::from(database::queries::nix_cache::PRUNE_BATCH);
+    let list_root = nar_root.to_owned();
+    let dirs = tokio::task::spawn_blocking(move || list_nar_dirs(&list_root)).await??;
+    if dirs.has_tmp {
+        let tmp_dir = nar_root.join(".tmp");
+        tokio::task::spawn_blocking(move || clean_stale_tmp(&tmp_dir, cutoff)).await??;
+    }
+    let mut pending = Vec::with_capacity(batch_size);
+    for shard in dirs.shards {
+        let scan_root = nar_root.to_owned();
+        let shard_hashes =
+            tokio::task::spawn_blocking(move || scan_shard(&scan_root, shard)).await??;
+        for hash in shard_hashes {
+            pending.push(hash);
+            if pending.len() == batch_size {
+                on_batch(std::mem::take(&mut pending)).await?;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        on_batch(pending).await?;
+    }
+    Ok(())
+}
+
 async fn reconcile(
     pool: &database::Pool,
     store: &crate::cache::store::LocalNarStore,
 ) -> Result<(), stop::Error> {
-    let mut hashes = Vec::with_capacity(usize::from(database::queries::nix_cache::PRUNE_BATCH));
-    let mut dirs = tokio::fs::read_dir(store.root().join("nar")).await?;
-    while let Some(dir) = dirs.next_entry().await? {
-        let name = dir.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let temporary = name == ".tmp";
-        if !(temporary || name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            || !dir.file_type().await?.is_dir()
-        {
-            continue;
-        }
-        let mut entries = tokio::fs::read_dir(dir.path()).await?;
-        while let Some(file) = entries.next_entry().await? {
-            let filename = file.file_name();
-            let Some(filename) = filename.to_str() else { continue };
-            if temporary {
-                if filename.starts_with("nar.")
-                    && file.path().extension().is_some_and(|ext| ext == "tmp")
-                    && let Some(meta) = ignore_missing(file.metadata().await)?
-                    && time::OffsetDateTime::from(meta.modified()?) < pool.now().get() - INTERVAL
-                {
-                    ignore_missing(tokio::fs::remove_file(file.path()).await)?;
-                }
-            } else if let Some(hex) = filename.strip_suffix(".nar.zst")
-                && let Ok(hash) = database::types::nix_cache::decode_hex_sha256(hex)
-                && file.path() == store.nar_path(&hash)
-            {
-                hashes.push(hash);
-                if hashes.len() == usize::from(database::queries::nix_cache::PRUNE_BATCH) {
-                    remove_orphans(pool, store, std::mem::take(&mut hashes)).await?;
-                }
-            }
-        }
-    }
-    if !hashes.is_empty() {
-        remove_orphans(pool, store, hashes).await?;
-    }
-    Ok(())
+    let nar_root = store.root().join("nar");
+    let cutoff = pool.now().get() - INTERVAL;
+    reconcile_nar_dir(&nar_root, cutoff, |batch| remove_orphans(pool, store, batch)).await
 }
 
 async fn mark_upstream(pool: &database::Pool) -> Result<usize, stop::Error> {
@@ -376,5 +473,210 @@ pub async fn run(
                 Err(error) => tracing::error!(%error, "Nix cache cleanup failed"),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn digest_for_index(index: u32) -> database::types::Sha256Digest {
+        let mut bytes = [0_u8; 32];
+        bytes[..4].copy_from_slice(&index.to_le_bytes());
+        database::types::Sha256Digest::from(bytes)
+    }
+
+    fn write_file_with_mtime(path: &std::path::Path, modified: std::time::SystemTime) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn shard_parses_only_the_names_it_writes() {
+        for byte in 0..=u8::MAX {
+            let shard = super::Shard(byte);
+            assert_eq!(super::Shard::parse(&shard.dir_name()), Some(shard));
+        }
+        for name in ["", "a", "abc", "AB", "aB", "zz", "+1", ".tmp", "\u{e9}"] {
+            assert_eq!(super::Shard::parse(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_shard_nar_filename_matches_canonical_lowercase_only() {
+        let dir = TempDir::new("retention-parse");
+        let store = crate::cache::store::LocalNarStore::new(dir.0.clone());
+        let hash = digest_for_index(0x00ef_cdab);
+        let hex = database::types::nix_cache::encode_hex_sha256(&hash);
+        let shard = super::Shard(0xab);
+        let filename = format!("{hex}.nar.zst");
+
+        assert_eq!(super::parse_shard_nar_filename(shard, &filename), Some(hash));
+        assert_eq!(dir.0.join("nar").join(shard.dir_name()).join(&filename), store.nar_path(&hash));
+
+        let uppercase_all = format!("{}.nar.zst", hex.to_ascii_uppercase());
+        assert_ne!(uppercase_all, filename);
+        assert_eq!(super::parse_shard_nar_filename(shard, &uppercase_all), None);
+
+        let uppercase_tail = format!("ab{}.nar.zst", hex[2..].to_ascii_uppercase());
+        assert_ne!(uppercase_tail, filename);
+        assert_eq!(super::parse_shard_nar_filename(shard, &uppercase_tail), None);
+
+        assert_eq!(super::parse_shard_nar_filename(super::Shard(0xac), &filename), None);
+
+        assert_eq!(super::parse_shard_nar_filename(shard, &format!("{hex}.nar")), None);
+        assert_eq!(super::parse_shard_nar_filename(shard, &format!("{hex}.nar.zst.tmp")), None);
+        assert_eq!(super::parse_shard_nar_filename(shard, "ab1234.nar.zst"), None);
+    }
+
+    #[test]
+    fn list_nar_dirs_keeps_tmp_and_lowercase_hex_directories_only() {
+        let dir = TempDir::new("retention-list-dirs");
+        let nar_root = dir.0.join("nar");
+        std::fs::create_dir_all(nar_root.join(".tmp")).unwrap();
+        std::fs::create_dir_all(nar_root.join("0a")).unwrap();
+        std::fs::create_dir_all(nar_root.join("ff")).unwrap();
+        std::fs::create_dir_all(nar_root.join("AB")).unwrap();
+        std::fs::create_dir_all(nar_root.join("zz")).unwrap();
+        std::fs::create_dir_all(nar_root.join("a")).unwrap();
+        std::fs::create_dir_all(nar_root.join("abc")).unwrap();
+        std::fs::write(nar_root.join("1b"), b"not-a-dir").unwrap();
+        std::os::unix::fs::symlink(nar_root.join("0a"), nar_root.join("2c")).unwrap();
+
+        let listed = super::list_nar_dirs(&nar_root).unwrap();
+        assert!(listed.has_tmp);
+        assert_eq!(
+            listed.shards,
+            std::collections::BTreeSet::from([super::Shard(0x0a), super::Shard(0xff)])
+        );
+    }
+
+    #[test]
+    fn clean_stale_tmp_prunes_only_expired_nar_tmp_files() {
+        let dir = TempDir::new("retention-tmp");
+        let tmp_dir = dir.0.join(".tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let stale_time = base - std::time::Duration::from_secs(1);
+        let exact_time = base;
+        let fresh_time = base + std::time::Duration::from_secs(60);
+        let cutoff = time::OffsetDateTime::from(base);
+
+        let stale = tmp_dir.join("nar.old.tmp");
+        let exact = tmp_dir.join("nar.exact.tmp");
+        let fresh = tmp_dir.join("nar.fresh.tmp");
+        let other_prefix = tmp_dir.join("other.old.tmp");
+        let other_suffix = tmp_dir.join("nar.old.bak");
+
+        write_file_with_mtime(&stale, stale_time);
+        write_file_with_mtime(&exact, exact_time);
+        write_file_with_mtime(&fresh, fresh_time);
+        write_file_with_mtime(&other_prefix, stale_time);
+        write_file_with_mtime(&other_suffix, stale_time);
+
+        super::clean_stale_tmp(&tmp_dir, cutoff).unwrap();
+
+        assert!(!stale.exists());
+        assert!(exact.exists());
+        assert!(fresh.exists());
+        assert!(other_prefix.exists());
+        assert!(other_suffix.exists());
+
+        super::clean_stale_tmp(&dir.0.join("missing"), cutoff).unwrap();
+    }
+
+    #[test]
+    fn scan_shard_ignores_missing_dir_and_non_canonical_entries() {
+        let dir = TempDir::new("retention-scan-shard");
+        let shard = super::Shard(0xab);
+        assert_eq!(super::scan_shard(&dir.0, shard).unwrap(), Vec::new());
+
+        let shard_dir = dir.0.join("ab");
+        std::fs::create_dir_all(&shard_dir).unwrap();
+
+        let valid = digest_for_index(0x00ef_cdab);
+        let valid_hex = database::types::nix_cache::encode_hex_sha256(&valid);
+        assert!(valid_hex.starts_with("ab"));
+        std::fs::write(shard_dir.join(format!("{valid_hex}.nar.zst")), b"").unwrap();
+
+        let uppercase_hex = format!("ab{}", valid_hex[2..].to_ascii_uppercase());
+        assert_ne!(uppercase_hex, valid_hex);
+        std::fs::write(shard_dir.join(format!("{uppercase_hex}.nar.zst")), b"").unwrap();
+
+        let mismatched = digest_for_index(0x0000_00cd);
+        let mismatched_hex = database::types::nix_cache::encode_hex_sha256(&mismatched);
+        std::fs::write(shard_dir.join(format!("{mismatched_hex}.nar.zst")), b"").unwrap();
+
+        std::fs::write(shard_dir.join("notes.txt"), b"").unwrap();
+
+        let scanned = super::scan_shard(&dir.0, shard).unwrap();
+        assert_eq!(scanned, vec![valid]);
+    }
+
+    #[tokio::test]
+    async fn reconcile_nar_dir_chunks_batches_above_prune_batch_and_cleans_tmp() {
+        let dir = TempDir::new("retention-reconcile-batches");
+        let store = crate::cache::store::LocalNarStore::new(dir.0.clone());
+        store.ensure_ready().unwrap();
+        let nar_root = dir.0.join("nar");
+
+        let tmp_dir = nar_root.join(".tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let stale_tmp = tmp_dir.join("nar.stale.tmp");
+        let fresh_tmp = tmp_dir.join("nar.fresh.tmp");
+        write_file_with_mtime(&stale_tmp, base - std::time::Duration::from_secs(120));
+        write_file_with_mtime(&fresh_tmp, base + std::time::Duration::from_secs(120));
+
+        let batch_size = usize::from(database::queries::nix_cache::PRUNE_BATCH);
+        let total = batch_size * 2 + 37;
+        let mut expected = std::collections::BTreeSet::new();
+        for index in 0..u32::try_from(total).unwrap() {
+            let hash = digest_for_index(index);
+            let path = store.nar_path(&hash);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+            assert!(expected.insert(hash));
+        }
+
+        let upper_dir = nar_root.join("AB");
+        std::fs::create_dir_all(&upper_dir).unwrap();
+        let skipped_hash = digest_for_index(u32::try_from(total + 1).unwrap());
+        let skipped_hex = database::types::nix_cache::encode_hex_sha256(&skipped_hash);
+        std::fs::write(upper_dir.join(format!("{skipped_hex}.nar.zst")), b"").unwrap();
+
+        let mut batch_sizes = Vec::new();
+        let mut observed = std::collections::BTreeSet::new();
+        super::reconcile_nar_dir(&nar_root, time::OffsetDateTime::from(base), |batch| {
+            batch_sizes.push(batch.len());
+            for hash in batch {
+                assert!(observed.insert(hash));
+            }
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(batch_sizes, vec![batch_size, batch_size, 37]);
+        assert_eq!(observed, expected);
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.exists());
     }
 }

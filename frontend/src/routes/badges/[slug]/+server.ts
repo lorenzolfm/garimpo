@@ -35,13 +35,9 @@ export const GET: RequestHandler = async ({ params, url }) => {
   }
 
   const upstreamUrl = new URL(`/badges/${encodeURIComponent(slug)}.svg`, `${baseUrl}/`);
-  const branch = url.searchParams.get("branch");
-  if (branch !== null) {
-    upstreamUrl.searchParams.set("branch", branch);
-  }
-  const token = url.searchParams.get("token");
-  if (token !== null) {
-    upstreamUrl.searchParams.set("token", token);
+  for (const name of ["branch", "token", "label"]) {
+    const value = url.searchParams.get(name);
+    if (value !== null) upstreamUrl.searchParams.set(name, value);
   }
 
   const badGateway = () => new Response("Bad gateway", { status: 502 });

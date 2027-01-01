@@ -146,7 +146,12 @@
     {/if}
 
     {#each data.reports as report (report.jobId)}
-      <MutationReport {report} projectPage onCreateInsight={openInsightDrawer} />
+      <MutationReport
+        {report}
+        projectPage
+        project={data.project}
+        onCreateInsight={openInsightDrawer}
+      />
     {:else}
       <p class="text-sm text-fg-secondary">
         No mutation results yet.

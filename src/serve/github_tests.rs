@@ -944,6 +944,18 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
     )
     .await
     .unwrap();
+    for (id, trigger_event) in [(5, "idle"), (6, "schedule"), (7, "manual")] {
+        db.execute(
+            "INSERT INTO runs \
+             (public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version, \
+              created_at, started_at, finished_at, updated_at) \
+             VALUES ($1::text::uuid, $2, $3::text::run_trigger_event, 'refs/heads/stable', \
+                     repeat('a', 40), 'alice', 'failed', 1, now(), now(), now(), now())",
+            &[&format!("018f0000-0000-7000-8000-{id:012}"), &public.id, &trigger_event],
+        )
+        .await
+        .unwrap();
+    }
 
     for path in [
         "/badges/demo.svg",
@@ -957,7 +969,20 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
         assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
         assert_eq!(headers["x-content-type-options"], "nosniff");
         let svg = String::from_utf8(body).unwrap();
-        assert!(svg.contains("<title>build: passing</title>"), "{svg}");
+        assert!(svg.contains("<title>garimpo: passing</title>"), "{svg}");
+    }
+    let path = "/badges/demo.svg?label=ci%20%26%20cd";
+    let (status, get_headers, body) =
+        send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    let svg = String::from_utf8(body).unwrap();
+    assert!(svg.contains("<title>ci &amp; cd: passing</title>"), "{svg}");
+    let (status, head_headers, body) =
+        send_with_headers(addr, http::Method::HEAD, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(body, Vec::<u8>::new());
+    for name in ["content-type", "content-length", "cache-control", "x-content-type-options"] {
+        assert_eq!(head_headers[name], get_headers[name], "{name}");
     }
 
     let (status, headers, missing_body) =
@@ -971,28 +996,117 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
         "/badges/%FF.svg",
         "/badges/!.svg",
         "/badges/demo/extra.svg",
+        "/badges/missing/fuzz.svg",
+        "/badges/secret/fuzz.svg",
+        "/badges/!/fuzz.svg",
     ] {
         let (status, headers, body) =
             send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
         assert_eq!(status, http::StatusCode::NOT_FOUND, "{path}");
         assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL, "{path}");
         assert_eq!(body, missing_body, "{path}");
+        let (status, _) = send_http(addr, http::Method::HEAD, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::NOT_FOUND, "{path}");
     }
     harness.close_badges.close();
-    let (status, headers, _) =
-        send_with_headers(addr, http::Method::GET, "/badges/demo.svg", &[], Vec::new()).await;
-    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
-
-    for method in [http::Method::POST, http::Method::HEAD] {
-        let (status, _) = send_http(addr, method, "/badges/demo.svg", &[], Vec::new()).await;
-        assert_eq!(status, http::StatusCode::METHOD_NOT_ALLOWED);
+    for path in ["/badges/demo.svg", "/badges/demo/fuzz.svg"] {
+        let (status, headers, _) =
+            send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL, "{path}");
+        let (status, _) = send_http(addr, http::Method::POST, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        for method in [http::Method::GET, http::Method::HEAD] {
+            let (status, _) = send_http(addr, method, path, &[], vec![1]).await;
+            assert_eq!(status, http::StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
     }
-    let (status, _) = send_http(addr, http::Method::GET, "/badges/demo.svg", &[], vec![1]).await;
-    assert_eq!(status, http::StatusCode::PAYLOAD_TOO_LARGE);
     let (status, _) =
         send_http(addr, http::Method::POST, "/webhooks/grafana", &[], Vec::new()).await;
     assert_eq!(status, http::StatusCode::NOT_FOUND);
+}
+
+async fn fuzz_badge_title(addr: std::net::SocketAddr) -> String {
+    let path = "/badges/demo/fuzz.svg";
+    let (status, headers, body) =
+        send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(headers["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    let svg = String::from_utf8(body).unwrap();
+    let (_, rest) = svg.split_once("<title>").unwrap();
+    let (title, _) = rest.split_once("</title>").unwrap();
+    title.to_owned()
+}
+
+#[tokio::test]
+async fn webhook_fuzz_badge_shows_the_worst_latest_result_of_the_enabled_targets() {
+    let harness = WalkingHarness::start(false).await;
+    let addr = harness.webhook_addr;
+    let project =
+        super::rest_tests::upsert_badge_project(&harness.grpc_url, "demo", 91001, false, "stable")
+            .await;
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let mut targets = Vec::new();
+    for (name, enabled) in [("parser", true), ("codec", true), ("retired", false)] {
+        let row = db
+            .query_one(
+                "INSERT INTO targets \
+                 (public_id, project_id, name, kind, cpu_millicores, memory_mib, \
+                  default_duration_seconds, enabled, created_at, updated_at) \
+                 VALUES (uuidv7(), $1, $2::text::target_name, 'fuzz', 1000, 512, 60, $3, \
+                         now(), now()) \
+                 RETURNING id",
+                &[&project.id, &name, &enabled],
+            )
+            .await
+            .unwrap();
+        targets.push(row.get::<_, i64>(0));
+    }
+    let [parser, codec, retired] = targets[..] else {
+        unreachable!("three targets were inserted");
+    };
+    let mut run_number = 0;
+    let mut fuzzed = async |target: i64, branch: &str, state: &str| {
+        run_number += 1;
+        let public_id = format!("018f0000-0000-7000-8000-{run_number:012}");
+        let ref_name = format!("refs/heads/{branch}");
+        super::rest_tests::insert_run(&db, project.id, &public_id, &ref_name, "pending").await;
+        db.execute(
+            "INSERT INTO jobs \
+             (public_id, run_id, target_id, name, kind, depends_on, required_arch, \
+              required_labels, spec_json, state, attempt, max_attempts, lease_id, summary_json, \
+              created_at, finished_at, updated_at) \
+             SELECT uuidv7(), id, $2, 'fuzz:target', 'fuzz', '{}', 'x86_64', '{}', '{}', \
+                    $3::text::job_state, 0, 1, 0, '{}', now(), \
+                    CASE WHEN $3::text = 'queued' THEN NULL ELSE now() END, now() \
+               FROM runs WHERE public_id = $1::text::uuid",
+            &[&public_id, &target, &state],
+        )
+        .await
+        .unwrap();
+    };
+
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: unknown");
+    fuzzed(retired, "stable", "cancelled").await;
+    fuzzed(parser, "other", "cancelled").await;
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: unknown");
+    fuzzed(parser, "stable", "queued").await;
+    fuzzed(codec, "stable", "cancelled").await;
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: pending");
+    fuzzed(parser, "stable", "cancelled").await;
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: cancelled");
+
+    let path = "/badges/demo/fuzz.svg?label=fuzzing";
+    let (status, body) = send_http(addr, http::Method::GET, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert!(String::from_utf8(body).unwrap().contains("<title>fuzzing: cancelled</title>"));
+    let (status, body) = send_http(addr, http::Method::HEAD, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(body, Vec::<u8>::new());
 }
 
 #[tokio::test]
@@ -5795,6 +5909,12 @@ async fn spawn_test_worker(
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: nix_eval_jobs_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -6917,6 +7037,12 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: eval_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -6943,7 +7069,14 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         let check_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
                 && req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("success")
-                && req.body["output"]["title"].as_str() == Some("garimpo / check: passed")
+                && req.body["output"]["title"].as_str()
+                    == Some("garimpo / check: passed (attempt 2/2)")
+                && req.body["output"]["summary"].as_str().is_some_and(|summary| {
+                    summary.contains(
+                        "- Attempt 1 on `homelab-restart` (infrastructure, given back by the \
+                         worker): `The worker stopped this step before it ended.`",
+                    )
+                })
         });
         let run_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")

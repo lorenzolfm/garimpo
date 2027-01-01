@@ -760,6 +760,14 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /href="\/schedule\?slot=slot-1"/);
     assert.match(body, /12/);
     assert.match(body, /Fuzz crash/);
+    assert.doesNotMatch(body, /title="garimpo #501"/);
+    assert.doesNotMatch(body, /title="garimpo #500"/);
+    assert.doesNotMatch(body, /title="Fuzz crash"/);
+    assert.doesNotMatch(body, /title="garimpo"/);
+    assert.match(
+      body,
+      /<p class="[^"]*\bline-clamp-2\b[^"]*\bbreak-words\b[^"]*">\s*Fuzz crash\s*<\/p>/,
+    );
     const statusRegions = body.match(/role="status"/g) ?? [];
     assert.equal(statusRegions.length, 1);
     assert.match(body, /<span role="status" class="sr-only">\s*<\/span>/);
@@ -797,6 +805,14 @@ describe("MorningBriefingCards SSR", () => {
       );
     }
     assert.match(body, /No open insights/);
+    assert.match(
+      body.replace(/<!--[^>]*-->/g, ""),
+      /<div role="alert"[^>]*>\s*<p[^>]*>Schedule unavailable\.<\/p>\s*<\/div>\s*<button/,
+      "expected Retry outside the alert, whose text would change on each automatic refresh",
+    );
+    const errorStatusRegions = body.match(/role="status"/g) ?? [];
+    assert.equal(errorStatusRegions.length, 1);
+    assert.match(body, /aria-label="Retry loading scheduled windows"/);
     assert.match(body, /Retrying…/);
     assert.match(body, /disabled=""/);
   });
@@ -891,6 +907,11 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /1 config sync error/);
     assert.match(body, /href="\/projects\/garimpo"/);
     assert.match(body, /parse error at line 14 unknown field `fuzz_timeout`/);
+    assert.doesNotMatch(body, /title="parse error at line 14/);
+    assert.match(
+      body,
+      /<p class="[^"]*\bbreak-words\b[^"]*">\s*parse error at line 14 unknown field/,
+    );
   });
 
   it("separates running, waiting, pending, and held counts and orders active runs", () => {
@@ -979,7 +1000,8 @@ describe("MorningBriefingCards SSR", () => {
       body,
       new RegExp(
         '<a[^>]*href="/runs\\?state=held"[^>]*' +
-          'class="[^"]*\\bmin-h-6\\b[^"]*\\bunderline\\b[^"]*"[^>]*>[\\s\\S]*?1 held',
+          'class="[^"]*\\bmin-h-11\\b[^"]*\\bunderline\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "[\\s\\S]*?1 held",
       ),
     );
     assert.match(body, /#801/);
@@ -1094,8 +1116,19 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /4[\s\S]*?\/[\s\S]*?14/);
     assert.match(body, /border-status-ok-border[\s\S]*?4 ready/);
     assert.match(body, /2 slots held by batch · 1 worker paused/);
+    assert.match(body, /<dl[^>]*class="[^"]*\bgrid-cols-2\b[^"]*\bsm:grid-cols-5\b[^"]*"/);
+    assert.doesNotMatch(body, /text-\[9px\]|text-\[10px\]/);
     for (const heading of ["Online", "Gated", "Draining", "Paused", "Offline"]) {
-      assert.match(body, new RegExp(heading));
+      assert.match(
+        body,
+        new RegExp(`<dt[^>]*class="[^"]*\\btext-xs\\b[^"]*"[^>]*>${heading}</dt>`),
+        `expected text-xs capacity label for "${heading}"`,
+      );
+      assert.doesNotMatch(
+        body,
+        new RegExp(`<dt[^>]*class="[^"]*\\btruncate\\b[^"]*"[^>]*>${heading}</dt>`),
+        `expected non-truncated capacity label for "${heading}"`,
+      );
     }
   });
 

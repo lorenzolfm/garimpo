@@ -1557,6 +1557,7 @@ const fn proto_retry_kind(kind: database::types::RetryKind) -> crate::proto::Job
         database::types::RetryKind::Automatic => crate::proto::JobRetryKind::Automatic,
         database::types::RetryKind::Setting => crate::proto::JobRetryKind::Setting,
         database::types::RetryKind::Manual => crate::proto::JobRetryKind::Manual,
+        database::types::RetryKind::GivenBack => crate::proto::JobRetryKind::GivenBack,
     }
 }
 
@@ -2707,7 +2708,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .await
             .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
-                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
+                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run, .. }
                 | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
                     job, run, ..
                 } => Ok(tonic::Response::new(crate::proto::ReleaseLeaseResponse {

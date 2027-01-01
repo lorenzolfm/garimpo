@@ -54,6 +54,22 @@ pub struct JobLogChunkDataRow {
     pub data: crate::types::ci::JobLogChunkData,
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::jobs)]
+pub struct TargetJobStateRow {
+    #[diesel(select_expression = crate::schema::targets::id)]
+    pub target_id: crate::types::TargetId,
+    pub state: crate::types::JobState,
+}
+
 pub async fn get_run_by_id(
     connection: &mut crate::ReadConnection<'_>,
     run_id: crate::types::RunId,
@@ -155,6 +171,27 @@ pub async fn list_fuzz_jobs_for_project(
         )
         .order(crate::schema::jobs::id.desc())
         .select(crate::queries::runs::JobRow::as_select())
+        .load_up_to(connection, PROJECT_FUZZ_JOBS_MAX_NZ)
+        .await
+}
+
+pub async fn list_enabled_target_fuzz_job_states(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    ref_name: &crate::types::GitRefName,
+) -> Result<Vec<TargetJobStateRow>, crate::Error> {
+    crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .inner_join(crate::schema::targets::table)
+        .filter(
+            crate::schema::runs::project_id
+                .eq(project_id)
+                .and(crate::schema::runs::ref_name.eq(ref_name))
+                .and(crate::schema::jobs::kind.eq(crate::types::JobKind::Fuzz))
+                .and(crate::schema::targets::enabled.eq(true)),
+        )
+        .order(crate::schema::jobs::id.desc())
+        .select(TargetJobStateRow::as_select())
         .load_up_to(connection, PROJECT_FUZZ_JOBS_MAX_NZ)
         .await
 }

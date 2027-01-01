@@ -20,6 +20,7 @@
     type AcknowledgeStateKind,
   } from "$lib/fuzz";
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
+  import { formatCrashShareSummary } from "$lib/share-summary";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -41,6 +42,14 @@
   const downloadFilename = $derived(sanitizeDownloadFilename(report.filename));
   const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
   const hasPayload = $derived(report.payloadPreview !== null);
+  const shareableSummary = $derived(
+    formatCrashShareSummary({
+      project: data.project,
+      targetName: report.targetName,
+      kind: report.kind,
+      commitSha: report.commitSha,
+    }),
+  );
 
   const occurrenceColumns: DataTableColumns = [
     { label: "Run" },
@@ -179,6 +188,20 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
+        {#if shareableSummary}
+          <CopyButton
+            value={shareableSummary}
+            label="Copy shareable summary"
+            ariaLabels={{
+              idle: `Copy shareable summary for ${report.targetName} crash`,
+              copied: `Copied shareable summary for ${report.targetName} crash`,
+              failed: `Copy failed for shareable summary for ${report.targetName} crash`,
+            }}
+            statusMessage="Copied shareable summary"
+            variant="secondary"
+            size="sm"
+          />
+        {/if}
         {#if hasPayload}
           <Button
             href={downloadHref}

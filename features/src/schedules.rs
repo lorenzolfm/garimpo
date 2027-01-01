@@ -1531,7 +1531,8 @@ pub async fn cancel_slot(
     Ok(outcome)
 }
 
-fn resolve_ref_name(
+#[must_use]
+pub fn resolve_ref_name(
     project: &database::queries::projects::ProjectRow,
 ) -> database::types::GitRefName {
     let raw = if project.default_branch.starts_with("refs/") {
@@ -6672,6 +6673,59 @@ idle_eligible = true
     }
 
     #[tokio::test]
+    async fn idle_fuzzing_never_picks_a_workstation() {
+        let harness = Harness::new(utc(2026, time::Month::December, 19, 14, 0, 0)).await;
+        let worker_id = pair_fuzz_worker(&harness.pool, "desktop", 1).await;
+        let config = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "parser"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/usr/local/bin/fuzz_parser"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), config)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+        for owner_budget in ["away", "present", "suspended"] {
+            harness
+                .client
+                .batch_execute(&format!(
+                    "UPDATE workers SET supports_budget_leasing = TRUE,
+                         budget_leasing_enabled = TRUE, budget_cores_millicores = 4000,
+                         budget_memory_mib = 8192, budget_memory_floor_mib = 2048,
+                         budget_max_jobs = 4,
+                         owner_budget = '{owner_budget}'
+                     WHERE id = {};",
+                    *worker_id
+                ))
+                .await
+                .unwrap();
+            assert_eq!(harness.tick().await.idle_started, 0, "{owner_budget}");
+        }
+
+        harness
+            .client
+            .batch_execute(&format!(
+                "UPDATE workers SET owner_budget = NULL WHERE id = {};",
+                *worker_id
+            ))
+            .await
+            .unwrap();
+        assert_eq!(harness.tick().await.idle_started, 1);
+    }
+
+    #[tokio::test]
     async fn idle_fuzzing_ignores_held_ci_runs_and_respects_worker_code_rule() {
         let base = utc(2026, time::Month::December, 19, 16, 0, 0);
         let harness = Harness::new(base).await;
@@ -6845,7 +6899,8 @@ idle_eligible = true
                     },
                 )
                 .await?;
-                let database::queries::ci_runs::CreateRunOutcome::Created(held_run) = held else {
+                let database::queries::ci_runs::CreateWebhookRunOutcome::Created(held_run) = held
+                else {
                     panic!("expected held PR run created");
                 };
                 assert_eq!(held_run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
