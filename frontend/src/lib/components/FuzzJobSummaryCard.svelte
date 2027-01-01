@@ -1,6 +1,8 @@
 <script lang="ts">
+  import Button from "$lib/components/ui/Button.svelte";
+  import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import {
-    crashKindTone,
+    crashKindStatusTone,
     deltaToneClass,
     formatBytes,
     formatCompactCount,
@@ -76,7 +78,7 @@
   <dl class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
     <div class="rounded-control border border-border-subtle bg-surface px-3 py-2.5">
       <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Crashes found</dt>
-      <dd class="mt-1 flex items-baseline gap-2">
+      <dd class="mt-1 flex items-baseline gap-2 tabular-nums">
         <span
           class={`font-mono text-lg font-semibold ${
             summary.metrics.crashesFound > 0 ? "text-status-error-text" : "text-status-ok-text"
@@ -91,15 +93,15 @@
         {/if}
       </dd>
       {#if prev}
-        <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
+        <dd class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-muted">
           prev: {formatCount(prev.metrics.crashesFound)}
-        </p>
+        </dd>
       {/if}
     </div>
 
     <div class="rounded-control border border-border-subtle bg-surface px-3 py-2.5">
       <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Executions</dt>
-      <dd class="mt-1 flex items-baseline gap-2">
+      <dd class="mt-1 flex items-baseline gap-2 tabular-nums">
         <span class="font-mono text-lg font-semibold text-fg-primary">
           {formatCompactCount(summary.metrics.executions)}
         </span>
@@ -109,7 +111,7 @@
           </span>
         {/if}
       </dd>
-      <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
+      <dd class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-muted">
         {#if summary.metrics.execsPerSec !== null}
           {formatCompactCount(summary.metrics.execsPerSec)} exec/s
         {:else if prev}
@@ -117,12 +119,12 @@
         {:else}
           —
         {/if}
-      </p>
+      </dd>
     </div>
 
     <div class="rounded-control border border-border-subtle bg-surface px-3 py-2.5">
       <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Coverage</dt>
-      <dd class="mt-1 flex items-baseline gap-2">
+      <dd class="mt-1 flex items-baseline gap-2 tabular-nums">
         <span class="font-mono text-lg font-semibold text-fg-primary">
           {formatCount(summary.metrics.coverageEdges)}
           {#if summary.metrics.coverageEdges !== null}
@@ -135,7 +137,7 @@
           </span>
         {/if}
       </dd>
-      <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
+      <dd class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-muted">
         {#if summary.metrics.features !== null}
           {formatCount(summary.metrics.features)} features
           {#if prev && prev.metrics.coverageEdges !== null}
@@ -146,12 +148,12 @@
         {:else}
           —
         {/if}
-      </p>
+      </dd>
     </div>
 
     <div class="rounded-control border border-border-subtle bg-surface px-3 py-2.5">
       <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Corpus size</dt>
-      <dd class="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+      <dd class="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 tabular-nums">
         <span class="font-mono text-lg font-semibold text-fg-primary">
           {formatCount(summary.metrics.corpusFiles)}
           {#if summary.metrics.corpusFiles !== null}
@@ -166,14 +168,14 @@
           </span>
         {/if}
       </dd>
-      <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
+      <dd class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-muted">
         {formatBytes(summary.metrics.corpusTotalBytes)}
         {#if corpusBytesDelta}
           <span class={`ml-1 ${deltaToneClass(corpusBytesDelta.tone)}`}>
             ({corpusBytesDelta.text})
           </span>
         {/if}
-      </p>
+      </dd>
     </div>
   </dl>
 
@@ -190,23 +192,18 @@
           <li class="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 text-xs">
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <span
-                  class={[
-                    "rounded-control border px-1.5 py-0.5 font-mono text-[11px]",
-                    crashKindTone(crash.kind),
-                  ]}
-                >
-                  {crash.kind}
-                </span>
+                <StatusBadge
+                  tone={crashKindStatusTone(crash.kind)}
+                  label={crash.kind}
+                  size="sm"
+                  live={false}
+                />
                 <span class="font-mono text-fg-primary">{shortSignature(crash.signature)}</span>
-                <span class="font-mono text-fg-muted">{formatBytes(crash.sizeBytes)}</span>
+                <span class="font-mono tabular-nums text-fg-muted">
+                  {formatBytes(crash.sizeBytes)}
+                </span>
                 {#if crash.acknowledgedAt !== null}
-                  <span
-                    class="rounded-control border border-status-neutral-border bg-status-neutral-bg
-                           px-1.5 py-0.5 font-mono text-[11px] text-status-neutral-text"
-                  >
-                    acknowledged
-                  </span>
+                  <StatusBadge tone="ok" label="acknowledged" size="sm" live={false} />
                 {/if}
               </div>
               {#if crash.errorSummary}
@@ -214,14 +211,14 @@
               {/if}
             </div>
             {#if projectSlug}
-              <a
+              <Button
                 href={`/projects/${projectSlug}/crashes/${crash.artifactPublicId}`}
-                class="inline-flex min-h-8 shrink-0 items-center rounded-control border
-                       border-border-control bg-surface-subtle px-3 font-medium text-fg-primary
-                       transition-colors hover:border-fg-secondary hover:bg-surface-elevated"
+                variant="secondary"
+                size="sm"
+                class="min-h-9 shrink-0"
               >
                 Inspect &amp; reproduce
-              </a>
+              </Button>
             {/if}
           </li>
         {/each}
