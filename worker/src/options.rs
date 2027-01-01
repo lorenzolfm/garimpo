@@ -179,6 +179,7 @@ struct Given {
     batch_data_dir: Option<String>,
     batch_namespace: Option<String>,
     batch_node_name: Option<String>,
+    batch_priority_class: Option<String>,
     batch_pvc_name: Option<String>,
     batch_image_pull_secrets: Vec<String>,
     batch_max_cpu_millicores: Option<String>,
@@ -289,6 +290,7 @@ impl RunOptions {
                 "--batch-data-dir" => "--batch-data-dir",
                 "--batch-namespace" => "--batch-namespace",
                 "--batch-node-name" => "--batch-node-name",
+                "--batch-priority-class" => "--batch-priority-class",
                 "--batch-pvc-name" => "--batch-pvc-name",
                 "--batch-image-pull-secret" => "--batch-image-pull-secret",
                 "--batch-max-cpu-millicores" => "--batch-max-cpu-millicores",
@@ -342,6 +344,7 @@ impl RunOptions {
                 "--batch-data-dir" => set_once(&mut given.batch_data_dir, name, value)?,
                 "--batch-namespace" => set_once(&mut given.batch_namespace, name, value)?,
                 "--batch-node-name" => set_once(&mut given.batch_node_name, name, value)?,
+                "--batch-priority-class" => set_once(&mut given.batch_priority_class, name, value)?,
                 "--batch-pvc-name" => set_once(&mut given.batch_pvc_name, name, value)?,
                 "--batch-image-pull-secret" => given.batch_image_pull_secrets.push(value),
                 "--batch-max-cpu-millicores" => {
@@ -427,6 +430,7 @@ impl RunOptions {
             given.batch_data_dir,
             given.batch_namespace,
             given.batch_node_name,
+            given.batch_priority_class,
             given.batch_pvc_name,
             given.batch_image_pull_secrets,
             given.batch_max_cpu_millicores.as_deref(),
@@ -1051,6 +1055,7 @@ fn parse_batch_config(
     batch_data_dir: Option<String>,
     batch_namespace: Option<String>,
     batch_node_name: Option<String>,
+    batch_priority_class: Option<String>,
     batch_pvc_name: Option<String>,
     batch_image_pull_secrets: Vec<String>,
     batch_max_cpu_millicores: Option<&str>,
@@ -1064,6 +1069,7 @@ fn parse_batch_config(
             ("--batch-data-dir", batch_data_dir.is_some()),
             ("--batch-namespace", batch_namespace.is_some()),
             ("--batch-node-name", batch_node_name.is_some()),
+            ("--batch-priority-class", batch_priority_class.is_some()),
             ("--batch-pvc-name", batch_pvc_name.is_some()),
             ("--batch-image-pull-secret", !batch_image_pull_secrets.is_empty()),
             ("--batch-max-cpu-millicores", batch_max_cpu_millicores.is_some()),
@@ -1136,6 +1142,11 @@ fn parse_batch_config(
                     reason: "must not be empty",
                 });
             }
+            if let Some(name) = &batch_priority_class {
+                runner::spec::validate_dns_subdomain(name).map_err(|reason| {
+                    OptionError::Invalid { flag: "--batch-priority-class", reason }
+                })?;
+            }
             if batch_image_pull_secrets.len() > runner::k8s_manifest::IMAGE_PULL_SECRETS_MAX {
                 return Err(OptionError::Invalid {
                     flag: "--batch-image-pull-secret",
@@ -1152,6 +1163,7 @@ fn parse_batch_config(
                 namespace,
                 node_name,
                 pvc_name,
+                priority_class_name: batch_priority_class,
                 image_pull_secrets: batch_image_pull_secrets,
             }
         },
@@ -1159,6 +1171,7 @@ fn parse_batch_config(
             for (flag, present) in [
                 ("--batch-namespace", batch_namespace.is_some()),
                 ("--batch-node-name", batch_node_name.is_some()),
+                ("--batch-priority-class", batch_priority_class.is_some()),
                 ("--batch-pvc-name", batch_pvc_name.is_some()),
                 ("--batch-image-pull-secret", !batch_image_pull_secrets.is_empty()),
             ] {
@@ -1182,6 +1195,7 @@ fn parse_batch_config(
             for (flag, present) in [
                 ("--batch-namespace", batch_namespace.is_some()),
                 ("--batch-node-name", batch_node_name.is_some()),
+                ("--batch-priority-class", batch_priority_class.is_some()),
                 ("--batch-pvc-name", batch_pvc_name.is_some()),
                 ("--batch-image-pull-secret", !batch_image_pull_secrets.is_empty()),
                 ("--podman-bin", podman_bin.is_some()),
@@ -1384,6 +1398,8 @@ mod tests {
             "worker-node-1",
             "--batch-pvc-name",
             "fuzz-pvc",
+            "--batch-priority-class",
+            "ci-batch.low",
             "--batch-image-pull-secret",
             "ghcr-pull",
             "--batch-image-pull-secret",
@@ -1397,6 +1413,7 @@ mod tests {
                     namespace: "fuzz-ns".to_owned(),
                     node_name: "worker-node-1".to_owned(),
                     pvc_name: "fuzz-pvc".to_owned(),
+                    priority_class_name: Some("ci-batch.low".to_owned()),
                     image_pull_secrets: vec!["ghcr-pull".to_owned(), "mirror-pull".to_owned()],
                 },
                 data_dir: std::path::PathBuf::from("/var/lib/w/batch-data"),
@@ -1428,6 +1445,12 @@ mod tests {
             &["--batch-backend", "podman", "--podman-bin", "   "][..],
             &["--batch-backend", "k8s", "--podman-bin", "podman"][..],
             &["--batch-backend", "k8s", "--batch-namespace", "   "][..],
+            &["--batch-priority-class", "low"][..],
+            &["--batch-backend", "local", "--batch-priority-class", "low"][..],
+            &["--batch-backend", "podman", "--batch-priority-class", "low"][..],
+            &["--batch-backend", "k8s", "--batch-priority-class", ""][..],
+            &["--batch-backend", "k8s", "--batch-priority-class", "Bad_Name"][..],
+            &["--batch-backend", "k8s", "--batch-priority-class", "batch..low"][..],
             &["--batch-image-pull-secret", "ghcr-pull"][..],
             &["--batch-backend", "local", "--batch-image-pull-secret", "ghcr-pull"][..],
             &["--batch-backend", "podman", "--batch-image-pull-secret", "ghcr-pull"][..],

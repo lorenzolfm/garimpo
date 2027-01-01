@@ -137,6 +137,8 @@ options (run):
                               (default: <state-dir>/batch-data)
   --batch-namespace <ns>      Kubernetes namespace (--batch-backend k8s)
   --batch-node-name <node>    Kubernetes node name (--batch-backend k8s, default: --name)
+  --batch-priority-class <name>
+                              Kubernetes PriorityClass for batch pods (--batch-backend k8s)
   --batch-pvc-name <pvc>      Kubernetes PVC name (--batch-backend k8s)
   --batch-image-pull-secret <secret>
                               Kubernetes Secret job pods pull private images with
@@ -820,6 +822,7 @@ where
                     .unwrap_or_else(|| runner::k8s_manifest::DEFAULT_NODE_NAME.to_owned()),
                 pvc_name: pvc_name
                     .unwrap_or_else(|| runner::k8s_manifest::DEFAULT_PVC_NAME.to_owned()),
+                priority_class_name: None,
                 image_pull_secrets,
             }
         },

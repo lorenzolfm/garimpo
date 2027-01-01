@@ -34,6 +34,7 @@ fn cli_parses_run_batch_for_k8s_podman_and_local_backends() {
                 namespace: "garimpo".to_owned(),
                 node_name: "homelab-2".to_owned(),
                 pvc_name: "garimpo-data".to_owned(),
+                priority_class_name: None,
                 image_pull_secrets: vec!["ghcr-pull".to_owned()],
             },
             spec_path: std::path::PathBuf::from("/tmp/spec.json"),

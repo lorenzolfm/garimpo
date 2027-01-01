@@ -652,7 +652,7 @@ pub(crate) fn validate_dns_label(raw: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(crate) fn validate_dns_subdomain(raw: &str) -> Result<(), &'static str> {
+pub fn validate_dns_subdomain(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() {
         return Err("must not be empty");
     }

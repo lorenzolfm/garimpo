@@ -77,6 +77,8 @@ impl ImagePullPolicy {
 pub struct K8sRunnerConfig {
     pub namespace: String,
     pub node_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority_class_name: Option<String>,
     pub pvc_name: String,
     pub run_as_user: std::num::NonZeroU32,
     pub run_as_group: std::num::NonZeroU32,
@@ -95,6 +97,7 @@ impl Default for K8sRunnerConfig {
         Self {
             namespace: DEFAULT_NAMESPACE.to_owned(),
             node_name: DEFAULT_NODE_NAME.to_owned(),
+            priority_class_name: None,
             pvc_name: DEFAULT_PVC_NAME.to_owned(),
             run_as_user: DEFAULT_RUN_AS_USER,
             run_as_group: DEFAULT_RUN_AS_GROUP,
@@ -125,6 +128,14 @@ impl K8sRunnerConfig {
         if let Err(reason) = crate::spec::validate_dns_label(&self.pvc_name) {
             return Err(crate::error::RunnerError::InvalidConfig {
                 field: "pvc_name",
+                reason: reason.to_owned(),
+            });
+        }
+        if let Some(name) = &self.priority_class_name
+            && let Err(reason) = crate::spec::validate_dns_subdomain(name)
+        {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "priority_class_name",
                 reason: reason.to_owned(),
             });
         }
@@ -330,7 +341,7 @@ pub fn build_job_manifest(
         config.image_pull_secrets.iter().map(|name| serde_json::json!({ "name": name })).collect();
     assert!(image_pull_secrets.len() <= IMAGE_PULL_SECRETS_MAX);
 
-    Ok(serde_json::json!({
+    let mut manifest = serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
         "metadata": {
@@ -392,7 +403,11 @@ pub fn build_job_manifest(
                 },
             },
         },
-    }))
+    });
+    if let Some(name) = &config.priority_class_name {
+        manifest["spec"]["template"]["spec"]["priorityClassName"] = serde_json::json!(name);
+    }
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -553,6 +568,21 @@ mod tests {
     }
 
     #[test]
+    fn priority_class_is_optional_for_both_kinds_of_batch_pod() {
+        for kind in [crate::spec::RunKind::Fuzz, crate::spec::RunKind::Mutation] {
+            let mut spec = sample_spec();
+            spec.kind = kind;
+            let mut config = crate::k8s_manifest::K8sRunnerConfig::default();
+            let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
+            assert!(manifest["spec"]["template"]["spec"].get("priorityClassName").is_none());
+
+            config.priority_class_name = Some("batch.low".to_owned());
+            let manifest = crate::k8s_manifest::build_job_manifest(&spec, &config).unwrap();
+            assert_eq!(manifest["spec"]["template"]["spec"]["priorityClassName"], "batch.low");
+        }
+    }
+
+    #[test]
     fn manifest_lets_job_pods_pull_private_images_through_named_secrets() {
         let config = crate::k8s_manifest::K8sRunnerConfig {
             image_pull_secrets: vec!["ghcr-pull".to_owned(), "mirror.pull".to_owned()],
@@ -639,6 +669,15 @@ mod tests {
             ..crate::k8s_manifest::K8sRunnerConfig::default()
         };
         assert!(bad_ns.validate().is_err());
+
+        let bad_priority = crate::k8s_manifest::K8sRunnerConfig {
+            priority_class_name: Some("batch-".to_owned()),
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        };
+        assert!(matches!(
+            bad_priority.validate(),
+            Err(crate::error::RunnerError::InvalidConfig { field: "priority_class_name", .. })
+        ));
 
         let max_ttl = crate::k8s_manifest::K8sRunnerConfig {
             ttl_seconds_after_finished: crate::k8s_manifest::TTL_SECONDS_AFTER_FINISHED_MAX,
