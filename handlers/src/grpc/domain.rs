@@ -909,6 +909,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
             if !spec_json.is_object() {
                 return Err(tonic::Status::invalid_argument("spec_json must be a JSON object"));
             }
+            crate::grpc::validate_batch_dictionary(kind, &spec_json)?;
             let max_attempts_raw = i16::try_from(job.max_attempts.unwrap_or(1))
                 .map_err(|_| tonic::Status::invalid_argument("max_attempts out of range"))?;
             if max_attempts_raw > JOB_MAX_ATTEMPTS_LIMIT {

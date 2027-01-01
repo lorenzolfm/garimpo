@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { assertInvariant } from "$lib/invariant";
   import { horizontalScrollFades, SCROLL_FADE_EPSILON_PX } from "$lib/scroll-fades";
 
   export type TableScrollState =
@@ -40,6 +41,18 @@
     | { readonly kind: "blur"; readonly columnIndex: number }
     | { readonly kind: "toggle"; readonly columnIndex: number }
     | { readonly kind: "dismiss" };
+
+  export type DataTableAlign = "left" | "right";
+  type TableTooltipRect = Pick<DOMRectReadOnly, "top" | "right" | "bottom" | "left">;
+  type TableTooltipSize = Pick<DOMRectReadOnly, "width" | "height">;
+
+  interface TableTooltipPosition {
+    readonly left: number;
+    readonly top: number;
+    readonly placement: "bottom" | "top";
+  }
+
+  const TOOLTIP_VIEWPORT_MARGIN_PX = 8;
 
   // The worker utilisation table has a date, up to 256 machines (`WINDOW_WORKERS_MAX` in
   // `database/ci/src/queries/performance.rs`) and a tracked change.
@@ -175,13 +188,48 @@
     }
     return next;
   }
+
+  export function isRectVisibleInBounds(rect: TableTooltipRect, bounds: TableTooltipRect): boolean {
+    return (
+      Math.min(rect.right, bounds.right) > Math.max(rect.left, bounds.left) &&
+      Math.min(rect.bottom, bounds.bottom) > Math.max(rect.top, bounds.top)
+    );
+  }
+
+  export function computeTableTooltipPosition(
+    trigger: TableTooltipRect,
+    size: TableTooltipSize,
+    viewport: TableTooltipRect,
+    align: DataTableAlign,
+  ): TableTooltipPosition {
+    assertInvariant(isRectVisibleInBounds(trigger, viewport), "tooltip trigger must be visible");
+    assertInvariant(Number.isFinite(size.width) && size.width > 0, "invalid tooltip width");
+    assertInvariant(Number.isFinite(size.height) && size.height > 0, "invalid tooltip height");
+
+    const margin = TOOLTIP_VIEWPORT_MARGIN_PX;
+    const preferredLeft = align === "right" ? trigger.right - size.width : trigger.left;
+    const left = Math.max(
+      viewport.left + margin,
+      Math.min(preferredLeft, viewport.right - margin - size.width),
+    );
+
+    const below = viewport.bottom - margin - trigger.bottom;
+    const above = trigger.top - viewport.top - margin;
+    const placeBelow = below >= size.height || below >= above;
+    const preferredTop = placeBelow ? trigger.bottom : trigger.top - size.height;
+    const top = Math.max(
+      viewport.top + margin,
+      Math.min(preferredTop, viewport.bottom - margin - size.height),
+    );
+
+    return { left, top, placement: placeBelow ? "bottom" : "top" };
+  }
 </script>
 
 <script lang="ts">
   import { untrack, type Snippet } from "svelte";
   import SurfaceCard from "./SurfaceCard.svelte";
 
-  export type DataTableAlign = "left" | "right";
   export type DataTableVariant = "card" | "embedded";
 
   export interface DataTableColumn {
@@ -240,6 +288,7 @@
   let tableEl = $state<HTMLTableElement | undefined>(undefined);
   let scrollState = $state.raw<TableScrollState>(NO_TABLE_SCROLL_STATE);
   let tooltipState = $state.raw<TableTooltipState>(CLOSED_TABLE_TOOLTIP_STATE);
+  const activeIndex = $derived(tooltipState.kind === "open" ? tooltipState.columnIndex : null);
 
   const densityStyles: Record<DataTableDensity, DataTableDensityStyle> = {
     default: {
@@ -402,10 +451,51 @@
   });
 
   $effect(() => {
-    if (tooltipState.kind !== "open" || typeof window === "undefined") {
+    const index = activeIndex;
+    if (index === null) {
       return;
     }
-    const activeIndex = tooltipState.columnIndex;
+
+    const scroller = scrollContainerEl;
+    const wrapper = tableEl?.tHead?.querySelector(`[data-col-tooltip="${index}"]`);
+    const trigger = wrapper?.querySelector("button");
+    const tooltip = wrapper?.querySelector<HTMLElement>('[role="tooltip"]');
+    if (!scroller || !wrapper || !trigger || !tooltip) {
+      tooltipState = CLOSED_TABLE_TOOLTIP_STATE;
+      return;
+    }
+
+    const align = columns[index].align ?? "left";
+    const viewport = window.visualViewport;
+    const inset = 2 * TOOLTIP_VIEWPORT_MARGIN_PX;
+    const syncTooltipPosition = () => {
+      const left = viewport?.offsetLeft ?? 0;
+      const top = viewport?.offsetTop ?? 0;
+      const width = viewport?.width ?? document.documentElement.clientWidth;
+      const height = viewport?.height ?? document.documentElement.clientHeight;
+      const bounds = { left, top, right: left + width, bottom: top + height };
+      const triggerRect = trigger.getBoundingClientRect();
+      if (
+        width <= inset ||
+        height <= inset ||
+        !isRectVisibleInBounds(triggerRect, bounds) ||
+        !isRectVisibleInBounds(triggerRect, scroller.getBoundingClientRect())
+      ) {
+        tooltipState = CLOSED_TABLE_TOOLTIP_STATE;
+        return;
+      }
+
+      // Pinch zoom can shrink the visible area without changing CSS viewport units.
+      tooltip.style.maxWidth = `${width - inset}px`;
+      tooltip.style.maxHeight = `${height - inset}px`;
+      const size = tooltip.getBoundingClientRect();
+      const position = computeTableTooltipPosition(triggerRect, size, bounds, align);
+      tooltip.style.left = `${position.left}px`;
+      tooltip.style.top = `${position.top}px`;
+      if (tooltip.dataset.placement !== position.placement) {
+        tooltip.dataset.placement = position.placement;
+      }
+    };
 
     function handleWindowKeydown(event: KeyboardEvent) {
       if (event.key === "Escape") {
@@ -413,41 +503,41 @@
       }
     }
 
-    function handleWindowPointerDown(event: PointerEvent) {
+    const handleWindowPointerDown = (event: PointerEvent) => {
       const target = event.target;
-      if (!(target instanceof Element)) {
-        dispatchTooltip({ kind: "dismiss" });
-        return;
-      }
-      const wrapper = tableEl?.tHead?.querySelector(`[data-col-tooltip="${activeIndex}"]`);
-      if (!wrapper || !wrapper.contains(target)) {
+      if (!(target instanceof Node) || !wrapper.contains(target)) {
         dispatchTooltip({ kind: "dismiss" });
       }
-    }
+    };
 
-    window.addEventListener("keydown", handleWindowKeydown);
-    window.addEventListener("pointerdown", handleWindowPointerDown);
+    syncTooltipPosition();
+    const observer = new ResizeObserver(syncTooltipPosition);
+    observer.observe(document.body);
+    observer.observe(scroller);
+    observer.observe(wrapper);
+    observer.observe(trigger);
+    observer.observe(tooltip);
+
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    window.addEventListener("scroll", syncTooltipPosition, {
+      signal,
+      passive: true,
+      capture: true,
+    });
+    window.addEventListener("resize", syncTooltipPosition, { signal });
+    viewport?.addEventListener("resize", syncTooltipPosition, { signal });
+    viewport?.addEventListener("scroll", syncTooltipPosition, { signal });
+    window.addEventListener("keydown", handleWindowKeydown, { signal });
+    window.addEventListener("pointerdown", handleWindowPointerDown, { signal });
     return () => {
-      window.removeEventListener("keydown", handleWindowKeydown);
-      window.removeEventListener("pointerdown", handleWindowPointerDown);
+      observer.disconnect();
+      listeners.abort();
     };
   });
 
-  function isTooltipOpen(index: number): boolean {
-    return tooltipState.kind === "open" && tooltipState.columnIndex === index;
-  }
-
   function dispatchTooltip(event: TableTooltipEvent) {
-    const current = untrack(() => tooltipState);
-    const next = transitionTableTooltip(current, event, columns.length);
-    if (
-      next.kind !== current.kind ||
-      (next.kind === "open" &&
-        current.kind === "open" &&
-        (next.columnIndex !== current.columnIndex || next.reason !== current.reason))
-    ) {
-      tooltipState = next;
-    }
+    tooltipState = transitionTableTooltip(tooltipState, event, columns.length);
   }
 
   function handleTooltipFocus(event: FocusEvent, index: number) {
@@ -459,7 +549,7 @@
   }
 
   function handleTooltipKeydown(event: KeyboardEvent, index: number) {
-    if (event.key === "Escape" && isTooltipOpen(index)) {
+    if (event.key === "Escape" && activeIndex === index) {
       event.stopPropagation();
       dispatchTooltip({ kind: "dismiss" });
     }
@@ -517,10 +607,9 @@
             {#each columns as column, index}
               {#if column.title !== undefined}
                 {@const tooltipId = `${uid}-col-tip-${index}`}
-                {@const open = isTooltipOpen(index)}
+                {@const open = activeIndex === index}
                 <th
                   scope="col"
-                  title={column.title}
                   data-tooltip-open={open ? "true" : undefined}
                   class={[
                     resolved.style.headerCell,
@@ -535,7 +624,7 @@
                   <span
                     data-col-tooltip={index}
                     class={[
-                      "relative inline-flex items-center gap-1.5",
+                      "relative -my-1.5 inline-flex items-center gap-1.5 sm:pointer-fine:-my-1",
                       column.align === "right" && "justify-end",
                     ]}
                     onmouseenter={() =>
@@ -553,9 +642,10 @@
                       onblur={() => dispatchTooltip({ kind: "blur", columnIndex: index })}
                       onclick={() => dispatchTooltip({ kind: "toggle", columnIndex: index })}
                       onkeydown={(event) => handleTooltipKeydown(event, index)}
-                      class="-my-1 inline-flex h-6 w-6 shrink-0 items-center justify-center
-                             rounded-full text-fg-muted transition-colors hover:text-fg-primary
-                             focus-visible:text-fg-primary"
+                      class="-mr-2.5 inline-flex h-11 w-11 shrink-0 scroll-m-1 items-center
+                             justify-center rounded-full text-fg-muted transition-colors
+                             hover:text-fg-primary focus-visible:text-fg-primary
+                             sm:pointer-fine:mr-0 sm:pointer-fine:h-6 sm:pointer-fine:w-6"
                     >
                       <svg
                         aria-hidden="true"
@@ -575,11 +665,11 @@
                       role="tooltip"
                       data-visible={open ? "true" : "false"}
                       class={[
-                        "absolute top-full z-30 w-56 pt-1.5 text-left font-sans text-xs " +
+                        "fixed top-0 left-0 z-50 w-56 overflow-auto text-left font-sans text-xs " +
                           "font-normal tracking-normal normal-case whitespace-normal " +
-                          "transition-opacity duration-150",
-                        column.align === "right" ? "right-0" : "left-0",
-                        open ? "visible opacity-100" : "invisible pointer-events-none opacity-0",
+                          "wrap-anywhere transition-opacity duration-150 pt-1.5 " +
+                          "data-[placement=top]:pb-1.5 data-[placement=top]:pt-0",
+                        open ? "visible opacity-100" : "pointer-events-none invisible opacity-0",
                       ]}
                     >
                       <span

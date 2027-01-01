@@ -173,13 +173,13 @@
     <details
       open={resolved.disclosure.open}
       ontoggle={handleDisclosureToggle}
-      class="group overflow-hidden rounded-control border border-border-subtle bg-surface"
+      class="group rounded-control border border-border-subtle bg-surface"
     >
       <summary
         class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3
-               bg-surface-header/40 px-3 py-2 font-mono text-xs font-medium text-fg-primary
-               transition-colors select-none hover:bg-surface-subtle sm:min-h-9
-               [&::-webkit-details-marker]:hidden"
+               rounded-control bg-surface-header/40 px-3 py-2 font-mono text-xs font-medium
+               text-fg-primary transition-colors select-none hover:bg-surface-subtle
+               group-open:rounded-b-none sm:min-h-9 [&::-webkit-details-marker]:hidden"
       >
         <span class="flex items-center gap-1.5">
           <svg
@@ -200,7 +200,7 @@
           </span>
         {/if}
       </summary>
-      <div class="border-t border-border-subtle">
+      <div class="overflow-hidden rounded-b-control border-t border-border-subtle">
         {@render resolved.disclosure.content()}
       </div>
     </details>

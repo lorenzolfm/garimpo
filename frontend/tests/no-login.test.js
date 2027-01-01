@@ -140,6 +140,16 @@ describe("pages without a login", () => {
 });
 
 describe("the shared session", () => {
+  it("withholds a page if its shared session ended and renews it on retry", async () => {
+    assert.equal((await visit("/runs")).status, 200);
+    const before = opened;
+    live = null;
+    const path = `/projects/${slug}/secrets`;
+    assert.equal((await visit(path)).status, 503);
+    assert.equal((await visit(path)).status, 200);
+    assert.equal(opened, before + 1);
+  });
+
   it("opens once for requests that arrive together, and again after it ended", async () => {
     await visit("/admin");
     const before = opened;

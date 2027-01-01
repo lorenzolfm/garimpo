@@ -165,4 +165,77 @@ describe("run-matrix-groups helpers", () => {
     assert.equal(cancelledRollup.tone, "neutral");
     assert.equal(cancelledRollup.label, "2 cancelled");
   });
+
+  it("checks selection only when neither an override nor a failure decides expansion", () => {
+    const unexpectedScan = () => assert.fail("selection should not be checked");
+    assert.equal(
+      matrixGroups.isMatrixGroupExpanded({}, "test", 0, () => false),
+      false,
+    );
+    assert.equal(
+      matrixGroups.isMatrixGroupExpanded({}, "test", 0, () => true),
+      true,
+    );
+    assert.equal(matrixGroups.isMatrixGroupExpanded({}, "test", 1, unexpectedScan), true);
+    assert.equal(
+      matrixGroups.isMatrixGroupExpanded({ test: true }, "test", 0, unexpectedScan),
+      true,
+    );
+    assert.equal(
+      matrixGroups.isMatrixGroupExpanded({ test: false }, "test", 2, unexpectedScan),
+      false,
+    );
+  });
+
+  it("keeps overrides separate for the same family in different DAG columns", () => {
+    const overrides = { "group:0:test": false };
+    assert.equal(
+      matrixGroups.isMatrixGroupExpanded(overrides, "group:0:test", 0, () => true),
+      false,
+    );
+    assert.equal(
+      matrixGroups.isMatrixGroupExpanded(overrides, "group:1:test", 0, () => true),
+      true,
+    );
+  });
+
+  it("uses only own overrides for family names shared with Object.prototype", () => {
+    for (const family of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+      assert.equal(
+        matrixGroups.isMatrixGroupExpanded({}, family, 0, () => false),
+        false,
+      );
+      const overrides = { [family]: false };
+      assert.equal(
+        matrixGroups.isMatrixGroupExpanded(overrides, family, 1, () => true),
+        false,
+      );
+    }
+  });
+
+  it("rejects invalid failure and job counts", () => {
+    for (const failedCount of [-1, 0.5]) {
+      assert.throws(
+        () => matrixGroups.isMatrixGroupExpanded({}, "test", failedCount, () => false),
+        /failedCount/,
+      );
+    }
+    for (const jobCount of [0, 1.5]) {
+      assert.throws(
+        () => matrixGroups.formatMatrixGroupToggleAnnouncement("test", true, jobCount),
+        /jobCount/,
+      );
+    }
+  });
+
+  it("formats expanded and collapsed matrix group toggle announcements", () => {
+    assert.equal(
+      matrixGroups.formatMatrixGroupToggleAnnouncement("test", true, 3),
+      "test group expanded, 3 jobs.",
+    );
+    assert.equal(
+      matrixGroups.formatMatrixGroupToggleAnnouncement("build", false, 2),
+      "build group collapsed, 2 jobs.",
+    );
+  });
 });

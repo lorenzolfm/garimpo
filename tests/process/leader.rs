@@ -456,12 +456,123 @@ async fn until_job_states(
     }
 }
 
+struct RestartProject {
+    control: crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>,
+    git_root: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    token_file: std::path::PathBuf,
+    project_id: i64,
+    head_sha: String,
+}
+
+impl RestartProject {
+    async fn new(leader: &mut crate::booted::Booted, temp: &std::path::Path) -> Self {
+        let git_root = temp.join("git");
+        let state_dir = temp.join("worker-state");
+        std::fs::create_dir_all(&git_root).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "reap-restart");
+
+        let channel = leader.channel().await;
+        let mut control = crate::proto::control_service_client::ControlServiceClient::new(channel);
+        let project = control
+            .upsert_project(crate::proto::UpsertProjectRequest {
+                slug: "reap-restart".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "reap-restart".to_owned(),
+                github_repo_id: 246_001,
+                installation_id: 246_002,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .project
+            .unwrap();
+        let pairing = control
+            .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let token_file = state_dir.join("pairing-token");
+        std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+
+        Self { control, git_root, state_dir, token_file, project_id: project.id, head_sha }
+    }
+
+    async fn trigger(&mut self, jobs: &[(&str, u32)]) -> crate::proto::TriggerRunResponse {
+        let job_count = jobs.len();
+        assert!(job_count > 0);
+        let arch = crate::worker::host_arch();
+        let jobs = jobs
+            .iter()
+            .map(|&(name, max_attempts)| crate::proto::NewJobInput {
+                name: name.to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput { arch: Some(arch) }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(max_attempts),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
+                reuse_key: None,
+            })
+            .collect();
+
+        let response = self
+            .control
+            .trigger_run(crate::proto::TriggerRunRequest {
+                project_id: self.project_id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: self.head_sha.clone(),
+                actor: "lorenzolfm".to_owned(),
+                jobs,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.jobs.len(), job_count);
+        response
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() {
     let test_database = database::testing::test_database().await;
     let look = look(test_database.url()).await;
-    let mut leader =
-        crate::booted::Booted::start("worker_restart_reap", test_database.url(), &[]).await;
+    let mut leader = crate::booted::Booted::start(
+        "worker_restart_reap",
+        test_database.url(),
+        &[("GARIMPO_TEST_FAST_REAPER", "true")],
+    )
+    .await;
     leader.line(LEADING).await;
 
     let crons_before: i64 = look.query_one("SELECT count(*) FROM crons", &[]).await.unwrap().get(0);
@@ -470,93 +581,16 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     assert_eq!((crons_before, cron_runs_before), (0, 0));
 
     let temp = crate::directory("worker_restart_reap_work");
-    let git_root = temp.join("git");
-    let state_dir = temp.join("worker-state");
-    std::fs::create_dir_all(&git_root).unwrap();
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "reap-restart");
-
-    let channel = leader.channel().await;
-    let mut control = crate::proto::control_service_client::ControlServiceClient::new(channel);
-    let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "reap-restart".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "reap-restart".to_owned(),
-            github_repo_id: 246_001,
-            installation_id: 246_002,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
-            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: None,
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
-        .await
-        .unwrap()
-        .into_inner()
-        .project
-        .unwrap();
-    let pairing = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-            code_rule: Some(crate::proto::WorkerCodeRule {
-                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
-            }),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let token_file = state_dir.join("pairing-token");
-    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
-
-    let arch = crate::worker::host_arch();
-    let make_job = |name: &str, max_attempts: u32| crate::proto::NewJobInput {
-        name: name.to_owned(),
-        kind: Some(crate::proto::JobKindInput {
-            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-        }),
-        depends_on: Vec::new(),
-        required_arch: Some(crate::proto::WorkerArchInput { arch: Some(arch) }),
-        required_labels: Vec::new(),
-        spec_json: "{}".to_owned(),
-        max_attempts: Some(max_attempts),
-        matrix_group: None,
-        matrix_fail_fast: None,
-        matrix_max_parallel: None,
-        reuse_key: None,
-    };
-
-    control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha: head_sha.clone(),
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![make_job("lost-requeue", 2), make_job("lost-default", 1)],
-        })
-        .await
-        .unwrap();
-
+    let mut project = RestartProject::new(&mut leader, &temp).await;
+    project.trigger(&[("lost-requeue", 2), ("lost-default", 1)]).await;
     let grpc_url = format!("http://{}", leader.grpc_address);
     let started = temp.join("started");
     std::fs::create_dir(&started).unwrap();
-    let (worker1_shutdown, worker1_handle) = crate::worker::spawn_worker(
+    let (worker1_shutdown, mut worker1_handle) = crate::worker::spawn_worker(
         &grpc_url,
-        &state_dir,
-        Some(token_file),
-        &git_root,
+        &project.state_dir,
+        Some(project.token_file.clone()),
+        &project.git_root,
         vec![
             "sh".to_owned(),
             "-c".to_owned(),
@@ -566,29 +600,18 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
         ],
     );
 
-    until_job_states(&look, "both commands started after checkout on worker 1", |states| {
-        states.get("lost-requeue").is_some_and(|(state, _)| state == "running")
-            && states.get("lost-default").is_some_and(|(state, _)| state == "running")
-            && std::fs::read_dir(&started).unwrap().count() == 2
-    })
-    .await;
+    let starting =
+        until_job_states(&look, "both commands started after checkout on worker 1", |states| {
+            states.get("lost-requeue").is_some_and(|(state, _)| state == "running")
+                && states.get("lost-default").is_some_and(|(state, _)| state == "running")
+                && std::fs::read_dir(&started).unwrap().count() == 2
+        });
+    tokio::select! {
+        _ = starting => {},
+        result = &mut worker1_handle => panic!("worker 1 exited before checkout: {result:?}"),
+    }
 
-    control
-        .trigger_run(crate::proto::TriggerRunRequest {
-            project_id: project.id,
-            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput {
-                    base_sha: None,
-                    inputs: std::collections::HashMap::new(),
-                },
-            )),
-            ref_name: "refs/heads/main".to_owned(),
-            head_sha,
-            actor: "lorenzolfm".to_owned(),
-            jobs: vec![make_job("after-restart", 1)],
-        })
-        .await
-        .unwrap();
+    project.trigger(&[("after-restart", 1)]).await;
 
     drop(worker1_shutdown);
     worker1_handle.abort();
@@ -601,9 +624,9 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
 
     let (worker2_shutdown, mut worker2_handle) = crate::worker::spawn_worker(
         &grpc_url,
-        &state_dir,
+        &project.state_dir,
         None,
-        &git_root,
+        &project.git_root,
         vec!["true".to_owned()],
     );
 
@@ -628,4 +651,104 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     worker2_shutdown.cancel();
     worker2_handle.await.unwrap().unwrap();
     leader.terminate().await.well();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_renews_the_same_lease_and_delivers_logs_across_a_server_restart() {
+    let test_database = database::testing::test_database().await;
+    let look = look(test_database.url()).await;
+    let mut leader = crate::booted::Booted::start("before_restart", test_database.url(), &[]).await;
+    leader.line(LEADING).await;
+    let address = leader.grpc_address;
+    let temp = crate::directory("server_restart_work");
+    let mut project = RestartProject::new(&mut leader, &temp).await;
+    let job = project.trigger(&[("survivor", 1)]).await.jobs[0].id;
+    let ttl = std::time::Duration::from_secs(18);
+    let (shutdown, mut worker) = crate::worker::spawn_worker_with_ttl(
+        "test-worker",
+        &format!("http://{address}"),
+        &project.state_dir,
+        Some(project.token_file),
+        &project.git_root,
+        vec![
+            "sh".to_owned(),
+            "-ec".to_owned(),
+            r#"echo before-restart
+               until test -f "$1/down"; do sleep 0.1; done
+               echo during-restart
+               until test -f "$1/up"; do sleep 0.1; done
+               echo after-restart"#
+                .to_owned(),
+            "restart".to_owned(),
+            temp.to_str().unwrap().to_owned(),
+        ],
+        ttl,
+    );
+
+    let log = async || {
+        let bytes: Vec<u8> = look
+            .query_one(
+                "SELECT coalesce(string_agg(data::bytea, ''::bytea ORDER BY seq), ''::bytea)
+                 FROM job_log_chunks WHERE job_id = $1 AND stream = 'stdout'",
+                &[&job],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        String::from_utf8(bytes).unwrap()
+    };
+    let started = tokio::time::timeout(crate::WAIT_MAX, async {
+        while !log().await.contains("before-restart") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+    tokio::select! {
+        result = started => result.expect("worker did not upload its first log"),
+        result = &mut worker => panic!("worker exited before restart: {result:?}"),
+    }
+    leader.terminate().await.well();
+    let expiry: std::time::SystemTime = look
+        .query_one("SELECT lease_expires_at FROM jobs WHERE id = $1 AND state = 'running'", &[&job])
+        .await
+        .unwrap()
+        .get(0);
+    std::fs::write(temp.join("down"), "").unwrap();
+    tokio::time::sleep(ttl / 3 + std::time::Duration::from_millis(500)).await;
+
+    let restarted = crate::booted::Booted::start(
+        "after_restart",
+        test_database.url(),
+        &[("GRPC_SOCKET", &address.to_string())],
+    )
+    .await;
+    restarted.line("deferring stale lease reaping").await;
+    tokio::time::timeout(ttl, async {
+        loop {
+            let renewed: bool = look
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1 AND state = 'running'
+                     AND lease_id = 1 AND lease_expires_at > $2)",
+                    &[&job, &expiry],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if renewed {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the restarted server did not extend the original lease");
+    std::fs::write(temp.join("up"), "").unwrap();
+    let completed = until_job_states(&look, "worker finishes on its first lease", |states| {
+        states.get("survivor").is_some_and(|(state, _)| state == "succeeded")
+    })
+    .await;
+    assert_eq!(completed["survivor"].1, 1);
+    assert_eq!(log().await, "before-restart\nduring-restart\nafter-restart\n");
+    shutdown.cancel();
+    tokio::time::timeout(crate::WAIT_MAX, worker).await.unwrap().unwrap().unwrap();
+    restarted.terminate().await.well();
 }

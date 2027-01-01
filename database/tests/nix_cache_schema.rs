@@ -419,3 +419,67 @@ async fn nix_cache_tables_enforce_domain_uniqueness_immutability_and_path_invari
         Some("nix_cache_narinfos_cache_store_hash_unique")
     );
 }
+
+#[tokio::test]
+async fn find_nars_by_hashes_returns_matching_rows_for_empty_mixed_and_duplicate_inputs() {
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(2).unwrap(), wait)
+            .unwrap();
+
+    let empty = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            database::queries::nix_cache::find_nars_by_hashes(connection, &[]).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty, Vec::new());
+
+    let (client, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "INSERT INTO nix_cache_nars (
+               nar_sha256, nar_size, file_sha256, file_size, compression, created_at
+             ) VALUES (
+               decode(repeat('11', 32), 'hex'), 120,
+               decode(repeat('a1', 32), 'hex'), 80, 'zstd', now()
+             ), (
+               decode(repeat('22', 32), 'hex'), 240,
+               decode(repeat('a2', 32), 'hex'), 160, 'zstd', now()
+             )",
+        )
+        .await
+        .unwrap();
+
+    let first_hash = database::types::Sha256Digest::from([0x11_u8; 32]);
+    let second_hash = database::types::Sha256Digest::from([0x22_u8; 32]);
+    let missing_hash = database::types::Sha256Digest::from([0x33_u8; 32]);
+    let query_hashes = vec![first_hash, missing_hash, second_hash, first_hash];
+
+    let found = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            database::queries::nix_cache::find_nars_by_hashes(connection, &query_hashes).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found.len(), 2);
+
+    let by_hash: std::collections::BTreeMap<_, _> =
+        found.into_iter().map(|row| (row.nar_sha256, row)).collect();
+    let first = by_hash.get(&first_hash).unwrap();
+    assert_eq!(*first.nar_size, 120);
+    assert_eq!(first.file_sha256, database::types::Sha256Digest::from([0xa1_u8; 32]));
+    assert_eq!(*first.file_size, 80);
+    let second = by_hash.get(&second_hash).unwrap();
+    assert_eq!(*second.nar_size, 240);
+    assert_eq!(second.file_sha256, database::types::Sha256Digest::from([0xa2_u8; 32]));
+    assert_eq!(*second.file_size, 160);
+    assert!(!by_hash.contains_key(&missing_hash));
+}

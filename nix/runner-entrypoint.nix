@@ -258,6 +258,11 @@ let
         local arg
         for arg in "$@"; do
           case "$arg" in
+            -dict | -dict=*)
+              if [ -n "$dict_path" ]; then
+                die 64 "do not pass -dict when GARIMPO_DICT_PATH is set"
+              fi
+              ;;
             -artifact_prefix | -artifact_prefix=* | -exact_artifact_path | -exact_artifact_path=* \
               | -max_total_time | -max_total_time=*)
               die 64 "do not pass $arg; garimpo-job-run manages budget and artifact_prefix"
@@ -322,7 +327,7 @@ let
       }
 
       verify_no_symlink_ancestors() {
-        local current="$1" rel="$2" segment rest
+        local current="$1" rel="$2" exit_code="''${3:-1}" segment rest
         rest="$rel/"
         while [ -n "$rest" ]; do
           segment="''${rest%%/*}"
@@ -330,7 +335,7 @@ let
           [ -n "$segment" ] || continue
           current="$current/$segment"
           if [ -L "$current" ]; then
-            die 1 "refusing symlink directory component: $current"
+            die "$exit_code" "refusing symlink directory component: $current"
           fi
         done
       }
@@ -940,6 +945,7 @@ let
       commit_raw="''${GARIMPO_COMMIT_SHA:-''${GARIMPO_COMMIT_REF:-}}"
       budget="''${GARIMPO_TIME_BUDGET_SECONDS:-}"
       seed_corpus_raw="''${GARIMPO_SEED_CORPUS_DIR:-}"
+      dict_path_raw="''${GARIMPO_DICT_PATH:-}"
       mutation_tool="''${GARIMPO_MUTATION_TOOL:-cargo_mutants}"
       mutation_dir_raw="''${GARIMPO_MUTATION_DIR:-}"
       mutation_dir=""
@@ -968,6 +974,20 @@ let
       seed_corpus=""
       if [ -n "$seed_corpus_raw" ]; then
         seed_corpus="$(normalize_abs_dir "GARIMPO_SEED_CORPUS_DIR" "$seed_corpus_raw")"
+      fi
+      dict_path=""
+      if [ -n "$dict_path_raw" ]; then
+        if [ "$kind" != "fuzz" ]; then
+          die 64 "GARIMPO_DICT_PATH is only allowed for fuzz runs"
+        fi
+        if [[ "$dict_path_raw" == */ ]]; then
+          die 64 "GARIMPO_DICT_PATH must not end with '/': $dict_path_raw"
+        fi
+        dict_path="$(normalize_abs_dir "GARIMPO_DICT_PATH" "$dict_path_raw")"
+        verify_no_symlink_ancestors "" "''${dict_path#/}" 64
+        if [ ! -f "$dict_path" ] || [ ! -r "$dict_path" ] || [ ! -s "$dict_path" ]; then
+          die 64 "GARIMPO_DICT_PATH must be a readable nonempty regular file: $dict_path"
+        fi
       fi
 
       commit=""
@@ -1236,6 +1256,9 @@ let
             fuzzer_args+=("$seed_corpus")
           fi
         fi
+        if [ -n "$dict_path" ]; then
+          fuzzer_args+=("-dict=$dict_path")
+        fi
         fuzzer_args+=(
           "-max_total_time=$fuzz_budget"
           "-artifact_prefix=$crash_tmp/"
@@ -1479,12 +1502,14 @@ let
 
     artifact_prefix=""
     max_total_time=""
+    dict_arg=""
     saw_extra_flag=0
     seed_dir=""
     for arg in "$@"; do
       case "$arg" in
         -artifact_prefix=*) artifact_prefix="''${arg#-artifact_prefix=}" ;;
         -max_total_time=*) max_total_time="''${arg#-max_total_time=}" ;;
+        -dict=*) dict_arg="''${arg#-dict=}" ;;
         -max_len=4096) saw_extra_flag=1 ;;
         -*) ;;
         *) seed_dir="$arg" ;;
@@ -1492,8 +1517,8 @@ let
     done
 
     if [ -n "''${MOCK_ARGS_LOG:-}" ]; then
-      printf 'work=%s\npersistent=%s\nseed=%s\nbudget=%s\nprefix=%s\nextra=%s\n' \
-        "$work_corpus" "$persistent_corpus" "$seed_dir" \
+      printf 'work=%s\npersistent=%s\nseed=%s\ndict=%s\nbudget=%s\nprefix=%s\nextra=%s\n' \
+        "$work_corpus" "$persistent_corpus" "$seed_dir" "$dict_arg" \
         "$max_total_time" "$artifact_prefix" "$saw_extra_flag" > "$MOCK_ARGS_LOG"
     fi
 
@@ -1879,6 +1904,7 @@ let
             garimpo-job-run ${mockFuzz} -max_len=4096 || status=$?
 
           assert_eq "$status" "0" "fuzz normal exit code"
+          grep --quiet --line-regexp "dict=" "$args_log" || fail "unexpected dictionary"
           grep --quiet --fixed-strings "budget=41" "$args_log" || fail "missing max_total_time"
           grep --quiet --extended-regexp "^prefix=$tmp/garimpo-run\.[^/]+/crashes/$" "$args_log" ||
             fail "missing isolated artifact_prefix"
@@ -2865,7 +2891,51 @@ let
             || fail "stryker SIGTERM did not persist report"
         }
 
+        test_fuzz_dictionary_validation_and_forwarding() (
+          local root dict_dir dict_file args_log status bad_dict
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-dict.XXXXXX")"
+          root="$(realpath "$root")"
+          dict_dir="$root/dict"
+          dict_file="$dict_dir/target.dict"
+          args_log="$root/args.log"
+          mkdir --parents "$root/data" "$root/tmp" "$dict_dir"
+          printf '"token"\n' > "$dict_file"
+          touch "$dict_dir/empty.dict"
+          ln --symbolic "$dict_file" "$dict_dir/link.dict"
+          ln --symbolic "$dict_dir" "$root/dict-link"
+
+          export TMPDIR="$root/tmp" GARIMPO_DATA_DIR="$root/data"
+          export GARIMPO_RUN_ID=dict-test GARIMPO_PROJECT=elo GARIMPO_TARGET=machines
+          export GARIMPO_KIND=fuzz GARIMPO_COMMIT_SHA=a1b2c3d4 GARIMPO_TIME_BUDGET_SECONDS=45
+          export MOCK_MODE=normal MOCK_ARGS_LOG="$args_log" GARIMPO_DICT_PATH="$dict_file"
+
+          garimpo-job-run ${mockFuzz} -max_len=4096
+          grep --quiet --fixed-strings --line-regexp "dict=$dict_file" "$args_log" ||
+            fail "missing -dict argument"
+
+          status=0
+          garimpo-job-run ${mockFuzz} "-dict=$dict_dir/link.dict" 2>/dev/null || status=$?
+          assert_eq "$status" "64" "a second -dict must not override GARIMPO_DICT_PATH"
+          status=0
+          GARIMPO_KIND=mutation garimpo-job-run ${mockFuzz} 2>/dev/null || status=$?
+          assert_eq "$status" "64" "mutation jobs cannot use a dictionary"
+
+          for bad_dict in \
+            "relative.dict" \
+            "$dict_file/" \
+            "$dict_dir/link.dict" \
+            "$root/dict-link/target.dict" \
+            "$dict_dir" \
+            "$dict_dir/empty.dict" \
+            "$dict_dir/missing.dict"; do
+            status=0
+            GARIMPO_DICT_PATH="$bad_dict" garimpo-job-run ${mockFuzz} 2>/dev/null || status=$?
+            assert_eq "$status" "64" "invalid dictionary must exit 64: $bad_dict"
+          done
+        )
+
         test_fuzz_normal_and_corpus_merge
+        test_fuzz_dictionary_validation_and_forwarding
         test_fuzz_crashes_hashing_and_classification
         test_fuzz_sigterm_forwarding
         test_fuzz_budget_watchdog_and_merge_reserve

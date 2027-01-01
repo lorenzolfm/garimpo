@@ -7,6 +7,9 @@ description = "Standalone black-box worker agent for the garimpo compute platfor
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
 
+[features]
+testing = []
+
 [dependencies]
 aho-corasick = { workspace = true }
 artifacts = { workspace = true }

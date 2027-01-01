@@ -336,6 +336,23 @@ pub async fn find_nar_by_hash(
         .await
 }
 
+pub async fn find_nars_by_hashes(
+    connection: &mut crate::ReadConnection<'_>,
+    hashes: &[crate::types::Sha256Digest],
+) -> Result<Vec<NarInput>, crate::Error> {
+    assert!(hashes.len() <= usize::from(QUERY_MISSING_PATHS_MAX));
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found = crate::schema::nix_cache_nars::table
+        .filter(crate::schema::nix_cache_nars::nar_sha256.eq_any(hashes))
+        .select(NarInput::as_select())
+        .load_at_most(connection, QUERY_MISSING_PATHS_MAX)
+        .await?;
+    assert!(found.len() <= hashes.len());
+    Ok(found)
+}
+
 pub const QUERY_MISSING_PATHS_MAX: u16 = 1_024;
 
 const _: () = assert!(QUERY_MISSING_PATHS_MAX > 0);
@@ -380,6 +397,29 @@ pub async fn record_narinfo(
     record_path(connection, input, None).await
 }
 
+pub async fn record_existing_narinfo(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &RecordNarinfoInput,
+) -> Result<Option<RecordNarinfoOutcome>, crate::Error> {
+    if narinfo_present(connection, input).await? {
+        return Ok(Some(RecordNarinfoOutcome::AlreadyPresent));
+    }
+    let nar_id = crate::schema::nix_cache_nars::table
+        .filter(crate::schema::nix_cache_nars::nar_sha256.eq(input.nar_sha256))
+        .filter(crate::schema::nix_cache_nars::nar_size.eq(input.nar_size))
+        .filter(crate::schema::nix_cache_nars::file_sha256.eq(input.file_sha256))
+        .filter(crate::schema::nix_cache_nars::file_size.eq(input.file_size))
+        .filter(crate::schema::nix_cache_nars::compression.eq(input.compression))
+        .select(crate::schema::nix_cache_nars::id)
+        .for_key_share()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(nar_id) = nar_id else {
+        return Ok(None);
+    };
+    insert_narinfo(connection, input, nar_id).await.map(Some)
+}
+
 pub async fn stage_upload(
     connection: &mut crate::WriteConnection<'_>,
     input: &RecordNarinfoInput,
@@ -400,7 +440,16 @@ pub async fn stage_upload(
     Ok(outcome)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::nix_cache_nars)]
 pub struct NarInput {
     pub nar_sha256: crate::types::Sha256Digest,
     pub nar_size: crate::types::PositiveBigint,
@@ -447,11 +496,10 @@ pub(super) async fn ensure_nar(
     Ok(Some(nar_id))
 }
 
-async fn record_path(
+async fn narinfo_present(
     connection: &mut crate::WriteConnection<'_>,
     input: &RecordNarinfoInput,
-    stage: Option<(crate::types::JobId, crate::types::LeaseId)>,
-) -> Result<RecordNarinfoOutcome, crate::Error> {
+) -> Result<bool, crate::Error> {
     let store_hash = input.store_path.store_hash();
     let existing_narinfo: Option<crate::types::NixCacheNarinfoId> =
         crate::schema::nix_cache_narinfos::table
@@ -460,10 +508,17 @@ async fn record_path(
             .select(crate::schema::nix_cache_narinfos::id)
             .load_at_most_one(connection)
             .await?;
-    if existing_narinfo.is_some() {
+    Ok(existing_narinfo.is_some())
+}
+
+async fn record_path(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &RecordNarinfoInput,
+    stage: Option<(crate::types::JobId, crate::types::LeaseId)>,
+) -> Result<RecordNarinfoOutcome, crate::Error> {
+    if narinfo_present(connection, input).await? {
         return Ok(RecordNarinfoOutcome::AlreadyPresent);
     }
-    let now = connection.now();
     let Some(nar_id) = ensure_nar(
         connection,
         &NarInput {
@@ -479,6 +534,7 @@ async fn record_path(
         return Ok(RecordNarinfoOutcome::NarMetadataMismatch);
     };
     if let Some((job_id, lease_id)) = stage {
+        let store_hash = input.store_path.store_hash();
         let inserted = diesel::insert_into(crate::schema::nix_cache_uploads::table)
             .values((
                 crate::schema::nix_cache_uploads::job_id.eq(job_id),
@@ -502,6 +558,16 @@ async fn record_path(
             RecordNarinfoOutcome::AlreadyPresent
         });
     }
+    insert_narinfo(connection, input, nar_id).await
+}
+
+async fn insert_narinfo(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &RecordNarinfoInput,
+    nar_id: crate::types::NixCacheNarId,
+) -> Result<RecordNarinfoOutcome, crate::Error> {
+    let store_hash = input.store_path.store_hash();
+    let now = connection.now();
     diesel::insert_into(crate::schema::nix_cache_narinfos::table)
         .values((
             crate::schema::nix_cache_narinfos::cache_id.eq(input.cache_id),

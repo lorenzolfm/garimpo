@@ -10,12 +10,17 @@ use diesel::query_dsl::QueryDsl as _;
 const WINDOW_RUNS_MAX: u16 = 5_000;
 const WINDOW_JOBS_MAX: u16 = 20_000;
 const WINDOW_WORKERS_MAX: u16 = 256;
+const BATCH_WINDOW_PROJECTS_MAX: u16 = crate::types::insights::INSIGHT_PROJECTS_MAX;
 
 const WINDOW_RUNS_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(WINDOW_RUNS_MAX) {
     Some(value) => value,
     None => unreachable!(),
 };
 const WINDOW_JOBS_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(WINDOW_JOBS_MAX) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+const QUEUE_PAGE_MAX: std::num::NonZeroU16 = match std::num::NonZeroU16::new(2 * WINDOW_JOBS_MAX) {
     Some(value) => value,
     None => unreachable!(),
 };
@@ -36,6 +41,8 @@ const LATEST_CHECKS_MAX_NZ: std::num::NonZeroU16 =
 const _: () = assert!(WINDOW_RUNS_MAX > 0);
 const _: () = assert!(WINDOW_JOBS_MAX >= WINDOW_RUNS_MAX);
 const _: () = assert!(WINDOW_WORKERS_MAX > 0);
+const _: () = assert!(BATCH_WINDOW_PROJECTS_MAX > 0);
+const _: () = assert!(QUEUE_PAGE_MAX.get() >= WINDOW_JOBS_MAX);
 #[expect(clippy::as_conversions, reason = "a u16 widens to a usize, as `From` isn't const")]
 const _: () = assert!(
     crate::types::RunTriggerEvent::ALL.len() * (LATEST_REFS_PER_EVENT + 1)
@@ -309,6 +316,70 @@ pub async fn list_project_jobs_in_window(
         .collect())
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs)]
+pub struct QueueJob {
+    #[diesel(select_expression = crate::schema::runs::project_id)]
+    #[diesel(select_expression_type = crate::schema::runs::project_id)]
+    project_id: crate::types::ProjectId,
+    pub run_id: crate::types::RunId,
+    pub name: crate::types::JobName,
+    pub depends_on: crate::types::ci::JobDependencies,
+    pub attempt: crate::types::NonNegativeSmallint,
+    pub created_at: time::OffsetDateTime,
+    pub started_at: Option<time::OffsetDateTime>,
+    pub finished_at: Option<time::OffsetDateTime>,
+}
+
+pub async fn for_each_project_queue_window(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+    mut observe: impl FnMut(&[QueueJob]),
+) -> Result<(), crate::Error> {
+    assert!(to >= from);
+    assert!(project_ids.len() <= usize::from(BATCH_WINDOW_PROJECTS_MAX));
+    assert!(project_ids.is_sorted_by(|a, b| a < b));
+    let limit = usize::from(WINDOW_JOBS_MAX);
+    let mut remaining = project_ids;
+    for _ in 0..project_ids.len() {
+        let page: crate::Page<QueueJob> = crate::schema::jobs::table
+            .inner_join(crate::schema::runs::table)
+            .filter(crate::schema::runs::project_id.eq_any(remaining))
+            .filter(crate::schema::runs::created_at.ge(from))
+            .filter(crate::schema::runs::created_at.le(to))
+            .order((
+                crate::schema::runs::project_id.asc(),
+                crate::schema::jobs::created_at.desc(),
+                crate::schema::jobs::id.desc(),
+            ))
+            .select(QueueJob::as_select())
+            .load_page(connection, QUEUE_PAGE_MAX)
+            .await?;
+        let page_boundary = page.more_after().map(|row| row.project_id);
+        let mut consumed = 0;
+        for jobs in page.rows().chunk_by(|a, b| a.project_id == b.project_id) {
+            let project_id = jobs[0].project_id;
+            if Some(project_id) == page_boundary && jobs.len() < limit {
+                break;
+            }
+            observe(&jobs[..jobs.len().min(limit)]);
+            consumed = remaining.partition_point(|id| *id <= project_id);
+        }
+        if page_boundary.is_none() {
+            return Ok(());
+        }
+        assert!(consumed > 0, "a full page always completes at least one project");
+        remaining = &remaining[consumed..];
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    assert_eq!(remaining, []);
+    Ok(())
+}
+
 fn group_earlier_attempts(
     attempts: Vec<AttemptOutcomeRow>,
 ) -> std::collections::BTreeMap<crate::types::JobId, Vec<AttemptOutcome>> {
@@ -567,12 +638,25 @@ pub async fn count_completed_project_runs_in_window(
     from: time::OffsetDateTime,
     to: time::OffsetDateTime,
 ) -> Result<u64, crate::Error> {
+    count_completed_projects_runs_in_window(connection, &[project_id], from, to).await
+}
+
+pub async fn count_completed_projects_runs_in_window(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> Result<u64, crate::Error> {
     assert!(to >= from);
+    assert!(project_ids.len() <= usize::from(BATCH_WINDOW_PROJECTS_MAX));
+    if project_ids.is_empty() {
+        return Ok(0);
+    }
     let completed = [crate::types::RunState::Succeeded, crate::types::RunState::Failed];
     let count: i64 = crate::schema::runs::table
         .filter(
             crate::schema::runs::project_id
-                .eq(project_id)
+                .eq_any(project_ids)
                 .and(crate::schema::runs::created_at.ge(from))
                 .and(crate::schema::runs::created_at.le(to))
                 .and(crate::schema::runs::state.eq_any(completed)),

@@ -1,0 +1,4 @@
+[garimpo-worker] running `cargo test --workspace`
+   Compiling serde v1.0.219
+   Compiling my_crate v0.1.0 (/build/source/my_crate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 23.45s

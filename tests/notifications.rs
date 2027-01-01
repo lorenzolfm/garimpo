@@ -2,7 +2,7 @@ const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
 const BOT_TOKEN: &str = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
 
 struct Harness {
-    _test_database: database::testing::TestDatabase,
+    test_database: database::testing::TestDatabase,
     pool: database::Pool,
     cipher: std::sync::Arc<seal::Cipher>,
     client: tokio_postgres::Client,
@@ -88,7 +88,7 @@ impl Harness {
         };
 
         Self {
-            _test_database: test_database,
+            test_database,
             pool,
             cipher: std::sync::Arc::new(seal::testing::cipher()),
             client,
@@ -816,6 +816,31 @@ async fn single_run_skips_crash_and_recovery_queries_when_matching_channels_do_n
     let notif_ok = notification_queries(&queries_ok);
     assert_eq!(notif_ok.len(), 2, "succeeded run without recovery channel skips prior-run query");
     assert_eq!(outbox_inserts(&queries_ok).len(), 0);
+}
+
+#[tokio::test]
+async fn startup_marks_silent_workers_offline_without_ending_leases_or_notifying() {
+    let harness = Harness::start().await;
+    harness.telegram_channel().await;
+    let run_id = harness.insert_expired_running_run(0).await;
+    let now = harness.pool.read(async |connection| Ok(connection.now().get())).await.unwrap();
+    let later = database::testing::pool_with_clock(
+        harness.test_database.url(),
+        std::num::NonZeroU16::MIN,
+        database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap(),
+        std::sync::Arc::new(move || now + time::Duration::MINUTE),
+    )
+    .unwrap();
+
+    let startup = features::ci_runs::reap_stale_workers(&later).await.unwrap();
+    assert_eq!(startup.offline_workers, 1);
+    assert_eq!(startup.expired_leases, 0);
+    assert_eq!(harness.queued().await, []);
+
+    let reaped = features::ci_runs::reap_stale(&later).await.unwrap();
+    assert_eq!(reaped.offline_workers, 0);
+    assert_eq!(reaped.expired_leases, 1);
+    assert_eq!(harness.queued().await, [(*run_id, "run_failed".to_owned())]);
 }
 
 #[tokio::test]

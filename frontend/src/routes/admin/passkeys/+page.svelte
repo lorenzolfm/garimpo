@@ -63,16 +63,40 @@
   let removeSecondFactorKind = $derived<"totp" | "recovery">(
     form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
   );
-  let removing = $state(false);
+  let pendingRemoval = $state.raw<{
+    previousForm: ActionData;
+    adjacentId: string | undefined;
+  } | null>(null);
+  const removing = $derived(pendingRemoval !== null);
 
   const removeEnhance = createGuardedEnhance({
     isPending: () => removing,
     onStart: () => {
-      removing = true;
+      assertInvariant(data.passkeys.ok, "removal requires a loaded passkey list");
+      const items = data.passkeys.items;
+      const index = items.findIndex((item) => item.credentialId === activeRemoveId);
+      assertInvariant(index >= 0, "removal requires an open passkey row");
+      pendingRemoval = {
+        previousForm: form,
+        adjacentId: items[index + 1]?.credentialId ?? items[index - 1]?.credentialId,
+      };
     },
     onFinish: () => {
-      assertInvariant(removing, "removeEnhance must own removing state");
-      removing = false;
+      assertInvariant(pendingRemoval !== null, "removeEnhance must own removing state");
+      const { previousForm, adjacentId } = pendingRemoval;
+      pendingRemoval = null;
+      const result = form;
+      if (!result?.removed || result === previousForm) return;
+
+      const nextId =
+        adjacentId && passkeyIds.has(adjacentId) ? adjacentId : passkeyIds.values().next().value;
+      const targetId = nextId ? `rm-trigger-${nextId}` : "passkeyName";
+      const target = document.getElementById(targetId) ?? document.getElementById("passkeyRemoved");
+      void tick().then(() => {
+        if (target?.isConnected && form === result && !removing && activeRemoveId === null) {
+          target.focus();
+        }
+      });
     },
     updateOptions: { refreshAll: true },
   });
@@ -217,7 +241,7 @@
     <SectionHeading title="Registered Passkeys" level="h2" />
 
     {#if form?.removed}
-      <AlertBanner tone="ok">Passkey removed.</AlertBanner>
+      <AlertBanner id="passkeyRemoved" tabindex={-1} tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
     {#if removeError.kind === "banner"}

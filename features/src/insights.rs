@@ -319,16 +319,41 @@ async fn measure_mutation_cluster_on_connection(
     Ok(crate::performance::TargetMeasurement::Measured { value, sample_count })
 }
 
-async fn measurement_projects(
-    connection: &mut database::ReadConnection<'_>,
-    owner: database::types::ProjectId,
-    fingerprint: Option<&database::types::insights::InsightFingerprint>,
-) -> Result<Vec<database::types::ProjectId>, database::Error> {
-    if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
-        let projects = database::queries::ci_projects::list_insight_projects(connection).await?;
-        Ok(projects.into_iter().map(|p| p.id).collect())
-    } else {
-        Ok(vec![owner])
+#[derive(Default)]
+struct MeasurementCache {
+    insight_project_ids: Option<Vec<database::types::ProjectId>>,
+    workers: Option<Vec<database::queries::performance::PerformanceWorker>>,
+}
+
+impl MeasurementCache {
+    async fn insight_project_ids(
+        &mut self,
+        connection: &mut database::ReadConnection<'_>,
+    ) -> Result<&[database::types::ProjectId], database::Error> {
+        match &mut self.insight_project_ids {
+            Some(ids) => Ok(ids),
+            slot @ None => {
+                let projects =
+                    database::queries::ci_projects::list_insight_projects(connection).await?;
+                assert!(projects.is_sorted_by(|a, b| a.id < b.id));
+                Ok(slot.insert(projects.into_iter().map(|project| project.id).collect()))
+            },
+        }
+    }
+
+    async fn workers(
+        &mut self,
+        connection: &mut database::ReadConnection<'_>,
+    ) -> Result<&[database::queries::performance::PerformanceWorker], database::Error> {
+        match &mut self.workers {
+            Some(workers) => Ok(workers),
+            slot @ None => {
+                let workers =
+                    database::queries::performance::list_workers_for_performance(connection)
+                        .await?;
+                Ok(slot.insert(workers))
+            },
+        }
     }
 }
 
@@ -338,15 +363,20 @@ async fn count_completed_runs(
     fingerprint: Option<&database::types::insights::InsightFingerprint>,
     since: time::OffsetDateTime,
     until: time::OffsetDateTime,
+    cache: &mut MeasurementCache,
 ) -> Result<u64, database::Error> {
-    let mut runs = 0;
-    for id in measurement_projects(connection, owner, fingerprint).await? {
-        runs += database::queries::performance::count_completed_project_runs_in_window(
-            connection, id, since, until,
+    if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
+        let projects = cache.insight_project_ids(connection).await?;
+        database::queries::performance::count_completed_projects_runs_in_window(
+            connection, projects, since, until,
         )
-        .await?;
+        .await
+    } else {
+        database::queries::performance::count_completed_project_runs_in_window(
+            connection, owner, since, until,
+        )
+        .await
     }
-    Ok(runs)
 }
 
 pub(crate) async fn measure_until(
@@ -356,13 +386,22 @@ pub(crate) async fn measure_until(
 ) -> Result<Option<database::types::insights::MetricValue>, database::Error> {
     let since = until - insight.reflect_window_days.duration();
     let (project_id, fingerprint) = (insight.project_id, insight.fingerprint.as_ref());
-    let runs = count_completed_runs(connection, project_id, fingerprint, since, until).await?;
+    let mut cache = MeasurementCache::default();
+    let runs =
+        count_completed_runs(connection, project_id, fingerprint, since, until, &mut cache).await?;
     if runs < u64::from(insight.reflect_min_runs.runs()) {
         return Ok(None);
     }
     let target = &insight.target;
-    let measured =
-        measure_target_on_connection(connection, project_id, fingerprint, target, since, until);
+    let measured = measure_target_on_connection(
+        connection,
+        project_id,
+        fingerprint,
+        target,
+        since,
+        until,
+        &mut cache,
+    );
     Ok(match measured.await? {
         crate::performance::TargetMeasurement::Measured { value, .. } => Some(value),
         crate::performance::TargetMeasurement::NoSamples => None,
@@ -376,6 +415,7 @@ async fn measure_target_on_connection(
     target: &database::types::insights::InsightTarget,
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
+    cache: &mut MeasurementCache,
 ) -> Result<crate::performance::TargetMeasurement, database::Error> {
     assert!(window_end >= window_start);
     let metric = target.metric();
@@ -390,21 +430,25 @@ async fn measure_target_on_connection(
         .await;
     }
     if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
+        let projects = cache.insight_project_ids(connection).await?;
         let mut waits = Vec::new();
-        let mut runs = std::collections::BTreeSet::new();
-        for id in measurement_projects(connection, project_id, fingerprint).await? {
-            let jobs = database::queries::performance::list_project_jobs_in_window(
-                connection,
-                id,
-                window_start,
-                window_end,
-            )
-            .await?;
-            for (_, job, seconds) in crate::performance::compute_queue_wait_samples(&jobs) {
-                waits.push(seconds);
-                runs.insert(job.run_id);
-            }
-        }
+        let mut run_count = 0_usize;
+        database::queries::performance::for_each_project_queue_window(
+            connection,
+            projects,
+            window_start,
+            window_end,
+            |jobs| {
+                let mut runs = std::collections::BTreeSet::new();
+                for (_, job, seconds) in crate::performance::fleet_queue_wait_samples(jobs) {
+                    waits.push(seconds);
+                    runs.insert(job.run_id);
+                }
+                run_count += runs.len();
+            },
+        )
+        .await?;
+        assert!(run_count <= waits.len());
         let Some(p95) = crate::performance::percentile(&waits, 0.95) else {
             return Ok(crate::performance::TargetMeasurement::NoSamples);
         };
@@ -412,7 +456,8 @@ async fn measure_target_on_connection(
             value: database::types::insights::MetricValue::try_new(metric, p95)
                 .unwrap_or_else(|_| unreachable!("queue duration is finite and non-negative")),
             sample_count: database::types::NonNegativeInteger::try_from(
-                i32::try_from(runs.len()).unwrap_or(i32::MAX),
+                i32::try_from(run_count)
+                    .unwrap_or_else(|_| unreachable!("at most 20,000 jobs per insight project")),
             )
             .unwrap_or_else(|_| unreachable!("run count is non-negative")),
         });
@@ -471,11 +516,8 @@ async fn measure_target_on_connection(
     } else {
         Vec::new()
     };
-    let workers = if needs_workers {
-        database::queries::performance::list_workers_for_performance(connection).await?
-    } else {
-        Vec::new()
-    };
+    let workers: &[database::queries::performance::PerformanceWorker] =
+        if needs_workers { cache.workers(connection).await? } else { &[] };
     let worker_slices = if needs_worker_slices {
         let database::types::insights::InsightScope::Machine(machine_name) = target.scope() else {
             unreachable!("InsightTarget ensures WorkerUtilisation has Machine scope");
@@ -499,7 +541,7 @@ async fn measure_target_on_connection(
         target,
         &runs,
         &jobs,
-        &workers,
+        workers,
         &worker_slices,
         window_start,
         window_end,
@@ -521,6 +563,7 @@ pub async fn create_insight_for_project(
         let window_end = connection.now().get();
         let window_start =
             window_end - time::Duration::days(i64::from(cloned.baseline_days.days()));
+        let mut cache = MeasurementCache::default();
         let (baseline_value, baseline_sample_count) = match measure_target_on_connection(
             connection,
             project.id,
@@ -528,6 +571,7 @@ pub async fn create_insight_for_project(
             &cloned.target,
             window_start,
             window_end,
+            &mut cache,
         )
         .await?
         {
@@ -979,8 +1023,7 @@ pub async fn reflect_once(
                 .await
             })
             .await?;
-        let mut closed_to_track: Vec<(database::types::InsightId, time::OffsetDateTime)> =
-            Vec::new();
+        let mut closed_to_track: Vec<database::queries::insights::StartTrackingUpdate> = Vec::new();
         let mut pending = open_with_issues.iter();
         let mut in_flight =
             Vec::with_capacity(ISSUE_FETCH_CONCURRENCY_MAX.min(open_with_issues.len()));
@@ -1013,7 +1056,10 @@ pub async fn reflect_once(
             .await;
             match result {
                 Ok(IssueState::Closed { closed_at }) => {
-                    closed_to_track.push((entry.insight_id, closed_at));
+                    closed_to_track.push(database::queries::insights::StartTrackingUpdate {
+                        insight_id: entry.insight_id,
+                        tracking_started_at: closed_at,
+                    });
                 },
                 Ok(IssueState::Open) => {},
                 Err(error) => {
@@ -1029,33 +1075,26 @@ pub async fn reflect_once(
                 },
             }
         }
-        closed_to_track.sort_unstable_by_key(|&(insight_id, _)| *insight_id);
+        closed_to_track.sort_unstable_by_key(|update| update.insight_id);
+        assert!(closed_to_track.len() <= open_with_issues.len());
         if !closed_to_track.is_empty() {
-            let started = pool
+            summary.started_tracking = pool
                 .write(async move |connection| {
-                    let mut count: u32 = 0;
-                    for &(insight_id, closed_at) in &closed_to_track {
-                        if matches!(
-                            database::queries::insights::start_tracking_insight(
-                                connection, insight_id, closed_at,
-                            )
-                            .await?,
-                            database::queries::insights::StartTrackingOutcome::Started(_)
-                        ) {
-                            count = count.saturating_add(1);
-                        }
-                    }
-                    Ok(count)
+                    database::queries::insights::start_tracking_insights_batch(
+                        connection,
+                        &closed_to_track,
+                    )
+                    .await
                 })
                 .await?;
-            summary.started_tracking = started;
         }
     }
 
-    let mut pending_evaluations: Vec<PendingEvaluation> = pool
+    let mut pending_evaluations = pool
         .read(async move |connection| {
             let now = connection.now().get();
             let mut pending = Vec::new();
+            let mut cache = MeasurementCache::default();
 
             let tracking = database::queries::insights::list_tracking_insights(
                 connection,
@@ -1073,6 +1112,7 @@ pub async fn reflect_once(
                     insight.fingerprint.as_ref(),
                     insight.tracking_started_at,
                     now,
+                    &mut cache,
                 )
                 .await?;
                 if completed_runs < u64::from(insight.reflect_min_runs.runs()) {
@@ -1088,6 +1128,7 @@ pub async fn reflect_once(
                     &insight.target,
                     insight.tracking_started_at,
                     now,
+                    &mut cache,
                 )
                 .await?
                 else {
@@ -1108,7 +1149,9 @@ pub async fn reflect_once(
                 .unwrap_or_else(|error| {
                     unreachable!("now >= min_end > tracking_started_at: {error}")
                 });
-                pending.push(PendingEvaluation::initial(insight.id, outcome, evaluation));
+                pending.push(database::queries::insights::RecordEvaluationUpdate::initial(
+                    &insight, outcome, evaluation,
+                ));
             }
 
             let recheck_cutoff = now - time::Duration::days(WEEKLY_RECHECK_DAYS);
@@ -1143,6 +1186,7 @@ pub async fn reflect_once(
                     &insight.target,
                     recent_start,
                     now,
+                    &mut cache,
                 )
                 .await?
                 else {
@@ -1163,10 +1207,8 @@ pub async fn reflect_once(
                     now,
                 )
                 .unwrap_or_else(|error| unreachable!("now > recent_start: {error}"));
-                pending.push(PendingEvaluation::recheck(
-                    insight.id,
-                    insight.outcome,
-                    insight.evaluation.evaluated_at(),
+                pending.push(database::queries::insights::RecordEvaluationUpdate::recheck(
+                    &insight,
                     next_outcome,
                     evaluation,
                 ));
@@ -1178,100 +1220,26 @@ pub async fn reflect_once(
 
     assert!(pending_evaluations.len() <= usize::from(PENDING_EVALUATIONS_MAX));
     if !pending_evaluations.is_empty() {
-        pending_evaluations.sort_unstable_by_key(|entry| *entry.insight_id);
-        assert!(
-            pending_evaluations.windows(2).all(|pair| *pair[0].insight_id < *pair[1].insight_id)
-        );
-        let (evaluated, rechecked, regressed) = pool
+        pending_evaluations
+            .sort_unstable_by_key(database::queries::insights::RecordEvaluationUpdate::insight_id);
+        let counts = pool
             .write(async move |connection| {
-                let mut evaluated_count: u32 = 0;
-                let mut rechecked_count: u32 = 0;
-                let mut regressed_count: u32 = 0;
-                for entry in &pending_evaluations {
-                    match database::queries::insights::record_evaluation(
-                        connection,
-                        entry.insight_id,
-                        entry.expected,
-                        entry.outcome,
-                        entry.evaluation,
-                    )
-                    .await?
-                    {
-                        database::queries::insights::RecordEvaluationOutcome::Recorded(_) => {
-                            match entry.expected {
-                                database::queries::insights::ExpectedEvaluationState::Tracking => {
-                                    evaluated_count = evaluated_count.saturating_add(1);
-                                },
-                                database::queries::insights::ExpectedEvaluationState::Evaluated {
-                                    outcome: previous_outcome,
-                                    ..
-                                } => {
-                                    rechecked_count = rechecked_count.saturating_add(1);
-                                    if previous_outcome
-                                        != database::types::insights::InsightOutcomeState::Worse
-                                        && entry.outcome
-                                            == database::types::insights::InsightOutcomeState::Worse
-                                    {
-                                        regressed_count = regressed_count.saturating_add(1);
-                                    }
-                                },
-                            }
-                        },
-                        database::queries::insights::RecordEvaluationOutcome::StateChanged => {},
-                    }
-                }
-                let batch_max = u32::from(database::queries::insights::REFLECT_BATCH_MAX);
-                assert!(evaluated_count <= batch_max);
-                assert!(rechecked_count <= batch_max);
-                assert!(regressed_count <= rechecked_count);
-                let total_recorded = usize::try_from(evaluated_count + rechecked_count)
-                    .unwrap_or_else(|_| unreachable!("bounded by PENDING_EVALUATIONS_MAX"));
-                assert!(total_recorded <= pending_evaluations.len());
-                Ok((evaluated_count, rechecked_count, regressed_count))
+                database::queries::insights::record_evaluations_batch(
+                    connection,
+                    &pending_evaluations,
+                )
+                .await
             })
             .await?;
-
-        summary.evaluated = evaluated;
-        summary.rechecked = rechecked;
-        summary.regressed = regressed;
+        let batch_max = u32::from(database::queries::insights::REFLECT_BATCH_MAX);
+        assert!(counts.evaluated <= batch_max);
+        assert!(counts.rechecked <= batch_max);
+        summary.evaluated = counts.evaluated;
+        summary.rechecked = counts.rechecked;
+        summary.regressed = counts.regressed;
     }
 
     Ok(summary)
-}
-
-struct PendingEvaluation {
-    insight_id: database::types::InsightId,
-    expected: database::queries::insights::ExpectedEvaluationState,
-    outcome: database::types::insights::InsightOutcomeState,
-    evaluation: database::types::insights::InsightEvaluation,
-}
-
-impl PendingEvaluation {
-    fn initial(
-        insight_id: database::types::InsightId,
-        outcome: database::types::insights::InsightOutcomeState,
-        evaluation: database::types::insights::InsightEvaluation,
-    ) -> Self {
-        let expected = database::queries::insights::ExpectedEvaluationState::Tracking;
-        assert!(expected.allows_transition(outcome));
-        Self { insight_id, expected, outcome, evaluation }
-    }
-
-    fn recheck(
-        insight_id: database::types::InsightId,
-        previous_outcome: database::types::insights::InsightOutcomeState,
-        previous_evaluated_at: time::OffsetDateTime,
-        outcome: database::types::insights::InsightOutcomeState,
-        evaluation: database::types::insights::InsightEvaluation,
-    ) -> Self {
-        let expected = database::queries::insights::ExpectedEvaluationState::Evaluated {
-            outcome: previous_outcome,
-            previous_evaluated_at,
-        };
-        assert!(expected.allows_transition(outcome));
-        assert!(evaluation.evaluated_at() > previous_evaluated_at);
-        Self { insight_id, expected, outcome, evaluation }
-    }
 }
 
 pub(crate) async fn audience(

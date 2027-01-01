@@ -1,3 +1,4 @@
+pub mod protocol;
 mod read;
 mod write;
 pub use self::read::AgendaSlotSummary;
@@ -157,6 +158,13 @@ pub enum JobLogOutcome {
     NotFound,
 }
 
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayJobLogsOutcome {
+    Complete(Vec<String>),
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerActiveJob {
     pub job: database::queries::mcp_read::ActiveWorkerJob,
@@ -256,7 +264,7 @@ pub fn slice_log_chunks(
         if chunk_end <= cursor {
             continue;
         }
-        if chunk_start >= end_byte {
+        if chunk_start > cursor {
             break;
         }
         let local_start = usize::try_from(cursor.saturating_sub(chunk_start))
@@ -631,6 +639,41 @@ pub async fn get_run(
         })
     })
     .await
+}
+
+pub async fn replay_job_logs(
+    pool: &database::Pool,
+    ranges: &[database::queries::mcp_read::JobLogRange],
+) -> Result<ReplayJobLogsOutcome, database::Error> {
+    if ranges.is_empty() {
+        return Ok(ReplayJobLogsOutcome::Complete(Vec::new()));
+    }
+    if ranges.len() > database::queries::mcp_read::LOG_RANGES_MAX
+        || ranges.iter().any(|range| {
+            let bytes = range.bytes();
+            usize::try_from(bytes.end - bytes.start).is_ok_and(|len| len > JOB_LOG_BYTES_MAX)
+        })
+    {
+        return Ok(ReplayJobLogsOutcome::Unavailable);
+    }
+    let chunks_by_job = pool
+        .read(async move |connection| {
+            database::queries::mcp_read::read_job_log_chunks_for_ranges(connection, ranges).await
+        })
+        .await?;
+    let mut texts = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let Some(chunks) = chunks_by_job.get(&range.job_id) else {
+            return Ok(ReplayJobLogsOutcome::Unavailable);
+        };
+        let wanted = range.bytes();
+        let bytes = slice_log_chunks(chunks, wanted.start, wanted.end);
+        if u64::try_from(bytes.len()).ok() != Some(wanted.end - wanted.start) {
+            return Ok(ReplayJobLogsOutcome::Unavailable);
+        }
+        texts.push(crate::github::strip_ansi(&String::from_utf8_lossy(&bytes)));
+    }
+    Ok(ReplayJobLogsOutcome::Complete(texts))
 }
 
 pub async fn job_log(

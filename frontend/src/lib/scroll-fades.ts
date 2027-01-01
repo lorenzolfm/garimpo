@@ -52,3 +52,25 @@ export function verticalScrollFades(element: VerticalScrollElement): ScrollFades
     scrollLength: element.scrollHeight,
   });
 }
+
+export function observeVerticalScrollFades(
+  scroller: HTMLElement,
+  content: HTMLElement,
+  onChange: (fades: ScrollFades) => void,
+): () => void {
+  function update() {
+    onChange(verticalScrollFades(scroller));
+  }
+
+  const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+  observer?.observe(scroller);
+  observer?.observe(content, { box: "border-box" });
+  scroller.addEventListener("scroll", update);
+  update();
+
+  return () => {
+    observer?.disconnect();
+    scroller.removeEventListener("scroll", update);
+    onChange(NO_SCROLL_FADES);
+  };
+}

@@ -8,6 +8,7 @@ import {
   makeBackendErrorStatus,
 } from "$lib/backend-status";
 import { assertInvariant as invariant } from "$lib/invariant";
+import { MUST_CHANGE_PASSWORD_MESSAGE, sessionCache } from "$lib/server/session-cache";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { LoopsServiceClient } from "$lib/proto/garimpo/v1/inbox.grpc-client";
@@ -357,6 +358,15 @@ type UnaryMethod<Req, Res> = (
   callback: (err: ServiceError | null, res?: Res) => void,
 ) => ClientUnaryCall;
 
+function extractBearerToken(metadata: Metadata): string | null {
+  const [value] = metadata.get("authorization");
+  if (typeof value !== "string" || !value.startsWith("Bearer ")) {
+    return null;
+  }
+  const token = value.slice("Bearer ".length);
+  return token.length > 0 ? token : null;
+}
+
 export function unary<Client, Req, Res>(
   client: Client,
   method: UnaryMethod<Req, Res>,
@@ -374,6 +384,16 @@ export function unary<Client, Req, Res>(
   return new Promise((resolve, reject) => {
     method.call(client, request, metadata, callOptions, (err, res) => {
       if (err) {
+        if (
+          err.code === grpcStatus.UNAUTHENTICATED ||
+          (err.code === grpcStatus.PERMISSION_DENIED &&
+            err.details === MUST_CHANGE_PASSWORD_MESSAGE)
+        ) {
+          const token = extractBearerToken(metadata);
+          if (token !== null) {
+            sessionCache.evict(token);
+          }
+        }
         reject(err);
       } else if (res === undefined) {
         reject(new InvalidResponseError("gRPC call returned no response"));

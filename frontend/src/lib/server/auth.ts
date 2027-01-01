@@ -28,14 +28,18 @@ import type { Duration } from "$lib/proto/google/protobuf/duration";
 import type { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import type { PasskeyEnrollment } from "$lib/step-up";
 import { admin, authMetadata, describeGrpcError, invariant, unary } from "$lib/server/grpc";
+import {
+  MUST_CHANGE_PASSWORD_MESSAGE,
+  sessionCache,
+  type WhoAmIResult,
+} from "$lib/server/session-cache";
 import { timestampToIso } from "$lib/server/proto";
 import { redirect, type Cookies } from "@sveltejs/kit";
 
 export const SESSION_COOKIE = "garimpo_session";
 export const SESSION_MAX_AGE_SECONDS = 60 * 60 * 8;
 export const ADMIN_TIMEOUT_MS = 30_000;
-export const MUST_CHANGE_PASSWORD_MESSAGE =
-  "the password is the one the admin was made with: change it first";
+export { MUST_CHANGE_PASSWORD_MESSAGE, type WhoAmIResult };
 export const TOTP_ON_MESSAGE = "TOTP is on: remove it to enrol again";
 export {
   GRANT_PERMISSION_METHOD,
@@ -77,11 +81,6 @@ export type SecondFactorParseResult =
 
 export type SessionCookieState =
   { state: "absent" } | { state: "valid"; token: string } | { state: "malformed" };
-
-export type WhoAmIResult =
-  | { status: "authenticated"; publicId: string; totpEnabled: boolean }
-  | { status: "must_change_password" }
-  | { status: "unauthenticated" };
 
 export interface PasskeySummary {
   name: string;
@@ -569,6 +568,10 @@ export async function whoAmI(token: string): Promise<WhoAmIResult> {
   }
 }
 
+export function whoAmICached(token: string): Promise<WhoAmIResult> {
+  return sessionCache.lookup(token, whoAmI);
+}
+
 export async function signIn(
   email: string,
   password: string,
@@ -585,6 +588,8 @@ export async function signIn(
     },
     { timeoutMs: ADMIN_TIMEOUT_MS },
   );
+  // Sign-in replaces the previous session, but the reply does not identify it.
+  sessionCache.clear();
   invariant(response.sessionToken.length > 0, "SignIn returned an empty session_token");
   return response;
 }
@@ -597,6 +602,7 @@ export async function openNoLoginSession(): Promise<string> {
     {},
     { timeoutMs: ADMIN_TIMEOUT_MS },
   );
+  sessionCache.clear();
   invariant(
     SESSION_TOKEN_PATTERN.test(response.sessionToken),
     "OpenNoLoginSession must return a base64url session_token",
@@ -605,13 +611,14 @@ export async function openNoLoginSession(): Promise<string> {
 }
 
 export async function signOut(token: string): Promise<void> {
+  sessionCache.evict(token);
   const client = admin();
   await unary(
     client,
     client.signOut,
     {},
     { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-  );
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function changePassword(
@@ -630,7 +637,7 @@ export async function changePassword(
       secondFactor: toProtoSecondFactor(secondFactor),
     },
     { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-  );
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function enrolTotp(token: string): Promise<TotpEnrollment> {
@@ -656,7 +663,7 @@ export async function confirmTotp(
     client.confirmTotp,
     { password, totpCode },
     { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-  );
+  ).finally(() => sessionCache.evict(token));
   return response.recoveryCodes;
 }
 
@@ -680,7 +687,7 @@ export async function removeTotp(token: string, proof: StepUpProof): Promise<voi
     client.removeTotp,
     { proof },
     { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-  );
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function listPasskeys(token: string): Promise<PasskeySummary[]> {
@@ -739,7 +746,7 @@ export async function finishAddPasskey(
   await unary(client, client.finishAddPasskey, request, {
     metadata: authMetadata(token),
     timeoutMs: ADMIN_TIMEOUT_MS,
-  });
+  }).finally(() => sessionCache.evict(token));
 }
 
 export async function removePasskey(
@@ -753,7 +760,7 @@ export async function removePasskey(
     client.removePasskey,
     { credentialId, proof },
     { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-  );
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function beginPasskeySignIn(): Promise<BeginPasskeySignInResponse> {
@@ -771,6 +778,7 @@ export async function finishPasskeySignIn(
     { assertion },
     { timeoutMs: ADMIN_TIMEOUT_MS },
   );
+  sessionCache.clear();
   invariant(response.sessionToken.length > 0, "FinishPasskeySignIn returned an empty token");
   return response;
 }
@@ -866,7 +874,7 @@ export async function grantPermission(
       proof,
     },
     { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-  );
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function revokePermission(
@@ -888,7 +896,7 @@ export async function revokePermission(
       proof,
     },
     { metadata: authMetadata(token), timeoutMs: ADMIN_TIMEOUT_MS },
-  );
+  ).finally(() => sessionCache.evict(token));
 }
 
 export async function listPermissions(

@@ -593,7 +593,7 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
 
 pub(crate) async fn run_nix_capture(
     nix_binary: &str,
-    args: &[String],
+    args: &[impl AsRef<std::ffi::OsStr>],
     cwd: &std::path::Path,
     env: &[(String, String)],
     max_stdout: usize,
@@ -649,6 +649,56 @@ pub(crate) async fn run_nix_capture(
     }
 }
 
+#[derive(Clone, Copy)]
+enum NixQuery {
+    EvalChecks { impure: bool, expression: &'static str },
+    BuildOutputs { impure: bool },
+    Closure,
+    DumpPath,
+}
+
+fn build_nix_args<'a>(
+    query: NixQuery,
+    store_uri: Option<&'a str>,
+    positional: &'a [String],
+) -> Vec<&'a str> {
+    assert_ne!(positional.len(), 0);
+    let (flags, impure, apply): (&[&str], _, _) = match query {
+        NixQuery::EvalChecks { impure, expression } => (
+            &["nix-command flakes", "eval", "--json", "--no-write-lock-file"],
+            impure,
+            Some(expression),
+        ),
+        NixQuery::BuildOutputs { impure } => {
+            (&["nix-command flakes", "path-info", "--json", "--no-write-lock-file"], impure, None)
+        },
+        NixQuery::Closure => (&["nix-command", "path-info", "--recursive", "--json"], false, None),
+        NixQuery::DumpPath => (&["nix-command", "store", "dump-path"], false, None),
+    };
+    let capacity = 2
+        + flags.len()
+        + usize::from(impure)
+        + store_uri.map_or(0, |_| 2)
+        + apply.map_or(0, |_| 2)
+        + positional.len();
+    let mut args = Vec::with_capacity(capacity);
+    args.push("--extra-experimental-features");
+    args.extend_from_slice(flags);
+    if impure {
+        args.push("--impure");
+    }
+    if let Some(uri) = store_uri {
+        args.extend(["--store", uri]);
+    }
+    if let Some(expression) = apply {
+        args.extend(["--apply", expression]);
+    }
+    args.push("--");
+    args.extend(positional.iter().map(String::as_str));
+    assert_eq!(args.len(), capacity);
+    args
+}
+
 pub async fn discover_output_paths(
     source: &std::path::Path,
     command: &[String],
@@ -695,24 +745,11 @@ pub async fn discover_output_paths(
             } else {
                 (format!("{flake_ref}#checks.{target_system}"), CHECKS_OUTPUTS_APPLY_EXPR)
             };
-            let mut args = vec![
-                "--extra-experimental-features".to_owned(),
-                "nix-command flakes".to_owned(),
-                "eval".to_owned(),
-                "--json".to_owned(),
-                "--no-write-lock-file".to_owned(),
-            ];
-            if invocation.impure {
-                args.push("--impure".to_owned());
-            }
-            if let Some(store_uri) = &invocation.store_uri {
-                args.push("--store".to_owned());
-                args.push(store_uri.clone());
-            }
-            args.push("--apply".to_owned());
-            args.push(expr.to_owned());
-            args.push("--".to_owned());
-            args.push(attr);
+            let args = build_nix_args(
+                NixQuery::EvalChecks { impure: invocation.impure, expression: expr },
+                invocation.store_uri.as_deref(),
+                std::slice::from_ref(&attr),
+            );
 
             let (status, stdout, stderr) = run_nix_capture(
                 &invocation.nix_binary,
@@ -771,22 +808,11 @@ pub async fn discover_output_paths(
                 );
             }
             if paths.is_empty() && !installables.is_empty() {
-                let mut args = vec![
-                    "--extra-experimental-features".to_owned(),
-                    "nix-command flakes".to_owned(),
-                    "path-info".to_owned(),
-                    "--json".to_owned(),
-                    "--no-write-lock-file".to_owned(),
-                ];
-                if invocation.impure {
-                    args.push("--impure".to_owned());
-                }
-                if let Some(store_uri) = &invocation.store_uri {
-                    args.push("--store".to_owned());
-                    args.push(store_uri.clone());
-                }
-                args.push("--".to_owned());
-                args.extend(installables.iter().cloned());
+                let args = build_nix_args(
+                    NixQuery::BuildOutputs { impure: invocation.impure },
+                    invocation.store_uri.as_deref(),
+                    installables,
+                );
                 let (status, stdout, stderr) = run_nix_capture(
                     &invocation.nix_binary,
                     &args,
@@ -842,19 +868,7 @@ pub async fn query_closure_info(
         if shutdown.is_cancelled() {
             return Err("cancelled by worker shutdown".to_owned());
         }
-        let mut args = vec![
-            "--extra-experimental-features".to_owned(),
-            "nix-command".to_owned(),
-            "path-info".to_owned(),
-            "--recursive".to_owned(),
-            "--json".to_owned(),
-        ];
-        if let Some(store_uri) = &invocation.store_uri {
-            args.push("--store".to_owned());
-            args.push(store_uri.clone());
-        }
-        args.push("--".to_owned());
-        args.extend(batch.iter().cloned());
+        let args = build_nix_args(NixQuery::Closure, invocation.store_uri.as_deref(), batch);
 
         let (status, stdout, stderr) = run_nix_capture(
             &invocation.nix_binary,
@@ -1166,6 +1180,23 @@ fn compress_nar_blocking(
     Ok(CompressedNar { temp_file: file_guard, file_sha256, file_size })
 }
 
+async fn select_until_shutdown_or_deadline<T>(
+    shutdown: &tokio_util::sync::CancellationToken,
+    deadline: tokio::time::Instant,
+    store_path: &str,
+    phase: &str,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Err(CANCELLED_ERROR.to_owned()),
+        () = tokio::time::sleep_until(deadline) => {
+            Err(format!("{store_path}: {phase} timed out"))
+        },
+        res = future => Ok(res),
+    }
+}
+
 async fn abort_dump_and_compress(
     chunk_tx: tokio::sync::mpsc::Sender<CompressChunk>,
     child: &mut tokio::process::Child,
@@ -1192,13 +1223,11 @@ async fn dump_and_compress(
     assert!(info.nar_size > 0);
     assert!(info.nar_size <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
 
+    let args =
+        build_nix_args(NixQuery::DumpPath, store_uri, std::slice::from_ref(&info.store_path));
     let mut command = tokio::process::Command::new(nix_binary);
-    command.args(["--extra-experimental-features", "nix-command", "store", "dump-path"]);
-    if let Some(uri) = store_uri {
-        command.args(["--store", uri]);
-    }
     command
-        .args(["--", &info.store_path])
+        .args(args)
         .env_clear()
         .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
         .stdin(std::process::Stdio::null())
@@ -1238,17 +1267,20 @@ async fn dump_and_compress(
     let mut dumped_bytes: u64 = 0;
     let mut compressor_closed_early = false;
     loop {
-        let read_res = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
+        let read_res = match select_until_shutdown_or_deadline(
+            shutdown,
+            deadline,
+            &info.store_path,
+            "nix store dump-path",
+            stdout_pipe.read(&mut buffer),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(error) => {
                 abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
-                return Err("cancelled by worker shutdown".to_owned());
+                return Err(error);
             },
-            () = tokio::time::sleep_until(deadline) => {
-                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
-                return Err(format!("{}: nix store dump-path timed out", info.store_path));
-            },
-            res = stdout_pipe.read(&mut buffer) => res,
         };
         let count = match read_res {
             Ok(0) => break,
@@ -1267,17 +1299,20 @@ async fn dump_and_compress(
                 info.store_path
             ));
         }
-        let sent = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
+        let sent = match select_until_shutdown_or_deadline(
+            shutdown,
+            deadline,
+            &info.store_path,
+            "compressing NAR",
+            chunk_tx.send(CompressChunk::Data(buffer[..count].to_vec())),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(error) => {
                 abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
-                return Err("cancelled by worker shutdown".to_owned());
+                return Err(error);
             },
-            () = tokio::time::sleep_until(deadline) => {
-                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
-                return Err(format!("{}: compressing NAR timed out", info.store_path));
-            },
-            res = chunk_tx.send(CompressChunk::Data(buffer[..count].to_vec())) => res,
         };
         if sent.is_err() {
             compressor_closed_early = true;
@@ -1287,39 +1322,42 @@ async fn dump_and_compress(
     drop(stdout_pipe);
 
     if !compressor_closed_early {
-        let finished = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
+        let finished = match select_until_shutdown_or_deadline(
+            shutdown,
+            deadline,
+            &info.store_path,
+            "finalizing compressed NAR",
+            chunk_tx.send(CompressChunk::Finish),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(error) => {
                 abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
-                return Err("cancelled by worker shutdown".to_owned());
+                return Err(error);
             },
-            () = tokio::time::sleep_until(deadline) => {
-                abort_dump_and_compress(chunk_tx, &mut child, group, stderr_task, compressor).await;
-                return Err(format!("{}: finalizing compressed NAR timed out", info.store_path));
-            },
-            res = chunk_tx.send(CompressChunk::Finish) => res,
         };
         drop(finished);
     }
     drop(chunk_tx);
 
-    let status = tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {
+    let status = match select_until_shutdown_or_deadline(
+        shutdown,
+        deadline,
+        &info.store_path,
+        "waiting for nix store dump-path",
+        child.wait(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(error) => {
             kill_and_reap(&mut child, group).await;
             stderr_task.abort();
             drop(stderr_task.await);
             drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
-            return Err("cancelled by worker shutdown".to_owned());
+            return Err(error);
         },
-        () = tokio::time::sleep_until(deadline) => {
-            kill_and_reap(&mut child, group).await;
-            stderr_task.abort();
-            drop(stderr_task.await);
-            drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
-            return Err(format!("{}: waiting for nix store dump-path timed out", info.store_path));
-        },
-        res = child.wait() => res,
     };
     let status = status.map_err(|error| {
         format!("{}: waiting for nix store dump-path: {error}", info.store_path)
@@ -1339,18 +1377,19 @@ async fn dump_and_compress(
     }
 
     let mut compressor = compressor;
-    tokio::select! {
-        biased;
-        () = shutdown.cancelled() => {
+    match select_until_shutdown_or_deadline(
+        shutdown,
+        deadline,
+        &info.store_path,
+        "finalizing compressed NAR",
+        &mut compressor,
+    )
+    .await
+    {
+        Ok(res) => res.map_err(|error| format!("NAR dump/compress task failed: {error}"))?,
+        Err(error) => {
             drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
-            Err("cancelled by worker shutdown".to_owned())
-        },
-        () = tokio::time::sleep_until(deadline) => {
-            drop(tokio::time::timeout(COMPRESSOR_CLEANUP_WAIT, compressor).await);
-            Err(format!("{}: finalizing compressed NAR timed out", info.store_path))
-        },
-        res = &mut compressor => {
-            res.map_err(|error| format!("NAR dump/compress task failed: {error}"))?
+            Err(error)
         },
     }
 }
@@ -3481,5 +3520,122 @@ mod tests {
             release_timeout.send(()).unwrap();
             blocker_timeout.await.unwrap();
         });
+    }
+
+    #[test]
+    fn build_nix_args_preserves_exact_flag_and_positional_order() {
+        let attribute = [".#checks.x86_64-linux".to_owned()];
+        let eval_args = super::build_nix_args(
+            super::NixQuery::EvalChecks { impure: true, expression: "x: x" },
+            Some("local?root=/tmp/store"),
+            &attribute,
+        );
+        assert_eq!(
+            eval_args,
+            [
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "eval",
+                "--json",
+                "--no-write-lock-file",
+                "--impure",
+                "--store",
+                "local?root=/tmp/store",
+                "--apply",
+                "x: x",
+                "--",
+                ".#checks.x86_64-linux",
+            ]
+        );
+
+        let installables = [".#a".to_owned(), "--impure".to_owned()];
+        let build_args = super::build_nix_args(
+            super::NixQuery::BuildOutputs { impure: false },
+            None,
+            &installables,
+        );
+        assert_eq!(
+            build_args,
+            [
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "path-info",
+                "--json",
+                "--no-write-lock-file",
+                "--",
+                ".#a",
+                "--impure",
+            ]
+        );
+
+        let batch = ["/nix/store/11111111111111111111111111111111-a".to_owned()];
+        let closure_args = super::build_nix_args(super::NixQuery::Closure, Some("daemon"), &batch);
+        assert_eq!(
+            closure_args,
+            [
+                "--extra-experimental-features",
+                "nix-command",
+                "path-info",
+                "--recursive",
+                "--json",
+                "--store",
+                "daemon",
+                "--",
+                "/nix/store/11111111111111111111111111111111-a",
+            ]
+        );
+
+        let path = ["/nix/store/22222222222222222222222222222222-b".to_owned()];
+        let dump_args = super::build_nix_args(super::NixQuery::DumpPath, None, &path);
+        assert_eq!(
+            dump_args,
+            [
+                "--extra-experimental-features",
+                "nix-command",
+                "store",
+                "dump-path",
+                "--",
+                "/nix/store/22222222222222222222222222222222-b",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn select_until_shutdown_or_deadline_handles_completion_shutdown_and_timeout() {
+        let store_path = "/nix/store/11111111111111111111111111111111-demo";
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let completed = super::select_until_shutdown_or_deadline(
+            &shutdown,
+            deadline,
+            store_path,
+            "nix store dump-path",
+            async { 42_u32 },
+        )
+        .await;
+        assert_eq!(completed, Ok(42));
+
+        let timeout_err = super::select_until_shutdown_or_deadline(
+            &shutdown,
+            deadline,
+            store_path,
+            "finalizing compressed NAR",
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!(timeout_err, Err(format!("{store_path}: finalizing compressed NAR timed out")));
+
+        let ready = || {
+            super::select_until_shutdown_or_deadline(
+                &shutdown,
+                deadline,
+                store_path,
+                "compressing NAR",
+                std::future::ready(()),
+            )
+        };
+        assert_eq!(ready().await, Err(format!("{store_path}: compressing NAR timed out")));
+        shutdown.cancel();
+        assert_eq!(ready().await, Err(super::CANCELLED_ERROR.to_owned()));
     }
 }

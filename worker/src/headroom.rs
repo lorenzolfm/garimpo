@@ -35,6 +35,8 @@ struct SamplerState {
 }
 
 pub struct HeadroomSampler {
+    #[cfg(feature = "testing")]
+    test_memory_available_mib: Option<u32>,
     host_cores: u32,
     nix_daemon_cgroup: Option<std::path::PathBuf>,
     nix_daemon_observer: Option<std::path::PathBuf>,
@@ -86,6 +88,8 @@ impl HeadroomSampler {
         });
         Self {
             host_cores,
+            #[cfg(feature = "testing")]
+            test_memory_available_mib: None,
             nix_daemon_cgroup: resolved_nix_cgroup,
             nix_daemon_observer: None,
             owner_active_cmd,
@@ -154,7 +158,25 @@ impl HeadroomSampler {
         }
     }
 
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_test_memory(mut self, memory_mib: u32) -> Self {
+        assert!(memory_mib <= MEMORY_MIB_MAX);
+        self.test_memory_available_mib = Some(memory_mib);
+        self
+    }
+
     pub async fn node_pressure(&self) -> crate::pressure::Readings {
+        #[cfg(feature = "testing")]
+        if let Some(memory_mib) = self.test_memory_available_mib {
+            return [
+                (crate::pressure::Signal::MemoryAvailable, memory_mib.into()),
+                (crate::pressure::Signal::MemoryStall, 0.into()),
+                (crate::pressure::Signal::CpuStall, 0.into()),
+                (crate::pressure::Signal::IoStall, 0.into()),
+                (crate::pressure::Signal::Load, 0.into()),
+            ]
+            .into();
+        }
         if cfg!(target_os = "macos") {
             macos_pressure(self.host_cores).await
         } else {
@@ -209,6 +231,13 @@ impl HeadroomSampler {
         &self,
         gate_veto: Option<&crate::gate::GateVeto>,
     ) -> Option<crate::proto::WorkerHeadroomReport> {
+        #[cfg(feature = "testing")]
+        if let Some(memory_mib) = self.test_memory_available_mib {
+            return Some(crate::proto::WorkerHeadroomReport {
+                memory_available_mib: Some(memory_mib),
+                ..Default::default()
+            });
+        }
         let owner_override = match self.owner_active_cmd.as_deref() {
             Some(cmd) => OwnerPresenceOverride::Fixed(run_owner_active_cmd(cmd).await),
             None => OwnerPresenceOverride::Auto,
@@ -1088,21 +1117,18 @@ fn parse_macos_loadavg_cores_free(host_cores: u32, text: &str) -> Option<u32> {
 }
 
 async fn macos_owner_active() -> Option<bool> {
-    let output = tokio::time::timeout(
-        OWNER_CMD_TIMEOUT,
-        tokio::process::Command::new("ioreg")
-            .args(["-c", "IOHIDSystem"])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_macos_hid_owner_active(&String::from_utf8_lossy(&output.stdout))
+    let (power, hid) = tokio::join!(
+        crate::macos_power::check_power_state(),
+        crate::macos_power::ioreg("IOHIDSystem"),
+    );
+    combine_macos_owner_active(power, hid.as_deref().and_then(parse_macos_hid_owner_active))
+}
+
+fn combine_macos_owner_active(
+    power: crate::macos_power::MacosPowerState,
+    hid_owner_active: Option<bool>,
+) -> Option<bool> {
+    if power.allows_admission() { hid_owner_active } else { None }
 }
 
 fn parse_macos_hid_owner_active(text: &str) -> Option<bool> {
@@ -1751,5 +1777,42 @@ Pages speculative:                         2768.
         assert_eq!(user_readings[&crate::pressure::Signal::IoStall].value, 0);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn macos_owner_active_treats_dark_wake_as_unavailable_not_away() {
+        let idle_hid = "  |   \"HIDIdleTime\" = 900000000000\n";
+        let active_hid = "  |   \"HIDIdleTime\" = 10000000000\n";
+        let hid_away = super::parse_macos_hid_owner_active(idle_hid);
+        let hid_present = super::parse_macos_hid_owner_active(active_hid);
+        assert_eq!(hid_away, Some(false));
+        assert_eq!(hid_present, Some(true));
+
+        assert_eq!(
+            super::combine_macos_owner_active(
+                crate::macos_power::MacosPowerState::FullWake,
+                hid_away
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            super::combine_macos_owner_active(
+                crate::macos_power::MacosPowerState::FullWake,
+                hid_present
+            ),
+            Some(true)
+        );
+        for non_wake in [
+            crate::macos_power::MacosPowerState::DarkWake,
+            crate::macos_power::MacosPowerState::Sleeping,
+            crate::macos_power::MacosPowerState::Unknown,
+        ] {
+            assert_eq!(super::combine_macos_owner_active(non_wake, hid_away), None, "{non_wake:?}");
+            assert_eq!(
+                super::combine_macos_owner_active(non_wake, hid_present),
+                None,
+                "{non_wake:?}"
+            );
+        }
     }
 }

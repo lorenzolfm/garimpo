@@ -526,61 +526,6 @@ pub(crate) fn tools_list_json(scope: database::types::mcp::McpTokenScope) -> ser
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListProjectsArgs {
-    #[serde(default)]
-    include_disabled: bool,
-    after: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListRunsArgs {
-    project: Option<String>,
-    branch: Option<String>,
-    state: Option<String>,
-    before_id: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GetRunArgs {
-    run_id: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JobLogArgs {
-    #[serde(default)]
-    timestamps: bool,
-    job_id: String,
-    start_byte: Option<u64>,
-    max_bytes: Option<u64>,
-    tail_bytes: Option<u64>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListWorkersArgs {
-    #[serde(default)]
-    online_only: bool,
-    #[serde(default)]
-    include_revoked: bool,
-    after_id: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ListCrashesArgs {
-    project: Option<String>,
-    before_id: Option<i64>,
-    limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ListSchedulesArgs {
     project: Option<String>,
     capacity_unit: Option<String>,
@@ -618,47 +563,6 @@ struct ListInsightsArgs {
     state: Option<String>,
     before_id: Option<i64>,
     limit: Option<u32>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateScheduleArgs {
-    project: String,
-    kind: String,
-    capacity_unit: String,
-    days_of_week: i16,
-    start_minute_of_day: i16,
-    time_zone: String,
-    duration_seconds: i32,
-    #[serde(default = "default_true")]
-    enabled: bool,
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BookSlotArgs {
-    project: String,
-    kind: String,
-    capacity_unit: String,
-    starts_at: String,
-    ends_at: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CancelSlotArgs {
-    slot_id: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetScheduleEnabledArgs {
-    public_id: String,
-    enabled: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1419,14 +1323,6 @@ fn parse_survivors_per_run(
     })
 }
 
-pub(crate) fn parse_rfc3339_timestamp(
-    field: &'static str,
-    raw: &str,
-) -> Result<time::OffsetDateTime, String> {
-    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
-        .map_err(|error| format!("{field} must be a valid RFC 3339 timestamp: {error}"))
-}
-
 fn format_sha256_hex(digest: &database::types::Sha256Digest) -> String {
     use std::fmt::Write as _;
 
@@ -1441,35 +1337,17 @@ fn format_sha256_hex(digest: &database::types::Sha256Digest) -> String {
 pub(crate) fn parse_page_limit(
     raw: Option<u32>,
 ) -> Result<features::mcp::PageLimit, ToolCallError> {
-    let max = features::mcp::PAGE_LIMIT_MAX;
-    let Some(n) = raw else {
-        return Ok(features::mcp::PageLimit::DEFAULT);
-    };
-    u16::try_from(n)
-        .ok()
-        .and_then(features::mcp::PageLimit::try_new)
-        .ok_or_else(|| ToolCallError::InvalidArguments(format!("limit must be in 1..={max}")))
+    features::mcp::protocol::parse_page_limit(raw).map_err(ToolCallError::InvalidArguments)
 }
 
 pub(crate) fn parse_project_filter(
     raw: &str,
 ) -> Result<features::mcp::ProjectFilter, ToolCallError> {
-    if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
-        return Ok(features::mcp::ProjectFilter::PublicId(public_id));
-    }
-    raw.parse::<database::types::ProjectSlug>().map(features::mcp::ProjectFilter::Slug).map_err(
-        |error| {
-            ToolCallError::InvalidArguments(format!("project must be a slug or UUIDv7: {error}"))
-        },
-    )
+    features::mcp::protocol::parse_project_filter(raw).map_err(ToolCallError::InvalidArguments)
 }
 
 fn parse_branch_ref(raw: &str) -> Result<database::types::GitRefName, ToolCallError> {
-    let candidate =
-        if raw.starts_with("refs/") { raw.to_owned() } else { format!("refs/heads/{raw}") };
-    candidate
-        .parse::<database::types::GitRefName>()
-        .map_err(|error| ToolCallError::InvalidArguments(format!("branch: {error}")))
+    features::mcp::protocol::parse_branch_ref(raw).map_err(ToolCallError::InvalidArguments)
 }
 
 pub(crate) fn parse_args<T: serde::de::DeserializeOwned>(
@@ -1479,28 +1357,13 @@ pub(crate) fn parse_args<T: serde::de::DeserializeOwned>(
         .map_err(|error| ToolCallError::InvalidArguments(format!("invalid arguments: {error}")))
 }
 
-fn parse_write_args<T: serde::de::DeserializeOwned>(
-    arguments: &serde_json::Value,
-) -> Result<T, Option<String>> {
-    serde_json::from_value(arguments.clone()).map_err(|error| Some(error.to_string()))
-}
-
-fn parse_write_project(raw: &str) -> Result<features::mcp::ProjectFilter, Option<String>> {
-    parse_project_filter(raw).map_err(|error| match error {
-        ToolCallError::InvalidArguments(message) => Some(message),
-        _ => None,
-    })
-}
-
 fn parse_optional_positive_id<Id: TryFrom<i64, Error = database::types::NotPositive>>(
     raw: Option<i64>,
     field: &'static str,
 ) -> Result<Option<Id>, ToolCallError> {
-    raw.map(|value| {
-        Id::try_from(value)
-            .map_err(|_| ToolCallError::InvalidArguments(format!("{field} must be positive")))
-    })
-    .transpose()
+    raw.map(|value| features::mcp::protocol::parse_positive_id(value, field))
+        .transpose()
+        .map_err(ToolCallError::InvalidArguments)
 }
 
 pub(crate) fn encode_output(output: impl serde::Serialize) -> serde_json::Value {
@@ -1508,81 +1371,18 @@ pub(crate) fn encode_output(output: impl serde::Serialize) -> serde_json::Value 
         .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}"))
 }
 
-fn parse_uuid_or_id<Id: TryFrom<i64, Error = database::types::NotPositive>, Out>(
-    raw: &str,
-    field: &'static str,
-    from_uuid: fn(database::types::Uuidv7) -> Out,
-    from_id: fn(Id) -> Out,
-) -> Result<Out, ToolCallError> {
-    if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
-        return Ok(from_uuid(public_id));
-    }
-    if let Ok(id_num) = raw.parse::<i64>()
-        && let Ok(id) = Id::try_from(id_num)
-    {
-        return Ok(from_id(id));
-    }
-    Err(ToolCallError::InvalidArguments(format!(
-        "{field} must be a UUIDv7 public_id or a positive integer id"
-    )))
-}
-
 fn parse_run_lookup(raw: &str) -> Result<features::mcp::RunLookup, ToolCallError> {
-    parse_uuid_or_id(
-        raw,
-        "run_id",
-        features::mcp::RunLookup::PublicId,
-        features::mcp::RunLookup::Id,
-    )
+    features::mcp::protocol::parse_run_lookup(raw).map_err(ToolCallError::InvalidArguments)
 }
 
 fn parse_job_lookup(raw: &str) -> Result<features::mcp::JobLookup, ToolCallError> {
-    parse_uuid_or_id(
-        raw,
-        "job_id",
-        features::mcp::JobLookup::PublicId,
-        features::mcp::JobLookup::Id,
-    )
+    features::mcp::protocol::parse_job_lookup(raw).map_err(ToolCallError::InvalidArguments)
 }
 
-fn parse_positive_bytes(
-    value: u64,
-    field: &'static str,
-) -> Result<std::num::NonZeroUsize, ToolCallError> {
-    if value == 0 {
-        return Err(ToolCallError::InvalidArguments(format!("{field} must be at least 1")));
-    }
-    let narrowed = usize::try_from(value).unwrap_or(usize::MAX);
-    Ok(std::num::NonZeroUsize::new(narrowed)
-        .unwrap_or_else(|| unreachable!("non-zero u64 narrowed to usize is non-zero")))
-}
-
-fn parse_job_log_request(args: &JobLogArgs) -> Result<features::mcp::JobLogRequest, ToolCallError> {
-    if args.start_byte.is_some() && args.tail_bytes.is_some() {
-        return Err(ToolCallError::InvalidArguments(
-            "start_byte and tail_bytes cannot be used together".to_owned(),
-        ));
-    }
-    if args.tail_bytes.is_some() && args.max_bytes.is_some() {
-        return Err(ToolCallError::InvalidArguments(
-            "tail_bytes and max_bytes cannot be used together".to_owned(),
-        ));
-    }
-    if let Some(start_byte) = args.start_byte {
-        let max_bytes = match args.max_bytes {
-            None => features::mcp::JOB_LOG_BYTES_DEFAULT,
-            Some(n) => parse_positive_bytes(n, "max_bytes")?,
-        };
-        Ok(features::mcp::JobLogRequest::Range { start_byte, max_bytes })
-    } else if let Some(n) = args.tail_bytes {
-        let max_bytes = parse_positive_bytes(n, "tail_bytes")?;
-        Ok(features::mcp::JobLogRequest::Tail { max_bytes })
-    } else if let Some(n) = args.max_bytes {
-        let max_bytes = parse_positive_bytes(n, "max_bytes")?;
-        Ok(features::mcp::JobLogRequest::Tail { max_bytes })
-    } else {
-        Ok(features::mcp::JobLogRequest::Tail { max_bytes: features::mcp::JOB_LOG_BYTES_DEFAULT })
-    }
+fn parse_job_log_request(
+    args: &features::mcp::protocol::JobLogArgs,
+) -> Result<features::mcp::JobLogRequest, ToolCallError> {
+    features::mcp::protocol::parse_job_log_request(args).map_err(ToolCallError::InvalidArguments)
 }
 
 fn map_earlier_attempt(
@@ -1706,7 +1506,7 @@ async fn execute_json(
     match kind {
         ToolKind::Write(_) | ToolKind::Inbox(_) => unreachable!("already dispatched"),
         ToolKind::ListProjects => {
-            let args: ListProjectsArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::ListProjectsArgs = parse_args(arguments)?;
             let after = parse_optional_positive_id(args.after, "after")?;
             let limit = parse_page_limit(args.limit)?;
             let page = features::mcp::list_projects(pool, args.include_disabled, after, limit)
@@ -1752,7 +1552,7 @@ async fn execute_json(
             Ok(encode_output(output))
         },
         ToolKind::ListRuns => {
-            let args: ListRunsArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::ListRunsArgs = parse_args(arguments)?;
             let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let ref_name = args.branch.as_deref().map(parse_branch_ref).transpose()?;
             let state = args
@@ -1788,7 +1588,7 @@ async fn execute_json(
             }
         },
         ToolKind::GetRun => {
-            let args: GetRunArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::GetRunArgs = parse_args(arguments)?;
             let lookup = parse_run_lookup(&args.run_id)?;
             match features::mcp::get_run(pool, lookup).await.map_err(ToolCallError::Database)? {
                 features::mcp::GetRunOutcome::NotFound => {
@@ -1934,7 +1734,7 @@ async fn execute_json(
             }
         },
         ToolKind::JobLog => {
-            let args: JobLogArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::JobLogArgs = parse_args(arguments)?;
             let lookup = parse_job_lookup(&args.job_id)?;
             let request = parse_job_log_request(&args)?;
             match features::mcp::job_log(pool, lookup, request, args.timestamps)
@@ -1951,17 +1751,12 @@ async fn execute_json(
             }
         },
         ToolKind::ListWorkers => {
-            let args: ListWorkersArgs = parse_args(arguments)?;
-            let visibility = match (args.online_only, args.include_revoked) {
-                (true, true) => {
-                    return Err(ToolCallError::InvalidArguments(
-                        "online_only and include_revoked cannot both be true".to_owned(),
-                    ));
-                },
-                (true, false) => features::mcp::WorkerVisibility::OnlineOnly,
-                (false, false) => features::mcp::WorkerVisibility::NonRevoked,
-                (false, true) => features::mcp::WorkerVisibility::All,
-            };
+            let args: features::mcp::protocol::ListWorkersArgs = parse_args(arguments)?;
+            let visibility = features::mcp::protocol::parse_worker_visibility(
+                args.online_only,
+                args.include_revoked,
+            )
+            .map_err(ToolCallError::InvalidArguments)?;
             let after_id = parse_optional_positive_id(args.after_id, "after_id")?;
             let limit = parse_page_limit(args.limit)?;
             let page = features::mcp::list_workers(pool, visibility, after_id, limit)
@@ -2107,7 +1902,7 @@ async fn execute_json(
             Ok(encode_output(output))
         },
         ToolKind::ListCrashes => {
-            let args: ListCrashesArgs = parse_args(arguments)?;
+            let args: features::mcp::protocol::ListCrashesArgs = parse_args(arguments)?;
             let project = args.project.as_deref().map(parse_project_filter).transpose()?;
             let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
@@ -2378,7 +2173,8 @@ async fn execute_json(
                         insights: insights
                             .into_iter()
                             .map(|row| {
-                                let github_issue_number = row.github_issue_number.map(|n| *n);
+                                let github_issue_number =
+                                    row.insight.github_issue_number.map(|n| *n);
                                 let github_issue_url = github_issue_number.map(|number| {
                                     format!(
                                         "https://github.com/{}/{}/issues/{number}",
@@ -2388,50 +2184,62 @@ async fn execute_json(
                                 });
                                 let title = features::insights::shown_title(
                                     &row.project_slug,
-                                    row.title.as_str(),
+                                    row.insight.title.as_str(),
                                 );
                                 McpInsightOutput {
-                                    id: *row.id,
-                                    public_id: row.public_id.to_string(),
+                                    id: *row.insight.id,
+                                    public_id: row.insight.public_id.to_string(),
                                     project_public_id: row.project_public_id.to_string(),
                                     project_slug: row.project_slug.into_string(),
                                     github_owner: row.github_owner.into_string(),
                                     github_repo: row.github_repo.into_string(),
-                                    metric: row.metric.as_str().to_owned(),
-                                    scope_kind: row.scope_kind.as_str().to_owned(),
+                                    metric: row.insight.metric.as_str().to_owned(),
+                                    scope_kind: row.insight.scope_kind.as_str().to_owned(),
                                     scope_value: row
+                                        .insight
                                         .scope_value
                                         .map(database::types::NonEmptyText::into_string),
                                     title,
-                                    action: row.action.as_str().to_owned(),
-                                    status: row.state.as_str().to_owned(),
-                                    baseline_value: row.baseline_value,
+                                    action: row.insight.action.as_str().to_owned(),
+                                    status: row.insight.state.as_str().to_owned(),
+                                    baseline_value: row.insight.baseline_value,
                                     baseline_window_start: format_timestamp(
-                                        row.baseline_window_start,
+                                        row.insight.baseline_window_start,
                                     ),
-                                    baseline_window_end: format_timestamp(row.baseline_window_end),
-                                    baseline_sample_count: *row.baseline_sample_count,
-                                    current_value: row.result_value,
+                                    baseline_window_end: format_timestamp(
+                                        row.insight.baseline_window_end,
+                                    ),
+                                    baseline_sample_count: *row.insight.baseline_sample_count,
+                                    current_value: row.insight.result_value,
                                     current_window_start: row
+                                        .insight
                                         .result_window_start
                                         .map(format_timestamp),
-                                    current_window_end: row.result_window_end.map(format_timestamp),
-                                    current_sample_count: row.result_sample_count.map(|n| *n),
-                                    threshold_ratio: row.threshold_ratio,
-                                    reflect_window_days: *row.reflect_window_days,
-                                    reflect_min_runs: *row.reflect_min_runs,
+                                    current_window_end: row
+                                        .insight
+                                        .result_window_end
+                                        .map(format_timestamp),
+                                    current_sample_count: row
+                                        .insight
+                                        .result_sample_count
+                                        .map(|n| *n),
+                                    threshold_ratio: row.insight.threshold_ratio,
+                                    reflect_window_days: *row.insight.reflect_window_days,
+                                    reflect_min_runs: *row.insight.reflect_min_runs,
                                     github_issue_number,
                                     github_issue_url,
                                     tracking_started_at: row
+                                        .insight
                                         .tracking_started_at
                                         .map(format_timestamp),
-                                    evaluated_at: row.evaluated_at.map(format_timestamp),
-                                    resolved_at: row.resolved_at.map(format_timestamp),
+                                    evaluated_at: row.insight.evaluated_at.map(format_timestamp),
+                                    resolved_at: row.insight.resolved_at.map(format_timestamp),
                                     resolved_reason: row
+                                        .insight
                                         .resolved_reason
                                         .map(database::types::NonEmptyText::into_string),
-                                    created_at: format_timestamp(row.created_at),
-                                    updated_at: format_timestamp(row.updated_at),
+                                    created_at: format_timestamp(row.insight.created_at),
+                                    updated_at: format_timestamp(row.insight.updated_at),
                                 }
                             })
                             .collect(),
@@ -2453,161 +2261,7 @@ fn parse_write(
     tool: features::mcp::WriteTool,
     arguments: &serde_json::Value,
 ) -> Result<features::mcp::WriteRequest, Option<String>> {
-    match tool {
-        features::mcp::WriteTool::CreateSchedule => {
-            let args: CreateScheduleArgs = parse_write_args(arguments)?;
-            let project = parse_write_project(&args.project)?;
-            let kind = args
-                .kind
-                .parse::<database::types::BatchKind>()
-                .map_err(|error| Some(format!("kind: {error}")))?;
-            let capacity_unit = args
-                .capacity_unit
-                .parse::<database::types::CapacityUnitId>()
-                .map_err(|error| Some(format!("capacity_unit: {error}")))?;
-            let days_of_week = database::types::DaysOfWeekMask::new(args.days_of_week)
-                .map_err(|error| Some(format!("days_of_week: {error}")))?;
-            let start_minute_of_day =
-                database::types::MinuteOfDay::new(args.start_minute_of_day)
-                    .map_err(|error| Some(format!("start_minute_of_day: {error}")))?;
-            let time_zone = args
-                .time_zone
-                .parse::<database::types::IanaTimeZone>()
-                .map_err(|error| Some(format!("time_zone: {error}")))?;
-            let duration_seconds =
-                database::types::ScheduleDurationSeconds::new(args.duration_seconds)
-                    .map_err(|error| Some(format!("duration_seconds: {error}")))?;
-            Ok(features::mcp::WriteRequest::CreateSchedule(Box::new(
-                features::mcp::CreateScheduleWrite {
-                    project,
-                    kind,
-                    capacity_unit,
-                    days_of_week,
-                    start_minute_of_day,
-                    time_zone,
-                    duration_seconds,
-                    enabled: args.enabled,
-                },
-            )))
-        },
-        features::mcp::WriteTool::BookSlot => {
-            let args: BookSlotArgs = parse_write_args(arguments)?;
-            let project = parse_write_project(&args.project)?;
-            let kind = args
-                .kind
-                .parse::<database::types::BatchKind>()
-                .map_err(|error| Some(format!("kind: {error}")))?;
-            let capacity_unit = args
-                .capacity_unit
-                .parse::<database::types::CapacityUnitId>()
-                .map_err(|error| Some(format!("capacity_unit: {error}")))?;
-            let starts_at = parse_rfc3339_timestamp("starts_at", &args.starts_at).map_err(Some)?;
-            let ends_at = parse_rfc3339_timestamp("ends_at", &args.ends_at).map_err(Some)?;
-            let window = features::schedules::TimeWindow::new(starts_at, ends_at)
-                .map_err(|error| Some(error.to_string()))?;
-            Ok(features::mcp::WriteRequest::BookSlot(Box::new(features::mcp::BookSlotWrite {
-                project,
-                kind,
-                capacity_unit,
-                window,
-            })))
-        },
-        features::mcp::WriteTool::CancelSlot => {
-            let args: CancelSlotArgs = parse_write_args(arguments)?;
-            let slot_public_id = args
-                .slot_id
-                .parse::<database::types::Uuidv7>()
-                .map_err(|error| Some(format!("slot_id must be a UUIDv7: {error}")))?;
-            Ok(features::mcp::WriteRequest::CancelSlot(features::mcp::CancelSlotWrite {
-                slot_public_id,
-            }))
-        },
-        features::mcp::WriteTool::SetScheduleEnabled => {
-            let args: SetScheduleEnabledArgs = parse_write_args(arguments)?;
-            let public_id = args
-                .public_id
-                .parse::<database::types::Uuidv7>()
-                .map_err(|error| Some(format!("public_id must be a UUIDv7: {error}")))?;
-            Ok(features::mcp::WriteRequest::SetScheduleEnabled(
-                features::mcp::SetScheduleEnabledWrite { public_id, enabled: args.enabled },
-            ))
-        },
-        features::mcp::WriteTool::TriggerRun
-        | features::mcp::WriteTool::RerunJob
-        | features::mcp::WriteTool::CancelRun
-        | features::mcp::WriteTool::AcknowledgeCrash => {
-            let object = arguments.as_object().ok_or(None)?;
-            let field = |key: &str| object.get(key).and_then(serde_json::Value::as_str).ok_or(None);
-            match tool {
-                features::mcp::WriteTool::TriggerRun
-                    if object.len() == 2
-                        || (object.len() == 3 && object.contains_key("inputs")) =>
-                {
-                    let project = parse_project_filter(field("project")?).map_err(|_| None)?;
-                    let raw = field("ref")?;
-                    let requested = if let Ok(sha) = raw.parse::<database::types::Commit>() {
-                        features::mcp::RequestedRef::Sha(sha)
-                    } else {
-                        let branch = parse_branch_ref(raw).map_err(|_| None)?;
-                        if !branch.as_str().starts_with("refs/heads/") {
-                            return Err(None);
-                        }
-                        features::mcp::RequestedRef::Branch(branch)
-                    };
-                    let mut inputs = std::collections::BTreeMap::new();
-                    if let Some(raw_inputs) = object.get("inputs") {
-                        let map = raw_inputs.as_object().ok_or_else(|| {
-                            Some("inputs must be an object mapping strings to strings".to_owned())
-                        })?;
-                        if map.len() > project_config::DISPATCH_INPUTS_MAX {
-                            return Err(Some(format!(
-                                "{} dispatch inputs exceed maximum {}",
-                                map.len(),
-                                project_config::DISPATCH_INPUTS_MAX
-                            )));
-                        }
-                        let mut raw_bytes: usize = 0;
-                        for (key, value) in map {
-                            let Some(text) = value.as_str() else {
-                                return Err(Some(format!("input '{key}' value must be a string")));
-                            };
-                            raw_bytes =
-                                raw_bytes.saturating_add(key.len()).saturating_add(text.len());
-                            if raw_bytes > project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX {
-                                return Err(Some(format!(
-                                    "dispatch inputs payload exceeds maximum {} bytes",
-                                    project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX
-                                )));
-                            }
-                            inputs.insert(key.clone(), text.to_owned());
-                        }
-                        if let Err(error) =
-                            project_config::validate_raw_dispatch_input_values(&inputs)
-                        {
-                            return Err(Some(error.to_string()));
-                        }
-                    }
-                    Ok(features::mcp::WriteRequest::Trigger(project, requested, inputs))
-                },
-                features::mcp::WriteTool::RerunJob if object.len() == 1 => {
-                    Ok(features::mcp::WriteRequest::Rerun(
-                        parse_job_lookup(field("job_id")?).map_err(|_| None)?,
-                    ))
-                },
-                features::mcp::WriteTool::CancelRun if object.len() == 1 => {
-                    Ok(features::mcp::WriteRequest::Cancel(
-                        parse_run_lookup(field("run_id")?).map_err(|_| None)?,
-                    ))
-                },
-                features::mcp::WriteTool::AcknowledgeCrash if object.len() == 1 => {
-                    Ok(features::mcp::WriteRequest::Acknowledge(
-                        field("artifact_id")?.parse().map_err(|_| None)?,
-                    ))
-                },
-                _ => Err(None),
-            }
-        },
-    }
+    features::mcp::protocol::parse_write_request(tool, arguments)
 }
 
 async fn execute_write(
@@ -2984,26 +2638,39 @@ mod tests {
     }
 
     #[test]
+    fn the_fuzzer_recognizes_each_registered_write_tool() {
+        for spec in super::TOOLS {
+            let expected = match spec.kind {
+                super::ToolKind::Write(tool) => Some(tool),
+                _ => None,
+            };
+            assert_eq!(features::mcp::protocol::parse_write_tool_name(spec.name), expected);
+        }
+        assert_eq!(features::mcp::protocol::parse_write_tool_name("unknown"), None);
+    }
+
+    #[test]
     fn parse_args_and_parse_write_args_preserve_error_prefix_difference() {
         let bad = serde_json::json!({ "unknown": true });
-        match super::parse_args::<super::ListProjectsArgs>(bad.clone()) {
+        match super::parse_args::<features::mcp::protocol::ListProjectsArgs>(bad.clone()) {
             Err(super::ToolCallError::InvalidArguments(message)) => {
                 assert!(message.starts_with("invalid arguments: "), "got {message}");
             },
             _ => panic!("expected InvalidArguments"),
         }
 
-        let write_err = super::parse_write_args::<super::CancelSlotArgs>(&bad)
-            .expect_err("unknown field should fail");
-        let write_message = write_err.expect("write error should include detail");
+        let Err(Some(write_message)) =
+            super::parse_write(features::mcp::WriteTool::CancelSlot, &bad)
+        else {
+            panic!("unknown field should fail with detail");
+        };
         assert!(
             !write_message.starts_with("invalid arguments: "),
             "write error should not include read prefix: {write_message}"
         );
 
-        let project_err = super::parse_write_project("INVALID SLUG!")
-            .expect_err("invalid project should fail")
-            .expect("invalid project should include detail");
+        let project_err = features::mcp::protocol::parse_project_filter("INVALID SLUG!")
+            .expect_err("invalid project should fail");
         assert!(project_err.starts_with("project must be a slug or UUIDv7: "), "got {project_err}");
     }
 

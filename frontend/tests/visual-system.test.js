@@ -155,6 +155,11 @@ describe("PageHeader", () => {
     assert.match(body, /3 open/);
     assert.match(body, /<div[^>]*class="[^"]*\bjustify-start\b[^"]*\bsm:justify-end\b[^"]*"[^>]*>/);
     assert.doesNotMatch(body, /class="[^"]*(?<!sm:)justify-end\b[^"]*"/);
+    const actionsWrapper = /<div class="([^"]*)">(?:\s|<!--.*?-->)*<button>Check now/.exec(body);
+    assert.ok(actionsWrapper);
+    assert.match(actionsWrapper[1], /\bmax-w-full\b/);
+    assert.match(actionsWrapper[1], /\bflex-wrap\b/);
+    assert.doesNotMatch(actionsWrapper[1], /\bshrink-0\b/);
     assert.throws(() => render(PageHeader, { props: { title: "   " } }).body, /title must be/);
     assert.throws(
       () => render(PageHeader, { props: { title: "Inbox", titleId: " " } }).body,

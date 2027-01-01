@@ -521,3 +521,124 @@ describe("visual regression at 1280px and 1440px", () => {
     }
   });
 });
+
+const ADMIN_FOCUS_DRIVER = String.raw`
+import sys
+from playwright.sync_api import expect, sync_playwright
+
+origin, token, chrome_path = sys.argv[1:]
+with sync_playwright() as p:
+    browser = p.chromium.launch(executable_path=chrome_path or None)
+    try:
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        page.context.add_cookies([{"name": "garimpo_session", "value": token, "url": origin}])
+        page.add_init_script("delete window.PublicKeyCredential")
+        page.goto(origin + "/admin/totp", wait_until="networkidle")
+        page.locator("#startTotpEnrollment").click()
+        page.locator("#confirmPassword").fill("test")
+        page.locator("#totpCode").fill("123456")
+        page.locator('form[action="?/confirm"] button[type=submit]').click()
+        expect(page.locator("#copyRecoveryCodes")).to_be_focused()
+
+        page.goto(origin + "/admin/passkeys")
+        expect(page.get_by_text("WebAuthn passkeys are not supported")).to_be_visible()
+        for key, target in [("B", "C"), ("C", "A"), ("A", None)]:
+            page.get_by_role("button", name="Remove passkey " + key).click()
+            page.locator("input[name=password]").fill("test")
+            page.locator("input[name=secondFactorCode]").fill("123456")
+            page.get_by_role("button", name="Confirm removal").click()
+            if target:
+                expect(page.get_by_role("button", name="Remove passkey " + target)).to_be_focused()
+            else:
+                expect(page.get_by_text("Passkey removed.", exact=True)).to_be_focused()
+
+        page.goto(origin + "/admin/totp", wait_until="networkidle")
+        page.locator("#removePassword").fill("test")
+        page.locator("#removeSecondFactorCode").fill("123456")
+        page.get_by_role("button", name="Remove TOTP").click()
+        expect(page.locator("#startTotpEnrollment")).to_be_focused()
+
+        page.goto(origin + "/admin/permissions", wait_until="networkidle")
+        trigger = page.locator("#revoke-perm-1")
+        trigger.evaluate("button => button.click()")
+        page.get_by_role("button", name="Cancel", exact=True).click()
+        expect(trigger).to_be_focused()
+        for index, target in [(1, "#revoke-perm-2"), (2, "#revoke-perm-0"), (0, "#rpc-method")]:
+            page.locator("#target-admin-id").focus()
+            page.locator(f"#revoke-perm-{index}").evaluate("button => button.click()")
+            page.get_by_role("dialog").locator("input[type=password]").fill("test")
+            page.get_by_role("button", name="Revoke permission", exact=True).click()
+            expect(page.locator(target)).to_be_focused()
+
+        page.locator('[title="Custom date"]').click()
+        expiry = page.locator("#custom-expiry")
+        expect(expiry).to_have_attribute("aria-invalid", "true")
+        expect(expiry).to_have_attribute("aria-describedby", "custom-expiry-feedback")
+        expect(page.locator("#custom-expiry-feedback")).to_have_attribute("role", "alert")
+    finally:
+        browser.close()
+`;
+
+it("moves focus after admin actions even without WebAuthn or a focused trigger", async (t) => {
+  if (!playwrightPython) {
+    t.skip("Playwright browser runtime is unavailable in this environment");
+    return;
+  }
+  const app = await startFakeGarimpo();
+  try {
+    const { AdminService } = await app.vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/admin/v1/admin.ts",
+    );
+    const { LoopsService } = await app.vite.ssrLoadModule("/src/lib/proto/garimpo/v1/inbox.ts");
+    const publicId = "019343c3-40f2-7c92-bb16-ec60c384e04e";
+    let totpEnabled = false;
+    let passkeys = ["A", "B", "C"].map((name) => ({ name, credentialId: Buffer.from(name) }));
+    const methods = ["ListPermissions", "ListCrons", "SetCronEnabled"];
+    const revoked = new Set();
+    app.register(LoopsService, () => ({ pendingByKind: {} }));
+    app.register(AdminService, (name, request) => {
+      switch (name) {
+        case "WhoAmI":
+          return { publicId, totpEnabled };
+        case "EnrolTotp":
+          return { otpauthUri: "otpauth://totp/Test?secret=ABCDEF" };
+        case "ConfirmTotp":
+          totpEnabled = true;
+          return { recoveryCodes: ["test-code"] };
+        case "RemoveTotp":
+          totpEnabled = false;
+          return {};
+        case "ListPasskeys":
+          return { passkeys };
+        case "RemovePasskey":
+          passkeys = passkeys.filter((key) => !key.credentialId.equals(request.credentialId));
+          return {};
+        case "ListPermissions":
+          return {
+            permissions: methods.map((rpc) => {
+              const method = "/garimpo.admin.v1.AdminService/" + rpc;
+              return {
+                method,
+                granter: { oneofKind: "atCreation", atCreation: {} },
+                revocation: revoked.has(method) ? { by: publicId } : undefined,
+              };
+            }),
+          };
+        case "RevokePermission":
+          revoked.add(request.method);
+          return {};
+        default:
+          assert.fail(`Unexpected admin method ${name}`);
+      }
+    });
+    await execFileAsync(
+      playwrightPython,
+      ["-c", ADMIN_FOCUS_DRIVER, app.origin, token, chromePath],
+      {
+        timeout: 60_000,
+      },
+    );
+  } finally {
+    await app.stop();
+  }
+});

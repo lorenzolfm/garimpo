@@ -40,6 +40,7 @@ pub mod cache_push;
 mod flake_inputs;
 mod job;
 pub mod machines;
+pub mod macos_power;
 pub mod network_fetch;
 pub mod nix_daemon;
 pub mod node;
@@ -128,7 +129,7 @@ options (run):
   --cache-url <origin>        override the leased binary cache origin (http(s)://host[:port])
   --bind-interface <iface>    bind outbound gRPC sockets to this network interface (fail closed)
   --bind-address <ip>         bind outbound gRPC sockets to this local IP address (fail closed)
-  --caffeinate-per-job <path> run <path> -i during each job, so macOS does not idle sleep
+  --caffeinate-per-job <path> run <path> -i [-s] -w <pid> during each job (macOS sleep inhibit)
   --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB for eval (default: 8192)
   --ci-slot-memory-mib <mib>  memory per CI slot in MiB for batch slot weight (default: 2048)
   --batch-backend <backend>   batch runner backend: k8s, podman, or local (enables fuzz jobs)

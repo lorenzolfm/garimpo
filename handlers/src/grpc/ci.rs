@@ -863,6 +863,7 @@ fn parse_new_jobs(
             matrix,
             reuse_key,
         };
+        crate::grpc::validate_batch_dictionary(job.kind, job.spec_json.as_value())?;
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
                 "invalid jobs.spec_json step policy, skip_reason, skip_if_newer_ready or prepare",
@@ -6601,6 +6602,32 @@ fn proto_junit_test_report(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn control_jobs_reject_a_batch_dictionary_for_mutation() {
+        let job = crate::grpc::whole::public::NewJobInput {
+            name: "mutants".to_owned(),
+            kind: crate::grpc::whole::public::JobKindInput {
+                kind: crate::grpc::whole::public::job_kind_input::Kind::Mutation(()),
+            },
+            depends_on: vec![],
+            required_arch: crate::grpc::whole::public::WorkerArchInput {
+                arch: crate::grpc::whole::public::worker_arch_input::Arch::X8664(()),
+            },
+            required_labels: vec![],
+            spec_json: serde_json::json!({"dictionary": "/dict/parser.dict"}).to_string(),
+            max_attempts: None,
+            matrix_group: None,
+            matrix_fail_fast: None,
+            matrix_max_parallel: None,
+            reuse_key: None,
+        };
+        let Err(error) = super::parse_new_jobs(vec![job]) else {
+            panic!("a mutation cannot use a fuzz dictionary");
+        };
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("spec_json.dictionary"));
+    }
+
     struct CheckPermitDrainer {
         hub: features::watch::Hub<features::ci_watch::JobLogsWatch>,
         permit_free_during_drain: std::sync::Arc<std::sync::atomic::AtomicBool>,

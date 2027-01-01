@@ -590,6 +590,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "MCP listening",
         "admin gRPC listening",
         "leading",
+        "deferring stale lease reaping during leader startup grace window",
         "draining",
         "the leader's tasks stopped, so its lock goes",
     ];

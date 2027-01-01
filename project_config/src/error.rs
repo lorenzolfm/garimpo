@@ -77,6 +77,7 @@ pub enum ValidationError {
     InvalidImage { path: String, value: String },
     InvalidBinaryPath { path: String, value: String },
     InvalidSeedCorpusDir { path: String, value: String },
+    InvalidDictionaryPath { path: String, value: String },
     InvalidNixFlakeAttr { path: String, value: String },
     InvalidPackageName { path: String, value: String },
     InvalidMutationDirectory { path: String, value: String },
@@ -213,7 +214,8 @@ impl std::fmt::Display for ValidationError {
                 "{path} {:?} must be a valid OCI image reference",
                 preview_value(value),
             ),
-            Self::InvalidBinaryPath { path, value } => write!(
+            Self::InvalidBinaryPath { path, value }
+            | Self::InvalidDictionaryPath { path, value } => write!(
                 formatter,
                 "{path} {:?} must be an absolute container file path",
                 preview_value(value),

@@ -9,6 +9,8 @@ use diesel::query_dsl::QueryDsl as _;
 pub const PAGE_LIMIT_DEFAULT: u16 = 25;
 pub const PAGE_LIMIT_MAX: u16 = 50;
 pub const LOG_CHUNKS_SCAN_MAX: u16 = 1024;
+pub const LOG_RANGES_MAX: usize = 64;
+pub const LOG_CHUNKS_BATCH_SCAN_MAX: u16 = 8192;
 pub const ACTIVE_JOBS_PER_PAGE_MAX: u16 = 2048;
 
 const _: () = assert!(PAGE_LIMIT_DEFAULT >= 1 && PAGE_LIMIT_DEFAULT <= PAGE_LIMIT_MAX);
@@ -21,6 +23,7 @@ const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
 }
 
 const LOG_CHUNKS_SCAN_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(LOG_CHUNKS_SCAN_MAX);
+const LOG_CHUNKS_BATCH_SCAN_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(LOG_CHUNKS_BATCH_SCAN_MAX);
 const ACTIVE_JOBS_PER_PAGE_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ACTIVE_JOBS_PER_PAGE_MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +114,43 @@ pub struct LogChunkRow {
     pub stream: crate::types::JobLogStream,
     pub byte_offset: crate::types::NonNegativeInteger,
     pub data: crate::types::ci::JobLogChunkData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobLogRange {
+    pub job_id: crate::types::JobId,
+    start_byte: crate::types::NonNegativeInteger,
+    end_byte: crate::types::NonNegativeInteger,
+}
+
+impl JobLogRange {
+    #[must_use]
+    pub fn try_new(job_id: crate::types::JobId, bytes: std::ops::Range<u64>) -> Option<Self> {
+        let start = i32::try_from(bytes.start).ok()?;
+        let end = i32::try_from(bytes.end).ok()?;
+        if start >= end || end > crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX {
+            return None;
+        }
+        Some(Self { job_id, start_byte: start.try_into().ok()?, end_byte: end.try_into().ok()? })
+    }
+
+    #[must_use]
+    pub fn bytes(self) -> std::ops::Range<u64> {
+        let bytes = |offset: crate::types::NonNegativeInteger| {
+            u64::try_from(*offset).unwrap_or_else(|_| unreachable!("a log offset is nonnegative"))
+        };
+        bytes(self.start_byte)..bytes(self.end_byte)
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::job_log_chunks)]
+struct JobLogChunkRow {
+    job_id: crate::types::JobId,
+    #[diesel(embed)]
+    chunk: LogChunkRow,
 }
 
 #[expect(
@@ -514,6 +554,110 @@ pub async fn read_job_log_chunks_for_range(
     Ok(chunks)
 }
 
+fn coalesce_job_log_ranges(
+    ranges: &[JobLogRange],
+) -> std::collections::BTreeMap<
+    crate::types::JobId,
+    Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)>,
+> {
+    let chunk_max_minus_one = i32::try_from(crate::types::ci::JOB_LOG_CHUNK_BYTES_MAX - 1)
+        .unwrap_or_else(|_| unreachable!("JOB_LOG_CHUNK_BYTES_MAX fits in i32"));
+    let mut by_job: std::collections::BTreeMap<
+        crate::types::JobId,
+        Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)>,
+    > = std::collections::BTreeMap::new();
+    for range in ranges {
+        let lower_bound = (*range.start_byte - chunk_max_minus_one).max(0);
+        let min_offset = crate::types::NonNegativeInteger::try_from(lower_bound)
+            .unwrap_or_else(|_| unreachable!("the lower bound is clamped to zero"));
+        by_job.entry(range.job_id).or_default().push((min_offset, range.end_byte));
+    }
+    for intervals in by_job.values_mut() {
+        intervals.sort_unstable_by_key(|&(start, end)| (*start, *end));
+        let mut merged: Vec<(crate::types::NonNegativeInteger, crate::types::NonNegativeInteger)> =
+            Vec::with_capacity(intervals.len());
+        for (start, end) in intervals.drain(..) {
+            match merged.last_mut() {
+                Some((_, last_end)) if *start <= **last_end => {
+                    if *end > **last_end {
+                        *last_end = end;
+                    }
+                },
+                Some(_) | None => merged.push((start, end)),
+            }
+        }
+        *intervals = merged;
+    }
+    by_job
+}
+
+pub async fn read_job_log_chunks_for_ranges(
+    connection: &mut crate::ReadConnection<'_>,
+    ranges: &[JobLogRange],
+) -> Result<std::collections::BTreeMap<crate::types::JobId, Vec<LogChunkRow>>, crate::Error> {
+    assert!(ranges.len() <= LOG_RANGES_MAX);
+    let coalesced = coalesce_job_log_ranges(ranges);
+    if coalesced.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut query = crate::schema::job_log_chunks::table
+        .select(JobLogChunkRow::as_select())
+        .order((
+            crate::schema::job_log_chunks::job_id.asc(),
+            crate::schema::job_log_chunks::seq.asc(),
+        ))
+        .into_boxed();
+    let mut first = true;
+    for (job_id, intervals) in coalesced {
+        for (min_offset, end_offset) in intervals {
+            let condition = crate::schema::job_log_chunks::job_id
+                .eq(job_id)
+                .and(crate::schema::job_log_chunks::byte_offset.ge(min_offset))
+                .and(crate::schema::job_log_chunks::byte_offset.lt(end_offset));
+            query = if first {
+                first = false;
+                query.filter(condition)
+            } else {
+                query.or_filter(condition)
+            };
+        }
+    }
+    let rows = query.load_up_to(connection, LOG_CHUNKS_BATCH_SCAN_MAX_NZ).await?;
+    if rows.len() < usize::from(LOG_CHUNKS_BATCH_SCAN_MAX) {
+        let mut by_job: std::collections::BTreeMap<crate::types::JobId, Vec<LogChunkRow>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            by_job.entry(row.job_id).or_default().push(row.chunk);
+        }
+        for chunks in by_job.values() {
+            assert_chunks_monotonic(chunks);
+        }
+        return Ok(by_job);
+    }
+    drop(rows);
+    let mut deduped: std::collections::BTreeMap<
+        crate::types::JobId,
+        std::collections::BTreeMap<crate::types::NonNegativeBigint, LogChunkRow>,
+    > = std::collections::BTreeMap::new();
+    for range in ranges {
+        let bytes = range.bytes();
+        let chunks =
+            read_job_log_chunks_for_range(connection, range.job_id, bytes.start, bytes.end).await?;
+        let job_chunks = deduped.entry(range.job_id).or_default();
+        for chunk in chunks {
+            job_chunks.insert(chunk.seq, chunk);
+        }
+    }
+    let mut by_job: std::collections::BTreeMap<crate::types::JobId, Vec<LogChunkRow>> =
+        std::collections::BTreeMap::new();
+    for (job_id, chunks) in deduped {
+        let ordered: Vec<LogChunkRow> = chunks.into_values().collect();
+        assert_chunks_monotonic(&ordered);
+        by_job.insert(job_id, ordered);
+    }
+    Ok(by_job)
+}
+
 pub async fn read_job_log_chunks_for_tail(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
@@ -736,9 +880,11 @@ struct InsightProjectRefRow {
     pub github_repo: crate::types::GithubRepoName,
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[derive(
+    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
 #[diesel(table_name = crate::schema::insights)]
-struct InsightFieldsRow {
+pub struct InsightFieldsRow {
     pub id: crate::types::InsightId,
     pub public_id: crate::types::Uuidv7,
     pub metric: crate::types::insights::InsightMetric,
@@ -778,36 +924,11 @@ struct JoinedInsightRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpInsightRow {
-    pub id: crate::types::InsightId,
-    pub public_id: crate::types::Uuidv7,
+    pub insight: InsightFieldsRow,
     pub project_public_id: crate::types::Uuidv7,
     pub project_slug: crate::types::ProjectSlug,
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
-    pub metric: crate::types::insights::InsightMetric,
-    pub scope_kind: crate::types::insights::InsightScopeKind,
-    pub scope_value: Option<crate::types::NonEmptyText>,
-    pub title: crate::types::insights::InsightTitle,
-    pub action: crate::types::insights::InsightAction,
-    pub state: crate::types::insights::InsightState,
-    pub baseline_value: f64,
-    pub baseline_window_start: time::OffsetDateTime,
-    pub baseline_window_end: time::OffsetDateTime,
-    pub baseline_sample_count: crate::types::NonNegativeInteger,
-    pub result_value: Option<f64>,
-    pub result_window_start: Option<time::OffsetDateTime>,
-    pub result_window_end: Option<time::OffsetDateTime>,
-    pub result_sample_count: Option<crate::types::NonNegativeInteger>,
-    pub threshold_ratio: f64,
-    pub reflect_window_days: crate::types::PositiveSmallint,
-    pub reflect_min_runs: crate::types::PositiveInteger,
-    pub github_issue_number: Option<crate::types::PositiveInteger>,
-    pub tracking_started_at: Option<time::OffsetDateTime>,
-    pub evaluated_at: Option<time::OffsetDateTime>,
-    pub resolved_at: Option<time::OffsetDateTime>,
-    pub resolved_reason: Option<crate::types::NonEmptyText>,
-    pub created_at: time::OffsetDateTime,
-    pub updated_at: time::OffsetDateTime,
 }
 
 pub async fn list_schedules_filtered(
@@ -1007,37 +1128,48 @@ pub async fn list_insights_filtered(
         .into_rows()
         .into_iter()
         .map(|row| McpInsightRow {
-            id: row.insight.id,
-            public_id: row.insight.public_id,
+            insight: row.insight,
             project_public_id: row.project.public_id,
             project_slug: row.project.slug,
             github_owner: row.project.github_owner,
             github_repo: row.project.github_repo,
-            metric: row.insight.metric,
-            scope_kind: row.insight.scope_kind,
-            scope_value: row.insight.scope_value,
-            title: row.insight.title,
-            action: row.insight.action,
-            state: row.insight.state,
-            baseline_value: row.insight.baseline_value,
-            baseline_window_start: row.insight.baseline_window_start,
-            baseline_window_end: row.insight.baseline_window_end,
-            baseline_sample_count: row.insight.baseline_sample_count,
-            result_value: row.insight.result_value,
-            result_window_start: row.insight.result_window_start,
-            result_window_end: row.insight.result_window_end,
-            result_sample_count: row.insight.result_sample_count,
-            threshold_ratio: row.insight.threshold_ratio,
-            reflect_window_days: row.insight.reflect_window_days,
-            reflect_min_runs: row.insight.reflect_min_runs,
-            github_issue_number: row.insight.github_issue_number,
-            tracking_started_at: row.insight.tracking_started_at,
-            evaluated_at: row.insight.evaluated_at,
-            resolved_at: row.insight.resolved_at,
-            resolved_reason: row.insight.resolved_reason,
-            created_at: row.insight.created_at,
-            updated_at: row.insight.updated_at,
         })
         .collect();
     Ok((insights, next_before_id))
+}
+
+#[cfg(test)]
+mod tests {
+    fn range(job_id: i64, start: u64, end: u64) -> Option<super::JobLogRange> {
+        super::JobLogRange::try_new(job_id.try_into().unwrap(), start..end)
+    }
+
+    #[test]
+    fn ranges_must_fit_a_job_log() {
+        let limit = u64::try_from(crate::types::ci::JOB_LOG_TOTAL_BYTES_MAX).unwrap();
+        assert_eq!(range(1, limit - 1, limit).unwrap().bytes(), limit - 1..limit);
+        assert!(range(1, 100, 100).is_none());
+        assert!(range(1, 2, 1).is_none());
+        assert!(range(1, 0, limit + 1).is_none());
+        assert!(range(1, 0, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn coalesce_job_log_ranges_merges_overlaps_per_job() {
+        let job_1 = crate::types::JobId::try_from(1).unwrap();
+        let job_2 = crate::types::JobId::try_from(2).unwrap();
+        let coalesced = super::coalesce_job_log_ranges(&[
+            range(1, 200_000, 201_000).unwrap(),
+            range(1, 10, 50).unwrap(),
+            range(1, 40, 90).unwrap(),
+            range(2, 5, 20).unwrap(),
+        ]);
+        let job_1_intervals = coalesced.get(&job_1).unwrap();
+        assert_eq!(job_1_intervals.len(), 2);
+        assert_eq!((*job_1_intervals[0].0, *job_1_intervals[0].1), (0, 90));
+        assert_eq!((*job_1_intervals[1].0, *job_1_intervals[1].1), (200_000 - 65_535, 201_000));
+        let job_2_intervals = coalesced.get(&job_2).unwrap();
+        assert_eq!(job_2_intervals.len(), 1);
+        assert_eq!((*job_2_intervals[0].0, *job_2_intervals[0].1), (0, 20));
+    }
 }

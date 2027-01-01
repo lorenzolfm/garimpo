@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { CONTROL_HEIGHT_CLASSES } from "./form-control";
   import { assertInvariant } from "$lib/invariant";
   import {
     resolveLiveRefreshAnnouncement,
@@ -60,12 +61,13 @@
 </script>
 
 <div
-  class="inline-flex flex-wrap items-center rounded-lg border border-border-control bg-surface
-         p-0.5"
+  class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border-control bg-surface
+         p-0.5 sm:gap-0"
 >
   <span
     class={[
-      "inline-flex min-h-9 items-center gap-2 px-2.5 font-mono text-xs font-medium",
+      "inline-flex items-center gap-2 px-2.5 font-mono text-xs font-medium",
+      CONTROL_HEIGHT_CLASSES.sm,
       indicator.text,
     ]}
   >
@@ -76,15 +78,18 @@
     <span>{indicator.label}</span>
   </span>
 
-  <span aria-hidden="true" class="h-4 w-px bg-border-default"></span>
+  <span aria-hidden="true" class="hidden h-4 w-px bg-border-default sm:block"></span>
 
   <button
     type="button"
     disabled={isDisabled}
     onclick={onToggle}
-    class="inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs
-           font-medium text-fg-primary transition-colors hover:bg-surface-elevated
-           disabled:cursor-not-allowed disabled:opacity-50"
+    class={[
+      "inline-flex items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs",
+      "font-medium text-fg-primary transition-colors hover:bg-surface-elevated",
+      "disabled:cursor-not-allowed disabled:opacity-50",
+      CONTROL_HEIGHT_CLASSES.sm,
+    ]}
   >
     {#if paused}
       <svg aria-hidden="true" viewBox="0 0 16 16" fill="currentColor" class="h-3.5 w-3.5 shrink-0">
@@ -101,7 +106,7 @@
   </button>
 
   {#if onRefresh}
-    <span aria-hidden="true" class="h-4 w-px bg-border-default"></span>
+    <span aria-hidden="true" class="hidden h-4 w-px bg-border-default sm:block"></span>
 
     <button
       type="button"
@@ -113,8 +118,9 @@
         }
       }}
       class={[
-        "inline-flex min-h-9 items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs",
+        "inline-flex items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs",
         "font-medium text-fg-secondary transition-colors",
+        CONTROL_HEIGHT_CLASSES.sm,
         isRefreshing
           ? "cursor-wait bg-surface-elevated/60"
           : "hover:bg-surface-elevated hover:text-fg-primary",

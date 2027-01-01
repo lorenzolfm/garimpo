@@ -9,6 +9,7 @@ pub(crate) async fn lead(
     >,
     sessions: database_runtime::Sessions,
     outbox_addresses: Vec<garimpo::outbox::Address>,
+    #[cfg(feature = "testing")] fast_reaper: bool,
     draining: stop::Draining,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
@@ -63,6 +64,11 @@ pub(crate) async fn lead(
         });
     }
     tasks.spawn("ci lease reaper", |stop| async move {
+        #[cfg(feature = "testing")]
+        if fast_reaper {
+            garimpo::reaper::run_immediately(reaper_database, stop).await;
+            return Ok(());
+        }
         garimpo::reaper::run(reaper_database, stop).await;
         Ok(())
     });

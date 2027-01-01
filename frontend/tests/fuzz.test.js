@@ -720,7 +720,79 @@ function visit(path, form) {
   });
 }
 
+describe("crash acknowledgement results", () => {
+  it("refreshes success once and keeps the filtered URL on both success and failure", async () => {
+    for (const type of ["success", "failure"]) {
+      /** @type {string[]} */
+      const calls = [];
+      await fuzzLib.applyCrashAcknowledgement({
+        result: { type },
+        isCurrent: () => true,
+        refreshAll: async () => {
+          calls.push("refresh");
+        },
+        update: async (/** @type {unknown} */ options) => {
+          assert.deepEqual(options, { navigate: false, refreshAll: false });
+          calls.push("update");
+        },
+        finish: () => calls.push("finish"),
+      });
+      const expected = type === "success" ? ["refresh", "update", "finish"] : ["update", "finish"];
+      assert.deepEqual(calls, expected);
+    }
+  });
+
+  it("ignores navigation during the request or its refresh", async () => {
+    let current = true;
+    let refreshes = 0;
+    const submission = {
+      result: { type: "success" },
+      isCurrent: () => current,
+      refreshAll: async () => {
+        refreshes += 1;
+        current = false;
+      },
+      update: () => assert.fail("stale result would replace the destination form"),
+      finish: () => assert.fail("stale result would reset a newer confirmation"),
+    };
+    await fuzzLib.applyCrashAcknowledgement(submission);
+    assert.equal(refreshes, 1);
+    await fuzzLib.applyCrashAcknowledgement(submission);
+    assert.equal(refreshes, 1);
+  });
+
+  it("releases the submission guard if refreshing the crash list fails", async () => {
+    let pending = true;
+    await assert.rejects(
+      fuzzLib.applyCrashAcknowledgement({
+        result: { type: "success" },
+        isCurrent: () => true,
+        refreshAll: async () => {
+          throw new Error("refresh failed");
+        },
+        update: () => assert.fail("cannot show success before the refresh completes"),
+        finish: () => {
+          pending = false;
+        },
+      }),
+      /refresh failed/,
+    );
+    assert.equal(pending, false);
+  });
+});
+
 describe("fuzzing pure helpers", () => {
+  it("classifies every crash kind for badges and rejects unknown kinds", () => {
+    assert.equal(fuzzLib.crashKindStatusTone("panic"), "error");
+    assert.equal(fuzzLib.crashKindStatusTone("asan"), "error");
+    assert.equal(fuzzLib.crashKindStatusTone("crash"), "error");
+    assert.equal(fuzzLib.crashKindStatusTone("oom"), "warning");
+    assert.equal(fuzzLib.crashKindStatusTone("timeout"), "warning");
+    assert.equal(fuzzLib.crashKindStatusTone("leak"), "warning");
+    assert.equal(fuzzLib.crashKindStatusTone("slow_unit"), "info");
+    assert.throws(() => fuzzLib.crashKindStatusTone("unknown"), /CrashKindName/);
+  });
+
   it("formats byte sizes, counts, deltas, and download filenames safely", () => {
     assert.equal(fuzzLib.parseCrashFilterTab(null), "unacknowledged");
     assert.equal(fuzzLib.parseCrashFilterTab("acknowledged"), "acknowledged");
@@ -1081,6 +1153,9 @@ describe("fuzzing results UI", () => {
     assert.match(initialHtml, /aria-label="Filter by kind"/);
     assert.match(initialHtml, /aria-label="Inspect and reproduce cbor_reader panic crash"/);
     assert.match(initialHtml, /aria-label="Acknowledge cbor_reader panic crash"/);
+    assert.match(initialHtml, /aria-pressed="true"[^>]*>Unacknowledged \(1\)<\/button>/);
+    assert.match(initialHtml, /aria-pressed="false"[^>]*>Acknowledged \(0\)<\/button>/);
+    assert.match(initialHtml, /aria-current="page"[^>]*>Unacknowledged \(1\)<\/a>/);
     assert.match(initialHtml, /cbor_reader/);
     assert.match(initialHtml, /not admissible/);
     assert.match(initialHtml, /Fuzz exceeds the 1536 MiB limit/);
@@ -1111,6 +1186,10 @@ describe("fuzzing results UI", () => {
     const afterAcked = await visit(`/projects/${slug}/fuzzing?crashes=acknowledged`);
     const afterAckedHtml = await afterAcked.text();
     assert.equal(afterAcked.status, 200);
+    assert.match(afterAckedHtml, /aria-pressed="false"[^>]*>Unacknowledged \(0\)<\/button>/);
+    assert.match(afterAckedHtml, /aria-pressed="true"[^>]*>Acknowledged \(1\)<\/button>/);
+    assert.match(afterAckedHtml, /aria-current="page"[^>]*>Acknowledged \(1\)<\/a>/);
+    assert.doesNotMatch(afterAckedHtml, /aria-label="Acknowledge cbor_reader panic crash"/);
     assert.match(afterAckedHtml, new RegExp(crashSignature));
     assert.match(afterAckedHtml, /Seen 2×/);
   });

@@ -28,6 +28,16 @@ impl BudgetLimit {
 pub struct Config {
     pub thresholds: crate::pressure::Thresholds,
     pub budget_limit: Option<BudgetLimit>,
+    #[cfg(feature = "testing")]
+    pub test_node: Option<TestNode>,
+}
+
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestNode {
+    pub memory_mib: u32,
+    pub memory_available_mib: u32,
+    pub heartbeat_every: std::time::Duration,
 }
 
 fn memory_limits(

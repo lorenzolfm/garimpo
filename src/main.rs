@@ -154,6 +154,8 @@ async fn serve(
         indexes,
         #[cfg(feature = "testing")]
         fast_enrolments,
+        #[cfg(feature = "testing")]
+        fast_reaper,
         drain_window,
         migrate_wait,
         commit,
@@ -613,6 +615,8 @@ async fn serve(
                 pull_request_sync_github,
                 leader_sessions,
                 outbox_addresses,
+                #[cfg(feature = "testing")]
+                fast_reaper,
                 leader_draining,
                 stop,
             )

@@ -37,6 +37,7 @@ let
     );
   clippyConfigs = present (map (crate: "${crate}/clippy.toml") memberDirs);
   corpus = at "fuzz/corpus";
+  dict = at "fuzz/dict";
   proto = at "proto";
 
   embeddedBy = {
@@ -95,6 +96,10 @@ let
       inherit (workspace) code manifests;
       rustfmtConfig = at "rustfmt.toml";
     };
+    imageMetadata = {
+      verifier = at "scripts/verify-image-metadata.py";
+      tests = at "scripts/test-verify-image-metadata.py";
+    };
     migrations = {
       dieselConfig = at "diesel.toml";
       migrations = at "migrations";
@@ -105,7 +110,7 @@ let
     };
     shellcheck.scripts = fileset.intersection (typed "sh") (at "scripts");
     test = allTargets // {
-      inherit corpus fuzzTargets;
+      inherit corpus dict fuzzTargets;
       cargoConfig = at ".cargo/config.toml";
       nextestConfig = at ".config/nextest.toml";
     };
@@ -132,7 +137,7 @@ let
   others = {
     inherit workspace;
     fuzzImage = package "fuzz" // {
-      inherit corpus fuzzTargets;
+      inherit corpus dict fuzzTargets;
     };
     mutants = reads.test // {
       mutantsConfig = at ".cargo/mutants.toml";

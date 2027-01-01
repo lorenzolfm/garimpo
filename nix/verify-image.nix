@@ -11,6 +11,8 @@
   recordRawEntries ? false,
   extraRuntimeInputs ? [ ],
   extraChecks ? "",
+  inspectMetadata ? false,
+  metadataChecks ? { },
 }:
 let
   inherit (pkgs) lib;
@@ -64,9 +66,13 @@ let
   isValidFlags =
     builtins.isBool checkJobRun
     && builtins.isBool recordRawEntries
+    && builtins.isBool inspectMetadata
+    && builtins.isAttrs metadataChecks
     && builtins.isList extraRuntimeInputs
     && builtins.isString extraChecks
-    && (!recordRawEntries || extraChecks != "");
+    && (!recordRawEntries || extraChecks != "")
+    && (!inspectMetadata || (!recordRawEntries && extraChecks == ""))
+    && (inspectMetadata || metadataChecks == { });
 
   scriptName = "verify-garimpo-${name}-image";
   imageName = "garimpo-${name}-image.tar.gz";
@@ -110,7 +116,41 @@ let
     fi
   '';
 
-  verifyScript = pkgs.writeShellApplication {
+  metadataSpec = pkgs.writeText "${scriptName}-spec.json" (
+    builtins.toJSON {
+      inherit
+        name
+        expectedEntrypoint
+        expectedEnv
+        expectedUser
+        expectedWorkingDir
+        checkedDirs
+        checkJobRun
+        metadataChecks
+        ;
+    }
+  );
+
+  metadataVerifyScript = pkgs.writeShellApplication {
+    name = scriptName;
+    runtimeInputs = [ pkgs.python3 ] ++ extraRuntimeInputs;
+    text = ''
+      if [ "$#" -ne 1 ]; then
+        echo "usage: ${scriptName} <image.tar.gz>" >&2
+        exit 2
+      fi
+
+      tarball="$1"
+      if [ ! -f "$tarball" ]; then
+        echo "${name} image tarball not found: $tarball" >&2
+        exit 1
+      fi
+
+      exec python3 -I ${../scripts/verify-image-metadata.py} ${metadataSpec} "$tarball"
+    '';
+  };
+
+  shellVerifyScript = pkgs.writeShellApplication {
     name = scriptName;
     runtimeInputs = [
       pkgs.coreutils
@@ -287,6 +327,8 @@ let
       ${extraChecks}
     '';
   };
+
+  verifyScript = if inspectMetadata then metadataVerifyScript else shellVerifyScript;
 
   image = pkgs.runCommand imageName { } ''
     set -euo pipefail

@@ -5,18 +5,35 @@ const TEMPLATE_HASH_LENGTH: usize = 32;
 
 const CLONE_PREFIX: &str = "test_clone_";
 
+const SWEEP_LOCK_KEY: i64 = 0;
+const SWEEP_DROPS_MAX: usize = 4;
+
 const SERVER_DATABASE: &str = "postgres";
 
 const EMPTY_TEMPLATE: &str = "template0";
+
+const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+static OWNERS: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+    #[expect(clippy::expect_used, reason = "a test cannot run without its database owner")]
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("test-database")
+        .enable_all()
+        .build()
+        .expect("start test database owners")
+});
+
+struct Owner {
+    client: tokio_postgres::Client,
+    name: String,
+}
 
 pub struct TestDatabase {
     url: String,
     parsed: crate::Url,
 
-    _owner: (
-        tokio_postgres::Client,
-        tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>,
-    ),
+    owner: std::sync::Arc<Owner>,
 }
 
 impl TestDatabase {
@@ -28,6 +45,27 @@ impl TestDatabase {
     #[must_use]
     pub fn database_url(&self) -> &crate::Url {
         &self.parsed
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        let owner = std::sync::Arc::clone(&self.owner);
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        OWNERS.spawn(async move {
+            let dropped =
+                tokio::time::timeout(CLEANUP_TIMEOUT, drop_clone(&owner.client, &owner.name))
+                    .await
+                    .unwrap_or(Err(Error::CleanupTimeout));
+            if let Err(error) = reply.send(dropped) {
+                tracing::warn!(%error, "test database cleanup reply arrived too late");
+            }
+        });
+        match result.recv_timeout(CLEANUP_TIMEOUT) {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => tracing::warn!(%error, "leaving test database for a sweep"),
+            Err(error) => tracing::warn!(%error, "test database cleanup did not finish"),
+        }
     }
 }
 
@@ -173,7 +211,8 @@ enum Error {
     NotATestDatabase { name: Option<String> },
     NoCloneUrl { name: String },
     NotASocket,
-    OwnerEnded,
+    OwnerEnded(tokio::task::JoinError),
+    CleanupTimeout,
     Postgres(tokio_postgres::Error),
 }
 
@@ -203,10 +242,8 @@ impl std::fmt::Display for Error {
                  listens only on a socket, and DATABASE_URL reaches its server some other way: \
                  run the tests with dev test, which sets it"
             ),
-            Self::OwnerEnded => write!(
-                formatter,
-                "the session that would own a test's database ended before the database was made"
-            ),
+            Self::OwnerEnded(error) => write!(formatter, "test database owner ended: {error}"),
+            Self::CleanupTimeout => write!(formatter, "test database cleanup timed out"),
             Self::Postgres(error) => match error.source() {
                 Some(source) => write!(formatter, "{error}: {source}"),
                 None => write!(formatter, "{error}"),
@@ -224,59 +261,78 @@ impl From<tokio_postgres::Error> for Error {
 async fn clone_template(url: &str, source: Source) -> Result<TestDatabase, Error> {
     let template = Template::parse(url)?;
 
-    let (owner, mut connection) = template.server.connect(tokio_postgres::NoTls).await?;
-    let made = async {
-        let id: i32 = owner.query_one("SELECT pg_backend_pid()", &[]).await?.try_get(0)?;
-        owner.execute("SELECT pg_advisory_lock($1)", &[&i64::from(id)]).await?;
-
-        sweep(&owner).await?;
-
-        let clone = clone_name(id);
-        assert_eq!(clone_id(&clone), Some(id), "{clone}");
-        let template_name = match source {
-            Source::Migrated => {
-                assert!(is_template_name(&template.name), "{}", template.name);
-                &template.name
-            },
-            Source::Empty => EMPTY_TEMPLATE,
-        };
-        owner
-            .batch_execute(&format!(
-                "CREATE DATABASE {clone} TEMPLATE {template_name} STRATEGY FILE_COPY"
-            ))
-            .await?;
-
-        let url = template.url_of(&clone);
-        let reached = url.parse::<tokio_postgres::Config>().ok();
-        assert_eq!(
-            reached.as_ref().and_then(tokio_postgres::Config::get_dbname),
-            Some(clone.as_str()),
-            "{clone}"
-        );
-
-        Ok::<_, Error>(url)
+    let template_name = match source {
+        Source::Migrated => template.name.clone(),
+        Source::Empty => EMPTY_TEMPLATE.to_owned(),
     };
-    let url = tokio::select! {
-        made = made => made?,
-        ended = &mut connection => {
-            return Err(ended.map_or_else(Error::Postgres, |()| Error::OwnerEnded));
-        },
-    };
-
+    let server = template.server.clone();
+    let owner = OWNERS
+        .spawn(async move { create_clone(&server, &template_name).await })
+        .await
+        .map_err(Error::OwnerEnded)??;
+    let clone = &owner.name;
+    let url = template.url_of(clone);
+    let reached = url.parse::<tokio_postgres::Config>().ok();
+    assert_eq!(
+        reached.as_ref().and_then(tokio_postgres::Config::get_dbname),
+        Some(clone.as_str()),
+        "{clone}"
+    );
     let parsed = url.parse().unwrap_or_else(|error| unreachable!("a test clone's URL: {error}"));
-    Ok(TestDatabase { url, parsed, _owner: (owner, connection) })
+    Ok(TestDatabase { url, parsed, owner: std::sync::Arc::new(owner) })
 }
 
-async fn sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
-    let clones = owner
+async fn create_clone(server: &tokio_postgres::Config, template: &str) -> Result<Owner, Error> {
+    assert!(template == EMPTY_TEMPLATE || is_template_name(template));
+    let (client, connection) = server.connect(tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::warn!(%error, "test database owner connection ended");
+        }
+    });
+    let id: i32 = client.query_one("SELECT pg_backend_pid()", &[]).await?.try_get(0)?;
+    let name = clone_name(id);
+    assert_eq!(clone_id(&name), Some(id), "{name}");
+    client.execute("SELECT pg_advisory_lock($1)", &[&i64::from(id)]).await?;
+    let owner = Owner { client, name };
+    sweep(&owner).await?;
+    let clone = &owner.name;
+    owner
+        .client
+        .batch_execute(&format!("CREATE DATABASE {clone} TEMPLATE {template} STRATEGY FILE_COPY"))
+        .await?;
+    Ok(owner)
+}
+
+async fn drop_clone(owner: &tokio_postgres::Client, clone: &str) -> Result<(), Error> {
+    assert!(clone_id(clone).is_some(), "{clone}");
+    owner.batch_execute(&format!("DROP DATABASE IF EXISTS {clone} WITH (FORCE)")).await?;
+    Ok(())
+}
+
+async fn sweep(owner: &Owner) -> Result<(), Error> {
+    let client = &owner.client;
+    let locked: bool = client
+        .query_one("SELECT pg_try_advisory_lock($1)", &[&SWEEP_LOCK_KEY])
+        .await?
+        .try_get(0)?;
+    if !locked {
+        return drop_clone(client, &owner.name).await;
+    }
+    let clones = client
         .query(
             "SELECT datname::text FROM pg_database WHERE starts_with(datname::text, $1)
+             ORDER BY (datname::text = $2) DESC, oid
              LIMIT 2 * current_setting('max_connections')::int",
-            &[&CLONE_PREFIX],
+            &[&CLONE_PREFIX, &owner.name],
         )
         .await?;
 
+    let mut dropped = 0_usize;
     for row in clones {
+        if dropped >= SWEEP_DROPS_MAX {
+            break;
+        }
         let name: &str = row.try_get(0)?;
         let Some(id) = clone_id(name) else {
             continue;
@@ -284,17 +340,20 @@ async fn sweep(owner: &tokio_postgres::Client) -> Result<(), Error> {
         let key = i64::from(id);
 
         let free: bool =
-            owner.query_one("SELECT pg_try_advisory_lock($1)", &[&key]).await?.try_get(0)?;
+            client.query_one("SELECT pg_try_advisory_lock($1)", &[&key]).await?.try_get(0)?;
         if free {
-            let clone = clone_name(id);
-            owner.batch_execute(&format!("DROP DATABASE IF EXISTS {clone} WITH (FORCE)")).await?;
+            drop_clone(client, name).await?;
+            dropped += 1;
 
             let unlocked: bool =
-                owner.query_one("SELECT pg_advisory_unlock($1)", &[&key]).await?.try_get(0)?;
-            assert!(unlocked, "{clone}");
+                client.query_one("SELECT pg_advisory_unlock($1)", &[&key]).await?.try_get(0)?;
+            assert!(unlocked, "{name}");
         }
     }
 
+    let unlocked: bool =
+        client.query_one("SELECT pg_advisory_unlock($1)", &[&SWEEP_LOCK_KEY]).await?.try_get(0)?;
+    assert!(unlocked, "sweep advisory lock");
     Ok(())
 }
 
@@ -543,12 +602,42 @@ mod tests {
 
     #[tokio::test]
     async fn a_sweep_removes_a_clone_that_it_can_lock() {
-        let crate::testing::TestDatabase { url, parsed: _, _owner: (owner, connection) } =
-            crate::testing::test_database().await;
+        #[expect(clippy::disallowed_methods, reason = "the template that `database` clones")]
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let template = crate::testing::Template::parse(&url).unwrap();
+        let owner = crate::testing::create_clone(&template.server, crate::testing::EMPTY_TEMPLATE)
+            .await
+            .unwrap();
+        let url = template.url_of(&owner.name);
+
+        crate::testing::sweep(&owner).await.unwrap();
+
+        let error = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.err().unwrap();
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_CATALOG_NAME));
+    }
+
+    #[tokio::test]
+    async fn a_reused_pid_can_reclaim_its_name_while_another_session_sweeps() {
+        #[expect(clippy::disallowed_methods, reason = "the template that `database` clones")]
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let template = crate::testing::Template::parse(&url).unwrap();
+        let (sweeper, connection) = template.server.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        sweeper
+            .execute("SELECT pg_advisory_lock($1)", &[&crate::testing::SWEEP_LOCK_KEY])
+            .await
+            .unwrap();
+        let owner = crate::testing::create_clone(&template.server, crate::testing::EMPTY_TEMPLATE)
+            .await
+            .unwrap();
+        let url = template.url_of(&owner.name);
+        let (client, connection) =
+            tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
 
         crate::testing::sweep(&owner).await.unwrap();
 
+        assert!(client.simple_query("SELECT 1").await.is_err());
         let error = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.err().unwrap();
         assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_CATALOG_NAME));
     }
@@ -558,7 +647,7 @@ mod tests {
     #[test]
     fn a_database_outlives_the_runtime_that_made_it() {
         let test_database = runtime().block_on(crate::testing::test_database());
-
+        let clone_url = test_database.url().to_owned();
         runtime().block_on(async {
             #[expect(clippy::disallowed_methods, reason = "the template that `database` clones")]
             let url = std::env::var("DATABASE_URL").unwrap();
@@ -580,6 +669,12 @@ mod tests {
                 Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE)
             );
         });
+        drop(test_database);
+        let error = runtime()
+            .block_on(tokio_postgres::connect(&clone_url, tokio_postgres::NoTls))
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::INVALID_CATALOG_NAME));
     }
 
     fn runtime() -> tokio::runtime::Runtime {

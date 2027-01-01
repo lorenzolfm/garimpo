@@ -781,9 +781,11 @@ let
     assert lib.assertMsg (
       darwinWorkstationCfg.services.garimpo-worker.mode == "agent"
       && darwinWorkstationCfg.services.garimpo-worker.alwaysOn == false
+      && darwinWorkstationCfg.services.garimpo-worker.caffeinatePerJob == true
       && darwinWorkstationCfg.services.garimpo-worker.maxConcurrency == 1
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.enable == true
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.requireAcPower == true
+      && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.requireFullWake == true
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.minIdleSeconds == 600
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.maxRootDiskPercent == 85
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.leaseMaxRootDiskPercent == 80
@@ -918,10 +920,27 @@ let
   '';
 
   mockIoreg = pkgs.writeShellScript "mock-ioreg" ''
-    if [ -e "$GARIMPO_TEST_DIR/ioreg.fail" ]; then
-      exit 1
-    fi
-    cat "$GARIMPO_TEST_DIR/ioreg.out"
+    case " $* " in
+      *" IOPMrootDomain "*)
+        if [ -e "$GARIMPO_TEST_DIR/ioreg-power.fail" ]; then
+          exit 1
+        fi
+        if [ -e "$GARIMPO_TEST_DIR/ioreg-power.out" ]; then
+          cat "$GARIMPO_TEST_DIR/ioreg-power.out"
+        else
+          printf '+-o IOPMrootDomain  <class IOPMrootDomain>\n'
+          printf '  | "IOPowerManagement" = {"ChildrenPowerState"=0,"DevicePowerState"=4,'
+          printf '"CapabilityFlags"=2,"MaxPowerState"=4,"CurrentPowerState"=4}\n'
+          printf '  | "System Capabilities" = 15\n'
+        fi
+        ;;
+      *)
+        if [ -e "$GARIMPO_TEST_DIR/ioreg.fail" ]; then
+          exit 1
+        fi
+        cat "$GARIMPO_TEST_DIR/ioreg.out"
+        ;;
+    esac
   '';
 
   mockDarwinCustomGate = pkgs.writeShellScript "mock-darwin-custom" ''
@@ -1117,6 +1136,58 @@ let
         fi
         rm -f "$test_dir/pmset.fail"
 
+        echo "expect: high HIDIdleTime on AC is insufficient in Dark Wake"
+        printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
+        printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
+
+        expect_power_veto() {
+          local expected="$1" err
+          if err="$(
+            GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_STRUCTURED=1 "$darwin_gate_cmd" 2>&1
+          )"; then
+            echo "expected power veto: $expected" >&2
+            exit 1
+          fi
+          if [ "$err" != "$(printf 'power\t%s' "$expected")" ]; then
+            echo "expected power veto: $expected, got: $err" >&2
+            exit 1
+          fi
+        }
+
+        power_sample() {
+          {
+            printf '+-o IOPMrootDomain  <class IOPMrootDomain>\n'
+            printf '  | "System Capabilities" = %s\n' "$1"
+            printf '  | "IOPowerManagement" = '
+            printf '{"CapabilityFlags"=%s,"MaxPowerState"=4,"CurrentPowerState"=%s}\n' "$2" "$3"
+          } > "$test_dir/ioreg-power.out"
+        }
+
+        power_sample 9 2 4
+        expect_power_veto "macOS host is sleeping (Dark Wake)"
+        GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_MODE=running "$darwin_gate_cmd"
+        power_sample 15 0 3
+        expect_power_veto "macOS host is sleeping (Dark Wake)"
+        power_sample 15 2 2
+        expect_power_veto "macOS host is sleeping or transitioning to sleep"
+        for flags in 0 4294967298 garbage; do
+          power_sample 15 "$flags" 4
+          expect_power_veto "macOS power state unavailable"
+        done
+        for state in 5 4oops '4,"DesiredPowerState"=2' '4,"CurrentPowerState"=3'; do
+          power_sample 15 2 "$state"
+          expect_power_veto "macOS power state unavailable"
+        done
+        power_sample 15 2 4
+        sed -i '/System Capabilities/d' "$test_dir/ioreg-power.out"
+        expect_power_veto "macOS power state unavailable"
+        power_sample 15 2 4
+        head -c 1048577 /dev/zero | tr '\0' x >> "$test_dir/ioreg-power.out"
+        expect_power_veto "macOS power state unavailable"
+        touch "$test_dir/ioreg-power.fail"
+        expect_power_veto "macOS power state unavailable"
+        rm -f "$test_dir/ioreg-power.fail" "$test_dir/ioreg-power.out"
+
         printf '1\n' > "$test_dir/custom.rc"
         if GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd" 2>/dev/null; then
           echo "expected custom gate hook veto" >&2
@@ -1164,6 +1235,8 @@ let
         done
 
         workstation_launcher=${builtins.head darwinWorkstationSvc.ProgramArguments}
+        grep -qF -- '--caffeinate-per-job' "$workstation_launcher"
+        grep -qF -- '/usr/bin/caffeinate' "$workstation_launcher"
         workstation_gate_cmd="$(
           awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$(
             HOME="$fake_home" "$workstation_launcher" 2>/dev/null || true

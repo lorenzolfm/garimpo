@@ -2,7 +2,11 @@
   import type { Snippet } from "svelte";
   import type { HTMLSelectAttributes } from "svelte/elements";
   import FormControlWrapper from "./FormControlWrapper.svelte";
-  import { resolveFormControlSize, type FormControlSize } from "./form-control";
+  import {
+    resolveControlHeightClasses,
+    resolveFormControlSize,
+    type FormControlSize,
+  } from "./form-control";
 
   interface Props extends Omit<HTMLSelectAttributes, "id" | "size" | "class" | "value"> {
     id?: string;
@@ -36,6 +40,7 @@
   } as const satisfies Record<FormControlSize, string>;
 
   const sizeClass = $derived(sizeClasses[resolveFormControlSize(size)]);
+  const heightClasses = $derived(resolveControlHeightClasses(size, className));
 </script>
 
 <FormControlWrapper {id} {label} {size} {wrapperClass}>
@@ -48,6 +53,7 @@
       "text-ellipsis text-fg-primary transition-colors focus:border-fg-primary",
       "disabled:cursor-not-allowed disabled:opacity-60",
       sizeClass,
+      heightClasses,
       className,
     ]}
     {...rest}

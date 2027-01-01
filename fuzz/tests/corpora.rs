@@ -91,6 +91,15 @@ fn each_target_has_a_corpus_and_a_libfuzzer_binary_and_nothing_else_does() {
 }
 
 #[test]
+fn full_manifest_seed_exercises_dictionary_and_triage() {
+    let path = fuzz_directory().join("corpus/garimpo_toml/full_valid_with_triage");
+    let raw = std::fs::read_to_string(path).unwrap();
+    let config = project_config::parse(&raw).unwrap();
+    assert_eq!(config.fuzz_targets()[0].dictionary(), Some("/dict/parser.dict"));
+    assert_eq!(config.mutation_triage().priority_path_prefixes(), ["src/auth", "src/parser"]);
+}
+
+#[test]
 fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
     let manifest_path = fuzz_directory().join("..").join("garimpo.toml");
     let raw = std::fs::read_to_string(&manifest_path)
@@ -112,6 +121,45 @@ fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
         assert_eq!(target.binary(), format!("/targets/{}", target.name()));
         assert_eq!(target.nix_flake_attr(), Some("fuzzImage"));
         assert_eq!(target.seed_corpus_dir(), Some(format!("/corpus/{}", target.name())).as_deref());
+    }
+
+    let dict_dir = fuzz_directory().join("dict");
+    let disk_dicts = names_in(&dict_dir);
+    assert!(!disk_dicts.is_empty(), "{}: fuzz/dict/ must contain dictionaries", dict_dir.display());
+    for file_name in &disk_dicts {
+        let target_name = file_name
+            .strip_suffix(".dict")
+            .unwrap_or_else(|| panic!("{file_name}: dictionary files must end with .dict"));
+        assert!(
+            expected_names.contains(target_name),
+            "{file_name}: dictionary must correspond to a fuzz target"
+        );
+        let disk_path = dict_dir.join(file_name);
+        assert!(disk_path.is_file(), "{}: dictionary must be a regular file", disk_path.display());
+        let contents = std::fs::read_to_string(&disk_path)
+            .unwrap_or_else(|error| panic!("{}: {error}", disk_path.display()));
+        assert!(
+            !contents.trim().is_empty(),
+            "{}: dictionary file must not be empty",
+            disk_path.display()
+        );
+    }
+    for target in config.fuzz_targets() {
+        if let Some(dict_path) = target.dictionary() {
+            let expected_path = format!("/dict/{}.dict", target.name());
+            assert_eq!(
+                dict_path,
+                expected_path,
+                "{}: dictionary path must match /dict/<target>.dict",
+                target.name()
+            );
+            let file_name = format!("{}.dict", target.name());
+            assert!(
+                disk_dicts.contains(&file_name),
+                "{}: configured dictionary must exist in fuzz/dict/",
+                dict_dir.join(&file_name).display()
+            );
+        }
     }
 
     assert_eq!(config.mutation_targets().len(), 1);
