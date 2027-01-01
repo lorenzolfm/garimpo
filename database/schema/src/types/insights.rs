@@ -1231,8 +1231,8 @@ mod tests {
         assert_eq!(project, crate::types::insights::InsightScope::Project);
         let check: crate::types::insights::InsightScope = "check:nix-flake-check".parse().unwrap();
         assert_eq!(check.to_string(), "check:nix-flake-check");
-        let machine: crate::types::insights::InsightScope = "machine:homelab-2".parse().unwrap();
-        assert_eq!(machine.to_string(), "machine:homelab-2");
+        let machine: crate::types::insights::InsightScope = "machine:ci-server".parse().unwrap();
+        assert_eq!(machine.to_string(), "machine:ci-server");
         assert!("invalid".parse::<crate::types::insights::InsightScope>().is_err());
 
         assert!(

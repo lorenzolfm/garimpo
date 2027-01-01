@@ -126,7 +126,7 @@ async fn pair(
     let input = database::queries::ci_workers::PairWorkerInput {
         pairing_token_digest: digest("pair"),
         worker_token_digest: digest("bearer"),
-        name: database::types::WorkerName::try_from("homelab-2")?,
+        name: database::types::WorkerName::try_from("ci-server")?,
         target: database::types::ci::WorkerTarget::X86_64Linux,
         hardware: database::queries::ci_workers::WorkerHardware {
             cpu_cores: database::types::PositiveInteger::try_from(32)?,

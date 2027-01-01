@@ -675,7 +675,7 @@ describe("MutationReport and project mutants page SSR", () => {
           schedules: [
             {
               publicId: "sched_1",
-              capacityUnit: "homelab-1",
+              capacityUnit: "builder-1",
               daysOfWeek: [1, 3, 5],
               startMinuteOfDay: 120,
               timeZone: "UTC",
@@ -989,7 +989,7 @@ describe("MutationReport and project mutants page SSR", () => {
               projectPublicId: "proj_1",
               projectSlug: "garimpo",
               kind: "mutation",
-              capacityUnit: "homelab-1",
+              capacityUnit: "builder-1",
               daysOfWeek: 127,
               startMinuteOfDay: 120,
               timeZone: "UTC",

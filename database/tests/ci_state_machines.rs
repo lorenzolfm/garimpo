@@ -183,7 +183,7 @@ fn job_spec(
 async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() {
     let setup = Setup::new().await;
     let token_digest = database::types::ci::CiTokenDigest::from_token_bytes(b"one-time-token");
-    let token_labels = database::types::ci::Labels::parse(vec!["homelab-2".to_owned()]).unwrap();
+    let token_labels = database::types::ci::Labels::parse(vec!["ci-server".to_owned()]).unwrap();
     let ttl =
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(60))
             .unwrap();
@@ -207,7 +207,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
     let pair_input = database::queries::ci_workers::PairWorkerInput {
         pairing_token_digest: token_digest.clone(),
         worker_token_digest: bearer_digest.clone(),
-        name: database::types::WorkerName::try_from("homelab-2").unwrap(),
+        name: database::types::WorkerName::try_from("ci-server").unwrap(),
         target: database::types::ci::WorkerTarget::X86_64Linux,
         hardware: hardware().unwrap(),
         capabilities: capabilities(),
@@ -227,12 +227,12 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
     let database::queries::ci_workers::PairWorkerOutcome::Paired(worker) = paired else {
         panic!("expected Paired, got {paired:?}");
     };
-    assert_eq!(worker.labels.to_strings(), ["homelab-2", "nix"]);
+    assert_eq!(worker.labels.to_strings(), ["ci-server", "nix"]);
     assert!(worker.lifecycle.is_schedulable());
 
     let replay_input = database::queries::ci_workers::PairWorkerInput {
         worker_token_digest: database::types::ci::CiTokenDigest::from_token_bytes(b"bearer-2"),
-        name: database::types::WorkerName::try_from("homelab-3").unwrap(),
+        name: database::types::WorkerName::try_from("builder-3").unwrap(),
         ..pair_input
     };
     let replay = setup
@@ -1843,7 +1843,7 @@ async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger()
     let setup = Setup::new().await;
     let digest = database::types::ci::CiTokenDigest::from_token_bytes(b"bound-store-trigger");
     let labels = database::types::ci::Labels::empty();
-    let machine = database::types::WorkerName::try_from("homelab-2").unwrap();
+    let machine = database::types::WorkerName::try_from("ci-server").unwrap();
     let ttl =
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(60))
             .unwrap();
@@ -4486,7 +4486,7 @@ async fn push_nix_eval_overtakes_busy_human_pr_without_stopping_running_jobs()
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 4).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(10))?;
     let pr = create_nix_eval_run(
         pool,
@@ -4554,7 +4554,7 @@ async fn human_pr_nix_eval_overtakes_busy_bot_pr_and_aged_bot_job_still_promotes
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 4).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_hours(1))?;
     let bot_pr = create_nix_eval_run(
         pool,
@@ -4633,7 +4633,7 @@ async fn low_priority_root_limit_leaves_headroom_for_normal_and_high_nix_eval()
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 4).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_hours(1))?;
 
     let start_eval = async || -> Result<_, Box<dyn std::error::Error>> {
@@ -4872,7 +4872,7 @@ async fn release_lease_refund_attempt_requeues_nix_eval_with_same_attempt_and_fe
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 2).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 2).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(5))?;
 
     let eval_run = create_run_with_jobs(
@@ -5035,7 +5035,7 @@ async fn release_lease_refund_attempt_requeues_nix_eval_with_same_attempt_and_fe
     );
     let refund_with_lost = pg_client
         .execute(
-            "UPDATE jobs SET state = 'queued', attempt = 2, lost_on_workers = ARRAY['homelab-2'],
+            "UPDATE jobs SET state = 'queued', attempt = 2, lost_on_workers = ARRAY['ci-server'],
                              worker_id = NULL, lease_expires_at = NULL, started_at = NULL
               WHERE id = $1",
             &[&*eval_id],
@@ -5770,7 +5770,7 @@ async fn the_run_with_the_least_work_left_goes_first_and_an_unknown_job_counts_a
     let pool = &setup.database;
     let rust = create_sample_project(pool).await?.id;
     let infra = create_project(pool, "infra", "infra", 43).await?.id;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 1).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 1).await?;
     let step = database::types::JobKind::Step;
     let past = |seconds| PastAttempt { seconds, ..PastAttempt::SUCCEEDED };
     for (seed, (project, name, history)) in (900..).zip([
@@ -5822,7 +5822,7 @@ async fn work_left_counts_every_unfinished_job_of_a_run() -> Result<(), Box<dyn 
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?.id;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 2).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 2).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(30))?;
     let step = database::types::JobKind::Step;
     let normal = database::types::ci::RunPriority::Normal;
@@ -5867,7 +5867,7 @@ async fn a_newer_run_of_a_branch_never_goes_before_an_older_one()
     let pool = &setup.database;
     let project = create_sample_project(pool).await?.id;
     let infra = create_project(pool, "infra", "infra", 43).await?.id;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 1).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 1).await?;
     let step = database::types::JobKind::Step;
     let high = database::types::ci::RunPriority::High;
     let mut seeds = 900..;
@@ -5908,7 +5908,7 @@ async fn only_recent_successes_of_the_default_branch_make_a_job_look_short()
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?.id;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 1).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 1).await?;
     let step = database::types::JobKind::Step;
     let build = database::queries::ci_runs::LeaseRequestLane::Build;
     let quick = PastAttempt::SUCCEEDED;
@@ -5986,7 +5986,7 @@ async fn builds_downloads_and_evaluations_are_compared_only_with_their_own_kind(
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?.id;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 1).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 1).await?;
     let built = |seconds| PastAttempt { seconds, ..PastAttempt::SUCCEEDED };
     let cached = |seconds| PastAttempt { from_cache: true, ..built(seconds) };
     let nix_build = database::types::JobKind::NixBuild;
@@ -6041,7 +6041,7 @@ async fn shorter_runs_pass_a_long_one_until_it_is_aged() -> Result<(), Box<dyn s
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?.id;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 1).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 1).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(30))?;
     let step = database::types::JobKind::Step;
     let normal = database::types::ci::RunPriority::Normal;
@@ -11805,7 +11805,7 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
     let (flaky, _) = pair_named_worker(pool, "desktop", vec!["nix".into()], 2).await?;
-    let (reliable, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 2).await?;
+    let (reliable, _) = pair_named_worker(pool, "ci-server", vec!["nix".into()], 2).await?;
     set_worker_fallback(pool, reliable.id, true).await?;
     let ttl =
         database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
@@ -12434,7 +12434,7 @@ async fn cached_run_finishes_while_four_long_builds_hold_all_build_slots()
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 4).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".into()], 4).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(180))?;
 
     let long_run = run_on_ref(
@@ -12680,7 +12680,7 @@ async fn cached_build_lane_demotes_to_build_slot_and_enforces_partition_and_boun
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 8).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".into()], 8).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
 
     let run = run_on_ref(
@@ -12848,7 +12848,7 @@ async fn dedicated_lanes_preserve_priority_aging_roots_batch_holds_and_legacy_wo
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let worker = fuzz_capable_worker(pool, "homelab-2", "nix", 4).await?;
+    let worker = fuzz_capable_worker(pool, "ci-server", "nix", 4).await?;
     let (legacy, _) = pair_named_worker(pool, "macbook-old", vec!["legacy".into()], 2).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
 
@@ -13048,7 +13048,7 @@ async fn dedicated_lanes_preserve_priority_aging_roots_batch_holds_and_legacy_wo
 }
 
 #[tokio::test]
-async fn replay_homelab_2_burst_measures_queue_skip_share_and_cached_run_latency()
+async fn replay_ci_server_burst_measures_queue_skip_share_and_cached_run_latency()
 -> Result<(), Box<dyn std::error::Error>> {
     struct ReplayStats {
         total_nix_builds: usize,
@@ -13063,7 +13063,7 @@ async fn replay_homelab_2_burst_measures_queue_skip_share_and_cached_run_latency
         let setup = Setup::new().await;
         let pool = &setup.database;
         let project = create_sample_project(pool).await?;
-        let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 4).await?;
+        let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".into()], 4).await?;
         let ttl =
             database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(3600))?;
 
@@ -13440,7 +13440,7 @@ async fn a_budget_larger_than_the_node_can_spare_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
     let pool = &setup.database;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", Vec::new(), 2).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", Vec::new(), 2).await?;
     let budget = |cores, memory| {
         database::queries::ci_workers::WorkerBudget::try_from_raw(cores, memory, None, None)
     };
@@ -13484,7 +13484,7 @@ async fn a_worker_leases_by_fixed_slots_once_its_node_can_no_longer_spare_the_bu
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
     let pool = &setup.database;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", Vec::new(), 2).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", Vec::new(), 2).await?;
     let budget =
         database::queries::ci_workers::WorkerBudget::try_from_raw(6_000, 8_192, Some(4), None)?;
     let scheduling = database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
@@ -13589,9 +13589,9 @@ async fn budget_leasing_bounds_oversized_solo_floor_outgrowth_batch_hold_and_rol
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 4).await?;
     let (deploy_worker, _) =
-        pair_named_worker(pool, "homelab-2-deploy", vec!["deploy".to_owned()], 1).await?;
+        pair_named_worker(pool, "ci-server-deploy", vec!["deploy".to_owned()], 1).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(5))?;
 
     let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
@@ -14131,7 +14131,7 @@ async fn budget_leasing_burst_short_builds_run_alongside_long_without_starving_l
         let setup = Setup::new().await;
         let pool = &setup.database;
         let project = create_sample_project(pool).await?;
-        let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+        let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 4).await?;
         let ttl =
             database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(10))?;
 
@@ -14402,7 +14402,7 @@ async fn budget_leasing_memory_floor_and_hard_reservation_block_batch_jobs()
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let (worker, _) = pair_named_worker(pool, "ci-server", vec!["nix".to_owned()], 4).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(5))?;
     let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
         10_000,
@@ -14950,7 +14950,7 @@ struct RaisedProjects {
 async fn raised_projects(
     pool: &database::Pool,
 ) -> Result<RaisedProjects, Box<dyn std::error::Error>> {
-    let mut raised = declared_project("homelab", "lorenzolfm", "homelab", 682)?;
+    let mut raised = declared_project("cluster", "lorenzolfm", "cluster", 682)?;
     raised.raise_pull_requests = true;
     raised.hold_bot_pull_requests = true;
     let normal = declared_project("elo", "lorenzolfm", "elo", 683)?;
@@ -15125,7 +15125,7 @@ async fn the_setting_decides_when_a_person_starts_a_held_run_and_a_rerun_keeps_t
     let setup = Setup::new().await;
     let pool = &setup.database;
     let declare = async |raise| -> Result<_, Box<dyn std::error::Error>> {
-        let mut declared = declared_project("homelab", "lorenzolfm", "homelab", 682)?;
+        let mut declared = declared_project("cluster", "lorenzolfm", "cluster", 682)?;
         declared.hold_bot_pull_requests = true;
         declared.raise_pull_requests = raise;
         Ok(reconcile_projects(pool, vec![declared]).await?[0].id)

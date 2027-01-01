@@ -7,23 +7,23 @@ Records the execution topology, capacity budgets, isolation boundaries, and depl
 
 ## 1. Machines and Slot Capacity
 
-The homelab is a 3-node bare-metal `kubeadm` cluster:
+An example 3-node bare-metal `kubeadm` cluster:
 
 | Node        | Hardware / Role           | Runs jobs? | Reason                                |
 | ----------- | ------------------------- | ---------- | ------------------------------------- |
-| `homelab-0` | arm64 RPi 4               | No         | Low CPU/RAM; wrong arch for targets.  |
-| `homelab-1` | arm64 RPi 4 (NFS / media) | No         | Low CPU/RAM; media/storage workloads. |
-| `homelab-2` | amd64 i7 (24 cores, CP)   | Yes        | High CPU/RAM; runs amd64 workloads.   |
+| `builder-0` | arm64 single-board        | No         | Low CPU/RAM; wrong arch for targets.  |
+| `builder-1` | arm64 single-board (NFS)  | No         | Low CPU/RAM; storage workloads.       |
+| `ci-server` | amd64 (24 cores, CP)      | Yes        | High CPU/RAM; runs amd64 workloads.   |
 
-`homelab-2` also hosts the Kubernetes control plane, `postgres`, `bitcoind`, `lnd`, `elo-fuzz`,
-and `despesas-backend`. `garimpo` must never starve those workloads or trigger kernel OOM kills.
+`ci-server` also hosts the Kubernetes control plane, `postgres`
+and other services. `garimpo` must never starve those workloads or trigger kernel OOM kills.
 
-### Default Capacity Budget (`homelab-2`)
+### Default Capacity Budget (`ci-server`)
 
 | Resource          | Default Budget  | Per-Job Slot | Notes                                  |
 | ----------------- | --------------- | ------------ | -------------------------------------- |
 | Concurrent jobs   | 2               | 1            | Hard cap on simultaneous active Jobs.  |
-| CPU               | 6 cores (6000m) | 2-3 cores    | Leaves >= 18 cores for CP and Bitcoin. |
+| CPU               | 6 cores (6000m) | 2-3 cores    | Leaves >= 18 cores for other services. |
 | Memory            | 8 GiB (8192Mi)  | 3-4 GiB      | Hard `request == limit` avoids OOMs.   |
 | Persistent `/data`| 20 GiB          | Shared PVC   | `hostPath` `/mnt/data/garimpo`, Retain |
 | Ephemeral `/tmp`  | 256 MiB / job   | `emptyDir`   | Memory-backed with bounded `sizeLimit` |
@@ -33,11 +33,11 @@ deadline ceiling) are configurable so operators can tune capacity without code c
 
 ## 2. Control Plane Placement vs. Job Execution
 
-`garimpo` (the control plane) and the jobs it schedules both run on `homelab-2`, pinned via:
+`garimpo` (the control plane) and the jobs it schedules both run on `ci-server`, pinned via:
 
 ```yaml
 nodeSelector:
-  kubernetes.io/hostname: homelab-2
+  kubernetes.io/hostname: ci-server
 ```
 
 Although co-located on the same physical machine, they never share a process tree, filesystem
@@ -50,10 +50,10 @@ namespace, ServiceAccount, or network policy:
   token mounted and zero network access.
 - Both the `garimpo` control plane and its runner Jobs mount the same `ReadWriteOnce` PVC
   (`garimpo-data` -> `/mnt/data/garimpo`, `type: Directory`, owned by `65532:65532`), which works
-  cleanly because both Pods are pinned to `homelab-2`.
+  cleanly because both Pods are pinned to `ci-server`.
 
 A Kubernetes batch worker can run as a different UID from the Job. For example, the Nix daemon
-on `homelab-2` accepts worker UID 1001 and the Job runs as 65532. Use a volume that supports POSIX
+on `ci-server` accepts worker UID 1001 and the Job runs as 65532. Use a volume that supports POSIX
 ACLs and maps the same numeric IDs in both pods. Give the worker and Job access to the batch
 directory and its descendants. For a new directory owned by the worker, install the ACL before
 either pod creates subdirectories.
@@ -81,13 +81,13 @@ Alternatives considered:
 - **Plain subprocesses inside the `garimpo` container:** Rejected for production. A fuzz or
   mutation target runs untrusted or crash-prone code; sharing the control-plane PID/mount/network
   namespace risks exposing database credentials, cipher keys, or the K8s API token.
-- **Host `systemd` units:** Rejected. The homelab runs bare-metal `kubeadm` Kubernetes rather than
+- **Host `systemd` units:** Rejected. The cluster runs bare-metal `kubeadm` Kubernetes rather than
   NixOS host units, and driving host `systemd` from a Pod would require privileged host access.
 - **NixOS microVMs:** Rejected for now. Adds nested virtualization and host-level lifecycle
   machinery that does not exist in this cluster, with little benefit once containers are
   non-root, read-only, capability-less, seccomp-confined, and network-isolated.
 - **Kubernetes `batch/v1` Jobs (Chosen):** Directly matches the proven `apps/elo-fuzz/app.yaml`
-  pattern in `lorenzolfm/homelab`. Containerd, cgroups v2, seccomp, and Calico NetworkPolicies are
+  pattern in `example/infra`. Containerd, cgroups v2, seccomp, and Calico NetworkPolicies are
   already operated and monitored in the cluster.
 
 ### Mandatory Job Pod Security Invariants
@@ -113,7 +113,7 @@ Every generated `batch/v1` `Job` enforces the following invariants (verified by 
    the Job's verdict, so a deadline kill is never reported as a generic `JobFailed`.
 6. **Hard resource boundaries:** Both `resources.requests` and `resources.limits` set for `cpu` and
    `memory`, with `requests.memory == limits.memory` so a memory bug hits the container cgroup
-   limit cleanly instead of jeopardizing `bitcoind` or `lnd`.
+   limit cleanly instead of jeopardizing other services.
 7. **Private images through named pull secrets:** `imagePullSecrets` lists each
    `--batch-image-pull-secret` given to the worker (none by default). The Secret must exist in the
    jobs namespace. Without it a private image such as `garimpo-fuzz` never pulls.
@@ -137,7 +137,7 @@ read inputs and write corpora, crash artifacts, and logs strictly through `/data
   outbound traffic (including DNS).
 - Because Kubernetes `NetworkPolicy` rules are additive, if `garimpo` jobs run in the `default`
   namespace, `infra/namespaces/netpol-default.yaml`'s `allow-dns-egress` selector MUST exclude
-  `app: garimpo-job` (following the exact `elo-fuzz` precedent in `lorenzolfm/homelab`).
+  `app: garimpo-job`.
 
 ### Workstations: Rootless Podman in Its Own Unit
 
@@ -189,8 +189,8 @@ table.
 
 ## 4. Deployment Model
 
-`garimpo` is **not** deployed as a NixOS module. The homelab runs `kubeadm` Kubernetes managed
-through ArgoCD GitOps in `lorenzolfm/homelab`:
+`garimpo` is **not** deployed as a NixOS module. The cluster runs `kubeadm` Kubernetes managed
+through ArgoCD GitOps in `example/infra`:
 
 1. **Reproducible OCI builds (`flake.nix`):** `garimpo` publishes minimal non-root (`65532:65532`)
    OCI images `ghcr.io/lorenzolfm/garimpo` (Rust backend) and `ghcr.io/lorenzolfm/garimpo-web`
@@ -200,7 +200,7 @@ through ArgoCD GitOps in `lorenzolfm/homelab`:
    `/readyz` HTTP probes, per-app Calico `NetworkPolicy` manifests, Bitnami `SealedSecret` for
    runtime secrets, shared `postgres:5432` database in `default`, and Tailscale Ingress for private
    operator access.
-3. **Node storage bootstrap:** `/mnt/data/garimpo` on `homelab-2` is provisioned with
+3. **Node storage bootstrap:** `/mnt/data/garimpo` on `ci-server` is provisioned with
    `install -d -o 65532 -g 65532 -m 700 /mnt/data/garimpo` so the `hostPath` (`type: Directory`)
    PersistentVolume never falls back to a root-owned directory.
 

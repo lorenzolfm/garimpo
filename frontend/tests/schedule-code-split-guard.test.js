@@ -85,7 +85,7 @@ function makeBasePageData() {
     ],
     workers: [
       {
-        name: "homelab-1",
+        name: "builder-1",
         status: "online",
         arch: "x86_64",
         fuzzCapable: true,
@@ -107,7 +107,7 @@ function makeLoadedSlotState() {
     scheduleDate: "2026-12-17",
     scheduleTimeZone: "UTC",
     kind: "fuzz",
-    capacityUnit: "homelab-1",
+    capacityUnit: "builder-1",
     startsAt: "2026-12-17T04:00:00.000Z",
     endsAt: "2026-12-17T06:00:00.000Z",
     status: "scheduled",

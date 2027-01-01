@@ -1108,7 +1108,7 @@ repo = \"lorenzolfm/garimpo\"
 github_repo_id = 1001
 visibility = \"public\"
 mode = \"shadow\"
-default_labels = [\"nix\", \"homelab-2\"]
+default_labels = [\"nix\", \"ci-server\"]
 ";
         std::fs::write(&path, second).unwrap();
         crate::projects_file::watch_tick(&database, &path, None, &mut state).await;
@@ -1129,7 +1129,7 @@ default_labels = [\"nix\", \"homelab-2\"]
         assert!(garimpo_after.enabled);
         assert!(garimpo_after.managed_in_git);
         assert_eq!(garimpo_after.mode, database::types::ProjectMode::Shadow);
-        assert_eq!(garimpo_after.default_labels.to_strings(), ["nix", "homelab-2"]);
+        assert_eq!(garimpo_after.default_labels.to_strings(), ["nix", "ci-server"]);
         let elo_after = &after_remove
             .iter()
             .find(|entry| entry.project.slug.as_str() == "elo")

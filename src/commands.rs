@@ -2791,12 +2791,12 @@ mod tests {
             "pairing-token",
             "create",
             "--machine",
-            "homelab-2",
+            "ci-server",
             "--ttl",
             "24h",
             "--label",
             "nix",
-            "--label=homelab-2",
+            "--label=ci-server",
         ])
         .unwrap();
         assert_eq!(
@@ -2804,14 +2804,14 @@ mod tests {
             crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
                 crate::commands::PairingTokenCommand::Create(
                     crate::commands::PairingTokenCreateArgs {
-                        machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                        machine: database::types::WorkerName::try_from("ci-server").unwrap(),
                         ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
                             std::time::Duration::from_hours(24),
                         )
                         .unwrap(),
                         labels: database::types::ci::Labels::parse(vec![
                             "nix".to_owned(),
-                            "homelab-2".to_owned(),
+                            "ci-server".to_owned(),
                         ])
                         .unwrap(),
                         code_rule: database::types::ci::CodeRule::default(),
@@ -2846,10 +2846,10 @@ mod tests {
             )))
         );
         assert_eq!(
-            parse(&["admin", "worker", "revoke", "--machine", "homelab-2"]),
+            parse(&["admin", "worker", "revoke", "--machine", "ci-server"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Revoke {
-                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    machine: database::types::WorkerName::try_from("ci-server").unwrap(),
                 }
             )))
         );
@@ -2909,10 +2909,10 @@ mod tests {
             )))
         );
         assert_eq!(
-            parse(&["admin", "worker", "update", "--machine", "homelab-2", "--fallback"]),
+            parse(&["admin", "worker", "update", "--machine", "ci-server", "--fallback"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
-                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    machine: database::types::WorkerName::try_from("ci-server").unwrap(),
                     patch: database::queries::ci_workers::WorkerUpdate {
                         paused: None,
                         max_concurrency: None,
@@ -2926,10 +2926,10 @@ mod tests {
             )))
         );
         assert_eq!(
-            parse(&["admin", "worker", "update", "--machine=homelab-2", "--no-fallback"]),
+            parse(&["admin", "worker", "update", "--machine=ci-server", "--no-fallback"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
-                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    machine: database::types::WorkerName::try_from("ci-server").unwrap(),
                     patch: database::queries::ci_workers::WorkerUpdate {
                         paused: None,
                         max_concurrency: None,
@@ -2948,7 +2948,7 @@ mod tests {
                 "worker",
                 "update",
                 "--machine",
-                "homelab-2",
+                "ci-server",
                 "--budget-cores-millicores",
                 "12000",
                 "--budget-memory-mib",
@@ -2960,7 +2960,7 @@ mod tests {
             ]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
-                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    machine: database::types::WorkerName::try_from("ci-server").unwrap(),
                     patch: database::queries::ci_workers::WorkerUpdate {
                         paused: None,
                         max_concurrency: None,
@@ -2985,10 +2985,10 @@ mod tests {
         );
         let fixed_slots = database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots;
         assert_eq!(
-            parse(&["admin", "worker", "update", "--machine=homelab-2", "--fixed-slots"]),
+            parse(&["admin", "worker", "update", "--machine=ci-server", "--fixed-slots"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
                 crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
-                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    machine: database::types::WorkerName::try_from("ci-server").unwrap(),
                     patch: database::queries::ci_workers::WorkerUpdate {
                         paused: None,
                         max_concurrency: None,
@@ -3006,7 +3006,7 @@ mod tests {
                 "admin",
                 "worker",
                 "update",
-                "--machine=homelab-2",
+                "--machine=ci-server",
                 "--budget",
                 "--fixed-slots"
             ])
@@ -3017,7 +3017,7 @@ mod tests {
                 "admin",
                 "worker",
                 "update",
-                "--machine=homelab-2",
+                "--machine=ci-server",
                 "--clear-budget",
                 "--budget-cores-millicores=4000",
                 "--budget-memory-mib=4096",
@@ -3029,7 +3029,7 @@ mod tests {
                 "admin",
                 "worker",
                 "update",
-                "--machine=homelab-2",
+                "--machine=ci-server",
                 "--budget-cores-millicores=4000",
             ])
             .is_err()
@@ -3039,14 +3039,14 @@ mod tests {
             &["admin", "pairing-token"][..],
             &["admin", "pairing-token", "delete"][..],
             &["admin", "pairing-token", "create"][..],
-            &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "25h"][..],
-            &["admin", "pairing-token", "create", "--machine", "homelab-2", "--ttl", "0s"][..],
+            &["admin", "pairing-token", "create", "--machine", "ci-server", "--ttl", "25h"][..],
+            &["admin", "pairing-token", "create", "--machine", "ci-server", "--ttl", "0s"][..],
             &[
                 "admin",
                 "pairing-token",
                 "create",
                 "--machine",
-                "homelab-2",
+                "ci-server",
                 "--ttl",
                 "1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s1s",
             ][..],
@@ -3091,7 +3091,7 @@ mod tests {
     #[tokio::test]
     async fn pairing_token_create_binds_machine_and_worker_revoke_allows_repair() {
         let (_test_database, database, sessions, _client) = setup().await;
-        let machine = database::types::WorkerName::try_from("homelab-2").unwrap();
+        let machine = database::types::WorkerName::try_from("ci-server").unwrap();
         let args = crate::commands::PairingTokenCreateArgs {
             machine: machine.clone(),
             ttl: database::queries::ci_workers::PairingTokenTtl::try_new(
@@ -3119,7 +3119,7 @@ mod tests {
         assert_ne!(token, "");
         assert!(token.bytes().all(|byte| byte.is_ascii_graphic()), "{token:?}");
         let stderr_text = String::from_utf8(stderr).unwrap();
-        assert!(stderr_text.contains("homelab-2"), "{stderr_text}");
+        assert!(stderr_text.contains("ci-server"), "{stderr_text}");
 
         let pool = database.pool();
         let hardware = database::queries::ci_workers::WorkerHardware {
@@ -3173,14 +3173,14 @@ mod tests {
         let mut list_out = Vec::new();
         crate::commands::worker_list(&database, &sessions, &mut list_out).await.unwrap();
         let listed = String::from_utf8(list_out).unwrap();
-        assert!(listed.contains("\thomelab-2\tonline\tlinux/x86_64\t"), "{listed}");
+        assert!(listed.contains("\tci-server\tonline\tlinux/x86_64\t"), "{listed}");
 
         let mut revoke_out = Vec::new();
         crate::commands::worker_revoke(&database, &sessions, &machine, &mut revoke_out)
             .await
             .unwrap();
         let revoked_text = String::from_utf8(revoke_out).unwrap();
-        assert!(revoked_text.starts_with("revoked worker homelab-2 "), "{revoked_text}");
+        assert!(revoked_text.starts_with("revoked worker ci-server "), "{revoked_text}");
 
         let repeat =
             crate::commands::worker_revoke(&database, &sessions, &machine, &mut Vec::new())
@@ -3423,7 +3423,7 @@ mod tests {
             "create",
             "--project=garimpo",
             "--metric=worker_utilisation",
-            "--scope=machine:homelab-2",
+            "--scope=machine:ci-server",
             "--issue=#99",
             "--title=Reduce worker saturation",
             "--action=Split heavy flake checks",
@@ -3439,7 +3439,7 @@ mod tests {
         else {
             panic!("expected insight create command");
         };
-        assert_eq!(args.target.scope().to_string(), "machine:homelab-2");
+        assert_eq!(args.target.scope().to_string(), "machine:ci-server");
         assert_eq!(args.issue.map(|n| *n), Some(99));
         assert_eq!(args.title.as_str(), "Reduce worker saturation");
         assert_eq!(args.action.as_str(), "Split heavy flake checks");
@@ -3486,7 +3486,7 @@ mod tests {
                 "--metric",
                 "run_duration_p95",
                 "--scope",
-                "machine:homelab-2",
+                "machine:ci-server",
             ][..],
             &[
                 "admin",

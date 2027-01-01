@@ -42,7 +42,7 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 ### Delivery Gauges
 
 The leader reads these from Postgres once a minute, and they stop when it stops leading. The
-Grafana alerts in the homelab read them.
+Grafana alerts can read them.
 
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Value |
 | --- | --- | --- | --- | --- | --- |
@@ -62,7 +62,7 @@ A worker's build is a hash of the sources that it was built from (`nix/worker-bu
 platform. Only the crates that the worker is made of count, without their tests. A worker built
 without Nix reports none.
 
-The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
+Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 `garimpo_job_queued_oldest_seconds` there.
 
 #### Label Reference
@@ -72,7 +72,7 @@ The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
 | `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.runs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.github.pull_requests`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost`, `garimpo.job.running.duration`, `garimpo.job.running.p95`, `garimpo.job.queued.oldest`, `garimpo.job.network_failures`, `garimpo.deploy.last.duration`, `garimpo.deploy.last.failed`, `garimpo.schedule.failing_slots`, `garimpo.schedule.stale` |
 | `run.state` | Unfinished run state (`runs.state`): `held`, `pending`, `waiting`, `running`. | `garimpo.runs` |
 | `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.jobs.out_of_memory`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures`, `garimpo.job.running.duration`, `garimpo.job.running.p95`, `garimpo.deploy.last.duration`, `garimpo.deploy.last.failed` |
-| `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.jobs.out_of_memory`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost`, `garimpo.worker.unavailable`, `garimpo.worker.build.behind` |
+| `worker.name` | Enrolled worker name (`workers.name`, e.g. `ci-server`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.jobs.out_of_memory`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost`, `garimpo.worker.unavailable`, `garimpo.worker.build.behind` |
 | `job.state` | Job state enum (`jobs.state`): non-terminal (`queued`, `leased`, `running`, `stopping`) and terminal (`succeeded`, `failed`, `cancelled`, `timed_out`, `worker_lost`, `crashed`, `incomplete`, `preempted`). `garimpo.jobs.completed` and `garimpo.job.run.duration` only emit terminal states. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.run.duration` |
 | `failure.cause` | [Why the job failed](ci-insights.md#why-jobs-failed) (`jobs.failure_cause`): `code`, `deploy`, `infrastructure`, `network`, `timeout`, `unknown`, `dependency`. Omitted when the job didn't fail. | `garimpo.jobs.completed` |
 | `job.retried` | Why a failed attempt ran again: `automatic` (because of its cause), `setting` (its `retries` or `max_attempts`) or `given_back` (the worker stopped it to shut down or to free its machine). `job.state` is then the state that the attempt would have ended in. Omitted for the last attempt, so a query for finished jobs needs `job_retried=""`. | `garimpo.jobs.completed` |

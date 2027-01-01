@@ -263,14 +263,14 @@ let
       serverUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "https://garimpo.tail174781.ts.net";
+        example = "https://garimpo.example.ts.net";
         description = "Base URL of the garimpo control-plane server.";
       };
 
       cacheUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "https://cache.tail174781.ts.net";
+        example = "https://cache.example.ts.net";
         description = ''
           Optional HTTP(S) origin override (scheme and host[:port], without path,
           credentials, query, or fragment) for leased binary cache and served

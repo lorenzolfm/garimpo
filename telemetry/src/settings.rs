@@ -424,11 +424,11 @@ mod tests {
     #[test]
     fn resource_attributes_are_entries_and_leave_the_processs_own_alone() {
         let attributes: crate::settings::ResourceAttributes =
-            "service.namespace=homelab, deployment.environment.name=prod%2C%20eu".parse().unwrap();
+            "service.namespace=cluster, deployment.environment.name=prod%2C%20eu".parse().unwrap();
         let pairs: Vec<_> = attributes.pairs().collect();
         assert_eq!(
             pairs,
-            [("deployment.environment.name", "prod, eu"), ("service.namespace", "homelab")],
+            [("deployment.environment.name", "prod, eu"), ("service.namespace", "cluster")],
         );
 
         let own = "service.name, service.version and service.instance.id are the process's own";

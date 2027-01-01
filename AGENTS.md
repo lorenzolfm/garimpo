@@ -74,7 +74,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   Build one alone with its name, for example `nix build .#checks.<sys>.lint.fmtNix`:
   - `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
   - `deployScript` (x86_64 Linux): `nix/deploy.sh` and `nix/publish-batch-images.sh` against a fake
-    homelab, registry and `image_deploy.py`, each with the secrets `ci.toml` gives it, and
+    infra, registry and `image_deploy.py`, each with the secrets `ci.toml` gives it, and
     `scripts/evaluate-first.sh` and `scripts/filters.sh` against a fake `nix`
   - `devLint`: `dev lint --without-base` (every rule of `dev lint` that needs no base commit)
   - `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`)
@@ -238,16 +238,16 @@ Additional `dev` commands (`dev help` lists all):
   `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
 
 In a manual run of `ci.yml` on `main`, once `nix` passes, GitHub Actions publishes the three
-homelab images with `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and
+infra images with `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and
 `sha-<commit>`, plus `main` when the commit is still the branch tip. The `attest` job signs their
-provenance. The `deploy` job deploys `garimpo` and `garimpo-web` through an auto-merged homelab
+provenance. The `deploy` job deploys `garimpo` and `garimpo-web` through an auto-merged infra
 pull request. It pins `garimpo-worker` in the same pull request when its build inputs changed
 since the commit in `apps/garimpo/worker.yaml`.
 
 ## Deploying from garimpo
 
 On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the three images that
-homelab pins, uploads the server, the web app and the worker to the public cache
+infra pins, uploads the server, the web app and the worker to the public cache
 `garimpo.cachix.org`, and moves the pins in one pull request. Once a day, and in a manual run of
 `main`, the `publish-batch-images` step (`nix/publish-batch-images.sh`) pushes `garimpo-fuzz` and
 `garimpo-mutants`. [The runbook](docs/gitops-runbook.md#7-deploy-garimpo) says how the deploy
@@ -302,8 +302,8 @@ is broken.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of
-  every worker that evaluates garimpo, or that worker refuses the evaluation. Raise homelab-2's
-  ceiling in homelab first. The `server` check alone needs about 4 GiB, because
+  every worker that evaluates garimpo, or that worker refuses the evaluation. Raise ci-server's
+  ceiling in infra first. The `server` check alone needs about 4 GiB, because
   `nix/deploy-gates.nix` forces every check.
 - `ci.yml` has its own copy of the worker's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.

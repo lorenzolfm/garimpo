@@ -22,7 +22,7 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
         trust_policy: database::types::ci::TrustPolicy::trusted_only(
             database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()]).unwrap(),
         ),
-        default_labels: vec!["homelab".to_owned()],
+        default_labels: vec!["builder".to_owned()],
         config_override_toml: None,
         enabled: true,
     };
@@ -65,7 +65,7 @@ async fn server_syncs_elo_config_triggers_fuzz_run_records_artifacts_and_preserv
             target_public_id: Some(fuzz_target.public_id),
             depends_on: Vec::new(),
             required_arch: database::types::WorkerArch::X86_64,
-            required_labels: vec!["homelab".to_owned()],
+            required_labels: vec!["builder".to_owned()],
             spec_json: serde_json::json!({ "target": &*fuzz_target.name }),
             max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
         }],

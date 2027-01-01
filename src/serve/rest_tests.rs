@@ -128,7 +128,7 @@ pub(super) async fn upsert_badge_project(
             trust_policy: Some(crate::proto::TrustPolicyChoice {
                 policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
             }),
-            default_labels: vec!["homelab".to_owned()],
+            default_labels: vec!["builder".to_owned()],
             config_override_toml: None,
             enabled: true,
         })

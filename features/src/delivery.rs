@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn a_worker_is_behind_from_when_another_worker_first_ran_the_newest_build() {
         let workers = [
-            worker("homelab-2", CONNECTED, Some(("newbuild", 60))),
+            worker("ci-server", CONNECTED, Some(("newbuild", 60))),
             worker("desktop", CONNECTED, Some(("newbuild", 90))),
             worker("macbook", gated(30), Some(("oldbuild", 10))),
             worker("before-builds", CONNECTED, None),
@@ -420,7 +420,7 @@ mod tests {
         assert_eq!(
             by_worker(&readings),
             [
-                ("homelab-2", 0.0),
+                ("ci-server", 0.0),
                 ("desktop", 0.0),
                 ("macbook", 3_600.0),
                 ("before-builds", 3_600.0),
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn no_worker_is_behind_until_one_reports_a_build() {
-        let workers = [worker("homelab-2", CONNECTED, None)];
+        let workers = [worker("ci-server", CONNECTED, None)];
         assert_eq!(super::builds_behind(&workers, at(120)), []);
     }
 
@@ -438,7 +438,7 @@ mod tests {
     fn a_gated_worker_counts_from_its_gate_and_an_offline_one_from_its_last_heartbeat() {
         let gated = worker("macbook", gated(30), None);
         let offline = worker("desktop", OFFLINE, None);
-        let online = worker("homelab-2", CONNECTED, None);
+        let online = worker("ci-server", CONNECTED, None);
         let labels =
             |reading: &super::Reading| (reading.labels[1].1.clone(), reading.labels[2].1.clone());
 

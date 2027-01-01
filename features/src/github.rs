@@ -4267,8 +4267,8 @@ mod tests {
         assert_eq!(crate::github::check_run_name(&job("fuzz")), "garimpo / fuzz");
         let run_id = database::types::RunId::try_from(42).unwrap();
         assert_eq!(
-            crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
-            "https://garimpo.tail174781.ts.net/runs/42"
+            crate::github::details_url("https://garimpo.example.ts.net/", run_id),
+            "https://garimpo.example.ts.net/runs/42"
         );
     }
 
@@ -4618,8 +4618,8 @@ mod tests {
 
         let lost_workers = database::types::ci::LostWorkers::parse(vec![
             "desktop".to_owned(),
-            "homelab-2".to_owned(),
-            "homelab-2".to_owned(),
+            "ci-server".to_owned(),
+            "ci-server".to_owned(),
         ])
         .unwrap();
         let lost_summary = database::types::SummaryMarkdown::try_from(
@@ -4643,7 +4643,7 @@ mod tests {
             crate::github::check_run_output_header("https://ci.example", &lost_ctx);
         assert!(lost_title.ends_with(": worker lost"), "lost title: {lost_title}");
         assert!(lost_text.contains("desktop"), "{lost_text}");
-        assert!(lost_text.contains("homelab-2"), "{lost_text}");
+        assert!(lost_text.contains("ci-server"), "{lost_text}");
 
         let mut spoofed_infra_ctx = make_context(
             database::types::ProjectMode::Gate,

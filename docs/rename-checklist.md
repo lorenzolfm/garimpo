@@ -2,15 +2,15 @@
 
 Use this inventory when a new name is chosen. Decide which identifiers should stay stable for
 existing clients and installations. Run `git grep -in garimpo` and `git ls-files | grep -i garimpo`
-in both this repository and `lorenzolfm/homelab` to catch additions since this list was written.
+in both this repository and `example/infra` to catch additions since this list was written.
 
 ## GitHub and required checks
 
-- [ ] Rename `lorenzolfm/garimpo` in homelab's `tofu/github/`. Review state moves, imports,
+- [ ] Rename `lorenzolfm/garimpo` in infra's `tofu/github/`. Review state moves, imports,
   Actions variables, runner routing and repository rules. Preserve the repository ID and check
   redirects for clones and issues. Keep the predecessor `garimpo-old` separate.
 - [ ] Review the GitHub App `garimpo-lorenzolfm` (GitHub reserves `garimpo`), its slug, installation
-  links, webhook URL and credentials in homelab. Verify delivery on an installed repository.
+  links, webhook URL and credentials in infra. Verify delivery on an installed repository.
 - [ ] Coordinate `features/src/github.rs` with rulesets and branch protection on every enrolled
   repository. Verify the new PR aggregate check from the expected App before retiring
   `garimpo / all`. Check aggregate and per-job names on both pushes and pull requests.
@@ -29,10 +29,10 @@ in both this repository and `lorenzolfm/homelab` to catch additions since this l
   Rust includes, regenerate frontend bindings and migrate RPC permission paths together.
 - [ ] Verify package ownership and pull access for GHCR images `garimpo`, `garimpo-worker`,
   `garimpo-fuzz` and `garimpo-web`, plus Docker Hub's `garimpo-site`. Update
-  `nix/dev/commands/publish.nix`, Actions deployment steps, homelab image pins and
+  `nix/dev/commands/publish.nix`, Actions deployment steps, infra image pins and
   deployment policy tests.
 
-## Routing and operations in homelab
+## Routing and operations in infra
 
 - [ ] Update `tofu/cloudflare/main.tf` and `waf.tf`. Test the public site at `garimpo.lorenzo.sh`
   and webhook ingress at `garimpo-hooks.lorenzo.sh` independently.

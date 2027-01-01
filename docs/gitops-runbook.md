@@ -2,8 +2,10 @@
 
 Every repository garimpo builds and every machine allowed to run jobs is declared in git, never clicked together in the web UI.
 
-- **Projects** live in `projects.toml`, mounted into `deploy/garimpo` from a ConfigMap in `lorenzolfm/homelab` (`apps/garimpo/`) and pointed to by `PROJECTS_FILE`.
-- **Machines** enroll using one-time, machine-bound pairing tokens minted by the `garimpo` CLI (`garimpo admin pairing-token create`) and stored encrypted in git (`kubeseal` in `lorenzolfm/homelab`, `sops` in `lorenzolfm/nixos`).
+This runbook calls the repository that holds your deployment manifests `infra` (`example/infra`).
+
+- **Projects** live in `projects.toml`, mounted into `deploy/garimpo` from a ConfigMap in `example/infra` (`apps/garimpo/`) and pointed to by `PROJECTS_FILE`.
+- **Machines** enroll using one-time, machine-bound pairing tokens minted by the `garimpo` CLI (`garimpo admin pairing-token create`) and stored encrypted in git (`kubeseal` in `example/infra`, `sops` in `lorenzolfm/nixos`).
 
 The server image is distroless (no shell, no `PATH`), so all CLI commands in Kubernetes invoke PID 1's binary via `/proc/1/exe`:
 
@@ -24,7 +26,7 @@ kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe <subcommand>
 - Removing a project from `projects.toml` sets `enabled = false` and emits one log line (`disabled project removed from projects.toml`). The project row and all its past runs stay intact and visible in `/runs`.
 - Reload errors (syntax error, duplicate slug/repo, invalid field) are logged and ignored without modifying or disabling existing projects.
 
-### ConfigMap and Deployment Wiring (`lorenzolfm/homelab` `apps/garimpo/`)
+### ConfigMap and Deployment Wiring (`example/infra` `apps/garimpo/`)
 
 ```yaml
 apiVersion: v1
@@ -184,7 +186,7 @@ With `pull_request_priority = "high"`, the pull request runs that people start i
 
 ```toml
 [[projects]]
-repo = "lorenzolfm/homelab"
+repo = "example/infra"
 pull_request_priority = "high"
 ```
 
@@ -201,7 +203,7 @@ pull_request_priority = "high"
 
 The first server version that accepts this key is the merge of
 [#722](https://github.com/lorenzolfm/garimpo/pull/722). An older server refuses to start on
-a key that it doesn't know. Deploy that version first, and add the key to homelab after.
+a key that it doesn't know. Deploy that version first, and add the key to infra after.
 
 An older server can't read a run that was raised either. Before you roll back to one, remove the key
 and revert the migration `2026-12-25-060000-0000_pull_request_priority`, which sets those runs to
@@ -216,7 +218,7 @@ by default. To run every job on `main` again:
 
 ```toml
 [[projects]]
-repo = "lorenzolfm/homelab"
+repo = "example/infra"
 reuse_pull_request_results = false
 ```
 
@@ -231,7 +233,7 @@ reuse_pull_request_results = false
   upgrade it.
 
 A server without [#704](https://github.com/lorenzolfm/garimpo/issues/704) refuses to start on this
-key, and can't read a reused job. Deploy the server first, and add the key to homelab after. Before
+key, and can't read a reused job. Deploy the server first, and add the key to infra after. Before
 you roll back, remove the key and revert the migration
 `2026-12-26-010000-0000_reuse_pull_request_results`, which turns reused jobs into succeeded ones.
 
@@ -240,7 +242,7 @@ you roll back, remove the key and revert the migration
 ## 2. Add a Repo
 
 1. Ensure the GitHub App has access to the repository (recommended: set repository access to **All repositories** once in GitHub Settings → Applications → Installed GitHub Apps → `garimpo` → Configure).
-2. Add a `[[projects]]` block to the `garimpo-projects` ConfigMap in `lorenzolfm/homelab` (`apps/garimpo/`) — or copy the ready-to-paste block directly from the **Undeclared repositories** section on `/projects`:
+2. Add a `[[projects]]` block to the `garimpo-projects` ConfigMap in `example/infra` (`apps/garimpo/`) — or copy the ready-to-paste block directly from the **Undeclared repositories** section on `/projects`:
 
    ```toml
    [[projects]]
@@ -248,7 +250,7 @@ you roll back, remove the key and revert the migration
    repo = "lorenzolfm/<repo>"
    ```
 
-3. Open a PR in `lorenzolfm/homelab`, merge it, and wait for Argo CD to sync the ConfigMap.
+3. Open a PR in `example/infra`, merge it, and wait for Argo CD to sync the ConfigMap.
 4. Within ~1 minute (kubelet ConfigMap propagation + 5-second reload tick), verify:
    - `kubectl logs deploy/garimpo -c garimpo` shows `reloaded projects from projects.toml` along with `resolved GitHub App installation ID for project` and `resolved GitHub repository ID for project`.
    - `/projects` lists the repo with the **managed in git** badge (or fails loudly if the GitHub App cannot see that repository).
@@ -256,7 +258,7 @@ you roll back, remove the key and revert the migration
 
 ### Remove or Disable a Repo
 
-1. Either delete its `[[projects]]` block from `projects.toml` (or set `enabled = false`), open a PR in `lorenzolfm/homelab`, and let Argo CD sync.
+1. Either delete its `[[projects]]` block from `projects.toml` (or set `enabled = false`), open a PR in `example/infra`, and let Argo CD sync.
 2. When removed from `projects.toml`, `garimpo` sets `enabled = false` and emits one log line:
    `disabled project removed from projects.toml`.
 3. Verify:
@@ -282,27 +284,27 @@ kubectl exec deploy/garimpo -c garimpo -- \
     --accept person-pushed
 ```
 
-- `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `homelab-2`, `desktop`, `macbook`).
+- `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `ci-server`, `desktop`, `macbook`).
 - `--ttl` accepts `s`, `m`, `h` units (e.g. `15m`, `1h`, `24h`; defaults to `15m`; maximum `24h`).
 - `--accept any-run`, `--accept person-pushed`, or `--accept-project <slug>` says [whose code the machine runs](worker.md#whose-code-a-worker-accepts). Without it the machine pairs but accepts no job until `admin worker update` sets the rule. Re-pairing starts over, so pass it again.
 - `--label` is optional and repeatable; server-side labels on the token are merged into the worker's labels on pairing. The label `deploy` is reserved for [workers that run steps with secrets](worker.md#steps-with-secrets).
 
-### Step 2a: Enroll a Homelab Kubernetes Worker (`kubeseal`)
+### Step 2a: Enroll a Kubernetes Worker (`kubeseal`)
 
-Pipe the token straight into a SealedSecret in `lorenzolfm/homelab` (`apps/garimpo/`):
+Pipe the token straight into a SealedSecret in `example/infra` (`apps/garimpo/`):
 
 ```bash
 kubectl exec deploy/garimpo -c garimpo -- \
-  /proc/1/exe admin pairing-token create --machine homelab-2 --ttl 24h --accept any-run \
-  | kubectl create secret generic garimpo-worker-homelab-2-token \
+  /proc/1/exe admin pairing-token create --machine ci-server --ttl 24h --accept any-run \
+  | kubectl create secret generic garimpo-worker-ci-server-token \
       --namespace default \
       --from-file=token=/dev/stdin \
       --dry-run=client -o yaml \
   | kubeseal --scope strict --format yaml \
-  > apps/garimpo/garimpo-worker-homelab-2-token.sealedsecret.yaml
+  > apps/garimpo/garimpo-worker-ci-server-token.sealedsecret.yaml
 ```
 
-Commit and push the SealedSecret + worker manifest (`--name homelab-2`, `--token-file /run/secrets/token`, `--state-dir /var/lib/garimpo-worker`). Once Argo CD syncs and the worker starts:
+Commit and push the SealedSecret + worker manifest (`--name ci-server`, `--token-file /run/secrets/token`, `--state-dir /var/lib/garimpo-worker`). Once Argo CD syncs and the worker starts:
 - On first boot (no `<state-dir>/credential`), `garimpo-worker` redeems `--token-file`, writes `<state-dir>/credential` (`0600`), and begins heartbeating.
 - On subsequent restarts, `garimpo-worker` uses `<state-dir>/credential` directly; the consumed pairing token is ignored.
 
@@ -324,7 +326,7 @@ Commit and push the SealedSecret + worker manifest (`--name homelab-2`, `--token
    services.garimpo-worker = {
      enable = true;
      name = "desktop";
-     serverUrl = "http://garimpo.tail174781.ts.net:50051";
+     serverUrl = "http://garimpo.example.ts.net:50051";
      tokenFile = config.sops.secrets.garimpo_worker_token.path;
      stateDir = "/var/lib/garimpo-worker";
      labels = [ "desktop" "nix" ];
@@ -362,7 +364,7 @@ Because `garimpo` enforces one active (non-revoked) worker per machine name, a m
      /proc/1/exe admin pairing-token create --machine <machine-name> --ttl 1h --accept <rule>
    ```
 
-3. **Update the encrypted token in git** (`kubeseal` SealedSecret in `lorenzolfm/homelab` or `sops` secret in `lorenzolfm/nixos`), commit, and sync/switch.
+3. **Update the encrypted token in git** (`kubeseal` SealedSecret in `example/infra` or `sops` secret in `lorenzolfm/nixos`), commit, and sync/switch.
 4. **Ensure `<state-dir>/credential` is absent** on the machine (already gone if the state dir was lost) and restart the worker (`kubectl rollout restart` or `systemctl restart garimpo-worker` / `launchctl kickstart`).
 5. **Verify** in `/machines` (or `admin worker list`) that the new worker row for `<machine-name>` is **online** (the old row stays visible in history as **revoked**).
 
@@ -382,7 +384,7 @@ To permanently decommission a machine or respond to a suspected credential compr
    Running workers receive `Unauthenticated` on their next heartbeat and exit cleanly.
 
 2. **Remove the machine from git**:
-   - **Homelab**: remove the worker deployment and SealedSecret from `lorenzolfm/homelab` `apps/garimpo/` and merge.
+   - **Kubernetes**: remove the worker deployment and SealedSecret from `example/infra` `apps/garimpo/` and merge.
    - **NixOS / nix-darwin**: set `services.garimpo-worker.enable = false`, remove the sops token entry in `lorenzolfm/nixos`, and switch.
 3. **Clean up local state** on the retired host if desired (`rm -rf /var/lib/garimpo-worker`).
 4. **Verify** in `/machines` or `admin worker list` that `<machine-name>` shows as **revoked**.
@@ -392,46 +394,46 @@ To permanently decommission a machine or respond to a suspected credential compr
 ## 7. Deploy garimpo
 
 On a push to `main`, once all deploy gates pass, garimpo's own `deploy` step
-(`ci.toml`, `nix/deploy.sh`) pushes the three images that homelab pins to GHCR (`garimpo`,
-`garimpo-web` and `garimpo-worker`) and moves homelab's pins in one pull
-request, with homelab's `image_deploy.py`. The `publish` and `deploy` jobs of
+(`ci.toml`, `nix/deploy.sh`) pushes the three images that infra pins to GHCR (`garimpo`,
+`garimpo-web` and `garimpo-worker`) and moves infra's pins in one pull
+request, with infra's `image_deploy.py`. The `publish` and `deploy` jobs of
 `.github/workflows/ci.yml` do the same from GitHub, only when [started by
 hand](#when-garimpo-is-broken).
 
-Homelab pins neither `garimpo-fuzz` nor `garimpo-mutants`. The nightly fuzz and mutation runs pull
+Infra pins neither `garimpo-fuzz` nor `garimpo-mutants`. The nightly fuzz and mutation runs pull
 their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them once a day.
 
 ### What the step does
 
-1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
+1. Reads the pins in infra's `main` and decides what to move. The server and the web app always
    move, together. The worker moves only when its inputs changed since the commit
-   homelab pins for it. The Nix daemon observer in homelab's `apps/garimpo/nix-daemon.yaml` runs
+   infra pins for it. The Nix daemon observer in infra's `apps/garimpo/nix-daemon.yaml` runs
    the worker image, but a new pin there restarts the daemon and fails every build in it. So it moves
    with the worker only when `OBSERVER_INPUTS` (`nix/deploy.nix`) changed since the observer's own
-   pin. If not, the step passes `--keep-observer` to homelab's `image_deploy.py`. A change that
+   pin. If not, the step passes `--keep-observer` to infra's `image_deploy.py`. A change that
    reaches the observer only through another file, such as `worker/src/lib.rs` or `Cargo.lock`,
-   doesn't move it: bump its pin in homelab by hand.
-2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
+   doesn't move it: bump its pin in infra by hand.
+2. Runs the `migrations-only-grow` rule of `dev lint` against the commit infra pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the three images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
 4. Uploads the packages `garimpo`, `web` and `garimpo-worker` to the
    [public cache](#the-public-cache). If that fails, it says so in its log and deploys anyway.
-5. Reads homelab again and has `image_deploy.py` push the pins to homelab's `main`. If `main` refuses
+5. Reads infra again and has `image_deploy.py` push the pins to infra's `main`. If `main` refuses
    the push, that script merges a pull request instead.
-6. Reads homelab once more. If an older deploy landed on top, it deploys once more.
+6. Reads infra once more. If an older deploy landed on top, it deploys once more.
 
-| homelab pins | The step |
+| infra pins | The step |
 | --- | --- |
 | This commit | Passes and changes nothing, unless the worker still has to move |
 | A newer commit of `main` | Passes and changes nothing |
 | An older commit in this commit's history | Deploys |
 | Anything else: an unrelated commit, pins that disagree, a missing pin or one without a digest | Fails and changes nothing |
 
-If the pins disagree, make them agree in homelab, then rerun the step. It also fails before the pull
+If the pins disagree, make them agree in infra, then rerun the step. It also fails before the pull
 request if a secret is missing or an image upload fails.
 
 The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only), `HOMELAB_REPO_TOKEN`
-(Contents and Pull requests on homelab), `HOMELAB_DEPLOY_KEY` (homelab's write deploy key, which only
+(Contents and Pull requests on infra), `HOMELAB_DEPLOY_KEY` (infra's write deploy key, which only
 `image_deploy.py` gets) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo` only), on the
 project's Secrets tab, for `refs/heads/main`.
 
@@ -441,19 +443,19 @@ Once the pull request merges, Argo CD replaces the server and, if its pins moved
 runs the step. The step can then end as failed or lost although the deploy worked. Garimpo doesn't
 [run it again by itself](worker.md#automatic-retries), not even when the old worker shuts down
 cleanly, because the step has secrets and doesn't say `safe_to_retry = true`. After the merge it only
-checks homelab again, so nothing is lost:
+checks infra again, so nothing is lost:
 
-- **Did it deploy?** Homelab's pins say so. The deploy worked if `garimpo` and `garimpo-web` name the
+- **Did it deploy?** Infra's pins say so. The deploy worked if `garimpo` and `garimpo-web` name the
   commit, or a newer one:
 
   ```bash
-  git -C <homelab> fetch origin
-  git -C <homelab> grep -nE 'ghcr.io/lorenzolfm/garimpo(-web|-worker)?:' origin/main -- apps
+  git -C <infra> fetch origin
+  git -C <infra> grep -nE 'ghcr.io/lorenzolfm/garimpo(-web|-worker)?:' origin/main -- apps
   ```
 
-- **Rerun the step** to turn the run green. If homelab pins this commit or a newer one, it passes
+- **Rerun the step** to turn the run green. If infra pins this commit or a newer one, it passes
   without pushing or changing anything.
-- If it was cut off before the merge, homelab's pull request may still be open with auto-merge on,
+- If it was cut off before the merge, infra's pull request may still be open with auto-merge on,
   and can merge without the step. A rerun or the next push replaces it.
 
 Argo CD takes about 3 minutes to replace the worker, and once took 14. If the worker's pin moves, the
@@ -520,7 +522,7 @@ either image. A failed build or smoke test marks the run as failed.
 
 - It runs only in a scheduled or manual run of `main`, never on a push, and the `deploy` step runs
   only on a push. So a scheduled run doesn't deploy, and a deploy doesn't build these two images.
-- Its only secrets are `GHCR_USERNAME` and `GHCR_TOKEN`. It can't change homelab.
+- Its only secrets are `GHCR_USERNAME` and `GHCR_TOKEN`. It can't change infra.
 - It runs on the deploy worker, which takes one job at a time. A scheduled run has low priority, so
   a deploy that already waits goes first, unless this step has been ready for
   [over 45 minutes](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs
@@ -547,9 +549,9 @@ manual run of any branch always checks. Pushes and pull requests leave both step
 - The day is the one on which the run was created. A rerun on Tuesday of Monday's run checks again.
 - `properties` builds the `test` check with other settings. Its Postgres is inside the build, on
   disk, so Nix removes it however the sweep ends. It doesn't use `dev test` because the worker on
-  homelab-2 has no `/bin/sh`, which Postgres needs to start.
+  ci-server has no `/bin/sh`, which Postgres needs to start.
 - `properties` runs only on a worker with the label `big`, which is the desktop. The build needs about
-  10 GiB, but garimpo doesn't count what a step builds, so on homelab-2 it put the sweep beside other
+  10 GiB, but garimpo doesn't count what a step builds, so on ci-server it put the sweep beside other
   builds and the Nix daemon ran out of memory.
 - Every nightly run has the `properties` step, also when it checks nothing. While the desktop is off,
   no nightly run ends, and garimpo only notifies when a run ends. So until the desktop is back, you
@@ -571,20 +573,20 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
 
 | Situation | Way out |
 | --- | --- |
-| The new version is broken and the one before worked | **Revert in homelab** |
+| The new version is broken and the one before worked | **Revert in infra** |
 | The fix is on `main`, but garimpo can't run the `deploy` step | **Deploy from GitHub** |
 | There is no version to go back to, or the database can't go back | **Deploy from GitHub**, with the fix on `main` |
-| garimpo can't report `garimpo / all`, so the fix can't merge | Revert in homelab. If that isn't possible, [disable the rule](https://github.com/lorenzolfm/homelab/blob/main/apps/garimpo/README.md#recover-when-garimpo-cannot-check-its-own-fix) for the merge |
+| garimpo can't report `garimpo / all`, so the fix can't merge | Revert in infra. If that isn't possible, disable the rule for the merge |
 
-**Revert in homelab**
+**Revert in infra**
 
-1. Cancel garimpo's runs on `main` that haven't deployed yet, and close an open homelab pull request
+1. Cancel garimpo's runs on `main` that haven't deployed yet, and close an open infra pull request
    from `deploy/garimpo`. Either could bring the broken version back.
 2. Check the migrations of the version you leave. Each one must work with the release before it, so
    going back one deploy is safe. Check each migration before going back further.
-3. Revert the deploy's pull request in homelab and merge it. GitHub Actions runs its checks.
+3. Revert the deploy's pull request in infra and merge it. GitHub Actions runs its checks.
 4. Fix or revert the change on garimpo's `main`, but keep its migrations as they are. The database
-   already ran them, homelab's pins no longer show that, and `lint` rejects a commit that edits or
+   already ran them, infra's pins no longer show that, and `lint` rejects a commit that edits or
    removes one. Until then, a rerun of the broken commit's `deploy` step, or the next push, deploys
    it again.
 
@@ -595,13 +597,13 @@ Rolling back leaves cancelled work and revoked tokens in place.
 **Deploy from GitHub**
 
 1. Cancel garimpo's running `deploy` step, if there is one, so only one side deploys.
-2. Start the workflow. It runs every check, pushes the images and moves homelab's pins:
+2. Start the workflow. It runs every check, pushes the images and moves infra's pins:
 
    ```bash
    gh workflow run ci.yml --repo lorenzolfm/garimpo --ref main
    ```
 
-3. It runs on GitHub's machines, so homelab-2 can be down. The checks take about an hour if the
+3. It runs on GitHub's machines, so ci-server can be down. The checks take about an hour if the
    dependencies or anything in `nix/` changed since the last cached build, and less otherwise. A push
    to `main` with such a change and a job every five days keep that cache warm.
 4. If the worker moves, the Nix daemon's observer moves too, even if its code is the same. That

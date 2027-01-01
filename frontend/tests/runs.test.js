@@ -313,8 +313,8 @@ describe("runs helpers", () => {
   });
 
   it("resolves worker names safely without prototype leaks", () => {
-    const names = { 7: "homelab-nix-01", 8: "   " };
-    assert.equal(runsLib.formatWorkerLabel("7", names), "homelab-nix-01");
+    const names = { 7: "builder-nix-01", 8: "   " };
+    assert.equal(runsLib.formatWorkerLabel("7", names), "builder-nix-01");
     assert.equal(runsLib.formatWorkerLabel("8", names), "worker #8");
     assert.equal(runsLib.formatWorkerLabel("99", names), "worker #99");
     assert.equal(runsLib.formatWorkerLabel("constructor", names), "worker #constructor");
@@ -431,7 +431,7 @@ describe("runs helpers", () => {
     assert.equal(runsLib.jobWaitLabel("released by macbook: busy"), "Released back to queue");
     assert.equal(runsLib.jobWaitLabel("waiting for macbook: idle"), "Waiting for gated worker");
     assert.equal(
-      runsLib.jobWaitLabel("waiting for 3.0 GiB of the Nix daemon's memory on homelab-2"),
+      runsLib.jobWaitLabel("waiting for 3.0 GiB of the Nix daemon's memory on ci-server"),
       "Waiting for worker",
     );
   });
@@ -461,21 +461,21 @@ describe("runs helpers", () => {
       "waiting for job build",
       "waiting for jobs build, lint and 3 more",
       "waiting for upstream dependencies",
-      "waiting for next worker poll on homelab-2",
-      "waiting with 3 other ready jobs of the same or higher priority for homelab-2",
-      "waiting behind 2 ready CI jobs for homelab-2",
+      "waiting for next worker poll on ci-server",
+      "waiting with 3 other ready jobs of the same or higher priority for ci-server",
+      "waiting behind 2 ready CI jobs for ci-server",
     ];
     assert.deepEqual(runsLib.queuedWaitJobs(routine.map(queued)), []);
 
     const blocked = [
       "secrets are not allowed for this run",
       "no x86_64 deploy worker is configured",
-      "no free build slot on homelab-2",
+      "no free build slot on ci-server",
       "waiting for jobs: disk full",
     ];
     assert.equal(runsLib.queuedWaitJobs(blocked.map(queued)).length, blocked.length);
 
-    const lost = { ...queued(routine[5]), lostOnWorkers: ["homelab-2"] };
+    const lost = { ...queued(routine[5]), lostOnWorkers: ["ci-server"] };
     assert.deepEqual(runsLib.jobWait(lost), { kind: "lost_lease" });
   });
 
@@ -1401,7 +1401,7 @@ describe("run detail page", () => {
           pageTitle: "Run #142",
           run: baseRun,
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 7: "homelab-nix-01" },
+          workerNames: { 7: "builder-nix-01" },
           jobs: [
             {
               id: "501",
@@ -1446,7 +1446,7 @@ describe("run detail page", () => {
     });
 
     assert.match(body, /high priority \(push\)/);
-    assert.match(body, /homelab-nix-01/);
+    assert.match(body, /builder-nix-01/);
     assert.match(body, /worker #99/);
     assert.match(body, /Rerun job/);
     const buttons = body.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
@@ -1799,7 +1799,7 @@ describe("run detail page", () => {
             triggerEvent: "schedule",
           },
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 1: "homelab-1" },
+          workerNames: { 1: "builder-1" },
           jobs: [
             {
               id: "901",
@@ -1844,7 +1844,7 @@ describe("run detail page", () => {
       maxAttempts: 3,
       workerId: null,
       retryAt: "2026-12-21T03:00:42.000Z",
-      lostOnWorkers: ["homelab-02"],
+      lostOnWorkers: ["builder-02"],
       lostLeaseTerminal: false,
       exitCode: null,
       summary: null,
@@ -1860,7 +1860,7 @@ describe("run detail page", () => {
       id: "2",
       name: "integration-db",
       retryAt: null,
-      lostOnWorkers: ["homelab-02"],
+      lostOnWorkers: ["builder-02"],
     };
     const gatedJob = {
       ...retryJob,
@@ -1868,7 +1868,7 @@ describe("run detail page", () => {
       name: "nix-build",
       retryAt: null,
       lostOnWorkers: [],
-      waitReason: "waiting for homelab-1: disk low",
+      waitReason: "waiting for builder-1: disk low",
     };
 
     assert.equal(
@@ -1891,11 +1891,11 @@ describe("run detail page", () => {
     assert.equal(
       runsLib.jobPlaceholderText(retryJob, now),
       "Waiting for retry backoff — eligible for lease in 00:42 (attempt 3 of 3). " +
-        "Previous lease lost on homelab-02; preferring online fallback workers.",
+        "Previous lease lost on builder-02; preferring online fallback workers.",
     );
     assert.equal(
       runsLib.jobPlaceholderText(lostLeaseJob, now),
-      "Waiting for worker after lost lease on homelab-02 (requeued 1 of 2); " +
+      "Waiting for worker after lost lease on builder-02 (requeued 1 of 2); " +
         "preferring online fallback workers.",
     );
   });
@@ -1919,9 +1919,9 @@ describe("run detail page", () => {
       finishedAt: null,
       dependsOn: [],
     };
-    const lost = { ...job, lostOnWorkers: ["homelab-02"] };
-    const serverLost = "lost lease on homelab-02 — requeued 1/2, preferring fallback worker";
-    const refused = "homelab-02 does not accept this commit: a bot pushed it";
+    const lost = { ...job, lostOnWorkers: ["builder-02"] };
+    const serverLost = "lost lease on builder-02 — requeued 1/2, preferring fallback worker";
+    const refused = "builder-02 does not accept this commit: a bot pushed it";
     const backoff = {
       ...job,
       retryAt: "2026-12-21T03:00:42.000Z",
@@ -1955,7 +1955,7 @@ describe("run detail page", () => {
       { reason: refused, names: ["lint"] },
     ]);
 
-    const names = ["homelab-01", "homelab-02", "homelab-03"];
+    const names = ["builder-01", "builder-02", "builder-03"];
     const ended = { ...job, state: "worker_lost", lostOnWorkers: names, lostLeaseTerminal: true };
     assert.equal(runsLib.lostLeaseRequeues(ended), runsLib.LOST_LEASE_REQUEUES_MAX);
     assert.equal(runsLib.lostLeaseRequeues({ ...ended, lostOnWorkers: [] }), 0);
@@ -1983,11 +1983,11 @@ describe("run detail page", () => {
       networkFailure: false,
       failureCause: FailureCause.UNSPECIFIED,
       retryAt: { seconds: 1700000060n, nanos: 0 },
-      lostOnWorkers: ["homelab-02"],
+      lostOnWorkers: ["builder-02"],
       lostLeaseTerminal: false,
     });
     assert.equal(mapped.retryAt, "2023-11-14T22:14:20.000Z");
-    assert.deepEqual(mapped.lostOnWorkers, ["homelab-02"]);
+    assert.deepEqual(mapped.lostOnWorkers, ["builder-02"]);
     assert.equal(mapped.lostLeaseTerminal, false);
   });
 
@@ -2003,7 +2003,7 @@ describe("run detail page", () => {
             state: "running",
           },
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 2: "homelab-02" },
+          workerNames: { 2: "builder-02" },
           initialJobId: "101",
           jobs: [
             {
@@ -2015,7 +2015,7 @@ describe("run detail page", () => {
               maxAttempts: 3,
               workerId: null,
               retryAt: futureRetry,
-              lostOnWorkers: ["homelab-02"],
+              lostOnWorkers: ["builder-02"],
               lostLeaseTerminal: false,
               exitCode: null,
               summary: null,
@@ -2035,7 +2035,7 @@ describe("run detail page", () => {
               maxAttempts: 3,
               workerId: null,
               retryAt: null,
-              lostOnWorkers: ["homelab-02"],
+              lostOnWorkers: ["builder-02"],
               lostLeaseTerminal: false,
               exitCode: null,
               summary: null,
@@ -2055,7 +2055,7 @@ describe("run detail page", () => {
     assert.match(body, /retry backoff/);
     assert.match(body, /Next retry:/);
     assert.match(body, /Prior lost leases:/);
-    assert.match(body, /homelab-02\s+\(requeued 1\/2\)/);
+    assert.match(body, /builder-02\s+\(requeued 1\/2\)/);
     assert.match(body, /<ul aria-live="off"/);
     assert.doesNotMatch(body, /schedule 1m/);
     assert.match(body, /fallback workers preferred/);
@@ -2069,7 +2069,7 @@ describe("run detail page", () => {
           pageTitle: "Run #1483",
           run: { ...baseRun, id: "1483", state: "failed" },
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 2: "homelab-02" },
+          workerNames: { 2: "builder-02" },
           initialJobId: "103",
           jobs: [
             {
@@ -2081,7 +2081,7 @@ describe("run detail page", () => {
               maxAttempts: 5,
               workerId: "2",
               retryAt: null,
-              lostOnWorkers: ["homelab-01", "desktop", "homelab-02"],
+              lostOnWorkers: ["builder-01", "desktop", "builder-02"],
               lostLeaseTerminal: true,
               exitCode: null,
               summary: "Lost its worker lease 3 times.",
@@ -2097,7 +2097,7 @@ describe("run detail page", () => {
         form: null,
       },
     });
-    assert.match(body, /homelab-01, desktop, homelab-02\s+\(requeued 2\/2\)/);
+    assert.match(body, /builder-01, desktop, builder-02\s+\(requeued 2\/2\)/);
     assert.doesNotMatch(body, /3\/2/);
     assert.match(body, /ended by a lost lease/);
     assert.doesNotMatch(body, /limit reached/);

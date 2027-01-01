@@ -5,7 +5,7 @@ const WEBHOOK_SECRET: &str = "metrics-test-webhook-secret";
 const REPO_ID: i64 = 909_106;
 const INSTALLATION_ID: i64 = 777_106;
 const APP_ID: u64 = 123_106;
-const DETAILS_BASE: &str = "https://garimpo.tail174781.ts.net";
+const DETAILS_BASE: &str = "https://garimpo.example.ts.net";
 const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
 const BASE_SHA: &str = "2222222222222222222222222222222222222222";
 const DELIVERY_ID: &str = "delivery-metrics-e2e-106";
@@ -283,7 +283,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     )
     .await
     .unwrap();
-    let worker_name = database::types::WorkerName::try_from("homelab-2").unwrap();
+    let worker_name = database::types::WorkerName::try_from("ci-server").unwrap();
     let features::ci_workers::PairOutcome::Paired { worker, .. } =
         features::ci_workers::pair_worker(
             &pool,
@@ -590,7 +590,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
             (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
             (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
             (features::metrics::ATTR_JOB_STATE, "succeeded"),
-            (features::metrics::ATTR_WORKER_NAME, "homelab-2"),
+            (features::metrics::ATTR_WORKER_NAME, "ci-server"),
         ])),
         Some(&1)
     );
@@ -610,7 +610,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         bt(&[
             (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
             (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
-            (features::metrics::ATTR_WORKER_NAME, "homelab-2"),
+            (features::metrics::ATTR_WORKER_NAME, "ci-server"),
         ])
     );
     assert_eq!(queue_wait[0].count, 1);
@@ -625,7 +625,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
             (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
             (features::metrics::ATTR_CHECK_NAME, features::github::DEFAULT_JOB_NAME),
             (features::metrics::ATTR_JOB_STATE, "succeeded"),
-            (features::metrics::ATTR_WORKER_NAME, "homelab-2"),
+            (features::metrics::ATTR_WORKER_NAME, "ci-server"),
         ])
     );
     assert_eq!(run_duration[0].count, 1);

@@ -575,7 +575,7 @@
         {#if serverUrlUsesHttps}
           <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints. Use plain
           <code>http://</code> over Tailscale or LAN (for example
-          <code>http://garimpo.tail174781.ts.net:50051</code>).
+          <code>http://garimpo.example.ts.net:50051</code>).
         {:else}
           {parsedServerUrl.problem}
         {/if}
@@ -735,7 +735,7 @@
               size="sm"
               mono
               required
-              placeholder={pairingMode === "deploy" ? "deploy-linux-1" : "homelab-3"}
+              placeholder={pairingMode === "deploy" ? "deploy-linux-1" : "builder-3"}
               maxlength={WORKER_NAME_SIZE_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairMachineName}
@@ -755,7 +755,7 @@
               type="text"
               size="sm"
               mono
-              placeholder={pairingMode === "deploy" ? "deploy, nix" : "homelab, nix"}
+              placeholder={pairingMode === "deploy" ? "deploy, nix" : "builder, nix"}
               maxlength={LABELS_INPUT_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairLabels}
@@ -1985,7 +1985,7 @@
                         type="text"
                         size="sm"
                         mono
-                        placeholder="homelab, nix"
+                        placeholder="builder, nix"
                         disabled={busy}
                         maxlength={LABELS_INPUT_MAX}
                         bind:value={row.labels}

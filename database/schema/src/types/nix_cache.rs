@@ -825,7 +825,7 @@ mod tests {
 
     #[test]
     fn validates_cache_names_store_paths_derivers_references_and_signatures() {
-        for good in ["main", "homelab-cache", "fleet_1.prod", "a"] {
+        for good in ["main", "builder-cache", "fleet_1.prod", "a"] {
             assert_eq!(
                 good.parse::<crate::types::nix_cache::NixCacheName>().unwrap().as_str(),
                 good

@@ -179,7 +179,7 @@ describe("visual regression at 1280px and 1440px", () => {
 
     const criticalMember = mkMember({
       item: { kind: inboxProto.InboxKind.INSIGHT, id: "1" },
-      title: "TLS certificate for homelab expires in 18 hours",
+      title: "TLS certificate for cluster expires in 18 hours",
       grade: inboxProto.InboxGrade.CRITICAL,
       ruledGrade: inboxProto.InboxGrade.CRITICAL,
       reason: "Certificate expires soon",
@@ -392,10 +392,10 @@ describe("visual regression at 1280px and 1440px", () => {
               },
               {
                 id: 2n,
-                slug: "homelab",
+                slug: "cluster",
                 mode: 1,
                 githubOwner: "lorenzolfm",
-                githubRepo: "homelab",
+                githubRepo: "cluster",
                 defaultBranch: "main",
                 enabled: true,
                 createdAt: ts(4320),

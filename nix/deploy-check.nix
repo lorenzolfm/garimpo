@@ -62,7 +62,7 @@ let
     text = ''
       printf '%s\n' "$*" >>"$FAKES/arguments"
       [ "$CACHIX_AUTH_TOKEN" = cachix-secret ]
-      if env | grep --quiet --extended-regexp '(user|ghcr|homelab|deploy-key)-secret'; then
+      if env | grep --quiet --extended-regexp '(user|ghcr|infra|deploy-key)-secret'; then
         echo "cachix got another secret" >&2
         exit 1
       fi
@@ -86,7 +86,7 @@ let
     fakes = pathlib.Path(os.environ["FAKES"])
     with open(fakes / "arguments", "a", encoding="utf-8") as log:
         log.write(" ".join(arguments) + "\n")
-    assert os.environ["GH_TOKEN"] == "homelab-secret"
+    assert os.environ["GH_TOKEN"] == "infra-secret"
     assert os.environ["HOMELAB_DEPLOY_KEY"] == "deploy-key-secret"
     secrets = {"CACHIX_AUTH_TOKEN", "GHCR_TOKEN", "GHCR_USERNAME", "HOMELAB_REPO_TOKEN"}
     assert not secrets & set(os.environ)
@@ -97,7 +97,7 @@ let
     for pin in pins.copy():
         manifest, image = pin.split("=", 1)
         assert manifest.startswith("apps/garimpo/")
-        mirrored = "--keep-observer" not in arguments and not os.environ.get("LEGACY_HOMELAB")
+        mirrored = "--keep-observer" not in arguments and not os.environ.get("LEGACY_INFRA")
         if manifest == "apps/garimpo/worker.yaml" and mirrored:
             pins.append(f"{os.environ['OBSERVER']}={image}")
     if "--keep-observer" in arguments:

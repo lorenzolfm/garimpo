@@ -38,7 +38,7 @@ dots):
 garimpo admin pairing-token create --machine <machine-name> --ttl 24h
 ```
 
-Against the homelab Kubernetes deployment:
+Against a Kubernetes deployment:
 
 ```sh
 kubectl exec deploy/garimpo -c garimpo -- \
@@ -52,7 +52,7 @@ reads `tokenFile` as root so `0600 root:root` works; on macOS the launcher reads
 and persists its credential in `<stateDir>/credential` (`0600`).
 
 Use the plain `http://` gRPC endpoint over Tailscale (for example
-`http://garimpo.tail174781.ts.net:50051`); `garimpo-worker` currently rejects `https://`.
+`http://garimpo.example.ts.net:50051`); `garimpo-worker` currently rejects `https://`.
 
 ## 2. NixOS (`nixosModules.garimpo-worker`)
 
@@ -64,7 +64,7 @@ Add `garimpo` as a flake input and import `garimpo.nixosModules.garimpo-worker`.
 services.garimpo-worker = {
   enable = true;
   preset = "dedicated";
-  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  serverUrl = "http://garimpo.example.ts.net:50051";
   tokenFile = config.sops.secrets.garimpo-worker-token.path;
 };
 ```
@@ -75,7 +75,7 @@ services.garimpo-worker = {
 services.garimpo-worker = {
   enable = true;
   preset = "workstation";
-  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  serverUrl = "http://garimpo.example.ts.net:50051";
   tokenFile = config.sops.secrets.garimpo-worker-token.path;
 };
 ```
@@ -99,7 +99,7 @@ it, and sheds one job at a time under pressure
 services.garimpo-worker = {
   enable = true;
   preset = "workstation";
-  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  serverUrl = "http://garimpo.example.ts.net:50051";
   tokenFile = config.sops.secrets.garimpo-worker-token.path;
   owner = "alice";
   ownerBudgets = {
@@ -202,8 +202,8 @@ blocks new leases. Other gate checks, such as battery power, can still stop runn
 services.garimpo-worker = {
   enable = true;
   preset = "dedicated";
-  user = "lorenzo";
-  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  user = "alice";
+  serverUrl = "http://garimpo.example.ts.net:50051";
   tokenFile = "/etc/garimpo-worker/token";
 };
 ```
@@ -219,7 +219,7 @@ the logged-in user):
 services.garimpo-worker = {
   enable = true;
   preset = "workstation";
-  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  serverUrl = "http://garimpo.example.ts.net:50051";
   tokenFile = "/etc/garimpo-worker/token";
 };
 ```
@@ -239,8 +239,8 @@ without patching `garimpo-worker`:
 services.garimpo-worker = {
   enable = true;
   preset = "workstation";
-  serverUrl = "http://garimpo.tail174781.ts.net:50051";
-  cacheUrl = "https://cache.tail174781.ts.net";
+  serverUrl = "http://garimpo.example.ts.net:50051";
+  cacheUrl = "https://cache.example.ts.net";
   tokenFile = "/etc/garimpo-worker/token";
   caffeinatePerJob = true;
   resources = {

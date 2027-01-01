@@ -1147,7 +1147,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
               defaultBranch: "main",
               visibility: "public",
               mode: "shadow",
-              labels: ["nix", "homelab-2"],
+              labels: ["nix", "ci-server"],
               trustedAuthors: ["lorenzolfm"],
               allowForks: false,
               enabled: true,

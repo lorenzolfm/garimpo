@@ -16,7 +16,7 @@ const WEBHOOK_SECRET: &str = "test-github-webhook-secret-value";
 const REPO_ID: i64 = 424_242;
 const INSTALLATION_ID: i64 = 777_888;
 const APP_ID: i64 = 123_456;
-const DETAILS_BASE: &str = "https://garimpo.tail174781.ts.net";
+const DETAILS_BASE: &str = "https://garimpo.example.ts.net";
 
 const TEST_PKCS1_BODY: &str = concat!(
     "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
@@ -828,7 +828,7 @@ impl WalkingHarness {
                         },
                     ),
                 ),
-                default_labels: vec!["homelab-2".to_owned()],
+                default_labels: vec!["ci-server".to_owned()],
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
@@ -1455,7 +1455,7 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -1468,7 +1468,7 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
     let paired = worker
         .pair(crate::proto::PairRequest {
             pairing_token: pairing.token,
-            name: "homelab-2-worker".to_owned(),
+            name: "ci-server-worker".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -1485,7 +1485,7 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
                 fuzz: false,
                 batch_lane: None,
             }),
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
             budget: None,
@@ -2005,7 +2005,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -2018,7 +2018,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
     let paired = worker
         .pair(crate::proto::PairRequest {
             pairing_token: pairing.token,
-            name: "homelab-2-rollback".to_owned(),
+            name: "ci-server-rollback".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -2035,7 +2035,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                 fuzz: false,
                 batch_lane: None,
             }),
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
             budget: None,
@@ -2277,7 +2277,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
         } else {
             let extra_pairing = control
                 .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-                    labels: vec!["homelab-2".to_owned()],
+                    labels: vec!["ci-server".to_owned()],
                     ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                     machine_name: None,
                     code_rule: Some(crate::proto::WorkerCodeRule {
@@ -2290,7 +2290,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
             let extra_paired = worker
                 .pair(crate::proto::PairRequest {
                     pairing_token: extra_pairing.token,
-                    name: format!("homelab-2-rollback-{attempt}"),
+                    name: format!("ci-server-rollback-{attempt}"),
                     target: Some(crate::proto::WorkerTargetInput {
                         target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
                     }),
@@ -2307,7 +2307,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                         fuzz: false,
                         batch_lane: None,
                     }),
-                    labels: vec!["homelab-2".to_owned()],
+                    labels: vec!["ci-server".to_owned()],
                     max_concurrency: 1,
                     accepting_work: true,
                     budget: None,
@@ -2435,7 +2435,7 @@ async fn projects_toml_resolves_missing_marks_uninstalled_and_honors_explicit_in
     let toml_first = "\
 [defaults]
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\"]
+default_labels = [\"ci-server\"]
 
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
@@ -2512,7 +2512,7 @@ installation_id = 777001
     let toml_second = "\
 [defaults]
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\", \"nix\"]
+default_labels = [\"ci-server\", \"nix\"]
 
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
@@ -2605,7 +2605,7 @@ installation_id = 777001
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned(), "nix".to_owned()],
+            labels: vec!["ci-server".to_owned(), "nix".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -2618,7 +2618,7 @@ installation_id = 777001
     let paired = worker
         .pair(crate::proto::PairRequest {
             pairing_token: pairing.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -2635,7 +2635,7 @@ installation_id = 777001
                 fuzz: false,
                 batch_lane: None,
             }),
-            labels: vec!["homelab-2".to_owned(), "nix".to_owned()],
+            labels: vec!["ci-server".to_owned(), "nix".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
             budget: None,
@@ -2681,7 +2681,7 @@ installation_id = 777001
     let toml_third = "\
 [defaults]
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\"]
+default_labels = [\"ci-server\"]
 
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
@@ -2726,7 +2726,7 @@ async fn installation_id_refreshes_on_404_and_401_after_app_reinstall() {
     let toml = "\
 [defaults]
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\"]
+default_labels = [\"ci-server\"]
 
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
@@ -2827,7 +2827,7 @@ github_repo_id = 620001
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -2840,7 +2840,7 @@ github_repo_id = 620001
     let paired = worker
         .pair(crate::proto::PairRequest {
             pairing_token: pairing.token,
-            name: "homelab-2".to_owned(),
+            name: "ci-server".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -2857,7 +2857,7 @@ github_repo_id = 620001
                 fuzz: false,
                 batch_lane: None,
             }),
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
             budget: None,
@@ -2891,7 +2891,7 @@ async fn post_boot_uninstall_recovers_via_watch_tick_and_transient_error_preserv
     let toml_v1 = "\
 [defaults]
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\"]
+default_labels = [\"ci-server\"]
 
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
@@ -3013,7 +3013,7 @@ github_repo_id = 630001
     let toml_v2 = "\
 [defaults]
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\", \"nix\"]
+default_labels = [\"ci-server\", \"nix\"]
 
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
@@ -3035,7 +3035,7 @@ github_repo_id = 630001
         .into_inner()
         .projects;
     assert_eq!(after_transient[0].installation_id, Some(555_009));
-    assert_eq!(after_transient[0].default_labels, vec!["homelab-2", "nix"]);
+    assert_eq!(after_transient[0].default_labels, vec!["ci-server", "nix"]);
 
     drop(std::fs::remove_file(&path));
 }
@@ -3078,7 +3078,7 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
                     },
                 ),
             ),
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: None,
             enabled: true,
             cache_name: None,
@@ -3559,7 +3559,7 @@ async fn shadow_project_posts_neutral_check_immediately_never_fails_and_yields_t
 [defaults]
 installation_id = 777888
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\"]
+default_labels = [\"ci-server\"]
 
 [[projects]]
 slug = \"elo\"
@@ -3592,7 +3592,7 @@ github_repo_id = 810002
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -3622,7 +3622,7 @@ github_repo_id = 810002
                 fuzz: false,
                 batch_lane: None,
             }),
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
             budget: None,
@@ -3995,7 +3995,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -4008,7 +4008,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     let paired = worker
         .pair(crate::proto::PairRequest {
             pairing_token: pairing.token,
-            name: "homelab-2-dedup".to_owned(),
+            name: "ci-server-dedup".to_owned(),
             target: Some(crate::proto::WorkerTargetInput {
                 target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
             }),
@@ -4025,7 +4025,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 fuzz: false,
                 batch_lane: None,
             }),
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
             budget: None,
@@ -4249,7 +4249,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab-2".to_owned()],
+                required_labels: vec!["ci-server".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
                 reuse_key: None,
@@ -4284,7 +4284,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
-                required_labels: vec!["homelab-2".to_owned()],
+                required_labels: vec!["ci-server".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
                 reuse_key: None,
@@ -4393,7 +4393,7 @@ trusted_authors = ["{bot}", "github-actions[bot]", "lorenzolfm"]
 repo = "lorenzolfm/garimpo"
 github_repo_id = {REPO_ID}
 installation_id = {INSTALLATION_ID}
-default_labels = ["homelab-2"]
+default_labels = ["ci-server"]
 "#
     );
     let outcome = database::within(
@@ -4572,7 +4572,7 @@ trusted_authors = ["{bot}", "{person}"]
 repo = "lorenzolfm/garimpo"
 github_repo_id = {REPO_ID}
 installation_id = {INSTALLATION_ID}
-default_labels = ["homelab-2"]
+default_labels = ["ci-server"]
 "#
     );
     let outcome = database::within(
@@ -5393,7 +5393,7 @@ async fn only_default_branch_pushes_and_non_draft_pull_requests_run_in_every_pro
     let toml = "\
 [defaults]
 trusted_authors = [\"lorenzolfm\"]
-default_labels = [\"homelab-2\"]
+default_labels = [\"ci-server\"]
 
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
@@ -5873,7 +5873,7 @@ async fn spawn_test_worker(
 ) {
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -5896,7 +5896,7 @@ async fn spawn_test_worker(
         token_file: Some(token_file),
         github_token_file: None,
         max_concurrency: std::num::NonZeroU16::MIN,
-        labels: vec!["homelab-2".to_owned()],
+        labels: vec!["ci-server".to_owned()],
         command: vec!["true".to_owned()],
         git_base_url: format!("file://{}", git_root.display()),
         lease_ttl: std::time::Duration::from_secs(10),
@@ -5909,7 +5909,7 @@ async fn spawn_test_worker(
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
         gate: None,
@@ -6254,7 +6254,7 @@ fn check_input(name: &str, spec: &serde_json::Value) -> crate::proto::NewJobInpu
         required_arch: Some(crate::proto::WorkerArchInput {
             arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
         }),
-        required_labels: vec!["homelab-2".to_owned()],
+        required_labels: vec!["ci-server".to_owned()],
         spec_json: spec.to_string(),
         max_attempts: Some(1),
         reuse_key: None,
@@ -6273,7 +6273,7 @@ fn step_inputs(steps: &[(&str, &[&str], u8)]) -> Vec<crate::proto::NewJobInput> 
             required_arch: Some(crate::proto::WorkerArchInput {
                 arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
             }),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: serde_json::json!({ "ci_toml_step": name }).to_string(),
             max_attempts: Some(1),
             reuse_key: Some(vec![key; 32]),
@@ -6525,7 +6525,7 @@ async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-refused",
+        "builder-refused",
         &state_dir,
         &git_root,
         &pass_script,
@@ -6699,7 +6699,7 @@ async fn nix_daemon_disconnect_mid_job_requeues_and_passes_on_next_attempt() {
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-drop",
+        "builder-drop",
         &state_dir,
         &git_root,
         &flaky_daemon_script,
@@ -6770,7 +6770,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-exhaust",
+        "builder-exhaust",
         &state_dir,
         &git_root,
         &always_drop_script,
@@ -6799,7 +6799,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
         .collect();
     assert_eq!(earlier, [(1, automatic, infrastructure), (2, automatic, infrastructure)]);
     for earlier in &final_run.jobs[0].earlier_attempts {
-        assert_eq!(earlier.worker_name, "homelab-exhaust");
+        assert_eq!(earlier.worker_name, "builder-exhaust");
         let line = earlier.line.as_deref().unwrap();
         assert!(line.contains("Nix daemon disconnected"), "{line}");
         assert!(earlier.retried_at.is_some());
@@ -6855,7 +6855,7 @@ async fn failing_derivation_still_reports_failure_on_first_attempt() {
     let (worker_stop, worker_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-drvfail",
+        "builder-drvfail",
         &state_dir,
         &git_root,
         &fail_drv_script,
@@ -6941,7 +6941,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
     let (worker1_stop, worker1_task) = spawn_test_worker(
         &harness.grpc_url,
         &mut control,
-        "homelab-restart",
+        "builder-restart",
         &state_dir,
         &git_root,
         &eval_script,
@@ -6994,12 +6994,12 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         role: garimpo_worker::options::Role::Server(garimpo_worker::node::Config::default()),
         pause_file: None,
         server: harness.grpc_url.clone(),
-        name: "homelab-restart".to_owned(),
+        name: "builder-restart".to_owned(),
         state_dir: state_dir.clone(),
         token_file: None,
         github_token_file: None,
         max_concurrency: std::num::NonZeroU16::MIN,
-        labels: vec!["homelab-2".to_owned()],
+        labels: vec!["ci-server".to_owned()],
         command: vec!["true".to_owned()],
         git_base_url: format!("file://{}", git_root.display()),
         lease_ttl: std::time::Duration::from_secs(10),
@@ -7012,7 +7012,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         bind_interface: None,
         bind_address: None,
         caffeinate_per_job: None,
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        memory_ceiling_mib: garimpo_worker::nix::CI_SERVER_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
         gate: None,
@@ -7042,7 +7042,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
                     == Some("garimpo / check: passed (attempt 2/2)")
                 && req.body["output"]["summary"].as_str().is_some_and(|summary| {
                     summary.contains(
-                        "- Attempt 1 on `homelab-restart` (infrastructure, given back by the \
+                        "- Attempt 1 on `builder-restart` (infrastructure, given back by the \
                          worker): `The worker stopped this step before it ended.`",
                     )
                 })
@@ -7174,7 +7174,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
 
     let pairing = control
         .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
             code_rule: Some(crate::proto::WorkerCodeRule {
@@ -7204,7 +7204,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                 fuzz: false,
                 batch_lane: None,
             }),
-            labels: vec!["homelab-2".to_owned()],
+            labels: vec!["ci-server".to_owned()],
             max_concurrency: 4,
             accepting_work: true,
             budget: None,
@@ -7285,7 +7285,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_arch: Some(crate::proto::WorkerArchInput {
                             arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                         }),
-                        required_labels: vec!["homelab-2".to_owned()],
+                        required_labels: vec!["ci-server".to_owned()],
                         spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
                         max_attempts: Some(1),
                         reuse_key: None,
@@ -7299,7 +7299,7 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_arch: Some(crate::proto::WorkerArchInput {
                             arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                         }),
-                        required_labels: vec!["homelab-2".to_owned()],
+                        required_labels: vec!["ci-server".to_owned()],
                         spec_json: r#"{"ci_toml_step":"mutants"}"#.to_owned(),
                         max_attempts: Some(1),
                         reuse_key: None,
@@ -9368,7 +9368,7 @@ trusted_authors = ["{HELD_BOT}", "{HELD_PERSON}"]
 repo = "lorenzolfm/garimpo"
 github_repo_id = {REPO_ID}
 installation_id = {INSTALLATION_ID}
-default_labels = ["homelab-2"]
+default_labels = ["ci-server"]
 mode = "{mode}"
 hold_bot_pull_requests = {hold}
 "#
@@ -9423,7 +9423,7 @@ trusted_authors = ["{HELD_BOT}", "{HELD_PERSON}"]
 repo = "lorenzolfm/garimpo"
 github_repo_id = {REPO_ID}
 installation_id = {INSTALLATION_ID}
-default_labels = ["homelab-2"]
+default_labels = ["ci-server"]
 {key}
 "#
         );
@@ -9732,7 +9732,7 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
             required_arch: Some(crate::proto::WorkerArchInput {
                 arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
             }),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: "{}".to_owned(),
             max_attempts: Some(1),
             reuse_key: None,

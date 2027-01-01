@@ -14,7 +14,7 @@ const FIXTURES: &str = "
     VALUES
       (
         'any_run', decode(repeat('11', 32), 'hex'),
-        ARRAY['homelab-2', 'nix'],
+        ARRAY['ci-server', 'nix'],
         '2026-12-12 12:00:00+00',
         '2026-12-12 13:00:00+00',
         '2026-12-12 12:05:00+00'
@@ -32,9 +32,9 @@ const FIXTURES: &str = "
       max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
     )
     SELECT
-      'any_run', 'homelab-2', id, decode(repeat('33', 32), 'hex'), 'online', 'linux', 'x86_64',
+      'any_run', 'ci-server', id, decode(repeat('33', 32), 'hex'), 'online', 'linux', 'x86_64',
       8, 16384,
-      102400, TRUE, TRUE, TRUE, FALSE, ARRAY['homelab-2', 'nix'], 4, FALSE, TRUE,
+      102400, TRUE, TRUE, TRUE, FALSE, ARRAY['ci-server', 'nix'], 4, FALSE, TRUE,
       '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
     FROM pairing_tokens WHERE consumed_at IS NOT NULL;
     INSERT INTO projects (
@@ -271,7 +271,7 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
            max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
          )
          SELECT
-           'any_run', 'homelab-2', max(id), decode(repeat('55', 32), 'hex'), 'online', 'linux',
+           'any_run', 'ci-server', max(id), decode(repeat('55', 32), 'hex'), 'online', 'linux',
            'x86_64', 4,
            8192, 1024, TRUE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
            '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
@@ -697,16 +697,16 @@ async fn revoked_worker_name_can_be_reused_by_a_new_paired_worker() {
                revoked_at
              )
              SELECT
-               'any_run', 'homelab-2', max(id), decode(repeat('66', 32), 'hex'), 'online',
+               'any_run', 'ci-server', max(id), decode(repeat('66', 32), 'hex'), 'online',
                'linux', 'x86_64',
-               8, 16384, 102400, TRUE, TRUE, FALSE, FALSE, ARRAY['homelab-2'], 4, FALSE,
+               8, 16384, 102400, TRUE, TRUE, FALSE, FALSE, ARRAY['ci-server'], 4, FALSE,
                TRUE, '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
              FROM pairing_tokens",
         )
         .await
         .unwrap();
     let count: i64 = client
-        .query_one("SELECT count(*) FROM workers WHERE name = 'homelab-2'", &[])
+        .query_one("SELECT count(*) FROM workers WHERE name = 'ci-server'", &[])
         .await
         .unwrap()
         .get(0);
@@ -774,7 +774,7 @@ async fn the_firings_migration_names_earlier_runs_only_when_one_schedule_can_hav
                public_id, project_id, kind, capacity_unit, starts_at, ends_at, status, run_id,
                created_at, updated_at
              )
-             SELECT uuidv7(), project_id, 'fuzz', 'homelab-1', created_at,
+             SELECT uuidv7(), project_id, 'fuzz', 'builder-1', created_at,
                created_at + INTERVAL '1 hour', 'active', id, created_at, created_at
              FROM runs WHERE head_sha = repeat('3', 40)",
         )

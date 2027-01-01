@@ -5245,7 +5245,7 @@ memory_mib = 4096
     ) -> database::queries::schedules::SlotRow {
         harness
             .client
-            .batch_execute("UPDATE projects SET default_labels = '{homelab-2}'")
+            .batch_execute("UPDATE projects SET default_labels = '{ci-server}'")
             .await
             .unwrap();
         let created = crate::schedules::create_schedule(
@@ -6241,7 +6241,7 @@ default_duration_seconds = 45
     async fn idle_fuzzing_rotates_fairly_across_projects_and_skips_ineligible_targets() {
         let base = utc(2026, time::Month::December, 19, 10, 0, 0);
         let harness = Harness::new(base).await;
-        let worker_id = pair_fuzz_worker(&harness.pool, "homelab-2", 2).await;
+        let worker_id = pair_fuzz_worker(&harness.pool, "ci-server", 2).await;
 
         let first_toml = r#"
 [project]
@@ -6358,7 +6358,7 @@ idle_eligible = true
     async fn idle_fuzzing_preempts_30s_before_booked_slot_and_hands_off_cleanly() {
         let day = |hour, min, sec| utc(2026, time::Month::December, 19, hour, min, sec);
         let harness = Harness::new(day(3, 30, 0)).await;
-        let worker_id = pair_fuzz_worker(&harness.pool, "homelab-2", 2).await;
+        let worker_id = pair_fuzz_worker(&harness.pool, "ci-server", 2).await;
 
         let toml = r#"
 [project]
@@ -6386,7 +6386,7 @@ idle_eligible = true
             crate::schedules::BookSlotRequest {
                 project_public_id: harness.project_public_id,
                 kind: database::types::BatchKind::Fuzz,
-                capacity_unit: "homelab-2".parse().unwrap(),
+                capacity_unit: "ci-server".parse().unwrap(),
                 starts_at: day(4, 0, 0),
                 ends_at: day(5, 0, 0),
             },
@@ -6467,7 +6467,7 @@ idle_eligible = true
     async fn early_booked_slot_completion_hands_off_to_idle_run_trimmed_to_next_slot() {
         let day = |hour, min, sec| utc(2026, time::Month::December, 19, hour, min, sec);
         let harness = Harness::new(day(4, 0, 0)).await;
-        let worker_id = pair_fuzz_worker(&harness.pool, "homelab-2", 2).await;
+        let worker_id = pair_fuzz_worker(&harness.pool, "ci-server", 2).await;
 
         let toml = r#"
 [project]
@@ -6496,7 +6496,7 @@ idle_eligible = true
                 crate::schedules::BookSlotRequest {
                     project_public_id: harness.project_public_id,
                     kind: database::types::BatchKind::Fuzz,
-                    capacity_unit: "homelab-2".parse().unwrap(),
+                    capacity_unit: "ci-server".parse().unwrap(),
                     starts_at: day(start_h, start_m, 0),
                     ends_at: day(end_h, end_m, 0),
                 },
@@ -6553,7 +6553,7 @@ idle_eligible = true
     async fn idle_fuzzing_yields_under_ci_pressure_and_respects_worker_batch_lane() {
         let base = utc(2026, time::Month::December, 19, 12, 0, 0);
         let harness = Harness::new(base).await;
-        let worker_id = pair_fuzz_worker(&harness.pool, "homelab-2", 2).await;
+        let worker_id = pair_fuzz_worker(&harness.pool, "ci-server", 2).await;
 
         let toml = r#"
 [project]
@@ -6733,8 +6733,8 @@ idle_eligible = true
     async fn idle_fuzzing_pins_jobs_to_planned_worker_and_spreads_targets_across_free_workers() {
         let base = utc(2026, time::Month::December, 19, 14, 0, 0);
         let harness = Harness::new(base).await;
-        let big_id = pair_fuzz_worker(&harness.pool, "homelab-big", 2).await;
-        let small_id = pair_fuzz_worker(&harness.pool, "homelab-small", 2).await;
+        let big_id = pair_fuzz_worker(&harness.pool, "builder-big", 2).await;
+        let small_id = pair_fuzz_worker(&harness.pool, "builder-small", 2).await;
         harness
             .client
             .batch_execute(&format!(
@@ -6774,13 +6774,13 @@ idle_eligible = true
         let steal_attempt = lease_fuzz_job(&harness.pool, small_id).await;
         assert!(
             matches!(steal_attempt, database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob),
-            "smaller worker must not steal an idle job pinned to homelab-big",
+            "smaller worker must not steal an idle job pinned to builder-big",
         );
 
         let database::queries::ci_runs::LeaseJobOutcome::Leased(big_lease) =
             lease_fuzz_job(&harness.pool, big_id).await
         else {
-            panic!("planned worker homelab-big must lease its pinned idle job");
+            panic!("planned worker builder-big must lease its pinned idle job");
         };
         assert_eq!(big_lease.job.name.as_str(), "fuzz:big_target");
         mark_running_and_complete(
@@ -6827,12 +6827,12 @@ idle_eligible = true
         let database::queries::ci_runs::LeaseJobOutcome::Leased(lease_a) =
             lease_fuzz_job(&harness.pool, big_id).await
         else {
-            panic!("expected idle job leased by homelab-big");
+            panic!("expected idle job leased by builder-big");
         };
         let database::queries::ci_runs::LeaseJobOutcome::Leased(lease_b) =
             lease_fuzz_job(&harness.pool, small_id).await
         else {
-            panic!("expected idle job leased by homelab-small");
+            panic!("expected idle job leased by builder-small");
         };
         let names = std::collections::BTreeSet::from([
             lease_a.job.name.as_str(),

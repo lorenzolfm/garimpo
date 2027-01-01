@@ -16,7 +16,7 @@ workers (live worker headroom, per-job sizing, and planned budget-based placemen
 ### Capacity Unit
 
 A **capacity unit** is one exclusive schedulable execution slice identified by a bounded slug
-(`CapacityUnitId`, e.g. `homelab-2-slot-1`) with explicit CPU (`cpu_millicores`) and memory
+(`CapacityUnitId`, e.g. `ci-server-slot-1`) with explicit CPU (`cpu_millicores`) and memory
 (`memory_mib`) budgets.
 
 - **Exclusive:** at most one active run occupies a capacity unit at a time.
@@ -26,7 +26,7 @@ A **capacity unit** is one exclusive schedulable execution slice identified by a
 - **A worker's name is a capacity unit.** Nothing else declares it: a slot on `desktop` runs only on
   the worker `desktop`, whatever labels the project asks for. While that worker is off, paused or
   vetoed, the job waits for it until the slot ends. The same holds for a slot on the worker
-  `homelab-2`. A capacity unit that names no worker, such as `homelab-2-slot-1`, goes by labels.
+  `ci-server`. A capacity unit that names no worker, such as `ci-server-slot-1`, goes by labels.
 
 ### Slot
 
@@ -264,7 +264,7 @@ long builds:
   capable non-deploy worker, independent of busy build slots or held CI slots. Evaluation memory is
   bounded by the worker's `EvalLimits` (`--memory-ceiling-mib`, default 8,192 MiB ceiling with a
   25% headroom reserve -> at most 6,144 MiB across 3 sub-workers of 2,048 MiB each, or smaller when
-  configured for the worker pod's limit, alongside `homelab-2`'s 16 GiB shared Nix daemon). Because
+  configured for the worker pod's limit, alongside `ci-server`'s 16 GiB shared Nix daemon). Because
   at most one evaluation runs at once (down from up to `max_concurrency` previously), peak
   evaluation memory does not increase.
 - **Cached-build lane (`cached_build`, concurrency 2):** runs `nix_build` jobs evaluated as `local`

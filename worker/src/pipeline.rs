@@ -713,7 +713,7 @@ command = "echo should-also-skip"
         let config = crate::config::CiConfig::parse_toml(toml).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
@@ -819,7 +819,7 @@ command = "echo ran-after-clippy"
         let config = crate::config::CiConfig::parse_toml(toml).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
         crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
@@ -902,7 +902,7 @@ command = "echo ran-after-clippy"
         let config = crate::config::CiConfig::zero_config_flake(crate::NixSystem::X86_64Linux);
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
         crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
@@ -1011,7 +1011,7 @@ command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo jo
         let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
@@ -1098,7 +1098,7 @@ command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo jo
         let config = crate::config::CiConfig::zero_config_flake(crate::NixSystem::X86_64Linux);
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
         crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
@@ -1182,7 +1182,7 @@ command = "true"
         let image = "packages.x86_64-linux.docs";
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
         crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
@@ -1276,7 +1276,7 @@ command = "touch '{}/publish.ran'"
         let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
         crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
@@ -1426,7 +1426,7 @@ command = "echo continued"
         let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
@@ -1461,7 +1461,7 @@ command = "echo continued"
         let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-when-status").unwrap();
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
-            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+            crate::nix::EvalLimits::for_ci_server(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),

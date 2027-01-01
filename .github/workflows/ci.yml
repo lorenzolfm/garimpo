@@ -281,10 +281,10 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: deploy-homelab
+      group: deploy-infra
       cancel-in-progress: false
     steps:
-      - name: Checkout homelab
+      - name: Checkout infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: lorenzolfm/homelab
@@ -396,7 +396,7 @@ jobs:
             echo "deploy_worker=$deploy_worker"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Deploy to homelab
+      - name: Deploy to infra
         if: >-
           ${{ steps.compare.outputs.deploy_app == 'true'
           || steps.compare.outputs.deploy_worker == 'true' }}

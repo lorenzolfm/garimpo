@@ -291,7 +291,7 @@ requests** and **Metadata: read**.
 - Its weak point is small here: the machines that open pull requests are on when there is one to
   land.
 
-If the line must move while they are off, run one more client on the homelab, with a GitHub App of
+If the line must move while they are off, run one more client on the server, with a GitHub App of
 its own. The keys stay apart, and the design doesn't change. garimpo must then trust that App's
 login, and not [hold](../gitops-runbook.md#hold-bot-pull-requests) its batches as a bot's.
 
@@ -384,7 +384,7 @@ works for batches too, because `main` gets the tree that was tested.
 
 Each step is one pull request that can merge and deploy alone. The line is off in every project
 until `projects.toml` sets [`merge_queue`](#which-projects-can-have-one). Step 6 also needs a pull
-request in homelab for that.
+request in infra for that.
 
 | # | Where | What | Needs |
 | --- | --- | --- | --- |
@@ -400,7 +400,7 @@ request in homelab for that.
 | 10 | garimpo-cli | `queue work`: a client that builds and lands, for any machine with `git` and `gh`. `queue resume` for a paused line | 9 |
 | 11 | garimpo | The page of the line, the runbook, and the security policy | 9 |
 | 12 | lune | Lands through the line where the project has one, stops rebasing while it waits, and treats a pull request that is closed as `landed` as merged | 10 |
-| 13 | homelab | Set `"land"` for the first project. After a week, compare the runs per landing with the week before, then set it for the others | 12 |
+| 13 | infra | Set `"land"` for the first project. After a week, compare the runs per landing with the week before, then set it for the others | 12 |
 
 An older lune can keep landing by itself during steps 12 and 13. To garimpo, that is a merge outside
 the line.

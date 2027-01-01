@@ -7253,7 +7253,7 @@ mod tests {
     fn proto_job_maps_retry_at_and_lost_lease_fields() {
         let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let retry_at = now + time::Duration::seconds(60);
-        let lost = database::types::ci::LostWorkers::parse(vec!["homelab-02".to_owned()]).unwrap();
+        let lost = database::types::ci::LostWorkers::parse(vec!["builder-02".to_owned()]).unwrap();
         let mut job = sample_job_record(
             10,
             "cargo-test",
@@ -7268,7 +7268,7 @@ mod tests {
 
         let mapped = super::proto_job(&job);
         assert_eq!(mapped.retry_at, Some(crate::grpc::timestamp(retry_at)));
-        assert_eq!(mapped.lost_on_workers, vec!["homelab-02"]);
+        assert_eq!(mapped.lost_on_workers, vec!["builder-02"]);
         assert!(!mapped.lost_lease_terminal);
 
         job.lifecycle = database::queries::ci_runs::JobLifecycle::WorkerLost {
@@ -7282,7 +7282,7 @@ mod tests {
         };
         let terminal = super::proto_job(&job);
         assert_eq!(terminal.retry_at, None);
-        assert_eq!(terminal.lost_on_workers, vec!["homelab-02"]);
+        assert_eq!(terminal.lost_on_workers, vec!["builder-02"]);
         assert!(terminal.lost_lease_terminal);
     }
 
@@ -7291,7 +7291,7 @@ mod tests {
         let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let worker = database::queries::ci_workers::Worker {
             id: database::types::WorkerId::try_from(7).unwrap(),
-            name: database::types::WorkerName::try_from("homelab-fallback".to_owned()).unwrap(),
+            name: database::types::WorkerName::try_from("builder-fallback".to_owned()).unwrap(),
             lifecycle: database::queries::ci_workers::WorkerLifecycle::Online {
                 paused: false,
                 accepting_work: true,

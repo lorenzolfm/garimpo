@@ -9621,7 +9621,7 @@ mod tests {
             bind_interface: None,
             bind_address: None,
             caffeinate_per_job: None,
-            memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+            memory_ceiling_mib: crate::nix::CI_SERVER_NIX_DAEMON_CEILING,
             ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
             batch: None,
             gate: None,
@@ -9704,7 +9704,7 @@ mod tests {
                 token_file: None,
                 github_token_file: None,
                 max_concurrency: std::num::NonZeroU16::MIN,
-                labels: vec!["homelab-2".to_owned()],
+                labels: vec!["ci-server".to_owned()],
                 command: vec!["true".to_owned()],
                 git_base_url,
                 lease_ttl: std::time::Duration::from_secs(30),
@@ -9717,7 +9717,7 @@ mod tests {
                 bind_interface: None,
                 bind_address: None,
                 caffeinate_per_job: None,
-                memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+                memory_ceiling_mib: crate::nix::CI_SERVER_NIX_DAEMON_CEILING,
                 ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
                 batch: None,
                 gate: None,
@@ -11157,7 +11157,7 @@ command = "touch {dir}/late-started"
             visibility: i32::from(crate::proto::ProjectVisibility::Private),
             mode: i32::from(crate::proto::ProjectMode::Gate),
             trust_policy: None,
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: None,
             enabled: true,
             created_at: None,
@@ -11212,7 +11212,7 @@ command = "touch {dir}/late-started"
             kind: i32::from(crate::proto::JobKind::Step),
             depends_on: Vec::new(),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: r#"{"ci_toml_step":"diff-check"}"#.to_owned(),
             state: i32::from(crate::proto::JobState::Running),
             attempt: 1,
@@ -11348,7 +11348,7 @@ command = "touch {dir}/late-started"
             kind: i32::from(crate::proto::JobKind::NixEval),
             depends_on: Vec::new(),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: "{}".to_owned(),
             state: i32::from(crate::proto::JobState::Running),
             attempt: 1,
@@ -11450,7 +11450,7 @@ command = "touch {dir}/late-started"
         let names: Vec<&str> = planned.jobs.iter().map(|job| job.name.as_str()).collect();
         assert_eq!(names, vec!["fmtRust", "clippy", "lint", "post-gate"]);
         let lint = planned.jobs.iter().find(|job| job.name == "lint").unwrap();
-        assert_eq!(lint.required_labels, vec!["homelab-2".to_owned(), "fast".to_owned()]);
+        assert_eq!(lint.required_labels, vec!["ci-server".to_owned(), "fast".to_owned()]);
         assert_eq!(lint.spec_json, r#"{"ci_toml_step":"lint"}"#);
         let post_gate = planned.jobs.iter().find(|job| job.name == "post-gate").unwrap();
         assert_eq!(post_gate.depends_on, vec!["clippy".to_owned(), "lint".to_owned()]);
@@ -11709,7 +11709,7 @@ needs = ["fmtRust"]
             visibility: i32::from(crate::proto::ProjectVisibility::Private),
             mode: i32::from(crate::proto::ProjectMode::Gate),
             trust_policy: None,
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: None,
             enabled: true,
             created_at: None,
@@ -11764,7 +11764,7 @@ needs = ["fmtRust"]
             kind: i32::from(crate::proto::JobKind::NixBuild),
             depends_on: Vec::new(),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: serde_json::to_string(&spec).unwrap(),
             state: i32::from(crate::proto::JobState::Running),
             attempt: 1,
@@ -12046,7 +12046,7 @@ command = \"true\"
             kind: i32::from(crate::proto::JobKind::NixEval),
             depends_on: Vec::new(),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: "{}".to_owned(),
             state: i32::from(crate::proto::JobState::Running),
             attempt: 1,
@@ -12596,7 +12596,7 @@ command = \"true\"
             visibility: i32::from(crate::proto::ProjectVisibility::Private),
             mode: i32::from(crate::proto::ProjectMode::Gate),
             trust_policy: None,
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: None,
             enabled: true,
             created_at: None,
@@ -12651,7 +12651,7 @@ command = \"true\"
             kind: i32::from(crate::proto::JobKind::Step),
             depends_on: Vec::new(),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: "{}".to_owned(),
             state: i32::from(crate::proto::JobState::Running),
             attempt: 1,
@@ -13323,7 +13323,7 @@ command = \"true\"
             kind: i32::from(crate::proto::JobKind::Fuzz),
             state: i32::from(crate::proto::JobState::Leased),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab".to_owned()],
+            required_labels: vec!["builder".to_owned()],
             spec_json,
             attempt: 1,
             max_attempts: 1,
@@ -13939,7 +13939,7 @@ command = \"true\"
             kind: i32::from(crate::proto::JobKind::NixEval),
             depends_on: Vec::new(),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: "{}".to_owned(),
             state: i32::from(crate::proto::JobState::Running),
             attempt: 1,
@@ -14003,7 +14003,7 @@ command = "echo publish"
                 arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
             })
         );
-        assert_eq!(x86_debug.required_labels, vec!["homelab-2", "tier-debug"]);
+        assert_eq!(x86_debug.required_labels, vec!["ci-server", "tier-debug"]);
 
         let darwin_debug =
             planned.jobs.iter().find(|j| j.name == "test/aarch64-darwin/debug").unwrap();
@@ -14099,7 +14099,7 @@ command = "echo publish"
             visibility: i32::from(crate::proto::ProjectVisibility::Private),
             mode: i32::from(crate::proto::ProjectMode::Gate),
             trust_policy: None,
-            default_labels: vec!["homelab-2".to_owned()],
+            default_labels: vec!["ci-server".to_owned()],
             config_override_toml: None,
             enabled: true,
             created_at: None,
@@ -14155,7 +14155,7 @@ command = "echo publish"
             kind: i32::from(crate::proto::JobKind::Step),
             depends_on: Vec::new(),
             required_arch: i32::from(crate::proto::WorkerArch::X8664),
-            required_labels: vec!["homelab-2".to_owned()],
+            required_labels: vec!["ci-server".to_owned()],
             spec_json: serde_json::json!({ "ci_toml_step": expanded_step }).to_string(),
             state: i32::from(crate::proto::JobState::Running),
             attempt: 1,
@@ -14850,7 +14850,7 @@ image = "alpine:3.21"
                 visibility: i32::from(crate::proto::ProjectVisibility::Private),
                 mode: i32::from(crate::proto::ProjectMode::Gate),
                 trust_policy: None,
-                default_labels: vec!["homelab-2".to_owned()],
+                default_labels: vec!["ci-server".to_owned()],
                 config_override_toml: None,
                 enabled: true,
                 created_at: None,
@@ -14905,7 +14905,7 @@ image = "alpine:3.21"
                 kind: i32::from(crate::proto::JobKind::NixEval),
                 depends_on: Vec::new(),
                 required_arch: i32::from(crate::proto::WorkerArch::X8664),
-                required_labels: vec!["homelab-2".to_owned()],
+                required_labels: vec!["ci-server".to_owned()],
                 spec_json: "{}".to_owned(),
                 state: i32::from(crate::proto::JobState::Running),
                 attempt: 1,

@@ -60,7 +60,7 @@ describe("performance helpers", () => {
     assert.equal(perfLib.formatDeltaPercent(0, -1, "flaky_rate"), "—");
     assert.equal(perfLib.formatScope({ kind: "project" }), "project");
     assert.equal(perfLib.formatScope({ kind: "check", name: "clippy" }), "check:clippy");
-    assert.equal(perfLib.formatScope({ kind: "machine", name: "homelab-2" }), "machine:homelab-2");
+    assert.equal(perfLib.formatScope({ kind: "machine", name: "ci-server" }), "machine:ci-server");
     assert.equal(perfLib.parseWindowDays("7"), 7);
     assert.equal(perfLib.parseWindowDays("90"), 90);
     assert.equal(perfLib.parseWindowDays("999"), 30);
@@ -291,9 +291,9 @@ describe("performance helpers", () => {
       kind: "check",
       name: "workerImage",
     });
-    assert.deepEqual(perfLib.parseInsightScope("machine:homelab-2"), {
+    assert.deepEqual(perfLib.parseInsightScope("machine:ci-server"), {
       kind: "machine",
-      name: "homelab-2",
+      name: "ci-server",
     });
     assert.equal(perfLib.parseInsightScope("invalid"), null);
     assert.equal(perfLib.parseInsightScope("check:"), null);
@@ -302,18 +302,18 @@ describe("performance helpers", () => {
       "worker_utilisation",
       "garimpo",
       ["workerImage"],
-      ["homelab-2", "homelab-2", "mac-mini"],
+      ["ci-server", "ci-server", "mac-mini"],
     );
     assert.deepEqual(
       workerOpts.map((o) => o.value),
-      ["machine:homelab-2", "machine:mac-mini"],
+      ["machine:ci-server", "machine:mac-mini"],
     );
 
     const runOpts = perfLib.buildScopeOptions(
       "run_duration_p95",
       "garimpo",
       ["workerImage"],
-      ["homelab-2"],
+      ["ci-server"],
     );
     assert.deepEqual(
       runOpts.map((o) => o.value),
@@ -462,7 +462,7 @@ describe("insight creation", () => {
 });
 
 describe("performance page", () => {
-  it("renders all CI signals, homelab-2 utilisation, and before/after tracked insights", () => {
+  it("renders all CI signals, ci-server utilisation, and before/after tracked insights", () => {
     const { body } = render(performancePage, {
       props: {
         data: {
@@ -530,7 +530,7 @@ describe("performance page", () => {
               workerUtilisation: [
                 {
                   workerId: "7",
-                  workerName: "homelab-2",
+                  workerName: "ci-server",
                   status: "online",
                   maxConcurrency: 4,
                   totalBusySeconds: 14400,
@@ -552,7 +552,7 @@ describe("performance page", () => {
                 },
                 {
                   workerId: "2",
-                  workerName: "homelab-2",
+                  workerName: "ci-server",
                   status: "revoked",
                   maxConcurrency: 4,
                   totalBusySeconds: 3600,
@@ -612,7 +612,7 @@ describe("performance page", () => {
                   metric: "job_duration_p95",
                   scope: { kind: "check", name: "nix-flake-check" },
                   title: "Split flake check into per-check jobs",
-                  action: "Run clippy and nextest in parallel on homelab-2",
+                  action: "Run clippy and nextest in parallel on ci-server",
                   baselineValue: 410,
                   baselineWindowStart: "2026-11-12T00:00:00.000Z",
                   baselineWindowEnd: "2026-12-12T00:00:00.000Z",
@@ -649,8 +649,8 @@ describe("performance page", () => {
     assert.match(body, /Failure rate: infrastructure vs code/);
     assert.match(body, /Flaky checks rate/);
     assert.match(body, /nix-flake-check/);
-    assert.match(body, /homelab-2/);
-    assert.match(body, /homelab-2 \(revoked #2\)/);
+    assert.match(body, /ci-server/);
+    assert.match(body, /ci-server \(revoked #2\)/);
     assert.match(body, /42\.0%/);
     assert.match(body, /Split flake check into per-check jobs/);
     assert.match(body, /improved/);
@@ -679,7 +679,7 @@ describe("performance page", () => {
     assert.match(body, /IMP #74/);
     assert.match(body, /IMP improved/);
     assert.match(body, /stroke-dasharray="6 2"/);
-    assert.match(body, /aria-label="Track homelab-2"/);
+    assert.match(body, /aria-label="Track ci-server"/);
     assert.match(
       body.replace(/<!--[\s\S]*?-->/g, ""),
       new RegExp(

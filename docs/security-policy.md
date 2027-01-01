@@ -1,8 +1,8 @@
 # Self-Hosted CI Security & Anti-DoS Policy
 
-This document defines the mandatory security invariants, copy-pasteable guardrails, dispatcher validation rules, runtime isolation controls on `homelab-2`, and future microVM evaluation for running self-hosted CI across `lorenzolfm`'s public and private repositories.
+This document defines the mandatory security invariants, copy-pasteable guardrails, dispatcher validation rules, runtime isolation controls on `ci-server`, and future microVM evaluation for running self-hosted CI across `lorenzolfm`'s public and private repositories.
 
-Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo/issues/4), [`lorenzolfm/garimpo#5`](https://github.com/lorenzolfm/garimpo/issues/5), [`lorenzolfm/garimpo#203`](https://github.com/lorenzolfm/garimpo/issues/203), [`lorenzolfm/garimpo#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`lorenzolfm/homelab#520`](https://github.com/lorenzolfm/homelab/issues/520), [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704).
+Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo/issues/4), [`lorenzolfm/garimpo#5`](https://github.com/lorenzolfm/garimpo/issues/5), [`lorenzolfm/garimpo#203`](https://github.com/lorenzolfm/garimpo/issues/203), [`lorenzolfm/garimpo#204`](https://github.com/lorenzolfm/garimpo/issues/204).
 
 ---
 
@@ -10,7 +10,7 @@ Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo
 
 ### Hard Invariants
 
-1. **Zero untrusted execution on self-hosted machines:** CI jobs on `homelab-2` (or any future self-hosted worker, including `garimpo` / `nixos` / `macbook`) **must never** execute code from a fork pull request. All fork PRs on public repositories (`elo`, `serialmint`, `garimpo`, `lune`, `nixos`, `wt`, etc.) must run exclusively on free GitHub-hosted `ubuntu-latest` runners. Same-repo events (`push`, `workflow_dispatch`, `schedule`, and same-repo `pull_request` where `head.repo.full_name == github.repository`) may use `homelab-2` regardless of actor (including repo-authorized bots) while `lorenzolfm` is the sole human contributor ([`#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704)); once other people contribute, [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks introducing a declared per-repo actor allowlist.
+1. **Zero untrusted execution on self-hosted machines:** CI jobs on `ci-server` (or any future self-hosted worker, including a workstation or a laptop) **must never** execute code from a fork pull request. All fork PRs on public repositories (`elo`, `serialmint`, `garimpo`, `lune`, `nixos`, `wt`, etc.) must run exclusively on free GitHub-hosted `ubuntu-latest` runners. Same-repo events (`push`, `workflow_dispatch`, `schedule`, and same-repo `pull_request` where `head.repo.full_name == github.repository`) may use `ci-server` regardless of actor (including repo-authorized bots) while `lorenzolfm` is the sole human contributor ([`#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`example/infra#704`](https://github.com/example/infra/issues/704)); once other people contribute, [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks introducing a declared per-repo actor allowlist.
 2. **Zero host or cluster secret exposure.** Keep infrastructure secrets out of runner
    environments, including `sops` age keys, SSH keys, cluster-admin `kubeconfig`, Tailscale
    admin/auth keys, long-lived GitHub PATs, App private keys, and cache signing keys.
@@ -26,7 +26,7 @@ flowchart TD
     GHA["GitHub-Hosted Runner (ubuntu-latest)"]
     L3{"Layer 3: Webhook Dispatcher (HMAC + workflow_run)"}
     Deny["Reject / Cancel Job (Never Spawn Runner)"]
-    L4["Layer 4: Hardened Ephemeral Pod on homelab-2"]
+    L4["Layer 4: Hardened Ephemeral Pod on ci-server"]
 
     Event --> L1
     L1 -- "Unapproved external fork PR" --> Blocked["Blocked awaiting maintainer approval"]
@@ -41,7 +41,7 @@ flowchart TD
 
 | Threat / Attack Vector | Impact if Unmitigated | Primary Controls |
 |---|---|---|
-| Fork PR edits `.github/workflows/*.yml` to hardcode `runs-on: self-hosted` | Arbitrary code execution (RCE) on `homelab-2` | Layer 1 (`all_external_contributors`), Layer 3 (scale-to-zero JIT dispatcher inspects `workflow_run` before spawning) |
+| Fork PR edits `.github/workflows/*.yml` to hardcode `runs-on: self-hosted` | Arbitrary code execution (RCE) on `ci-server` | Layer 1 (`all_external_contributors`), Layer 3 (scale-to-zero JIT dispatcher inspects `workflow_run` before spawning) |
 | Repeat external contributor opens a malicious fork PR | Bypasses GitHub's default `first_time_contributors` policy | Layer 1 (`all_external_contributors` enforced via [`scripts/harden-public-repos.sh`](../scripts/harden-public-repos.sh)) |
 | Maintainer clicks "Approve and run" or "Re-run" on a fork PR | `github.actor` / `sender.login` becomes `lorenzolfm` while running untrusted fork code | Layer 2 (`head.repo.full_name == github.repository`), Layer 3 (`workflow_run.head_repository.id == repository.id` + same-repo PR check) |
 | Workflow uses `pull_request_target`, `issue_comment`, or `workflow_run` | Bypasses `github.event_name != 'pull_request'` checks; executes untrusted code with repo secrets | Layer 2 (explicit event allowlist + ban on dangerous triggers), Layer 3 (event allowlist on `workflow_run.event`) |
@@ -50,14 +50,13 @@ flowchart TD
 | A pull request's step reads a deploy's secrets, or taints the Nix store it builds from | Deploy credential theft | [Only a deploy worker gets secrets](#project-secrets) |
 | A pushed commit runs code on the deploy worker before its checks pass | Theft of the deploy worker's credential | [Prepare commands](#prepare-commands) get no secrets and only run for the default branch. Protect that branch |
 | Runner lateral movement | Internal service access | [Layer 4 egress rules][runner-egress] |
-| Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
+| Resource exhaustion / DoS on `ci-server` (fork bombs, disk fill, parallel flood) | Starves other services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
 | Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads), [separate machine builds](#builds-from-registered-machines) |
 | A pull request's result hides a failure on `main` | Unchecked code gets deployed | [Reuse only the same job of a trusted run on the same tree](#results-reused-from-a-pull-request) |
 
 [runner-egress]: #hardened-calico-networkpolicy-manifests
 
-The Layer 4 policy protects LAN, cluster and Tailscale services such as Bitcoin/LND, Postgres,
-Immich and Jellyfin. It limits the runner to DNS, public HTTPS and the Garimpo cache listener.
+The Layer 4 policy protects LAN, cluster and Tailscale services such as Postgres. It limits the runner to DNS, public HTTPS and the Garimpo cache listener.
 
 ### Project secrets
 
@@ -131,7 +130,7 @@ By default, only CI builds what CI uses. An operator can
 [register a machine](worker.md#builds-from-a-registered-machine), and CI then also downloads
 what that machine's Nix daemon built. A check can therefore pass, on `main` too, without
 running on a CI worker. Register only machines whose root user and Nix daemon you trust as much
-as `homelab-2`.
+as `ci-server`.
 
 What the signature proves:
 
@@ -249,7 +248,7 @@ Use [`scripts/harden-public-repos.sh`](../scripts/harden-public-repos.sh) to aud
 
 ## 3. Layer 2: Standardized GitHub Actions Workflow Guardrails
 
-> **Important:** Layer 2 controls **normal routing** so trusted same-repo runs use `homelab-2` while fork PRs automatically fall back to free GitHub-hosted `ubuntu-latest`. Because a pull request can modify `.github/workflows/*.yml`, Layer 2 is **never** relied upon as the sole security boundary — Layers 1 and 3 enforce the same invariant outside the workflow file.
+> **Important:** Layer 2 controls **normal routing** so trusted same-repo runs use `ci-server` while fork PRs automatically fall back to free GitHub-hosted `ubuntu-latest`. Because a pull request can modify `.github/workflows/*.yml`, Layer 2 is **never** relied upon as the sole security boundary — Layers 1 and 3 enforce the same invariant outside the workflow file.
 
 ### Canonical `runs-on` Routing Expression (Copy-Pasteable)
 
@@ -262,7 +261,7 @@ In production workflows, tighten this into an **explicit event allowlist** with 
 
 1. **Allowlist `github.event_name`** (`push`, `workflow_dispatch`, `schedule`, `pull_request`) instead of `!= 'pull_request'` — prevents accidental self-hosted routing if `pull_request_target`, `issue_comment`, or `workflow_run` is ever added.
 2. **Compare `head.repo.full_name == github.repository`** (fail-closed) rather than `head.repo.fork != true` (which fails open if `head.repo` is `null` after fork deletion).
-3. **Actor gating policy (`#204` / `#203`):** The original `github.actor == 'lorenzolfm' && github.triggering_actor == 'lorenzolfm' && github.event.pull_request.user.login == 'lorenzolfm'` gate was removed in [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs use `homelab-2` instead of slow `ubuntu-latest` builds while `lorenzolfm` is the sole human contributor. [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks reintroducing a declared multi-contributor trust policy when other people gain push access.
+3. **Actor gating policy (`#204` / `#203`):** The original `github.actor == 'lorenzolfm' && github.triggering_actor == 'lorenzolfm' && github.event.pull_request.user.login == 'lorenzolfm'` gate was removed in [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs use `ci-server` instead of slow `ubuntu-latest` builds while `lorenzolfm` is the sole human contributor. [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks reintroducing a declared multi-contributor trust policy when other people gain push access.
 
 #### Option A: Inline `runs-on` (Single-Job or Small Workflows)
 
@@ -296,7 +295,7 @@ jobs:
             github.event.pull_request.head.repo.full_name == github.repository
           )
         )
-        && fromJSON('["self-hosted", "linux", "x64", "homelab-2"]')
+        && fromJSON('["self-hosted", "linux", "x64", "ci-server"]')
         || fromJSON('["ubuntu-latest"]')
       }}
     steps:
@@ -338,7 +337,7 @@ jobs:
           esac
 
           if [[ "${trusted}" == "true" ]]; then
-            echo 'runner=["self-hosted","linux","x64","homelab-2"]' >> "$GITHUB_OUTPUT"
+            echo 'runner=["self-hosted","linux","x64","ci-server"]' >> "$GITHUB_OUTPUT"
             echo 'is_trusted=true' >> "$GITHUB_OUTPUT"
           else
             echo 'runner=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
@@ -355,15 +354,15 @@ jobs:
 
 #### Option C: `if:` Guard for Self-Hosted-Only Jobs (No `ubuntu-latest` Fallback)
 
-For a deployment that requires Homelab access, restrict the job to pushes to `main`.
+For a deployment that requires access to the infra repository, restrict the job to pushes to `main`.
 
 ```yaml
-  deploy-homelab:
+  deploy-infra:
     timeout-minutes: 15
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, linux, x64, homelab-2]
+    runs-on: [self-hosted, linux, x64, ci-server]
 ```
 
 For jobs safe to run on same-repo PRs, use the broader event allowlist below.
@@ -392,7 +391,7 @@ For jobs safe to run on same-repo PRs, use the broader event allowlist below.
 
 ## 4. Layer 3: Dispatcher & Webhook-Layer Enforcement (Defense in Depth)
 
-Layer 3 enforces the trust policy **outside** the repository and **before** any self-hosted runner starts. Even if a fork PR modifies `.github/workflows/ci.yml` to request `runs-on: [self-hosted, homelab-2]` and someone accidentally clicks "Approve and run", the dispatcher rejects the job and never spawns a runner.
+Layer 3 enforces the trust policy **outside** the repository and **before** any self-hosted runner starts. Even if a fork PR modifies `.github/workflows/ci.yml` to request `runs-on: [self-hosted, ci-server]` and someone accidentally clicks "Approve and run", the dispatcher rejects the job and never spawns a runner.
 
 ### Core Architectural Rule
 
@@ -413,7 +412,7 @@ Every incoming webhook request must pass **all** checks below in order; any fail
 2. **Repository & label allowlist:**
    - `payload.repository.owner.login == "lorenzolfm"`
    - `payload.repository.full_name` is in the dispatcher's explicit allowlist of opted-in repositories.
-   - `payload.workflow_job.labels` contains the dispatcher's target label (e.g., `"homelab-2"`).
+   - `payload.workflow_job.labels` contains the dispatcher's target label (e.g., `"ci-server"`).
 
 3. **Hydrate the authoritative parent `workflow_run`:**
    - Call `GET /repos/{owner}/{repo}/actions/runs/{workflow_job.run_id}` using the GitHub App installation token.
@@ -427,7 +426,7 @@ Every incoming webhook request must pass **all** checks below in order; any fail
    - `workflow_run.head_repository.full_name == workflow_run.repository.full_name`
    - `workflow_run.head_sha == payload.workflow_job.head_sha`
    - `workflow_run.event` is in the strict allowlist: `{"push", "pull_request", "workflow_dispatch", "schedule"}`
-   - *(Note: the earlier `lorenzolfm`-only `actor` / `triggering_actor` / `sender` gate was dropped in [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704) and [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs can use `homelab-2`; [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks restoring a declared allowlist once other people contribute.)*
+   - *(Note: the earlier `lorenzolfm`-only `actor` / `triggering_actor` / `sender` gate was dropped in [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs can use `ci-server`; [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks restoring a declared allowlist once other people contribute.)*
 
 5. **Extra verification when `workflow_run.event == "pull_request"`:**
    - Resolve the associated PR(s) via `workflow_run.pull_requests` (or `GET /repos/{owner}/{repo}/commits/{head_sha}/pulls` if `pull_requests` is empty).
@@ -437,8 +436,8 @@ Every incoming webhook request must pass **all** checks below in order; any fail
    - Reject if no matching open same-repo PR exists.
 
 6. **Mitigate the `generate-jitconfig` queued-job race condition:**
-   - GitHub's `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` creates a single-use runner scoped to `{owner}/{repo}` + its effective labels (`{"self-hosted", "linux", "x64", "homelab-2"}`), **not** bound to a specific `workflow_job.id`. Any queued job on `{owner}/{repo}` whose requested `labels` are a subset of the JIT runner's effective labels (for example `runs-on: self-hosted` or `runs-on: [self-hosted, homelab-2]`) can race and steal the runner.
-   - **Critical subtlety — why checking only `status=queued` is NOT sufficient:** A multi-job `workflow_run` transitions to `status: "in_progress"` as soon as its first job (e.g., an `ubuntu-latest` job) starts, while a second job requesting `self-hosted` / `homelab-2` sits `queued` waiting for a runner. Checking only `status=queued` misses that queued job completely.
+   - GitHub's `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` creates a single-use runner scoped to `{owner}/{repo}` + its effective labels (`{"self-hosted", "linux", "x64", "ci-server"}`), **not** bound to a specific `workflow_job.id`. Any queued job on `{owner}/{repo}` whose requested `labels` are a subset of the JIT runner's effective labels (for example `runs-on: self-hosted` or `runs-on: [self-hosted, ci-server]`) can race and steal the runner.
+   - **Critical subtlety — why checking only `status=queued` is NOT sufficient:** A multi-job `workflow_run` transitions to `status: "in_progress"` as soon as its first job (e.g., an `ubuntu-latest` job) starts, while a second job requesting `self-hosted` / `ci-server` sits `queued` waiting for a runner. Checking only `status=queued` misses that queued job completely.
    - **Mandatory mitigation:** Before calling `generate-jitconfig`, query **all non-completed workflow runs** on `{owner}/{repo}` (`status` in `{"queued", "in_progress", "waiting", "requested", "pending"}`). For every run that fails the Step 4/5 trust assertions, fetch its jobs (`GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs?filter=latest`). If **any** non-completed job has missing/empty labels or labels that could match our JIT runner's effective labels (failing closed on any API error):
      1. Emit a high-severity audit log / alert,
      2. Optionally cancel the untrusted run via `POST /repos/{owner}/{repo}/actions/runs/{run_id}/cancel` (if the App holds `actions: write`), and
@@ -446,11 +445,11 @@ Every incoming webhook request must pass **all** checks below in order; any fail
    - **Residual TOCTOU window:** Because an untrusted job could theoretically enter `queued` between this API check and JIT runner pickup, Layer 3 **never replaces Layer 1** (`all_external_contributors`), which blocks untrusted fork PR runs from queuing in the first place.
 
 7. **Anti-DoS rate & concurrency caps:**
-   - Enforce a hard global pod cap on `homelab-2` (e.g., max `2`–`4` concurrent runner pods across all repos) and per-repo concurrency cap (e.g., max `2`).
+   - Enforce a hard global pod cap on `ci-server` (e.g., max `2`–`4` concurrent runner pods across all repos) and per-repo concurrency cap (e.g., max `2`).
    - Enforce a spawn rate limit (e.g., max `10` spawns/minute) and per-job `activeDeadlineSeconds` (e.g., `2400`s = 40 min).
 
 8. **Single-use JIT spawn (zero long-lived credentials in the job pod):**
-   - Dispatcher calls `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` with `runner_group_id: 1`, unique `name`, and `labels: ["homelab-2"]`.
+   - Dispatcher calls `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` with `runner_group_id: 1`, unique `name`, and `labels: ["ci-server"]`.
    - Dispatcher creates an ephemeral Kubernetes `Job` (`backoffLimit: 0`, `ttlSecondsAfterFinished: 300`) passing **only** the single-use `encoded_jit_config` via a per-job ephemeral Secret (with `ownerReferences` pointing to the `Job` so Kubernetes GC guarantees cleanup even if the dispatcher restarts). The runner reads `ACTIONS_RUNNER_INPUT_JITCONFIG` directly from its environment (`./run.sh` — **never** `--jitconfig` on argv, which leaks credentials into `/proc/1/cmdline`) and exits after one job.
    - The GitHub App private key and installation token **stay inside the dispatcher pod** and are never accessible to the runner pod.
 
@@ -470,11 +469,11 @@ ALLOWED_REPOS = frozenset({
     "lorenzolfm/lune",
     "lorenzolfm/nixos",
     "lorenzolfm/wt",
-    "lorenzolfm/homelab",
+    "example/infra",
     "lorenzolfm/scaffold",
     "lorenzolfm/pg-state-machine",
 })
-REQUIRED_LABEL = "homelab-2"
+REQUIRED_LABEL = "ci-server"
 # GitHub automatically attaches default labels ("self-hosted", "linux", "x64")
 # alongside custom labels when registering a Linux x64 JIT runner.
 RUNNER_EFFECTIVE_LABELS = frozenset({"self-hosted", "linux", "x64", REQUIRED_LABEL.lower()})
@@ -595,19 +594,19 @@ Apply the same fail-closed webhook rules before queuing any build:
 
 ---
 
-## 5. Layer 4: Runtime Isolation on `homelab-2`
+## 5. Layer 4: Runtime Isolation on `ci-server`
 
-### Audit of Existing `homelab/apps/github-runner` Manifests (2026-12-12)
+### Audit of the First Runner Manifests
 
-Inspecting `lorenzolfm/homelab`'s current `apps/github-runner/app.yaml` and `apps/github-runner/netpol.yaml` shows a solid baseline with **three specific gaps** that must be closed in [`lorenzolfm/homelab#520`](https://github.com/lorenzolfm/homelab/issues/520) before expanding runners to public repos:
+Inspecting `example/infra`'s current `apps/github-runner/app.yaml` and `apps/github-runner/netpol.yaml` shows a solid baseline with **three specific gaps** that must be closed before expanding runners to public repos:
 
-| Control | Current State in `homelab` | Target Hardened State |
+| Control | First Version | Target Hardened State |
 |---|---|---|
 | Non-root & dropped caps | `runAsNonRoot: true` (`1001:1001`), `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault` | **Keep** (mandatory). |
 | ServiceAccount token | `automountServiceAccountToken: false` | **Keep** (mandatory — no k8s API access). |
 | **Gap 1: Runner PAT in job container** | `github-runner-pat` mounted at `/secrets/token` (mode `0440`, GID `1001`) **directly inside the runner container** where CI jobs run. Any job can `cat /secrets/token`. | **Fix:** Remove `github-runner-pat` from the runner pod entirely; use a separate JIT webhook dispatcher calling `generate-jitconfig` (short-lived single-use config only). Never mount PATs or App private keys in a job container. |
 | **Gap 2** | Incomplete egress exclusions | [Restrict runner egress][runner-egress] |
-| **Gap 3: Persistent runner loop & missing hard job cap** | `Deployment` with `while true` loop registered directly to `lorenzolfm/homelab`; no `PriorityClass` or `activeDeadlineSeconds`. | **Fix:** Ephemeral Kubernetes `Job` per JIT dispatch (`backoffLimit: 0`, `activeDeadlineSeconds: 2400`, lower `PriorityClass` than core homelab workloads, bounded `ephemeral-storage` and `emptyDir.sizeLimit`). |
+| **Gap 3: Persistent runner loop & missing hard job cap** | `Deployment` with `while true` loop registered directly to `example/infra`; no `PriorityClass` or `activeDeadlineSeconds`. | **Fix:** Ephemeral Kubernetes `Job` per JIT dispatch (`backoffLimit: 0`, `activeDeadlineSeconds: 2400`, lower `PriorityClass` than core workloads, bounded `ephemeral-storage` and `emptyDir.sizeLimit`). |
 
 For gap 2, `netpol.yaml` blocks `10.244.0.0/16`, `10.96.0.0/12` and `10.0.1.0/24`.
 Other private subnets, Tailscale CGNAT and link-local addresses remain reachable on TCP 443.
@@ -616,7 +615,7 @@ Use matching pod selectors for cache egress and ingress on TCP 8083. Port 8082 s
 
 ### Prohibited Mounts & Secrets
 
-Runner pods on `homelab-2` **must never** have access to:
+Runner pods on `ci-server` **must never** have access to:
 - `sops` / `age` decryption keys or SealedSecrets controller keys
 - Host SSH keys (`~/.ssh`, `/etc/ssh`)
 - Any `kubeconfig` or mounted Kubernetes ServiceAccount token (`automountServiceAccountToken: false`)
@@ -626,7 +625,7 @@ Runner pods on `homelab-2` **must never** have access to:
 - Host root filesystem paths (`/`, `/etc`, `/var`, `/home`) — only dedicated runner volumes (`_work` `emptyDir`, isolated Nix store PVC/path)
 - Cache signing keys or persistent cache write tokens
 
-### Hardened Ephemeral Runner Pod Spec (Target for `homelab#520`)
+### Hardened Ephemeral Runner Pod Spec
 
 ```yaml
 apiVersion: batch/v1
@@ -647,8 +646,8 @@ spec:
     spec:
       restartPolicy: Never
       nodeSelector:
-        kubernetes.io/hostname: homelab-2
-      priorityClassName: ci-runner-low # Lower priority than Garimpo, Postgres, Bitcoin/LND, Immich
+        kubernetes.io/hostname: ci-server
+      priorityClassName: ci-runner-low # Lower priority than Garimpo and Postgres
       automountServiceAccountToken: false
       hostNetwork: false
       hostPID: false
@@ -685,7 +684,7 @@ spec:
               memory: 2Gi
               ephemeral-storage: 2Gi
             limits:
-              cpu: "6"       # Tune per homelab#520 audit; leave headroom for core services
+              cpu: "6"       # Tune per node; leave headroom for core services
               memory: 12Gi
               ephemeral-storage: 16Gi
           volumeMounts:
@@ -716,7 +715,7 @@ spec:
 
 ### Hardened Calico `NetworkPolicy` Manifests
 
-`homelab` runs Calico, which enforces standard Kubernetes `NetworkPolicy` on post-DNAT pod IPs.
+Calico enforces standard Kubernetes `NetworkPolicy` on post-DNAT pod IPs.
 
 #### 1. `apps/github-runner/netpol.yaml`
 
@@ -811,7 +810,7 @@ Standard Kubernetes `NetworkPolicy` (and Calico OSS) filters by IP/CIDR, not DNS
 
 ### Persistent `/nix/store` Isolation Rules
 
-A shared persistent `/nix/store` on `homelab-2` (Issue #5) is the key performance lever for 1–3 min Nix/Rust builds, and introduces specific security requirements:
+A shared persistent `/nix/store` on `ci-server` (Issue #5) is the key performance lever for 1–3 min Nix/Rust builds, and introduces specific security requirements:
 - **Valid ONLY under the strict same-repo-only invariant** (while only `lorenzolfm` and repo-authorized apps can push branches; see [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) and [`#204`](https://github.com/lorenzolfm/garimpo/issues/204)). A shared writable `/nix/store` must **never** be attached to untrusted fork/third-party builds (where a malicious build could fill the PVC or leave bogus GC roots).
 - **Never share a direct writable `/nix` PVC across concurrent single-user runner pods:** Concurrent direct writers corrupt `/nix/var/nix/db/db.sqlite`. For concurrent runner pods (`2–4` pods), connect to a dedicated multi-user `nix-daemon` Unix socket (with runner UID **excluded** from `trusted-users`); otherwise use one isolated PVC per runner slot or serialize to 1 pod per PVC.
 - **Never grant Nix `trusted-users` to the runner UID** if connecting to a multi-user `nix-daemon` socket (`trusted-users` allows passing arbitrary `substituters`, `post-build-hook`, or disabling sandboxing, which is equivalent to root on the Nix daemon host).
@@ -822,20 +821,20 @@ A shared persistent `/nix/store` on `homelab-2` (Issue #5) is the key performanc
 
 ## 6. Layer 5: Evaluation of Ephemeral MicroVM Isolation (Future Third-Party PRs)
 
-If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for example, to give external contributors fast CI or to support an open-source community repo without relying on `ubuntu-latest`), Kubernetes pod isolation alone is **not sufficient** because all pods share the `homelab-2` host Linux kernel, and a shared writable `/nix/store` or `nix-daemon` cannot safely serve untrusted builds.
+If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for example, to give external contributors fast CI or to support an open-source community repo without relying on `ubuntu-latest`), Kubernetes pod isolation alone is **not sufficient** because all pods share the `ci-server` host Linux kernel, and a shared writable `/nix/store` or `nix-daemon` cannot safely serve untrusted builds.
 
 ### Candidate Comparison
 
-| Isolation Model | Security Boundary | Warm `/nix/store` Sharing | Cold Boot Latency | Operational Complexity on `homelab-2` | Safe for Untrusted Fork PRs? |
+| Isolation Model | Security Boundary | Warm `/nix/store` Sharing | Cold Boot Latency | Operational Complexity on `ci-server` | Safe for Untrusted Fork PRs? |
 |---|---|---|---|---|---|
 | **Hardened k8s Pod + Calico `NetworkPolicy` (Current Target)** | Linux namespaces, cgroups, seccomp, non-root (shared host kernel) | Persistent PVC or `nix-daemon` (read-write) | ~1–3s | **Low** (fits existing k3s/Calico/ArgoCD stack) | **No** (kernel escape & shared store risks) |
 | **gVisor (`runsc` RuntimeClass)** | User-space syscall interception kernel (Go) | Bind/PVC (slow syscall overhead on heavy `rustc`/Nix I/O) | ~0.5–1s | **Medium** (k8s RuntimeClass; significant compile-time slowdown on `cargo`/`nix`) | Partial (heavy Rust/Nix I/O penalty makes it unattractive for CI) |
-| **Kata Containers (Cloud Hypervisor / Firecracker)** | Hardware-virtualized KVM microVM per k8s Pod | Read-only host `/nix/store` via `virtiofs` + per-pod ephemeral overlayfs | ~0.5–2s | **Medium-High** (requires KVM passthrough + Kata `RuntimeClass` + containerd config on `homelab-2`) | **Yes** (with strict egress proxy + zero secrets) |
+| **Kata Containers (Cloud Hypervisor / Firecracker)** | Hardware-virtualized KVM microVM per k8s Pod | Read-only host `/nix/store` via `virtiofs` + per-pod ephemeral overlayfs | ~0.5–2s | **Medium-High** (requires KVM passthrough + Kata `RuntimeClass` + containerd config on `ci-server`) | **Yes** (with strict egress proxy + zero secrets) |
 | **Firecracker / `microvm.nix` (Dedicated Runner Host/Daemon)** | Hardware-virtualized KVM microVM per job (minimal VMM attack surface) | Native `microvm.nix` read-only `virtiofs` `/nix/store` + ephemeral tmpfs/ext4 upper overlay | ~125–500ms | **High** (separate NixOS/KVM runner daemon outside k8s, TAP + nftables egress proxy, custom lifecycle) | **Yes** (gold standard for Nix-native untrusted CI) |
 
 ### Deep-Dive: Firecracker / `microvm.nix` with Read-Only `/nix/store`
 
-`homelab-2` is bare-metal amd64 Intel i7 (supports Intel VT-x / `/dev/kvm`), making hardware-virtualized microVMs technically viable without nested virtualization:
+`ci-server` is bare-metal amd64 (supports Intel VT-x / `/dev/kvm`), making hardware-virtualized microVMs technically viable without nested virtualization:
 
 1. **Read-only shared `/nix/store` via `virtiofs`:**
    - The host mounts `/nix/store` into each ephemeral microVM read-only via `virtiofsd`.
@@ -843,17 +842,17 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
    - **Result:** Jobs immediately benefit from hundreds of GB of warm cached toolchains and crate dependencies at near-native NVMe speed, while the guest has **zero ability to modify or poison the host `/nix/store`**.
 2. **Ephemeral lifecycle & blast-radius containment:**
    - Each job boots a fresh minimal NixOS microVM (~125–500ms on Firecracker / Cloud Hypervisor), runs exactly one CI job, and is destroyed immediately on exit along with its overlay disk.
-   - A kernel exploit inside the guest compromises only the disposable guest kernel, not `homelab-2`.
+   - A kernel exploit inside the guest compromises only the disposable guest kernel, not `ci-server`.
 3. **Network & secret boundaries:**
    - Each microVM attaches to an isolated TAP device on the host with an `nftables` policy allowing **only** a host-side HTTP `CONNECT` allowlist proxy (GitHub + `cache.nixos.org` + `crates.io`) and read-only Garimpo cache (`GET` only, no `PUT`/JWT).
    - Zero secrets injected into untrusted fork jobs.
 4. **Operational tradeoffs:**
-   - Running `microvm.nix` directly on `homelab-2` sits outside the existing k8s/ArgoCD deployment pipeline (or requires integrating Kata Containers into k8s containerd on `homelab-2`).
+   - Running `microvm.nix` directly on `ci-server` sits outside the existing k8s/ArgoCD deployment pipeline (or requires integrating Kata Containers into k8s containerd on `ci-server`).
    - Discard untrusted build outputs on teardown. Never publish them to a shared cache.
 
 ### Decision
 
-- **Now (Phases 1–2):** **Do not** introduce microVMs yet. Enforce **Layers 1–4** strictly so only same-repo runs (no forks) touch `homelab-2`, while all fork PRs fall back cleanly to free GitHub-hosted `ubuntu-latest`. This captures 100% of the speed and `$0/mo` cost wins without microVM operational overhead.
+- **Now (Phases 1–2):** **Do not** introduce microVMs yet. Enforce **Layers 1–4** strictly so only same-repo runs (no forks) touch `ci-server`, while all fork PRs fall back cleanly to free GitHub-hosted `ubuntu-latest`. This captures 100% of the speed and `$0/mo` cost wins without microVM operational overhead.
 - **Future Trigger:** Ephemeral microVM isolation (`microvm.nix` + Firecracker/Cloud Hypervisor or Kata Containers with read-only `virtiofs` `/nix/store`, egress allowlist proxy, and zero secrets) is a **hard, non-negotiable prerequisite** before ever allowing fork or untrusted third-party PRs on any self-hosted runner.
 
 ---
@@ -864,8 +863,8 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
 - [ ] **Layer 1 (Bonus hygiene):** Tighten `default_workflow_permissions` from `write` to `read` on `lorenzolfm/ansible` and `lorenzolfm/lorenzolfm`.
 - [ ] **Layer 1 (Ongoing):** Add a weekly scheduled drift check running `./scripts/harden-public-repos.sh --check` (or run it whenever creating a new public repo).
 - [ ] **Layer 2 (Per-repo rollout):** Adopt the canonical `runs-on` fallback snippet (Section 3) in `elo`, `serialmint`, `garimpo`, `lune`, `nixos`, and `wt` before enabling self-hosted runners on any public repo.
-- [ ] **Layer 3 (`homelab#520` / Issue #5 & #6):** Implement the scale-to-zero JIT webhook dispatcher (or `buildbot-nix`/Checks daemon) with all fail-closed `workflow_run` checks and queued-job race protection. Confirm **zero** persistent runners are attached to public repos.
-- [ ] **Layer 4 (`homelab#520`):**
+- [ ] **Layer 3 (Issue #5 & #6):** Implement the scale-to-zero JIT webhook dispatcher (or `buildbot-nix`/Checks daemon) with all fail-closed `workflow_run` checks and queued-job race protection. Confirm **zero** persistent runners are attached to public repos.
+- [ ] **Layer 4:**
   - [ ] Remove `/secrets/token` PAT mount from the runner container.
   - [ ] In `apps/github-runner/netpol.yaml`, exclude RFC1918, `100.64.0.0/10`, `169.254.0.0/16`
         and loopback from HTTPS egress. Allow cache traffic to Garimpo on TCP 8083.

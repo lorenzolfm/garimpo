@@ -168,7 +168,7 @@ let
   darwinDefaultPkgEval = assertAllPassed "darwin-default-pkg" (evalDarwin {
     services.garimpo-worker = {
       enable = true;
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
     };
   });
 
@@ -177,7 +177,7 @@ let
       caches = [ testCache ];
       enable = true;
       package = fakeWorker;
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       labels = [
         "nix"
         "aarch64-darwin"
@@ -191,7 +191,7 @@ let
     services.garimpo-worker = {
       enable = true;
       package = fakeWorker;
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       caches = [ testCache ];
     };
     nix.settings = {
@@ -204,7 +204,7 @@ let
     services.garimpo-worker = {
       enable = false;
       package = fakeWorker;
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       caches = [ testCache ];
     };
   });
@@ -216,7 +216,7 @@ let
       mode = "daemon";
       user = "_garimpo-worker";
       group = "_garimpo-worker";
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       name = "mac-mini-1";
       stateDir = "/var/lib/garimpo-worker";
       logFile = "/var/log/garimpo-worker.out.log";
@@ -288,7 +288,7 @@ let
         enable = true;
         package = fakeWorker;
         mode = "daemon";
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
       };
     }))
     (assertSomeFailed "darwin-daemon-root-user" (evalDarwin {
@@ -297,7 +297,7 @@ let
         package = fakeWorker;
         mode = "daemon";
         user = "root";
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
       };
     }))
     (assertSomeFailed "darwin-daemon-uid-zero-user" (evalDarwin {
@@ -306,7 +306,7 @@ let
         package = fakeWorker;
         mode = "daemon";
         user = "0";
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
       };
     }))
     (assertSomeFailed "darwin-daemon-wheel-group" (evalDarwin {
@@ -316,7 +316,7 @@ let
         mode = "daemon";
         user = "_garimpo-worker";
         group = "wheel";
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
       };
     }))
     (assertSomeFailed "darwin-agent-with-user" (evalDarwin {
@@ -325,14 +325,14 @@ let
         package = fakeWorker;
         mode = "agent";
         user = "lorenzo";
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
       };
     }))
     (assertSomeFailed "darwin-store-token" (evalDarwin {
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         tokenFile = "${builtins.storeDir}/secret";
       };
     }))
@@ -340,7 +340,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         tokenFile = "/${builtins.storeDir}/secret";
       };
     }))
@@ -348,7 +348,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         tokenFile = "/etc/..${builtins.storeDir}/secret";
       };
     }))
@@ -356,7 +356,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         stateDir = "~/garimpo-worker";
       };
     }))
@@ -364,7 +364,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         stateDir = "/";
       };
     }))
@@ -372,7 +372,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         environment.PATH = "/custom/bin";
       };
     }))
@@ -380,7 +380,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         environment.NIX_CONFIG = "cores = 16";
       };
     }))
@@ -388,7 +388,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         availabilityGate = {
           enable = true;
           inhibitFile = null;
@@ -402,7 +402,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         availabilityGate = {
           enable = true;
           command = "relative/gate.sh";
@@ -413,7 +413,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         alwaysOn = true;
         caffeinatePath = "caffeinate";
       };
@@ -422,7 +422,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         alwaysOn = true;
         caffeinatePath = "/";
       };
@@ -431,7 +431,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         alwaysOn = true;
         caffeinatePath = "/usr/bin/../bin/caffeinate";
       };
@@ -441,14 +441,14 @@ let
         enable = true;
         package = fakeWorker;
         preset = "dedicated";
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
       };
     }))
     (assertSomeFailed "darwin-lease-disk-above-stop" (evalDarwin {
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         availabilityGate = {
           enable = true;
           maxRootDiskPercent = 85;
@@ -460,7 +460,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         nixGc = {
           minFreeGiB = 48;
           maxFreeGiB = 48;
@@ -471,7 +471,7 @@ let
       services.garimpo-worker = {
         enable = true;
         package = fakeWorker;
-        serverUrl = "https://garimpo.tail174781.ts.net";
+        serverUrl = "https://garimpo.example.ts.net";
         nixGc = {
           triggerDiskPercent = 75;
           targetDiskPercent = 75;
@@ -486,7 +486,7 @@ let
       package = fakeWorker;
       preset = "dedicated";
       user = "_garimpo-worker";
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       tokenFile = "/etc/garimpo-worker/token";
     };
   });
@@ -501,7 +501,7 @@ let
       maxConcurrency = 4;
       resources.nice = 5;
       availabilityGate.enable = true;
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
     };
   });
 
@@ -510,7 +510,7 @@ let
       enable = true;
       package = fakeWorker;
       preset = "workstation";
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       tokenFile = "/etc/garimpo-worker/token";
     };
   });
@@ -526,7 +526,7 @@ let
         minIdleSeconds = null;
         maxRootDiskPercent = 75;
       };
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
     };
   });
 
@@ -598,7 +598,7 @@ let
     services.garimpo-worker = {
       enable = true;
       package = fakeWorker;
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       nixGc.triggerDiskPercent = null;
       availabilityGate = {
         enable = true;
@@ -884,7 +884,7 @@ let
       package = pidWorker;
       preset = "dedicated";
       mode = "agent";
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       caffeinatePath = toString mockCaffeinate;
     };
   });
@@ -895,7 +895,7 @@ let
       package = pidWorker;
       preset = "dedicated";
       mode = "agent";
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       caffeinatePath = "/nonexistent/caffeinate";
     };
   });
@@ -906,7 +906,7 @@ let
       package = pidWorker;
       preset = "dedicated";
       mode = "agent";
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       caffeinatePath = toString pkgs.coreutils;
     };
   });
@@ -968,7 +968,7 @@ let
     services.garimpo-worker = {
       enable = true;
       package = fakeWorker;
-      serverUrl = "https://garimpo.tail174781.ts.net";
+      serverUrl = "https://garimpo.example.ts.net";
       availabilityGate = {
         enable = true;
         inhibitFile = null;
@@ -991,8 +991,8 @@ let
     services.garimpo-worker = {
       enable = true;
       package = fakeWorker;
-      serverUrl = "http://garimpo.tail174781.ts.net:50051";
-      cacheUrl = "https://cache.tail174781.ts.net";
+      serverUrl = "http://garimpo.example.ts.net:50051";
+      cacheUrl = "https://cache.example.ts.net";
       bindInterface = "utun4";
       bindAddress = "100.64.0.10";
       caffeinatePerJob = true;
@@ -1079,7 +1079,7 @@ let
         printf '0\n' > "$test_dir/custom.rc"
 
         result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
-        grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
+        grep -qF -- '--server] [https://garimpo.example.ts.net]' <<<"$result"
         grep -qF -- '--gate-cmd]' <<<"$result"
         grep -qF -- '--nix-gc-trigger-disk-percent] [75]' <<<"$result"
         grep -qF -- '--nix-gc-target-disk-percent] [70]' <<<"$result"
@@ -1095,11 +1095,11 @@ let
         for wanted in \
           "[--nix-cores] [4]" \
           "[--nix-max-jobs] [1]" \
-          "[--cache-url] [https://cache.tail174781.ts.net]" \
+          "[--cache-url] [https://cache.example.ts.net]" \
           "[--bind-interface] [utun4]" \
           "[--bind-address] [100.64.0.10]" \
           "[--caffeinate-per-job] [/usr/bin/caffeinate]" \
-          "GARIMPO_WORKER_CACHE_URL=https://cache.tail174781.ts.net"; do
+          "GARIMPO_WORKER_CACHE_URL=https://cache.example.ts.net"; do
           if ! grep -qF -- "$wanted" <<<"$off_cluster_out"; then
             echo "expected $wanted in off-cluster launcher output: $off_cluster_out" >&2
             exit 1
@@ -1354,7 +1354,7 @@ let
       nixosDefaultPkgEval = assertAllPassed "nixos-default-pkg" (evalNixos {
         services.garimpo-worker = {
           enable = true;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
         };
       });
 
@@ -1363,7 +1363,7 @@ let
           caches = [ testCache ];
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           labels = [
             "nix"
             "x86_64-linux"
@@ -1377,7 +1377,7 @@ let
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           caches = [ testCache ];
         };
         nix.settings = {
@@ -1390,7 +1390,7 @@ let
         services.garimpo-worker = {
           enable = false;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           caches = [ testCache ];
         };
       });
@@ -1399,7 +1399,7 @@ let
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           name = "nixos-offhours-1";
           tokenFile = "/run/secrets/garimpo-worker-token";
           rootlessPodman.enable = true;
@@ -1443,7 +1443,7 @@ let
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
         };
       });
 
@@ -1467,7 +1467,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             tokenFile = "${builtins.storeDir}/leaked-secret";
           };
         }))
@@ -1475,7 +1475,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             tokenFile = "/${builtins.storeDir}/leaked-secret";
           };
         }))
@@ -1483,7 +1483,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             tokenFile = "/run/..${builtins.storeDir}/leaked-secret";
           };
         }))
@@ -1498,7 +1498,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             user = "root";
           };
         }))
@@ -1506,7 +1506,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             user = "0";
           };
         }))
@@ -1514,7 +1514,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             group = "0";
           };
         }))
@@ -1522,7 +1522,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             stateDir = "/";
           };
         }))
@@ -1530,7 +1530,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             stateDir = "/home/garimpo-worker";
           };
         }))
@@ -1538,7 +1538,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               inhibitFile = "/tmp/garimpo-inhibit";
@@ -1549,7 +1549,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             resources.memoryHigh = "24G";
           };
         }))
@@ -1557,7 +1557,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             rootlessPodman = {
               enable = true;
               subUidStart = 1000;
@@ -1568,7 +1568,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             rootlessPodman = {
               enable = true;
               subUidCount = 1024;
@@ -1579,7 +1579,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             resources.cpuQuota = "16cores";
           };
         }))
@@ -1587,7 +1587,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               timeWindow = {
@@ -1602,7 +1602,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               vetoProcesses.exact = [ "sixteen-char-nam" ];
@@ -1613,7 +1613,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               inhibitPattern = "";
@@ -1624,7 +1624,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               nvidia = {
@@ -1638,7 +1638,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             schedule = {
               enable = true;
               onCalendar = [ "" ];
@@ -1649,7 +1649,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             environment.RUST_LOG = "debug";
           };
         }))
@@ -1657,7 +1657,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             rootlessPodman.enable = true;
             environment.XDG_RUNTIME_DIR = "/var/run/custom";
           };
@@ -1666,7 +1666,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               inhibitFile = null;
@@ -1678,7 +1678,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               command = "relative/gate.sh";
@@ -1689,7 +1689,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             availabilityGate = {
               enable = true;
               maxRootDiskPercent = 85;
@@ -1701,7 +1701,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             nixGc = {
               minFreeGiB = 48;
               maxFreeGiB = 48;
@@ -1712,7 +1712,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             nixGc = {
               triggerDiskPercent = 75;
               targetDiskPercent = 75;
@@ -1725,7 +1725,7 @@ let
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           availabilityGate = {
             enable = true;
             inhibitFile = null;
@@ -1740,7 +1740,7 @@ let
           enable = true;
           package = fakeWorker;
           preset = "dedicated";
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           tokenFile = "/run/secrets/garimpo-worker-token";
         };
       });
@@ -1753,7 +1753,7 @@ let
           maxConcurrency = 4;
           resources.cpuWeight = 50;
           availabilityGate.enable = true;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
         };
       });
 
@@ -1762,7 +1762,7 @@ let
           enable = true;
           package = fakeWorker;
           preset = "workstation";
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           tokenFile = "/run/secrets/garimpo-worker-token";
         };
       });
@@ -1774,7 +1774,7 @@ let
           preset = "workstation";
           availabilityGate.maxRootDiskPercent = 75;
           resources.nice = 5;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
         };
       });
 
@@ -1846,7 +1846,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
           };
         }).config.nix;
       cgroupsFeature = "extra-experimental-features = cgroups";
@@ -1870,7 +1870,7 @@ let
             enable = true;
             enableNix = false;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
           };
         }).config.nix;
 
@@ -2317,7 +2317,7 @@ let
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           availabilityGate = {
             enable = true;
             inherit inhibitFile;
@@ -2349,7 +2349,7 @@ let
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           availabilityGate = {
             enable = true;
             inhibitFile = null;
@@ -2368,7 +2368,7 @@ let
         services.garimpo-worker = {
           enable = true;
           package = fakeWorker;
-          serverUrl = "https://garimpo.tail174781.ts.net";
+          serverUrl = "https://garimpo.example.ts.net";
           availabilityGate = {
             enable = true;
             inhibitFile = null;
@@ -2445,7 +2445,7 @@ let
             echo "expect: launcher passes the configured args and env with systemd credentials"
             printf 'secret-worker-token' > "$creds/token"
             result="$(CREDENTIALS_DIRECTORY="$creds" ${nixosAlwaysOnSvc.serviceConfig.ExecStart})"
-            grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
+            grep -qF -- '--server] [https://garimpo.example.ts.net]' <<<"$result"
             grep -qF -- "--token-file] [$creds/token]" <<<"$result"
             grep -qF -- '--nix-gc-trigger-disk-percent] [75]' <<<"$result"
             grep -qF -- '--nix-gc-target-disk-percent] [70]' <<<"$result"
@@ -2593,7 +2593,7 @@ let
           services.garimpo-worker = {
             enable = true;
             package = fakeWorker;
-            serverUrl = "https://garimpo.tail174781.ts.net";
+            serverUrl = "https://garimpo.example.ts.net";
             nixGc.enable = false;
           };
         };

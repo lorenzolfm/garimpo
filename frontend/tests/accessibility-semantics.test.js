@@ -886,7 +886,7 @@ describe("machines route accessibility", () => {
           workers: [
             {
               id: "7",
-              name: "homelab-2",
+              name: "ci-server",
               status: "online",
               os: "linux",
               arch: "x86_64",
@@ -894,7 +894,7 @@ describe("machines route accessibility", () => {
               memoryMib: 32768,
               diskFreeMib: "204800",
               capabilities: ["nix"],
-              labels: ["homelab-2"],
+              labels: ["ci-server"],
               maxConcurrency: 4,
               paused: false,
               acceptingWork: true,
@@ -919,26 +919,26 @@ describe("machines route accessibility", () => {
     assertSingleButton(
       tables[0],
       {
-        "aria-label": "Show details for homelab-2",
+        "aria-label": "Show details for ci-server",
         "aria-expanded": "false",
         "aria-controls": "details-row-7",
       },
       "Details",
     );
-    assertSingleButton(tables[0], { "aria-label": "Pause homelab-2" }, "Pause");
-    assertSingleButton(tables[0], { "aria-label": "Drain homelab-2" }, "Drain");
+    assertSingleButton(tables[0], { "aria-label": "Pause ci-server" }, "Pause");
+    assertSingleButton(tables[0], { "aria-label": "Drain ci-server" }, "Drain");
     assertSingleButton(
       tables[0],
-      { "aria-label": "Edit homelab-2", "aria-expanded": "false" },
+      { "aria-label": "Edit ci-server", "aria-expanded": "false" },
       "Edit",
     );
-    assertSingleButton(tables[0], { "aria-label": "Revoke homelab-2" }, "Revoke");
+    assertSingleButton(tables[0], { "aria-label": "Revoke ci-server" }, "Revoke");
   });
 
   it("exposes machine-specific labels for Undrain, Drain confirm, and Revoke confirm", () => {
     const worker = {
       id: "7",
-      name: "homelab-3",
+      name: "builder-3",
       status: "online",
       os: "linux",
       arch: "x86_64",
@@ -946,7 +946,7 @@ describe("machines route accessibility", () => {
       memoryMib: 32768,
       diskFreeMib: "204800",
       capabilities: ["nix"],
-      labels: ["homelab"],
+      labels: ["builder"],
       maxConcurrency: 4,
       paused: false,
       acceptingWork: true,
@@ -964,7 +964,7 @@ describe("machines route accessibility", () => {
         },
       },
     }).body;
-    assertSingleButton(drainingHtml, { "aria-label": "Undrain homelab-3" }, "Undrain");
+    assertSingleButton(drainingHtml, { "aria-label": "Undrain builder-3" }, "Undrain");
 
     const confirmDrainHtml = render(machinesPage, {
       props: {
@@ -979,10 +979,10 @@ describe("machines route accessibility", () => {
     }).body;
     assertSingleButton(
       confirmDrainHtml,
-      { id: "confirm-drain-7", "aria-label": "Confirm drain homelab-3" },
+      { id: "confirm-drain-7", "aria-label": "Confirm drain builder-3" },
       "Confirm drain",
     );
-    assertSingleButton(confirmDrainHtml, { "aria-label": "Cancel drain homelab-3" }, "Cancel");
+    assertSingleButton(confirmDrainHtml, { "aria-label": "Cancel drain builder-3" }, "Cancel");
 
     const confirmRevokeHtml = render(machinesPage, {
       props: {
@@ -997,10 +997,10 @@ describe("machines route accessibility", () => {
     }).body;
     assertSingleButton(
       confirmRevokeHtml,
-      { id: "confirm-revoke-7", "aria-label": "Confirm revoke homelab-3" },
+      { id: "confirm-revoke-7", "aria-label": "Confirm revoke builder-3" },
       "Confirm revoke",
     );
-    assertSingleButton(confirmRevokeHtml, { "aria-label": "Cancel revoke homelab-3" }, "Cancel");
+    assertSingleButton(confirmRevokeHtml, { "aria-label": "Cancel revoke builder-3" }, "Cancel");
   });
 });
 

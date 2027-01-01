@@ -341,7 +341,7 @@ describe("run detail master-detail SSR layout", () => {
           run: sampleRun,
           jobs,
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 7: "homelab-nix-01" },
+          workerNames: { 7: "builder-nix-01" },
           mcpActions: [],
           mutations: [],
           fuzzSummaries: {},
@@ -514,7 +514,7 @@ describe("run detail master-detail SSR layout", () => {
             attempt: 2,
             cause: "infrastructure",
             line: null,
-            workerName: "homelab-2",
+            workerName: "ci-server",
             retry: "manual",
             retriedAt: "2026-12-16T10:03:00.000Z",
           },
@@ -532,7 +532,7 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(retried, /Earlier attempts/);
     assert.match(retried, /Attempt 1 on[^]*desktop[^]*network\.[^]*Retried automatically/);
     assert.match(retried, /Could not resolve host: github\.com/);
-    assert.match(retried, /Attempt 2 on[^]*homelab-2[^]*infrastructure\.[^]*Rerun by hand/);
+    assert.match(retried, /Attempt 2 on[^]*ci-server[^]*infrastructure\.[^]*Rerun by hand/);
     assert.match(retried, /Attempt 3 on[^]*nixos[^]*infrastructure\.[^]*Given back by the worker/);
     assert.match(retried, /· attempt 4/);
   });
@@ -778,7 +778,7 @@ describe("run detail master-detail SSR layout", () => {
           jobs: sizedJobs,
           stepArtifacts: [],
           project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-          workerNames: { 7: "homelab-2" },
+          workerNames: { 7: "ci-server" },
           mcpActions: [],
           mutations: [],
           fuzzSummaries: {},
@@ -842,7 +842,7 @@ describe("run detail master-detail SSR layout", () => {
             jobs,
             stepArtifacts: [],
             project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
-            workerNames: { 7: "homelab-2" },
+            workerNames: { 7: "ci-server" },
             mcpActions: [],
             mutations: [],
             fuzzSummaries: {},

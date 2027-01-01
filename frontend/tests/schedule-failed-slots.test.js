@@ -39,7 +39,7 @@ function makeSlot(overrides = {}) {
     scheduleDate: "2026-12-22",
     scheduleTimeZone: "UTC",
     kind: "mutation",
-    capacityUnit: "homelab-2",
+    capacityUnit: "ci-server",
     startsAt: "2026-12-22T01:00:00.000Z",
     endsAt: "2026-12-22T05:00:00.000Z",
     status: "completed",
@@ -63,7 +63,7 @@ function makeSchedule(overrides = {}) {
     projectPublicId: PROJECT_ID,
     projectSlug: "garimpo",
     kind: /** @type {"mutation"} */ ("mutation"),
-    capacityUnit: "homelab-2",
+    capacityUnit: "ci-server",
     daysOfWeek: scheduleLib.everyNightDays(),
     startMinuteOfDay: 60,
     timeZone: "UTC",
@@ -184,7 +184,7 @@ describe("slotView", () => {
     projectPublicId: PROJECT_ID,
     projectSlug: "garimpo",
     kind: 1,
-    capacityUnit: "homelab-2",
+    capacityUnit: "ci-server",
     startsAt: { seconds: 1_798_000_000n, nanos: 0 },
     endsAt: { seconds: 1_798_003_600n, nanos: 0 },
     status: 3,
@@ -192,13 +192,13 @@ describe("slotView", () => {
     runPublicId: RUN_PUBLIC_ID,
     runState: 4,
     hasCrashedJob: false,
-    failureReason: "  batch admission denied on homelab-2\n",
+    failureReason: "  batch admission denied on ci-server\n",
   };
 
   it("carries the failure reason of the slot's own run", () => {
     const slot = serverScheduleLib.slotView(slotProto);
     assert.equal(slot.runState, "failed");
-    assert.equal(slot.failureReason, "batch admission denied on homelab-2");
+    assert.equal(slot.failureReason, "batch admission denied on ci-server");
     assert.equal(
       serverScheduleLib.slotView({ ...slotProto, failureReason: undefined }).failureReason,
       null,
@@ -350,7 +350,7 @@ describe("SlotDetailPanel failure reason banner", () => {
 
   it("renders error AlertBanner with slot.failureReason and failed badge", () => {
     const reason =
-      "target garimpo-mutants requests 4 CPU / 4096 MiB, exceeding homelab-2 batch limit";
+      "target garimpo-mutants requests 4 CPU / 4096 MiB, exceeding ci-server batch limit";
     const rendered = renderPanel({
       slot: makeSlot({ failureReason: reason }),
       schedule: makeSchedule(),
@@ -452,19 +452,19 @@ describe("batch-lane inadmissibility across calendar and Next up overview", () =
 
     assert.equal(
       weekCalendarLib.segmentAriaLabel(scheduledSegment, "UTC", { exceedsBatchLane: true }),
-      "garimpo mutation, shard 3/7, booked, exceeds worker batch lane, 01:00–03:00 on homelab-2",
+      "garimpo mutation, shard 3/7, booked, exceeds worker batch lane, 01:00–03:00 on ci-server",
     );
     assert.equal(
       weekCalendarLib.segmentAriaLabel(scheduledSegment, "UTC", { exceedsBatchLane: false }),
-      "garimpo mutation, shard 3/7, booked, 01:00–03:00 on homelab-2",
+      "garimpo mutation, shard 3/7, booked, 01:00–03:00 on ci-server",
     );
     assert.equal(
       weekCalendarLib.segmentAriaLabel(scheduledSegment, "UTC"),
-      "garimpo mutation, shard 3/7, booked, 01:00–03:00 on homelab-2",
+      "garimpo mutation, shard 3/7, booked, 01:00–03:00 on ci-server",
     );
     assert.equal(
       weekCalendarLib.segmentAriaLabel(completedSegment, "UTC", { exceedsBatchLane: true }),
-      "garimpo mutation, shard 3/7, done, 01:00–03:00 on homelab-2",
+      "garimpo mutation, shard 3/7, done, 01:00–03:00 on ci-server",
     );
 
     const checks = new Map([
@@ -473,7 +473,7 @@ describe("batch-lane inadmissibility across calendar and Next up overview", () =
         /** @type {import("../src/lib/schedule").BatchLaneCheckResult} */ ({
           ok: false,
           exceedingTargetIds: new Set(["t-1"]),
-          message: "homelab-2 batch lane (1.0 CPU · 1024 MiB) cannot run 1 enabled target.",
+          message: "ci-server batch lane (1.0 CPU · 1024 MiB) cannot run 1 enabled target.",
         }),
       ],
       [
@@ -481,7 +481,7 @@ describe("batch-lane inadmissibility across calendar and Next up overview", () =
         /** @type {import("../src/lib/schedule").BatchLaneCheckResult} */ ({
           ok: false,
           exceedingTargetIds: new Set(["t-1"]),
-          message: "homelab-2 batch lane (1.0 CPU · 1024 MiB) cannot run 1 enabled target.",
+          message: "ci-server batch lane (1.0 CPU · 1024 MiB) cannot run 1 enabled target.",
         }),
       ],
     ]);

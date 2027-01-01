@@ -293,7 +293,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                     database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()])
                         .unwrap(),
                 ),
-                default_labels: vec!["homelab".to_owned()],
+                default_labels: vec!["builder".to_owned()],
                 config_override_toml: None,
                 enabled: true,
             },
@@ -353,7 +353,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         database::Budget::of(1),
         features::ci_workers::create_pairing_token(
             &pool,
-            &database::types::ci::Labels::parse(vec!["homelab".to_owned()]).unwrap(),
+            &database::types::ci::Labels::parse(vec!["builder".to_owned()]).unwrap(),
             &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
@@ -369,7 +369,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         features::ci_workers::pair_worker(
             &pool,
             pairing.token.as_str(),
-            database::types::WorkerName::try_from("homelab-2").unwrap(),
+            database::types::WorkerName::try_from("ci-server").unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
@@ -423,7 +423,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                         target_public_id: None,
                         depends_on: Vec::new(),
                         required_arch: database::types::WorkerArch::X86_64,
-                        required_labels: vec!["homelab".to_owned()],
+                        required_labels: vec!["builder".to_owned()],
                         spec_json: serde_json::json!({}),
                         max_attempts: database::types::PositiveSmallint::try_from(2).unwrap(),
                     },
@@ -433,7 +433,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                         target_public_id: Some(target.parse().unwrap()),
                         depends_on: Vec::new(),
                         required_arch: database::types::WorkerArch::X86_64,
-                        required_labels: vec!["homelab".to_owned()],
+                        required_labels: vec!["builder".to_owned()],
                         spec_json: serde_json::json!({}),
                         max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
                     },
@@ -627,7 +627,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     assert_eq!(run_detail["run"]["priority"], serde_json::json!("high"));
     assert_eq!(run_detail["run"]["priority_reason"], serde_json::json!("push"));
     assert_eq!(run_detail["jobs"].as_array().unwrap().len(), 2);
-    assert_eq!(run_detail["jobs"][0]["worker_name"], serde_json::json!("homelab-2"));
+    assert_eq!(run_detail["jobs"][0]["worker_name"], serde_json::json!("ci-server"));
     assert_eq!(run_detail["jobs"][0]["state"], serde_json::json!("running"));
 
     let log_tail = tool_json(
@@ -701,7 +701,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
             .await,
     );
     assert_eq!(workers["workers"].as_array().unwrap().len(), 1);
-    assert_eq!(workers["workers"][0]["name"], serde_json::json!("homelab-2"));
+    assert_eq!(workers["workers"][0]["name"], serde_json::json!("ci-server"));
     assert_eq!(workers["workers"][0]["online"], serde_json::json!(true));
     assert_eq!(
         workers["workers"][0]["current_jobs"][0]["job_public_id"],
@@ -2417,7 +2417,7 @@ memory_mib = 8192
             serde_json::json!({
                 "project": "elo",
                 "kind": "mutation",
-                "capacity_unit": "homelab-1",
+                "capacity_unit": "builder-1",
                 "days_of_week": 127,
                 "start_minute_of_day": 120,
                 "time_zone": "UTC",
@@ -2465,7 +2465,7 @@ memory_mib = 8192
             &pool,
             &database::types::ci::Labels::parse(Vec::new()).unwrap(),
             &database::types::ci::CodeRule::AnyRun,
-            Some(database::types::WorkerName::try_from("homelab-small").unwrap()),
+            Some(database::types::WorkerName::try_from("builder-small").unwrap()),
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
             )
@@ -2479,7 +2479,7 @@ memory_mib = 8192
         features::ci_workers::pair_worker(
             &pool,
             pair_token.token.as_str(),
-            database::types::WorkerName::try_from("homelab-small").unwrap(),
+            database::types::WorkerName::try_from("builder-small").unwrap(),
             database::types::ci::WorkerTarget::X86_64Linux,
             database::queries::ci_workers::WorkerHardware {
                 cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
@@ -2648,7 +2648,7 @@ memory_mib = 8192
             &router,
             &reader,
             "list_schedules",
-            serde_json::json!({ "project": "elo", "capacity_unit": "homelab-1" }),
+            serde_json::json!({ "project": "elo", "capacity_unit": "builder-1" }),
         )
         .await,
     );
@@ -2662,7 +2662,7 @@ memory_mib = 8192
         serde_json::json!({
             "project": "elo",
             "kind": "mutation",
-            "capacity_unit": "homelab-small",
+            "capacity_unit": "builder-small",
             "days_of_week": 127,
             "start_minute_of_day": 180,
             "time_zone": "UTC",
@@ -2687,7 +2687,7 @@ memory_mib = 8192
         serde_json::json!({
             "project": "elo",
             "kind": "mutation",
-            "capacity_unit": "homelab-small",
+            "capacity_unit": "builder-small",
             "starts_at": rfc3339(now + time::Duration::hours(24)),
             "ends_at": rfc3339(now + time::Duration::hours(25)),
         }),

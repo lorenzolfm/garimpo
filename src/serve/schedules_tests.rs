@@ -718,7 +718,7 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
     let served = crate::testing::Served::start().await.unwrap();
     let project = setup_project(&served).await;
     let (_, admin_token) = create_admin_session(&served).await;
-    let worker_token = pair_batch_worker(&served, "homelab-2", Some((4_000, 4_096))).await;
+    let worker_token = pair_batch_worker(&served, "ci-server", Some((4_000, 4_096))).await;
     let mut schedules = SchedulesClient::new(served.signed_in().await);
     let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
 
@@ -727,7 +727,7 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
             crate::proto::CreateScheduleRequest {
                 project_public_id: project.public_id.clone(),
                 kind: Some(mutation_choice()),
-                capacity_unit: "homelab-2".to_owned(),
+                capacity_unit: "ci-server".to_owned(),
                 days_of_week: Some(every_day()),
                 start_minute_of_day: 60,
                 time_zone: "UTC".to_owned(),
@@ -980,14 +980,14 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
     };
     assert_eq!(invalid_pair.code(), tonic::Code::InvalidArgument);
 
-    let worker_token = pair_batch_worker(&served, "homelab-2", Some((2_000, 2_048))).await;
+    let worker_token = pair_batch_worker(&served, "ci-server", Some((2_000, 2_048))).await;
     let listed_workers = control
         .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
         .await
         .unwrap()
         .into_inner();
-    let homelab = listed_workers.workers.iter().find(|item| item.name == "homelab-2").unwrap();
-    let lane = homelab.capabilities.as_ref().unwrap().batch_lane.unwrap();
+    let cluster = listed_workers.workers.iter().find(|item| item.name == "ci-server").unwrap();
+    let lane = cluster.capabilities.as_ref().unwrap().batch_lane.unwrap();
     assert_eq!(lane.max_cpu_millicores, 2_000);
     assert_eq!(lane.max_memory_mib, 2_048);
 
@@ -1097,7 +1097,7 @@ memory_mib = 1536
             crate::proto::CreateScheduleRequest {
                 project_public_id: project.public_id.clone(),
                 kind: Some(mutation_choice()),
-                capacity_unit: "homelab-2".to_owned(),
+                capacity_unit: "ci-server".to_owned(),
                 days_of_week: Some(every_day()),
                 start_minute_of_day: 120,
                 time_zone: "UTC".to_owned(),
@@ -1155,7 +1155,7 @@ memory_mib = 1536
             crate::proto::CreateScheduleRequest {
                 project_public_id: project.public_id.clone(),
                 kind: Some(mutation_choice()),
-                capacity_unit: "homelab-2".to_owned(),
+                capacity_unit: "ci-server".to_owned(),
                 days_of_week: Some(every_day()),
                 start_minute_of_day: 120,
                 time_zone: "UTC".to_owned(),
@@ -1186,7 +1186,7 @@ memory_mib = 1536
             crate::proto::BookSlotRequest {
                 project_public_id: project.public_id.clone(),
                 kind: Some(mutation_choice()),
-                capacity_unit: "homelab-2".to_owned(),
+                capacity_unit: "ci-server".to_owned(),
                 starts_at: Some(ts(now_secs + 3_600)),
                 ends_at: Some(ts(now_secs + 7_200)),
             },
@@ -1218,7 +1218,7 @@ memory_mib = 1536
             crate::proto::UpdateScheduleRequest {
                 public_id: disabled.public_id.clone(),
                 kind: Some(mutation_choice()),
-                capacity_unit: "homelab-2".to_owned(),
+                capacity_unit: "ci-server".to_owned(),
                 days_of_week: Some(every_day()),
                 start_minute_of_day: 180,
                 time_zone: "UTC".to_owned(),
@@ -1239,7 +1239,7 @@ memory_mib = 1536
             crate::proto::UpdateScheduleRequest {
                 public_id: disabled.public_id,
                 kind: Some(mutation_choice()),
-                capacity_unit: "homelab-2".to_owned(),
+                capacity_unit: "ci-server".to_owned(),
                 days_of_week: Some(every_day()),
                 start_minute_of_day: 180,
                 time_zone: "UTC".to_owned(),
@@ -1260,7 +1260,7 @@ memory_mib = 1536
         tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(pg_conn);
     let null_fuzz_err = pg
-        .execute("UPDATE workers SET cap_fuzz = NULL WHERE name = 'homelab-2'", &[])
+        .execute("UPDATE workers SET cap_fuzz = NULL WHERE name = 'ci-server'", &[])
         .await
         .unwrap_err();
     assert_eq!(
@@ -1268,7 +1268,7 @@ memory_mib = 1536
         Some("workers_batch_lane_requires_fuzz"),
     );
 
-    let legacy_token = pair_batch_worker(&served, "homelab-legacy", None).await;
+    let legacy_token = pair_batch_worker(&served, "builder-legacy", None).await;
     assert_ne!(legacy_token, "");
     let mixed_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
@@ -1278,7 +1278,7 @@ memory_mib = 1536
         .await
         .unwrap_err();
     assert_eq!(mixed_err.code(), tonic::Code::InvalidArgument);
-    assert!(mixed_err.message().contains("homelab-2"), "{}", mixed_err.message());
+    assert!(mixed_err.message().contains("ci-server"), "{}", mixed_err.message());
 
     let current = projects
         .get_project(crate::proto::GetProjectRequest {
@@ -1320,7 +1320,7 @@ memory_mib = 512
             crate::proto::CreateScheduleRequest {
                 project_public_id: project.public_id.clone(),
                 kind: Some(mutation_choice()),
-                capacity_unit: "homelab-2".to_owned(),
+                capacity_unit: "ci-server".to_owned(),
                 days_of_week: Some(every_day()),
                 start_minute_of_day: 240,
                 time_zone: "UTC".to_owned(),
@@ -1341,7 +1341,7 @@ memory_mib = 512
         .await
         .unwrap_err();
     assert_eq!(pinned_sync_err.code(), tonic::Code::InvalidArgument);
-    assert!(pinned_sync_err.message().contains("homelab-2"), "{}", pinned_sync_err.message());
+    assert!(pinned_sync_err.message().contains("ci-server"), "{}", pinned_sync_err.message());
 }
 
 #[tokio::test]
