@@ -23,8 +23,7 @@
 
   let persistedEnrollment = $state.raw<EnrollmentData | null>(null);
   let lastFocusedEnrollment: EnrollmentData | null = null;
-  let lastFocusedRecoveryForm: ActionData = null;
-  let lastFocusedRemovedForm: ActionData = null;
+  let lastFocusedResult: ActionData = null;
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let pendingAction = $state<PendingTotpAction>("idle");
 
@@ -104,48 +103,18 @@
   });
 
   $effect(() => {
-    const currentForm = form;
-    if (!currentForm?.recoveryCodes) {
-      lastFocusedRecoveryForm = null;
+    const result = form;
+    if (!result?.recoveryCodes && !result?.removed) {
+      lastFocusedResult = null;
       return;
     }
-    if (currentForm === lastFocusedRecoveryForm) {
-      return;
-    }
-    lastFocusedRecoveryForm = currentForm;
+    if (result === lastFocusedResult || pendingAction !== "idle") return;
+    lastFocusedResult = result;
+    const targetId = result.removed ? "startTotpEnrollment" : "copyRecoveryCodes";
     let cancelled = false;
     void tick().then(() => {
-      if (!cancelled && form === currentForm && typeof document !== "undefined") {
-        document.getElementById("copyRecoveryCodes")?.focus();
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  });
-
-  $effect(() => {
-    const currentForm = form;
-    if (!currentForm?.removed || pendingAction !== "idle") {
-      if (!currentForm?.removed) {
-        lastFocusedRemovedForm = null;
-      }
-      return;
-    }
-    if (currentForm === lastFocusedRemovedForm) {
-      return;
-    }
-    lastFocusedRemovedForm = currentForm;
-    let cancelled = false;
-    void tick().then(() => {
-      if (
-        !cancelled &&
-        form === currentForm &&
-        !totpEnabled &&
-        pendingAction === "idle" &&
-        typeof document !== "undefined"
-      ) {
-        document.getElementById("startTotpEnrollment")?.focus();
+      if (!cancelled && form === result && pendingAction === "idle") {
+        document.getElementById(targetId)?.focus();
       }
     });
     return () => {

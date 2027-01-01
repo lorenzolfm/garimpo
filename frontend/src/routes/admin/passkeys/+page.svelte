@@ -63,72 +63,42 @@
   let removeSecondFactorKind = $derived<"totp" | "recovery">(
     form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
   );
-  let removing = $state(false);
-  let pendingRemoveFocus: { removedId: string; adjacentId: string | null } | null = null;
-  let lastHandledRemovedForm: ActionData = null;
+  let pendingRemoval = $state.raw<{
+    previousForm: ActionData;
+    adjacentId: string | undefined;
+  } | null>(null);
+  const removing = $derived(pendingRemoval !== null);
 
-  function removeEnhance(credentialId: string) {
-    assertInvariant(credentialId.length > 0, "credentialId must be non-empty");
-    return createGuardedEnhance({
-      isPending: () => removing,
-      onStart: () => {
-        const items = data.passkeys.ok ? data.passkeys.items : [];
-        const index = items.findIndex((item) => item.credentialId === credentialId);
-        const adjacentId =
-          index === -1
-            ? null
-            : (items[index + 1]?.credentialId ?? items[index - 1]?.credentialId ?? null);
-        pendingRemoveFocus = { removedId: credentialId, adjacentId };
-        removing = true;
-      },
-      onFinish: () => {
-        assertInvariant(removing, "removeEnhance must own removing state");
-        removing = false;
-        if (!form?.removed) {
-          pendingRemoveFocus = null;
-        }
-      },
-      updateOptions: { refreshAll: true },
-    });
-  }
+  const removeEnhance = createGuardedEnhance({
+    isPending: () => removing,
+    onStart: () => {
+      assertInvariant(data.passkeys.ok, "removal requires a loaded passkey list");
+      const items = data.passkeys.items;
+      const index = items.findIndex((item) => item.credentialId === activeRemoveId);
+      assertInvariant(index >= 0, "removal requires an open passkey row");
+      pendingRemoval = {
+        previousForm: form,
+        adjacentId: items[index + 1]?.credentialId ?? items[index - 1]?.credentialId,
+      };
+    },
+    onFinish: () => {
+      assertInvariant(pendingRemoval !== null, "removeEnhance must own removing state");
+      const { previousForm, adjacentId } = pendingRemoval;
+      pendingRemoval = null;
+      const result = form;
+      if (!result?.removed || result === previousForm) return;
 
-  $effect(() => {
-    const currentForm = form;
-    if (!currentForm?.removed || removing) {
-      return;
-    }
-    if (currentForm === lastHandledRemovedForm || pendingRemoveFocus === null) {
-      return;
-    }
-    lastHandledRemovedForm = currentForm;
-    const { adjacentId } = pendingRemoveFocus;
-    pendingRemoveFocus = null;
-    let cancelled = false;
-    void tick().then(() => {
-      if (
-        cancelled ||
-        form !== currentForm ||
-        activeRemoveId !== null ||
-        typeof document === "undefined"
-      ) {
-        return;
-      }
-      const remainingIds = data.passkeys.ok
-        ? data.passkeys.items.map((item) => item.credentialId)
-        : [];
       const nextId =
-        adjacentId !== null && remainingIds.includes(adjacentId)
-          ? adjacentId
-          : (remainingIds[0] ?? null);
-      const target =
-        nextId !== null
-          ? document.getElementById(`rm-trigger-${nextId}`)
-          : document.getElementById("passkeyName");
-      target?.focus();
-    });
-    return () => {
-      cancelled = true;
-    };
+        adjacentId && passkeyIds.has(adjacentId) ? adjacentId : passkeyIds.values().next().value;
+      const targetId = nextId ? `rm-trigger-${nextId}` : "passkeyName";
+      const target = document.getElementById(targetId) ?? document.getElementById("passkeyRemoved");
+      void tick().then(() => {
+        if (target?.isConnected && form === result && !removing && activeRemoveId === null) {
+          target.focus();
+        }
+      });
+    },
+    updateOptions: { refreshAll: true },
   });
 
   onMount(() => {
@@ -271,7 +241,7 @@
     <SectionHeading title="Registered Passkeys" level="h2" />
 
     {#if form?.removed}
-      <AlertBanner tone="ok">Passkey removed.</AlertBanner>
+      <AlertBanner id="passkeyRemoved" tabindex={-1} tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
     {#if removeError.kind === "banner"}
@@ -331,7 +301,7 @@
                   id={removeFormId}
                   method="POST"
                   action="?/remove"
-                  use:enhance={removeEnhance(passkey.credentialId)}
+                  use:enhance={removeEnhance}
                   class="space-y-3 rounded-control border border-border-subtle bg-surface-header/70
                          p-4"
                 >

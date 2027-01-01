@@ -315,7 +315,7 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /<thead[^>]*text-fg-muted/);
   });
 
-  it("renders /admin with min-h-9 card links and accessible cron metadata", () => {
+  it("renders /admin with mobile touch targets and sticky cron actions", () => {
     const { body } = render(adminPage, {
       props: {
         data: {
@@ -365,6 +365,11 @@ describe("operational contrast and target sizes", () => {
       attrs: { href: "/admin/passkeys" },
       classes: ["min-h-11", "sm:min-h-9"],
     });
+    assertSingleControl(body, "a", "Manage permissions →", {
+      attrs: { href: "/admin/permissions" },
+      classes: ["min-h-11", "sm:min-h-9"],
+    });
+    assert.match(body, /data-sticky-last-column="true"/);
     assert.match(body, /text-fg-muted[^>]*>Never changed<\/span>/);
   });
 

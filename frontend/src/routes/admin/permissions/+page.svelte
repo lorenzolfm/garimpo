@@ -15,6 +15,7 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
   import { shortId } from "$lib/format";
+  import { assertInvariant } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import {
     LIST_PERMISSIONS_METHOD,
@@ -50,19 +51,13 @@
     | { kind: "preset"; preset: RelativeExpiryPreset; expiresAtIso: string }
     | { kind: "custom"; expiresAtIso: string };
 
-  type PendingAction =
-    | {
-        kind: "grant";
-        publicId: string;
-        method: PermissionedAdminMethod;
-        expiry: PendingGrantExpiry;
-      }
-    | {
-        kind: "revoke";
-        publicId: string;
-        method: PermissionedAdminMethod;
-        rowIndex: number;
-      };
+  type ButtonClick = MouseEvent & { currentTarget: HTMLButtonElement };
+
+  type PendingAction = {
+    publicId: string;
+    method: PermissionedAdminMethod;
+    trigger: HTMLButtonElement;
+  } & ({ kind: "grant"; expiry: PendingGrantExpiry } | { kind: "revoke"; rowIndex: number });
 
   const permissionColumns: DataTableColumns = [
     { label: "Permission" },
@@ -95,9 +90,8 @@
   let preferredStepUp = $state<StepUpMethod>("passkey");
   let webauthnSupport = $state<WebAuthnSupport>("checking");
   let nowTick = $state(Date.now());
-  let pendingAction = $state<PendingAction | null>(null);
+  let pendingAction = $state.raw<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
-  let stepUpTriggerEl: HTMLElement | null = null;
   let closeFocusGeneration = 0;
   const stepUpModalLoader = createLazyComponentController<StepUpModalComponent>({
     label: "verification dialog",
@@ -123,66 +117,40 @@
     }
   });
 
-  function captureStepUpTrigger() {
-    closeFocusGeneration += 1;
-    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
-      stepUpTriggerEl = document.activeElement;
-    } else {
-      stepUpTriggerEl = null;
-    }
-  }
-
   function resolveNextRevokeFocusTarget(revokedIndex: number): HTMLElement | null {
-    if (typeof document === "undefined") {
-      return null;
-    }
-    const activeIndices: number[] = [];
-    if (data.permissions.status === "ok") {
-      for (let i = 0; i < data.permissions.items.length; i += 1) {
-        const perm = data.permissions.items[i];
-        if (perm.status.kind === "active" && isPermissionedAdminMethod(perm.method)) {
-          activeIndices.push(i);
+    assertInvariant(Number.isInteger(revokedIndex), "revoke row index must be an integer");
+    assertInvariant(revokedIndex >= 0, "revoke row index must be non-negative");
+    if (data.permissions.status === "ok" && canOpenRevokeModal) {
+      let candidate: number | undefined;
+      for (const [index, permission] of data.permissions.items.entries()) {
+        if (permission.status.kind === "active" && isPermissionedAdminMethod(permission.method)) {
+          candidate = index;
+          if (index >= revokedIndex) break;
         }
       }
-    }
-    const nextIndex =
-      activeIndices.find((i) => i >= revokedIndex) ?? activeIndices[activeIndices.length - 1];
-    if (nextIndex !== undefined) {
-      const button = document.getElementById(`revoke-perm-${nextIndex}`);
-      if (button instanceof HTMLButtonElement && !button.disabled) {
-        return button;
+      if (candidate !== undefined) {
+        const button = document.getElementById(`revoke-perm-${candidate}`);
+        if (button instanceof HTMLButtonElement && !button.disabled) return button;
       }
     }
     return document.getElementById("rpc-method");
   }
 
   function closePendingAction() {
-    const trigger = stepUpTriggerEl;
-    const closedAction = pendingAction;
-    stepUpTriggerEl = null;
+    const action = pendingAction;
+    if (!action) return;
     pendingAction = null;
     stepUpModalLoader.resetFailed();
     const generation = ++closeFocusGeneration;
-    if (trigger !== null || closedAction?.kind === "revoke") {
-      void tick().then(() => {
-        if (
-          generation !== closeFocusGeneration ||
-          pendingAction !== null ||
-          typeof document === "undefined"
-        ) {
-          return;
-        }
-        if (trigger !== null && trigger.isConnected) {
-          if (document.activeElement !== trigger) {
-            trigger.focus();
-          }
-          return;
-        }
-        if (closedAction?.kind === "revoke") {
-          resolveNextRevokeFocusTarget(closedAction.rowIndex)?.focus();
-        }
-      });
-    }
+    void tick().then(() => {
+      if (generation !== closeFocusGeneration || pendingAction !== null) return;
+      const { trigger } = action;
+      if (trigger.isConnected && !trigger.disabled) {
+        trigger.focus();
+      } else if (action.kind === "revoke") {
+        resolveNextRevokeFocusTarget(action.rowIndex)?.focus();
+      }
+    });
   }
 
   const totpEnabled = $derived(data.totpEnabled);
@@ -269,15 +237,15 @@
     ];
   });
 
-  function openGrantModal() {
+  function openGrantModal(trigger: HTMLButtonElement) {
     if (!targetValid || targetNotFound || !stepUpReady) {
       return;
     }
     nowTick = Date.now();
     if (expiryPreview.kind === "invalid") return;
     statusMessage = null;
-    captureStepUpTrigger();
     pendingAction = {
+      trigger,
       kind: "grant",
       publicId: data.targetPublicId,
       method: selectedMethod,
@@ -285,13 +253,17 @@
     };
   }
 
-  function openRevokeModal(method: PermissionedAdminMethod, rowIndex: number) {
+  function openRevokeModal(
+    method: PermissionedAdminMethod,
+    rowIndex: number,
+    trigger: HTMLButtonElement,
+  ) {
     if (!canOpenRevokeModal) {
       return;
     }
     statusMessage = null;
-    captureStepUpTrigger();
     pendingAction = {
+      trigger,
       kind: "revoke",
       publicId: data.targetPublicId,
       method,
@@ -533,7 +505,8 @@
                   size="sm"
                   disabled={!canOpenRevokeModal}
                   aria-label={revokeLabel}
-                  onclick={() => openRevokeModal(method, idx)}
+                  onclick={(event: ButtonClick) =>
+                    openRevokeModal(method, idx, event.currentTarget)}
                 >
                   Revoke
                 </Button>
@@ -681,7 +654,7 @@
         variant="primary"
         fullWidth
         disabled={!canOpenGrantModal}
-        onclick={openGrantModal}
+        onclick={(event: ButtonClick) => openGrantModal(event.currentTarget)}
         class="mt-1"
       >
         Verify with {stepUpLabel} & Grant
