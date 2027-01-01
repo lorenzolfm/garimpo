@@ -2332,13 +2332,19 @@ async fn sweep_resolves_a_filed_card_once_its_problem_is_gone() {
     sweep(hours(14)).await;
     assert_eq!(list(true).await[0].resolution.as_ref(), Some(&resolution));
 
-    let closed = database::queries::insights::start_tracking_insight;
-    database::within(
+    let closed = database::queries::insights::StartTrackingUpdate {
+        insight_id: card.id,
+        tracking_started_at: hours(14),
+    };
+    let started = database::within(
         database::Budget::of(1),
-        pool.write(async move |connection| closed(connection, card.id, hours(14)).await),
+        pool.write(async move |connection| {
+            database::queries::insights::start_tracking_insights_batch(connection, &[closed]).await
+        }),
     )
     .await
     .unwrap();
+    assert_eq!(started, 1);
     assert_eq!(list(false).await, []);
     assert_eq!(list(true).await[0].resolution.as_ref(), Some(&resolution));
 
@@ -5175,7 +5181,7 @@ fn reflect_once_skips_state_changed_insight_between_read_and_write() {
             let recheck_changed = locker
                 .execute(
                     "UPDATE insights \
-                     SET state = 'worse', \
+                     SET state = 'improved', \
                          result_value = 777.0, \
                          result_window_start = tracking_started_at, \
                          result_window_end = to_timestamp($2), \
@@ -5213,7 +5219,7 @@ fn reflect_once_skips_state_changed_insight_between_read_and_write() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(recheck_row.get::<_, String>(0), "worse");
+            assert_eq!(recheck_row.get::<_, String>(0), "improved");
             assert_eq!(recheck_row.get::<_, Option<f64>>(1), Some(777.0));
             assert_eq!(recheck_row.get::<_, Option<i32>>(2), Some(2));
 
@@ -5227,7 +5233,10 @@ fn reflect_once_skips_state_changed_insight_between_read_and_write() {
                 .filter(|event| {
                     event.attributes.iter().any(|kv| {
                         kv.key.as_str() == "code.file.path"
-                            && kv.value.to_string().ends_with("database/src/queries/performance.rs")
+                            && kv
+                                .value
+                                .to_string()
+                                .ends_with("database/ci/src/queries/performance.rs")
                     })
                 })
                 .count();
@@ -5237,4 +5246,435 @@ fn reflect_once_skips_state_changed_insight_between_read_and_write() {
             close.close();
         });
     });
+}
+
+#[test]
+fn reflect_once_batches_fleet_reads_and_bulk_writes_across_projects() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let test_db = database::testing::test_database().await;
+            let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+            let clock = std::sync::Arc::new(std::sync::Mutex::new(now - time::Duration::days(30)));
+            let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+            let pool = db.pool();
+            let (p1, _worker_id) = seed_project_and_worker(&pool).await;
+            let p2 = seed_project(&pool, "fleet-alpha", 42_002).await;
+            let p3 = seed_project(&pool, "fleet-beta", 42_003).await;
+            let p4 = seed_project(&pool, "fleet-gamma", 42_004).await;
+            *clock.lock().unwrap() = now;
+            let (client, conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
+
+            let jobs = [("build", "not_built", 10, 60), ("lint", "not_built", 10, 120)];
+            for (index, project_id) in [p1, p2, p3, p4].into_iter().enumerate() {
+                let offset = i64::try_from(index).unwrap() * 3;
+                for run_idx in 0..2 {
+                    let at =
+                        now - time::Duration::days(2) + time::Duration::hours(offset + run_idx);
+                    seed_run_with_jobs(&client, project_id, at, &jobs).await;
+                }
+            }
+
+            let dependent = client
+                .execute(
+                    "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
+                     required_labels, spec_json, state, attempt, max_attempts, worker_id, \
+                     lease_id, summary_json, exit_code, created_at, started_at, finished_at, \
+                     updated_at) SELECT uuidv7(), run_id, 'test', kind, ARRAY['build'], \
+                     required_arch, required_labels, spec_json, state, attempt, max_attempts, \
+                     worker_id, lease_id, summary_json, exit_code, created_at, \
+                     finished_at + interval '20 seconds', finished_at + interval '40 seconds', \
+                     finished_at + interval '40 seconds' FROM jobs WHERE name = 'build' \
+                     AND run_id IN (SELECT id FROM runs WHERE project_id = $1)",
+                    &[&*p4],
+                )
+                .await
+                .unwrap();
+            assert_eq!(dependent, 2);
+
+            let created_at = unix_seconds(now - time::Duration::days(15));
+            let mut open_ids = Vec::new();
+            for (idx, issue_number) in [(0, 101_i32), (1, 102_i32), (2, 103_i32)] {
+                let id: i64 = client
+                    .query_one(
+                        "INSERT INTO insights (public_id, project_id, signal_kind, metric, \
+                         scope_kind, scope_value, title, action, evidence_json, options_json, \
+                         confidence, rank_score, baseline_value, baseline_window_start, \
+                         baseline_window_end, baseline_sample_count, threshold_ratio, \
+                         reflect_window_days, reflect_min_runs, github_issue_number, state, \
+                         created_at, updated_at) \
+                         VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', \
+                         $2::text::non_empty_text, \
+                         'Open card', 'Fix build', '{}', '[]', 0.8, 10, 200, \
+                         to_timestamp($3) - interval '7 days', to_timestamp($3), 10, 0.1, 7, 5, \
+                         $4::int4::positive_integer, 'open', to_timestamp($3), to_timestamp($3)) \
+                         RETURNING id",
+                        &[&*p1, &format!("check-{idx}"), &created_at, &issue_number],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                open_ids.push(id);
+            }
+
+            let tracked_at = unix_seconds(now - time::Duration::days(10));
+            let fleet_improved_id: i64 = client
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, \
+                     metric, scope_kind, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', $2::text::insight_fingerprint, 'queue_wait_p95', \
+                     'project', 'Fleet queue improved', 'Add worker', '{}', '[]', 0.8, 10, 200, \
+                     to_timestamp($3) - interval '7 days', to_timestamp($3), 20, 0.1, 7, 5, \
+                     201, 'tracking', to_timestamp($3), to_timestamp($3), to_timestamp($3)) \
+                     RETURNING id",
+                    &[&*p1, &database::queries::insights::FLEET_QUEUE, &tracked_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let project_no_change_id: i64 = client
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, \
+                     scope_kind, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'queue_wait_p95', \
+                     'project', 'Project queue steady', 'Tune scheduler', '{}', '[]', 0.8, 10, \
+                     10, to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 2, \
+                     202, 'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2)) \
+                     RETURNING id",
+                    &[&*p2, &tracked_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let machine_improved_id: i64 = client
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, \
+                     scope_kind, scope_value, title, action, evidence_json, options_json, \
+                     confidence, rank_score, baseline_value, baseline_window_start, \
+                     baseline_window_end, baseline_sample_count, threshold_ratio, \
+                     reflect_window_days, reflect_min_runs, github_issue_number, state, \
+                     tracking_started_at, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'worker_utilisation', 'machine', 'homelab-2', \
+                     'Worker load down', 'Balance jobs', '{}', '[]', 0.8, 10, 0.9, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 2, \
+                     203, 'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2)) \
+                     RETURNING id",
+                    &[&*p1, &tracked_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let machine_worse_id: i64 = client
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, metric, \
+                     scope_kind, scope_value, title, action, evidence_json, options_json, \
+                     confidence, rank_score, baseline_value, baseline_window_start, \
+                     baseline_window_end, baseline_sample_count, threshold_ratio, \
+                     reflect_window_days, reflect_min_runs, github_issue_number, state, \
+                     tracking_started_at, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', 'worker_utilisation', 'machine', 'homelab-2', \
+                     'Worker load up', 'Add capacity', '{}', '[]', 0.8, 10, 0.00001, \
+                     to_timestamp($2) - interval '7 days', to_timestamp($2), 20, 0.1, 7, 2, \
+                     204, 'tracking', to_timestamp($2), to_timestamp($2), to_timestamp($2)) \
+                     RETURNING id",
+                    &[&*p2, &tracked_at],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let recheck_tracked_at = unix_seconds(now - time::Duration::days(20));
+            let recheck_evaluated_at = unix_seconds(now - time::Duration::days(10));
+            let regressed_id: i64 = client
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, \
+                     metric, scope_kind, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     result_value, result_window_start, result_window_end, result_sample_count, \
+                     evaluated_at, resolved_at, resolved_reason, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', $2::text::insight_fingerprint, 'queue_wait_p95', \
+                     'project', 'Fleet queue regressed', 'Investigate queue', '{}', '[]', 0.8, \
+                     10, 5, to_timestamp($3) - interval '7 days', to_timestamp($3), 20, 0.1, 7, \
+                     5, 205, 'improved', to_timestamp($3), 1, to_timestamp($3), to_timestamp($4), \
+                     10, to_timestamp($4), to_timestamp($4), 'Previously improved', \
+                     to_timestamp($3), to_timestamp($4)) \
+                     RETURNING id",
+                    &[
+                        &*p3,
+                        &database::queries::insights::FLEET_QUEUE,
+                        &recheck_tracked_at,
+                        &recheck_evaluated_at,
+                    ],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let stayed_improved_id: i64 = client
+                .query_one(
+                    "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, \
+                     metric, scope_kind, title, action, evidence_json, options_json, confidence, \
+                     rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+                     baseline_sample_count, threshold_ratio, reflect_window_days, \
+                     reflect_min_runs, github_issue_number, state, tracking_started_at, \
+                     result_value, result_window_start, result_window_end, result_sample_count, \
+                     evaluated_at, resolved_at, resolved_reason, created_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'ci', $2::text::insight_fingerprint, 'queue_wait_p95', \
+                     'project', 'Fleet queue stayed fast', 'Keep capacity', '{}', '[]', 0.8, 10, \
+                     200, to_timestamp($3) - interval '7 days', to_timestamp($3), 20, 0.1, 7, 5, \
+                     206, 'improved', to_timestamp($3), 10, to_timestamp($3), to_timestamp($4), \
+                     10, to_timestamp($4), to_timestamp($4), 'Original resolution', \
+                     to_timestamp($3), to_timestamp($4)) \
+                     RETURNING id",
+                    &[
+                        &*p4,
+                        &database::queries::insights::FLEET_QUEUE,
+                        &recheck_tracked_at,
+                        &recheck_evaluated_at,
+                    ],
+                )
+                .await
+                .unwrap()
+                .get(0);
+
+            let closed_at = now - time::Duration::hours(6);
+            let fetcher = FakeIssueFetcher {
+                states: std::collections::BTreeMap::from([
+                    (101, features::insights::IssueState::Closed { closed_at }),
+                    (102, features::insights::IssueState::Closed { closed_at }),
+                    (103, features::insights::IssueState::Closed { closed_at }),
+                ]),
+            };
+
+            tracing::callsite::rebuild_interest_cache();
+            exporter.reset();
+
+            let summary = database::within(
+                database::Budget::of(features::insights::REFLECT_TRANSACTIONS_MAX),
+                features::insights::reflect_once(&pool, Some(&fetcher)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                summary,
+                features::insights::ReflectSummary {
+                    started_tracking: 3,
+                    evaluated: 4,
+                    rechecked: 2,
+                    regressed: 1,
+                    fetch_errors: 0,
+                }
+            );
+
+            for id in open_ids {
+                let state: String = client
+                    .query_one("SELECT state::text FROM insights WHERE id = $1", &[&id])
+                    .await
+                    .unwrap()
+                    .get(0);
+                assert_eq!(state, "tracking");
+            }
+
+            let row = client
+                .query_one(
+                    "SELECT state::text, resolved_at IS NOT NULL, resolved_reason::text, \
+                     result_value, result_sample_count FROM insights WHERE id = $1",
+                    &[&fleet_improved_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>(0), "improved");
+            assert!(row.get::<_, bool>(1));
+            assert!(row.get::<_, Option<String>>(2).is_some());
+            assert_eq!(row.get::<_, Option<f64>>(3), Some(20.0));
+            assert_eq!(row.get::<_, Option<i32>>(4), Some(8));
+
+            let row = client
+                .query_one(
+                    "SELECT state::text, resolved_at IS NULL, resolved_reason IS NULL \
+                     FROM insights WHERE id = $1",
+                    &[&project_no_change_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>(0), "no_change");
+            assert!(row.get::<_, bool>(1));
+            assert!(row.get::<_, bool>(2));
+
+            let row = client
+                .query_one(
+                    "SELECT state::text, resolved_at IS NOT NULL, resolved_reason IS NOT NULL \
+                     FROM insights WHERE id = $1",
+                    &[&machine_improved_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>(0), "improved");
+            assert!(row.get::<_, bool>(1));
+            assert!(row.get::<_, bool>(2));
+
+            let row = client
+                .query_one(
+                    "SELECT state::text, resolved_at IS NULL, resolved_reason IS NULL \
+                     FROM insights WHERE id = $1",
+                    &[&machine_worse_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>(0), "worse");
+            assert!(row.get::<_, bool>(1));
+            assert!(row.get::<_, bool>(2));
+
+            let row = client
+                .query_one(
+                    "SELECT state::text, resolved_at IS NULL, resolved_reason IS NULL \
+                     FROM insights WHERE id = $1",
+                    &[&regressed_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>(0), "worse");
+            assert!(row.get::<_, bool>(1));
+            assert!(row.get::<_, bool>(2));
+
+            let row = client
+                .query_one(
+                    "SELECT state::text, resolved_reason::text FROM insights WHERE id = $1",
+                    &[&stayed_improved_id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>(0), "improved");
+            assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("Original resolution"));
+
+            let spans = exporter.get_finished_spans().unwrap();
+            let read_spans: Vec<_> =
+                spans.iter().filter(|span| span.name == "read transaction").collect();
+            let write_spans: Vec<_> =
+                spans.iter().filter(|span| span.name == "write transaction").collect();
+            assert_eq!(read_spans.len(), 2);
+            assert_eq!(write_spans.len(), 2);
+
+            let write_updates: Vec<usize> = write_spans
+                .iter()
+                .map(|span| {
+                    span.events.events.iter().filter(|event| event.name == "UPDATE").count()
+                })
+                .collect();
+            assert_eq!(
+                write_updates,
+                vec![1, 1],
+                "expected 1 bulk UPDATE per write transaction, got {write_updates:?}"
+            );
+
+            let ci_project_selects = read_spans
+                .iter()
+                .flat_map(|span| &span.events.events)
+                .filter(|event| {
+                    event.name == "SELECT"
+                        && event.attributes.iter().any(|kv| {
+                            kv.key.as_str() == "code.file.path"
+                                && kv.value.to_string().ends_with("queries/ci_projects.rs")
+                        })
+                })
+                .count();
+            assert_eq!(
+                ci_project_selects, 1,
+                "expected list_insight_projects once per read tx, got {ci_project_selects}"
+            );
+
+            let measurement_read_selects: usize = read_spans
+                .iter()
+                .map(|span| {
+                    span.events.events.iter().filter(|event| event.name == "SELECT").count()
+                })
+                .max()
+                .unwrap();
+            assert_eq!(
+                measurement_read_selects, 17,
+                "expected batched multi-project read tx to run 17 SELECTs, \
+                 got {measurement_read_selects}"
+            );
+
+            close.close();
+        });
+    });
+}
+
+#[tokio::test]
+async fn fleet_queue_keeps_each_projects_newest_jobs_across_pages() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let (db, close) = database_with_clock(test_db.url(), move || now);
+    let pool = db.pool();
+    let (busy, _) = seed_project_and_worker(&pool).await;
+    let split = seed_project(&pool, "split", 42_002).await;
+    let quiet = seed_project(&pool, "quiet", 42_003).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let from = now - time::Duration::days(2);
+    let single = [("build", "not_built", 10, 60)];
+    let oldest = seed_run_with_jobs(&client, busy, from, &single).await;
+    let only = seed_run_with_jobs(&client, quiet, from, &single).await;
+    let names: Vec<_> = (0..200).map(|i| format!("build-{i}")).collect();
+    let jobs: Vec<_> = names.iter().map(|name| (name.as_str(), "not_built", 10, 60)).collect();
+    for project in [busy, split] {
+        for minute in 0..100 {
+            seed_run_with_jobs(&client, project, from + time::Duration::minutes(minute), &jobs)
+                .await;
+        }
+    }
+
+    let windows = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            let mut windows = Vec::new();
+            database::queries::performance::for_each_project_queue_window(
+                connection,
+                &[busy, split, quiet],
+                from,
+                now,
+                |jobs| {
+                    assert!(jobs.iter().all(|job| *job.run_id != oldest));
+                    assert!(jobs.is_sorted_by_key(|job| std::cmp::Reverse(job.created_at)));
+                    let runs: std::collections::BTreeSet<_> =
+                        jobs.iter().map(|job| *job.run_id).collect();
+                    windows.push((jobs.len(), runs.len(), runs.contains(&only)));
+                },
+            )
+            .await?;
+            Ok(windows)
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(windows, [(20_000, 100, false), (20_000, 100, false), (1, 1, true)]);
+    close.close();
 }

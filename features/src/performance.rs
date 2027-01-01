@@ -574,18 +574,59 @@ pub fn analyze_flaky_checks(
 pub(crate) fn compute_queue_wait_samples(
     jobs: &[database::queries::performance::PerformanceJob],
 ) -> Vec<(time::Date, &database::queries::performance::PerformanceJob, f64)> {
+    queue_wait_samples(jobs, |job| QueueTiming {
+        run_id: job.run_id,
+        name: job.name.as_str(),
+        depends_on: &job.depends_on,
+        attempt: job.attempt,
+        created_at: job.created_at,
+        started_at: job.started_at,
+        finished_at: job.finished_at,
+    })
+}
+
+pub(crate) fn fleet_queue_wait_samples(
+    jobs: &[database::queries::performance::QueueJob],
+) -> Vec<(time::Date, &database::queries::performance::QueueJob, f64)> {
+    queue_wait_samples(jobs, |job| QueueTiming {
+        run_id: job.run_id,
+        name: job.name.as_str(),
+        depends_on: &job.depends_on,
+        attempt: job.attempt,
+        created_at: job.created_at,
+        started_at: job.started_at,
+        finished_at: job.finished_at,
+    })
+}
+
+struct QueueTiming<'a> {
+    run_id: database::types::RunId,
+    name: &'a str,
+    depends_on: &'a database::types::ci::JobDependencies,
+    attempt: database::types::NonNegativeSmallint,
+    created_at: time::OffsetDateTime,
+    started_at: Option<time::OffsetDateTime>,
+    finished_at: Option<time::OffsetDateTime>,
+}
+
+fn queue_wait_samples<'a, Job>(
+    jobs: &'a [Job],
+    timing: impl Fn(&'a Job) -> QueueTiming<'a>,
+) -> Vec<(time::Date, &'a Job, f64)> {
     let mut finished_by_run_and_name: std::collections::BTreeMap<
         (database::types::RunId, &str),
         time::OffsetDateTime,
     > = std::collections::BTreeMap::new();
-    for job in jobs {
+    for row in jobs {
+        let job = timing(row);
         if let Some(finished_at) = job.finished_at {
-            finished_by_run_and_name.insert((job.run_id, job.name.as_str()), finished_at);
+            finished_by_run_and_name.insert((job.run_id, job.name), finished_at);
         }
     }
 
     let mut out = Vec::new();
-    for job in jobs {
+    for row in jobs {
+        let job = timing(row);
         if *job.attempt != 1 {
             continue;
         }
@@ -601,7 +642,7 @@ pub(crate) fn compute_queue_wait_samples(
             continue;
         };
         let wait_secs = non_negative_seconds(ready_at, started_at);
-        out.push((job.created_at.date(), job, wait_secs));
+        out.push((job.created_at.date(), row, wait_secs));
     }
     out
 }
