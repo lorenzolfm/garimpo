@@ -150,7 +150,7 @@ describe("visual regression at 1280px and 1440px", () => {
     garimpo.register(
       garimpoProto.GarimpoService,
       (method) => (method === "Ping" ? { message: "pong" } : {}),
-      "any",
+      false,
     );
 
     /** @param {Record<string, any>} overrides */

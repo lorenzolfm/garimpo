@@ -1,4 +1,3 @@
-import { hashSessionToken } from "$lib/server/session-cache";
 import type {
   GetJobTestTimingsRequest,
   GetJobTestTimingsResponse,
@@ -61,7 +60,7 @@ const TERMINAL_JOB_STATES = new Set<JobState>([
 ]);
 
 export interface RunStreamClient {
-  readonly token: string;
+  readonly sessionKey: string;
   watchRun(request: WatchRunRequest): ClientReadableStream<WatchRunResponse>;
   streamJobLogs(request: StreamJobLogsRequest): ClientReadableStream<StreamJobLogsResponse>;
   getJobTestTimings?: (request: GetJobTestTimingsRequest) => Promise<GetJobTestTimingsResponse>;
@@ -805,6 +804,11 @@ class RunBroker {
   }
 }
 
+function brokerKey(runId: bigint, client: RunStreamClient): string {
+  invariant(client.sessionKey.length > 0, "a live run requires a session key");
+  return `${runId}:${client.sessionKey}`;
+}
+
 export class RunBrokerRegistry {
   private readonly brokers = new Map<string, RunBroker>();
   private subscribers = 0;
@@ -818,19 +822,19 @@ export class RunBrokerRegistry {
     return this.brokers.size;
   }
 
-  activeCallCount(runId: bigint, token: string): number {
-    return this.brokers.get(`${runId}:${hashSessionToken(token)}`)?.activeCallCount ?? 0;
+  activeCallCount(runId: bigint, client: RunStreamClient): number {
+    return this.brokers.get(brokerKey(runId, client))?.activeCallCount ?? 0;
   }
 
-  subscriberCount(runId: bigint, token: string): number {
-    return this.brokers.get(`${runId}:${hashSessionToken(token)}`)?.subscriberCount ?? 0;
+  subscriberCount(runId: bigint, client: RunStreamClient): number {
+    return this.brokers.get(brokerKey(runId, client))?.subscriberCount ?? 0;
   }
 
   openEventStream(runId: bigint, request: Request, client: RunStreamClient): Response {
     if (this.subscribers >= SUBSCRIBERS_MAX) {
       return new Response(": busy\n\n", { headers: EVENT_HEADERS });
     }
-    const key = `${runId}:${hashSessionToken(client.token)}`;
+    const key = brokerKey(runId, client);
     const headerLastEventId = request.headers.get("last-event-id");
     const resumeCursors = parseLastEventId(
       headerLastEventId?.trim() || new URL(request.url).searchParams.get("lastEventId"),

@@ -16,8 +16,8 @@ export const token = "test-admin-token";
  */
 export async function startFakeGarimpo() {
   const rpc = new Server();
-  /** @type {string[]} */
-  const authFailures = [];
+  /** @type {Set<string>} */
+  const authFailures = new Set();
   const port = await new Promise((resolve, reject) => {
     rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) => {
       if (error) reject(error);
@@ -53,33 +53,40 @@ export async function startFakeGarimpo() {
         responseSerialize: (data) => Buffer.from(method.O.toBinary(data)),
         responseDeserialize: (data) => method.O.fromBinary(data),
       };
-      implementation[method.name] = (
-        /** @type {import("@grpc/grpc-js").ServerUnaryCall<any, any>} */ call,
-        /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
-      ) => {
-        try {
-          const authorization = call.metadata.get("authorization").map(String);
-          if (needsSession !== "any") {
-            const valid = needsSession
-              ? authorization.length === 1 && authorization[0] === `Bearer ${token}`
-              : authorization.length === 0;
-            if (!valid) authFailures.push(method.name);
-            assert.ok(valid, method.name);
-          }
-          const response = method.O.create(answer(method.name, call.request, authorization));
-          if (method.serverStreaming) {
-            const stream = /** @type {import("@grpc/grpc-js").ServerWritableStream<any, any>} */ (
-              /** @type {unknown} */ (call)
-            );
-            stream.write(response);
-          } else {
-            reply(null, response);
-          }
-        } catch (error) {
-          if (method.serverStreaming) call.emit("error", error);
-          else reply(/** @type {Error} */ (error));
+      /** @param {import("@grpc/grpc-js").ServerUnaryCall<any, any>} call */
+      function response(call) {
+        const authorization = call.metadata.get("authorization").map(String);
+        if (needsSession !== "any") {
+          const valid = needsSession
+            ? authorization.length === 1 && authorization[0] === `Bearer ${token}`
+            : authorization.length === 0;
+          if (!valid) authFailures.add(method.name);
+          assert.ok(valid, method.name);
         }
-      };
+        return method.O.create(answer(method.name, call.request, authorization));
+      }
+      if (method.serverStreaming) {
+        implementation[method.name] = (
+          /** @type {import("@grpc/grpc-js").ServerWritableStream<any, any>} */ stream,
+        ) => {
+          try {
+            stream.write(response(stream));
+          } catch (error) {
+            stream.emit("error", error);
+          }
+        };
+      } else {
+        implementation[method.name] = (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<any, any>} */ call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
+        ) => {
+          try {
+            reply(null, response(call));
+          } catch (error) {
+            reply(/** @type {Error} */ (error));
+          }
+        };
+      }
     }
     rpc.addService(definition, implementation);
   }
@@ -135,7 +142,7 @@ export async function startFakeGarimpo() {
     http.close();
     await vite.close();
     rpc.forceShutdown();
-    assert.deepEqual(authFailures, []);
+    assert.deepEqual([...authFailures], []);
   }
 
   return { vite, origin, register, page, submit, act, stop };

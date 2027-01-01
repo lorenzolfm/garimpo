@@ -480,9 +480,9 @@ describe("projects page server loader with ListRuns", () => {
     process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
 
     loaderVite = await createTestViteServer({ appType: "custom" });
-    ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
-      "/src/routes/projects/+page.server.ts",
-    ));
+    const { controlSession } = await loaderVite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { load } = await loaderVite.ssrLoadModule("/src/routes/projects/+page.server.ts");
+    loadProjectsPage = (event) => controlSession.run("test-session", load, event);
   });
 
   after(async () => {
@@ -1503,11 +1503,13 @@ describe("project detail layout server loader", () => {
       const { load } = await layoutVite.ssrLoadModule(
         "/src/routes/projects/[slug]/+layout.server.ts",
       );
-      const loaded = await load({ params: { slug: "garimpo" } });
+      const { controlSession } = await layoutVite.ssrLoadModule("/src/lib/server/grpc.ts");
+      const visit = () => controlSession.run("test-session", load, { params: { slug: "garimpo" } });
+      const loaded = await visit();
       assert.equal(loaded.project.appVisible, true);
 
       projectVisible = false;
-      const invisible = await load({ params: { slug: "garimpo" } });
+      const invisible = await visit();
       assert.equal(invisible.project.appVisible, false);
       assert.equal(dispatchInputsCalls, 0);
     } finally {

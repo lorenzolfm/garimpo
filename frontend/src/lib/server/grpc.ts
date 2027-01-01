@@ -19,6 +19,7 @@ import { SchedulesServiceClient } from "$lib/proto/garimpo/v1/schedules.grpc-cli
 import { GarimpoServiceClient } from "$lib/proto/garimpo/v1/garimpo.grpc-client";
 import {
   type CallOptions,
+  type ClientOptions,
   type ClientUnaryCall,
   Metadata,
   type ServiceError,
@@ -151,7 +152,7 @@ export function control(): ControlServiceClient {
     controlClient = new ControlServiceClient(
       parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
       credentials.createInsecure(),
-      CHANNEL_OPTIONS,
+      sessionOptions("control"),
     );
   }
   return controlClient;
@@ -161,7 +162,7 @@ export function projects(): ProjectsServiceClient {
   return (projectsClient ??= new ProjectsServiceClient(
     parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
     credentials.createInsecure(),
-    CHANNEL_OPTIONS,
+    sessionOptions("control"),
   ));
 }
 
@@ -169,7 +170,7 @@ export function runs(): RunsServiceClient {
   return (runsClient ??= new RunsServiceClient(
     parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
     credentials.createInsecure(),
-    CHANNEL_OPTIONS,
+    sessionOptions("control"),
   ));
 }
 
@@ -177,7 +178,7 @@ export function schedules(): SchedulesServiceClient {
   return (schedulesClient ??= new SchedulesServiceClient(
     parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
     credentials.createInsecure(),
-    CHANNEL_OPTIONS,
+    sessionOptions("control"),
   ));
 }
 
@@ -185,7 +186,7 @@ export function inbox(): LoopsServiceClient {
   return (inboxClient ??= new LoopsServiceClient(
     parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
     credentials.createInsecure(),
-    CHANNEL_OPTIONS,
+    sessionOptions("control"),
   ));
 }
 
@@ -198,7 +199,7 @@ export function admin(): AdminServiceClient {
         DEV_GARIMPO_ADMIN_GRPC_TARGET,
       ),
       credentials.createInsecure(),
-      CHANNEL_OPTIONS,
+      sessionOptions("admin"),
     );
   }
   return adminClient;
@@ -360,19 +361,45 @@ type UnaryMethod<Req, Res> = (
 ) => ClientUnaryCall;
 
 function extractBearerToken(metadata: Metadata): string | null {
-  const [value] = metadata.get("authorization");
-  if (typeof value !== "string" || !value.startsWith("Bearer ")) {
-    return null;
-  }
+  const values = metadata.get("authorization");
+  if (values.length === 0) return null;
+  invariant(values.length === 1, "a call can carry only one authorization header");
+  const [value] = values;
+  invariant(typeof value === "string", "authorization must be text");
+  invariant(value.startsWith("Bearer "), "authorization must use a bearer token");
   const token = value.slice("Bearer ".length);
-  return token.length > 0 ? token : null;
+  invariant(HEADER_SAFE_TOKEN_PATTERN.test(token), "invalid bearer token");
+  return token;
 }
 
 export const controlSession = new AsyncLocalStorage<string>();
 
-export function controlMetadata(): Metadata {
-  const token = controlSession.getStore();
-  return token === undefined ? new Metadata() : authMetadata(token);
+function sessionOptions(service: GrpcServiceKind): ClientOptions {
+  return {
+    ...CHANNEL_OPTIONS,
+    callInvocationTransformer(properties) {
+      const { call, metadata } = properties;
+      // A run broker can issue follow-up calls outside the original request.
+      const explicitToken = extractBearerToken(metadata);
+      if (explicitToken === null && service === "admin") return properties;
+
+      const token = explicitToken ?? controlSession.getStore();
+      invariant(token !== undefined, "control RPC requires a session");
+      if (explicitToken === null) {
+        properties.metadata = metadata.clone();
+        properties.metadata.merge(authMetadata(token));
+      }
+      call.once("status", ({ code, details }) => {
+        if (
+          code === grpcStatus.UNAUTHENTICATED ||
+          (code === grpcStatus.PERMISSION_DENIED && details === MUST_CHANGE_PASSWORD_MESSAGE)
+        ) {
+          sessionCache.evict(token);
+        }
+      });
+      return properties;
+    },
+  };
 }
 
 export function unary<Client, Req, Res>(
@@ -381,11 +408,7 @@ export function unary<Client, Req, Res>(
   request: Req,
   options: { metadata?: Metadata; timeoutMs?: number } = {},
 ): Promise<Res> {
-  const metadata =
-    options.metadata ??
-    (client instanceof AdminServiceClient || client instanceof GarimpoServiceClient
-      ? new Metadata()
-      : controlMetadata());
+  const metadata = options.metadata ?? new Metadata();
   const timeoutMs = options.timeoutMs ?? TIMEOUT_MS_DEFAULT;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > TIMEOUT_MS_MAX) {
     return Promise.reject(
@@ -396,16 +419,6 @@ export function unary<Client, Req, Res>(
   return new Promise((resolve, reject) => {
     method.call(client, request, metadata, callOptions, (err, res) => {
       if (err) {
-        if (
-          err.code === grpcStatus.UNAUTHENTICATED ||
-          (err.code === grpcStatus.PERMISSION_DENIED &&
-            err.details === MUST_CHANGE_PASSWORD_MESSAGE)
-        ) {
-          const token = extractBearerToken(metadata);
-          if (token !== null) {
-            sessionCache.evict(token);
-          }
-        }
         reject(err);
       } else if (res === undefined) {
         reject(new InvalidResponseError("gRPC call returned no response"));

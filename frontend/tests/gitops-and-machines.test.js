@@ -476,7 +476,7 @@ describe("projects loader", () => {
   let loaderVite;
   /** @type {string | undefined} */
   let previousGrpcUrl;
-  /** @type {any} */
+  /** @type {(event: { depends: () => void; url: URL }) => Promise<any>} */
   let loadProjectsPage;
   /** @typedef {import("@grpc/grpc-js").sendUnaryData<Buffer>} DiscoveryCallback */
   /** @type {(callback: DiscoveryCallback) => void} */
@@ -597,9 +597,9 @@ describe("projects loader", () => {
     process.env.GARIMPO_GRPC_URL = `127.0.0.1:${controlPort}`;
 
     loaderVite = await createTestViteServer({ appType: "custom" });
-    ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
-      "/src/routes/projects/+page.server.ts",
-    ));
+    const { controlSession } = await loaderVite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { load } = await loaderVite.ssrLoadModule("/src/routes/projects/+page.server.ts");
+    loadProjectsPage = (event) => controlSession.run("test-session", load, event);
   });
 
   after(async () => {

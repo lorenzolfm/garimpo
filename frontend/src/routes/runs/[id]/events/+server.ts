@@ -2,6 +2,7 @@ import { requireAuthenticatedSession } from "$lib/server/auth";
 import { parseId } from "$lib/server/ci";
 import { authMetadata, control, unary } from "$lib/server/grpc";
 import { runBrokerRegistry, type RunStreamClient } from "$lib/server/run-broker";
+import { hashSessionToken } from "$lib/server/session-cache";
 import { error } from "@sveltejs/kit";
 import type { RequestHandler } from "./$types";
 
@@ -9,7 +10,7 @@ function runStreamClient(token: string): RunStreamClient {
   const client = control();
   const metadata = authMetadata(token);
   return {
-    token,
+    sessionKey: hashSessionToken(token),
     watchRun: (request) => client.watchRun(request, metadata),
     streamJobLogs: (request) => client.streamJobLogs(request, metadata),
     getJobTestTimings: (request) => unary(client, client.getJobTestTimings, request, { metadata }),
