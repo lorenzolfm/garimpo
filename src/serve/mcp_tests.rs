@@ -1005,6 +1005,26 @@ async fn job_log_pages_small_chunks() {
     assert_eq!(tail["start_byte"], serde_json::json!((1200 - 1024) * 10));
     assert!(tail["content"].as_str().unwrap().ends_with("FINAL-LINE"), "{tail}");
 
+    let range = |bytes| database::queries::mcp_read::JobLogRange::try_new(job.id, bytes).unwrap();
+    let ranges = [range(11_990..12_000), range(8..12), range(9..13)];
+    let replayed =
+        database::within(database::Budget::of(1), features::mcp::replay_job_logs(&pool, &ranges))
+            .await
+            .unwrap();
+    let features::mcp::ReplayJobLogsOutcome::Complete(texts) = replayed else {
+        panic!("expected complete job logs");
+    };
+    assert_eq!(texts, ["FINAL-LINE", "8901", "9012"]);
+
+    let incomplete = [ranges[1], range(11_990..12_001)];
+    let replayed = database::within(
+        database::Budget::of(1),
+        features::mcp::replay_job_logs(&pool, &incomplete),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replayed, features::mcp::ReplayJobLogsOutcome::Unavailable);
+
     closer.close();
 }
 

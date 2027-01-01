@@ -11,6 +11,7 @@ pub mod admin_totp;
 pub mod admins;
 pub mod batch;
 pub mod before_merge;
+pub mod bounded;
 pub mod brief;
 pub mod checks;
 pub mod ci_projects;
