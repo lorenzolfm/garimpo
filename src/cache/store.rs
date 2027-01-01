@@ -308,7 +308,7 @@ async fn lock_file_shared_async(file: &std::fs::File) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out locking NAR file"))
 }
 
-fn hash_nar_file(
+pub(super) fn hash_nar_file(
     file: &mut std::fs::File,
     max_bytes: u64,
 ) -> Result<(database::types::Sha256Digest, database::types::PositiveBigint), std::io::Error> {
