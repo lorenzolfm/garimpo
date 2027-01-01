@@ -124,7 +124,7 @@ describe("LiveRefreshControl", () => {
     });
     assert.match(body, /<button[^>]*type="button"[^>]*>/);
     assert.doesNotMatch(body, /\baria-pressed=/);
-    assert.match(body, /min-h-9/);
+    assert.match(body, /<button[^>]*min-h-11 sm:min-h-9/);
     assert.match(body, /Pause updates/);
     assert.match(body, /Live/);
     assert.match(body, /role="status"[^>]*aria-live="polite"/);
@@ -145,6 +145,10 @@ describe("LiveRefreshControl", () => {
     const { body } = render(LiveRefreshControl, {
       props: { paused: false, onToggle: () => {}, onRefresh: () => {} },
     });
+    assert.match(body, /<div[^>]*gap-1\s[^>]*sm:gap-0/);
+    assert.match(body, /<span[^>]*min-h-11 sm:min-h-9/);
+    assert.equal(body.match(/<button[^>]*min-h-11 sm:min-h-9/g)?.length, 2);
+    assert.equal(body.match(/<span[^>]*hidden\s[^>]*w-px[^>]*sm:block/g)?.length, 2);
     assert.match(
       body,
       /<button[^>]*type="button"[^>]*aria-busy="false"[^>]*min-h-9[^>]*>[\s\S]*Refresh now/,

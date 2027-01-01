@@ -2,6 +2,7 @@
   import type { Snippet } from "svelte";
   import type { ClassValue, HTMLInputAttributes } from "svelte/elements";
   import { assertInvariant, assertNever } from "$lib/invariant";
+  import { resolveControlHeightClasses } from "./form-control";
 
   export type ChoiceInputType = "radio" | "checkbox";
   export type ChoiceInputLayout = "pill" | "card";
@@ -46,7 +47,7 @@
   } as const satisfies Record<ChoiceInputTone, string>;
 
   const PILL_BASE_CLASSES = [
-    "inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-control",
+    "inline-flex cursor-pointer items-center justify-center gap-2 rounded-control",
     "border px-3 text-xs font-medium transition-colors",
     "has-[:focus-visible]:focus-ring",
     "has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60",
@@ -103,9 +104,10 @@
           'ChoiceInput tone is only allowed when layout is "card"',
         );
         const stateClass = checked ? PILL_CHECKED_CLASS : PILL_UNCHECKED_CLASS;
+        const heightClasses = resolveControlHeightClasses("md", className);
         return {
           type: validatedType,
-          layoutClasses: [...PILL_BASE_CLASSES, stateClass],
+          layoutClasses: [...PILL_BASE_CLASSES, heightClasses, stateClass],
         };
       }
       default:

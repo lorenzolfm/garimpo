@@ -1,7 +1,21 @@
 import type { Snippet } from "svelte";
+import type { ClassValue } from "svelte/elements";
 import { assertInvariant } from "$lib/invariant";
 
 export type FormControlSize = "sm" | "md";
+
+const CLASS_VALUE_NODES_MAX = 64;
+const CLASS_LIMIT_ERROR = `Control class value exceeded ${CLASS_VALUE_NODES_MAX} nodes`;
+const MIN_HEIGHT_TOKENS_MAX = 64;
+const MIN_HEIGHT_TOKEN = /(?:^|\s)(!?sm:)?!?min-h-(\S+?)!?(?=\s|$)/g;
+
+export const CONTROL_HEIGHT_CLASSES = {
+  sm: "min-h-11 sm:min-h-9",
+  md: "min-h-11 sm:min-h-10",
+  custom: "min-h-11",
+} as const satisfies Record<FormControlSize | "custom", string>;
+
+type ControlHeight = keyof typeof CONTROL_HEIGHT_CLASSES;
 
 export const FORM_LABEL_CLASSES = {
   sm:
@@ -79,6 +93,44 @@ export function resolveFormLabelClass(size: FormControlSize): string {
 
 export function resolveTextControlSizeClass(size: FormControlSize): string {
   return TEXT_CONTROL_SIZE_CLASSES[resolveFormControlSize(size)];
+}
+
+export function resolveControlHeightClasses(
+  size: FormControlSize,
+  value: ClassValue,
+): (typeof CONTROL_HEIGHT_CLASSES)[ControlHeight] {
+  let height: ControlHeight = resolveFormControlSize(size);
+  const stack: ClassValue[] = [value];
+  let remaining = CLASS_VALUE_NODES_MAX;
+  let tokens = 0;
+
+  while (stack.length > 0) {
+    assertInvariant(remaining > 0, CLASS_LIMIT_ERROR);
+    remaining -= 1;
+    const current = stack.pop();
+    if (typeof current === "string") {
+      for (const [, breakpoint, value] of current.matchAll(MIN_HEIGHT_TOKEN)) {
+        tokens += 1;
+        assertInvariant(tokens <= MIN_HEIGHT_TOKENS_MAX, "Too many min-height utilities");
+        const spacing = Number(value);
+        if (breakpoint || !Number.isFinite(spacing) || spacing > 10) {
+          height = "custom";
+        } else if (height === "sm" && spacing === 10) {
+          height = "md";
+        }
+      }
+    } else if (Array.isArray(current)) {
+      assertInvariant(current.length <= remaining - stack.length, CLASS_LIMIT_ERROR);
+      stack.push(...current);
+    } else if (current && typeof current === "object") {
+      for (const key in current) {
+        assertInvariant(stack.length < remaining, CLASS_LIMIT_ERROR);
+        stack.push(current[key] ? key : "");
+      }
+    }
+  }
+
+  return CONTROL_HEIGHT_CLASSES[height];
 }
 
 export function resolveFormControlWrapperState(
