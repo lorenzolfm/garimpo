@@ -23,6 +23,7 @@
 
   let persistedEnrollment = $state.raw<EnrollmentData | null>(null);
   let lastFocusedEnrollment: EnrollmentData | null = null;
+  let lastFocusedResult: ActionData = null;
   let removeSecondFactorKind = $state<"totp" | "recovery">("totp");
   let pendingAction = $state<PendingTotpAction>("idle");
 
@@ -100,6 +101,26 @@
       cancelled = true;
     };
   });
+
+  $effect(() => {
+    const result = form;
+    if (!result?.recoveryCodes && !result?.removed) {
+      lastFocusedResult = null;
+      return;
+    }
+    if (result === lastFocusedResult || pendingAction !== "idle") return;
+    lastFocusedResult = result;
+    const targetId = result.removed ? "startTotpEnrollment" : "copyRecoveryCodes";
+    let cancelled = false;
+    void tick().then(() => {
+      if (!cancelled && form === result && pendingAction === "idle") {
+        document.getElementById(targetId)?.focus();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
 </script>
 
 <div class="mx-auto max-w-2xl space-y-6">
@@ -113,6 +134,7 @@
           </p>
         </div>
         <CopyButton
+          id="copyRecoveryCodes"
           value={form.recoveryCodes.join("\n")}
           label="Copy all"
           statusMessage="Recovery codes copied"
@@ -161,6 +183,7 @@
 
       <form method="POST" action="?/enrol" use:enhance={enrolEnhance}>
         <Button
+          id="startTotpEnrollment"
           type="submit"
           variant={activeEnrollment ? "secondary" : "primary"}
           disabled={pendingAction !== "idle"}
