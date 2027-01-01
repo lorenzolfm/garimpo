@@ -10,10 +10,6 @@ pub const GARIMPO_V1_FILES: &[&str] = &[
     "garimpo/v1/projects.proto",
     "garimpo/v1/runs.proto",
     "garimpo/v1/schedules.proto",
-    "garimpo/v1/sentinel.proto",
-    "garimpo/v1/data_sources.proto",
-    "garimpo/v1/observability.proto",
-    "garimpo/v1/analyses.proto",
     "garimpo/v1/inbox.proto",
     "garimpo/v1/machine_cache.proto",
 ];
@@ -34,10 +30,6 @@ pub const GARIMPO_V1_SKIP_DEBUG: &[&str] = &[
     ".garimpo.v1.GetPrepareResponse",
     ".garimpo.v1.ConnectRequest",
     ".garimpo.v1.DataSourcesServiceUpdateRequest",
-    ".garimpo.v1.AnalystServicePairRequest",
-    ".garimpo.v1.AnalystServicePairResponse",
-    ".garimpo.v1.AnalystServiceLeaseResponse",
-    ".garimpo.v1.AnalysisAssignment",
 ];
 
 pub const ADMIN_PACKAGE: &str = "garimpo.admin.v1";
@@ -538,10 +530,6 @@ mod tests {
             ".garimpo.v1.GetPrepareResponse",
             ".garimpo.v1.ConnectRequest",
             ".garimpo.v1.DataSourcesServiceUpdateRequest",
-            ".garimpo.v1.AnalystServicePairRequest",
-            ".garimpo.v1.AnalystServicePairResponse",
-            ".garimpo.v1.AnalystServiceLeaseResponse",
-            ".garimpo.v1.AnalysisAssignment",
         ];
         assert_eq!(crate::Package::GarimpoV1.skip_debug(), &expected);
         assert_eq!(crate::Package::AdminV1.skip_debug(), &["."]);

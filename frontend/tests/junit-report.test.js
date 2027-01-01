@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -10,11 +10,7 @@ let testReport;
 let controlProto;
 
 before(async () => {
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   testReport = /** @type {typeof import("../src/lib/junit-report")} */ (
     await vite.ssrLoadModule("/src/lib/junit-report.ts")
   );
@@ -245,9 +241,7 @@ describe("TestReport component SSR", () => {
     assert.match(searchInput, /aria-label="Filter failing tests"/);
     assert.match(body, /aria-label="Copy test name auth::session::rejects_expired_token"/);
     assert.match(body, /aria-label="Copy test name tests\.test_billing::test_invoice_rounding"/);
-    const disclosureButtons = [
-      ...body.matchAll(/<button\b[^>]*aria-expanded="false"[^>]*aria-controls="([^"]+)"[^>]*>/g),
-    ];
+    const disclosureButtons = [...body.matchAll(/<button\b[^>]*aria-expanded="false"[^>]*>/g)];
     assert.equal(
       disclosureButtons.length,
       2,

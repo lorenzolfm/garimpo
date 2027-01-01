@@ -56,7 +56,6 @@ jobs:
             --extra-output packages.x86_64-linux.default
             --extra-output packages.x86_64-linux.image
             --extra-output packages.x86_64-linux.workerImage
-            --extra-output packages.x86_64-linux.analystImage
             --extra-output packages.x86_64-linux.webImage
           )
           nix run --no-update-lock-file path:./prototypes/shared-ci#nix-ci-run -- "${args[@]}"
@@ -131,7 +130,6 @@ jobs:
       garimpo: ${{ steps.publish.outputs.garimpo }}
       garimpo-web: ${{ steps.publish.outputs.garimpo-web }}
       garimpo-worker: ${{ steps.publish.outputs.garimpo-worker }}
-      garimpo-analyst: ${{ steps.publish.outputs.garimpo-analyst }}
     concurrency:
       group: publish-${{ github.repository }}
       cancel-in-progress: false
@@ -169,8 +167,7 @@ jobs:
             [
               {"attr": "packages.x86_64-linux.image", "suffix": ""},
               {"attr": "packages.x86_64-linux.webImage", "suffix": "-web"},
-              {"attr": "packages.x86_64-linux.workerImage", "suffix": "-worker"},
-              {"attr": "packages.x86_64-linux.analystImage", "suffix": "-analyst"}
+              {"attr": "packages.x86_64-linux.workerImage", "suffix": "-worker"}
             ]
         run: |
           set -euo pipefail
@@ -206,8 +203,7 @@ jobs:
           for pair in \
             packages.x86_64-linux.image:garimpo \
             packages.x86_64-linux.webImage:garimpo-web \
-            packages.x86_64-linux.workerImage:garimpo-worker \
-            packages.x86_64-linux.analystImage:garimpo-analyst
+            packages.x86_64-linux.workerImage:garimpo-worker
           do
             attr="${pair%%:*}"
             name="${pair#*:}"
@@ -220,7 +216,7 @@ jobs:
               exit 1
             fi
             case "$name" in
-              garimpo | garimpo-web | garimpo-worker | garimpo-analyst)
+              garimpo | garimpo-web | garimpo-worker)
                 echo "$name=$pinned" >> "$GITHUB_OUTPUT"
                 ;;
             esac
@@ -387,7 +383,6 @@ jobs:
           build_files='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|flake\.nix|flake\.lock'
           build_files+='|\.cargo/config\.toml'
           deploy_worker=false
-          deploy_analyst=false
           if [[ "$status" != "behind" ]]; then
             worker_inputs='^(worker|runner|artifacts|json_logging|nix_cache_core'
             worker_inputs+='|project_config|proto_build|proto)/'
@@ -395,35 +390,24 @@ jobs:
             if needs_deploy garimpo-worker apps/garimpo/worker.yaml "$worker_inputs"; then
               deploy_worker=true
             fi
-            analyst_inputs='^(analyst|proto_build|proto)/'
-            analyst_inputs+="|^($build_files|nix/analyst-image\.nix)\$"
-            if [[ ! -e apps/garimpo/analyst.yaml ]]; then
-              echo "garimpo-analyst: homelab has no apps/garimpo/analyst.yaml yet; skipping"
-            elif needs_deploy garimpo-analyst apps/garimpo/analyst.yaml "$analyst_inputs"; then
-              deploy_analyst=true
-            fi
           fi
           {
             echo "deploy_app=$deploy_app"
             echo "deploy_worker=$deploy_worker"
-            echo "deploy_analyst=$deploy_analyst"
           } >> "$GITHUB_OUTPUT"
 
       - name: Deploy to homelab
         if: >-
           ${{ steps.compare.outputs.deploy_app == 'true'
-          || steps.compare.outputs.deploy_worker == 'true'
-          || steps.compare.outputs.deploy_analyst == 'true' }}
+          || steps.compare.outputs.deploy_worker == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
           HOMELAB_DEPLOY_KEY: ${{ secrets.HOMELAB_DEPLOY_KEY }}
           DEPLOY_APP: ${{ steps.compare.outputs.deploy_app }}
           DEPLOY_WORKER: ${{ steps.compare.outputs.deploy_worker }}
-          DEPLOY_ANALYST: ${{ steps.compare.outputs.deploy_analyst }}
           GARIMPO: ${{ needs.publish.outputs.garimpo }}
           GARIMPO_WEB: ${{ needs.publish.outputs.garimpo-web }}
           GARIMPO_WORKER: ${{ needs.publish.outputs.garimpo-worker }}
-          GARIMPO_ANALYST: ${{ needs.publish.outputs.garimpo-analyst }}
         run: |
           set -euo pipefail
           pins=()
@@ -435,9 +419,6 @@ jobs:
           fi
           if [[ "$DEPLOY_WORKER" == "true" ]]; then
             pins+=(--pin "apps/garimpo/worker.yaml=$GARIMPO_WORKER")
-          fi
-          if [[ "$DEPLOY_ANALYST" == "true" ]]; then
-            pins+=(--pin "apps/garimpo/analyst.yaml=$GARIMPO_ANALYST")
           fi
           python3 .github/scripts/image_deploy.py \
             --app garimpo --source lorenzolfm/garimpo --sha "$GITHUB_SHA" \

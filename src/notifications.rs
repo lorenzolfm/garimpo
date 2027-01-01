@@ -626,7 +626,7 @@ fn run_url_for(
 ) -> Option<String> {
     let id = *run_id?;
     let base = details_base_url?;
-    Some(sentinel::config::ConsoleUrl::parse(base).map_or_else(
+    Some(features::console::ConsoleUrl::parse(base).map_or_else(
         |_| format!("{}/runs/{id}", base.trim_end_matches('/')),
         |console| console.run(id),
     ))
@@ -725,7 +725,7 @@ pub fn encode_webhook_json(
 
 fn machines_url_for(details_base_url: Option<&str>) -> Option<String> {
     let base = details_base_url?;
-    Some(sentinel::config::ConsoleUrl::parse(base).map_or_else(
+    Some(features::console::ConsoleUrl::parse(base).map_or_else(
         |_| format!("{}/machines", base.trim_end_matches('/')),
         |console| console.machines(),
     ))
@@ -1272,7 +1272,6 @@ mod tests {
             let context = crate::outbox::Context {
                 database: self.database.clone(),
                 github: None,
-                sentinel: None,
                 notifications: Some(crate::notifications::Delivery {
                     client: std::sync::Arc::new(crate::notifications::Client::for_tests(
                         base, None,

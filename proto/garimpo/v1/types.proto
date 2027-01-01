@@ -157,6 +157,7 @@ enum JobRetryKind {
   JOB_RETRY_KIND_AUTOMATIC = 1;
   JOB_RETRY_KIND_SETTING = 2;
   JOB_RETRY_KIND_MANUAL = 3;
+  JOB_RETRY_KIND_GIVEN_BACK = 4;
 }
 
 enum JobLogStream {

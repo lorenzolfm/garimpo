@@ -6,15 +6,6 @@ use tracing::Instrument as _;
 pub struct Context {
     pub database: database_runtime::Database,
     pub github: Option<std::sync::Arc<crate::github::Client>>,
-    pub sentinel: Option<std::sync::Arc<crate::sentinel::service::SentinelRuntime>>,
-    pub signals: Option<Signals>,
-    pub integrations: Option<std::sync::Arc<features::integrations::Source>>,
-}
-
-#[derive(Clone)]
-pub struct Signals {
-    pub cipher: std::sync::Arc<seal::Cipher>,
-    pub reader: std::sync::Arc<dyn features::signals::SignalReader>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

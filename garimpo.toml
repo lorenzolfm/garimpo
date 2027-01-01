@@ -2,7 +2,7 @@
 slug = "garimpo"
 repo_url = "https://github.com/lorenzolfm/garimpo"
 default_branch = "main"
-description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform"
+description = "Self-hosted CI, fuzzing, and binary cache platform"
 
 [triggers]
 on_push = false
@@ -277,6 +277,8 @@ scope = [
   "--package",
   "blind_index",
   "--package",
+  "garimpo-cli",
+  "--package",
   "json_logging",
   "--package",
   "keytext",
@@ -297,8 +299,6 @@ scope = [
   "--package",
   "seal",
   "--package",
-  "sentinel",
-  "--package",
   "stop",
   "--package",
   "telemetry",
@@ -307,9 +307,14 @@ scope = [
   "--package",
   "webauthn",
   "--jobs",
-  "4",
+  "2",
 ]
 default_duration_seconds = 7200
 default_overrun_policy = "allow_overrun"
 cpu_millicores = 8000
 memory_mib = 4096
+
+[mutation_diff]
+enabled = true
+target = "garimpo-mutants"
+fail_on_survivor = false

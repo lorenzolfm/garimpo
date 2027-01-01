@@ -54,7 +54,7 @@ struct OneMissed {
 impl features::webhook_recovery::HookDeliveries for OneMissed {
     fn list_hook_deliveries<'a>(
         &'a self,
-        cursor: Option<&'a str>,
+        cursor: Option<&'a database::queries::github_webhook_deliveries::WebhookRecoveryCursor>,
     ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
     {
         assert_eq!(cursor, None);
@@ -167,87 +167,6 @@ struct HistogramPoint {
     count: u64,
     sum: f64,
     bounds: Vec<f64>,
-}
-
-fn assert_sentinel_metrics(exported: &opentelemetry_sdk::metrics::data::ResourceMetrics) {
-    let mut sweeps = u64_counter_points(exported, features::metrics::SENTINEL_SWEEPS);
-    sweeps.sort();
-    let sweep = |trigger, result| {
-        let labels = [
-            (features::metrics::ATTR_SENTINEL_TRIGGER, trigger),
-            (features::metrics::ATTR_SENTINEL_RESULT, result),
-        ];
-        (bt(&labels), 1)
-    };
-    assert_eq!(sweeps, [sweep("schedule", "finished"), sweep("person", "paused")]);
-    assert_eq!(
-        u64_counter_points(exported, features::metrics::SENTINEL_PROBE_FAILURES),
-        [(bt(&[]), 2)]
-    );
-    assert_eq!(
-        u64_counter_points(exported, features::metrics::SENTINEL_BUDGET_REFUSALS),
-        [(bt(&[(features::metrics::ATTR_SENTINEL_BUDGET, "hour")]), 3)]
-    );
-    let findings = u64_gauge_points(exported, features::metrics::SENTINEL_FINDINGS);
-    assert_eq!(findings.len(), 6);
-    assert!(findings.iter().all(|(_, count)| *count == 0), "{findings:?}");
-    for gauge in [
-        features::metrics::SENTINEL_SUGGESTIONS_WAITING,
-        features::metrics::SENTINEL_SUGGESTIONS_LAST_DAY,
-        features::metrics::SENTINEL_PAUSED,
-    ] {
-        assert_eq!(u64_gauge_points(exported, gauge), [(bt(&[]), 0)], "{gauge}");
-    }
-    let labelled = |gauge, label, counts: &[(&str, u64)]| {
-        let mut points = u64_gauge_points(exported, gauge);
-        points.sort();
-        let expected: Vec<_> =
-            counts.iter().map(|(value, count)| (bt(&[(label, value)]), *count)).collect();
-        assert_eq!(points, expected, "{gauge}");
-    };
-    labelled(
-        features::metrics::SENTINEL_OUTCOMES,
-        features::metrics::ATTR_SENTINEL_OUTCOME,
-        &[("acted", 3), ("dismissed", 1), ("ignored", 0), ("undecided", 1)],
-    );
-    labelled(
-        features::metrics::SENTINEL_FIXES,
-        features::metrics::ATTR_SENTINEL_FIX,
-        &[("gone", 2), ("reduced", 0), ("too_early", 0), ("unchanged", 1), ("unknown", 0)],
-    );
-    for (gauge, expected) in [
-        (features::metrics::SENTINEL_PRECISION, 0.75),
-        (features::metrics::SENTINEL_TIME_TO_ACTION, 5_400.0),
-    ] {
-        assert_eq!(f64_gauge_points(exported, gauge), [(bt(&[]), expected)], "{gauge}");
-    }
-}
-
-async fn store_scorecard(pool: &database::Pool) {
-    let until = pool.now().get();
-    let scorecard = sentinel::learn::Scorecard {
-        since: until - sentinel::learn::WINDOW,
-        until,
-        first_raised: Some(until - time::Duration::DAY),
-        total: sentinel::learn::Tallies {
-            raised: 5,
-            acted: 3,
-            dismissed: 1,
-            ignored: 0,
-            undecided: 1,
-        },
-        minutes_to_action: Some(90),
-        fixes: sentinel::learn::Fixes { gone: 2, unchanged: 1, ..Default::default() },
-        probes: Vec::new(),
-        regrades: sentinel::learn::Regrades::default(),
-        opinions: sentinel::learn::Opinions::default(),
-    };
-    let stored = serde_json::to_value(&scorecard).unwrap();
-    pool.write(async move |connection| {
-        database::queries::sentinel_learning::set_scorecard(connection, &stored).await
-    })
-    .await
-    .unwrap();
 }
 
 fn f64_histogram_points(
@@ -488,7 +407,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         delivered_at: pool.now().get(),
         payload: pr_bytes.clone(),
     });
-    let mut sweeper = features::webhook_recovery::Sweeper::new(
+    let sweeper = features::webhook_recovery::Sweeper::new(
         pool.clone(),
         github,
         std::sync::Arc::new(trusted.clone()),
@@ -497,27 +416,9 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         assert_eq!(sweeper.sweep().await.unwrap().recovered, recovered);
     }
 
-    let refused = features::sentinel::SweepSummary {
-        findings_observed: 4,
-        probe_failures: 2,
-        failed_probes: Vec::new(),
-        tally: sentinel::triage::Tally::default(),
-        refusals: std::collections::BTreeMap::from([("hour", 3)]),
-        slow: false,
-        actions: Vec::new(),
-    };
-    for (trigger, outcome) in [
-        (features::sentinel::Trigger::Schedule, Ok(refused)),
-        (features::sentinel::Trigger::Person, Err(features::sentinel::SweepError::Paused)),
-    ] {
-        features::metrics::record_sentinel_sweep(trigger, &outcome);
-    }
-
-    store_scorecard(&pool).await;
     let mut gauges = features::metrics::DomainGauges::new();
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let while_queued = latest_resource_metrics(&meters, &exporter);
-    assert_sentinel_metrics(&while_queued);
     let queued_jobs = u64_gauge_points(&while_queued, features::metrics::JOBS);
     assert_eq!(
         queued_jobs,
@@ -545,7 +446,6 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     let outbox_ctx = garimpo::outbox::Context {
         database: runtime_db.clone(),
         github: Some(github_client),
-        sentinel: None,
         notifications: None,
     };
     let msg_id = database::queries::outbox::MessageId::try_from(1).unwrap();
@@ -1056,6 +956,26 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
     .unwrap();
     assert!(matches!(retried, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
 
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased: again, .. } =
+        features::ci_runs::lease_job(&pool, std::sync::Arc::clone(&cipher), worker.id, lease_ttl)
+            .await
+            .unwrap()
+    else {
+        panic!("expected the retried job");
+    };
+    assert_eq!(again.job.id, leased_jobs[2].job.id);
+    let given_back = features::ci_runs::release_lease(
+        &pool,
+        worker.id,
+        again.job.id,
+        again.lease_id,
+        database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(given_back, database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }));
+
     let revoked = features::ci_workers::revoke_worker(&pool, worker.id).await.unwrap();
     assert!(matches!(revoked, database::queries::ci_workers::RevokeWorkerOutcome::Revoked(_)));
 
@@ -1119,18 +1039,20 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
             "missing completed count for {check_name} in {state}: {completed_counts:?}"
         );
     }
-    assert_eq!(
-        completed_counts.get(&bt(&[
-            (features::metrics::ATTR_PROJECT_SLUG, "elo"),
-            (features::metrics::ATTR_CHECK_NAME, leased_jobs[2].job.name.as_str()),
-            (features::metrics::ATTR_JOB_STATE, "worker_lost"),
-            (features::metrics::ATTR_FAILURE_CAUSE, "infrastructure"),
-            (features::metrics::ATTR_JOB_RETRIED, "automatic"),
-            (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
-        ])),
-        Some(&1),
-        "{completed_counts:?}"
-    );
+    for retried in ["automatic", "given_back"] {
+        assert_eq!(
+            completed_counts.get(&bt(&[
+                (features::metrics::ATTR_PROJECT_SLUG, "elo"),
+                (features::metrics::ATTR_CHECK_NAME, leased_jobs[2].job.name.as_str()),
+                (features::metrics::ATTR_JOB_STATE, "worker_lost"),
+                (features::metrics::ATTR_FAILURE_CAUSE, "infrastructure"),
+                (features::metrics::ATTR_JOB_RETRIED, retried),
+                (features::metrics::ATTR_WORKER_NAME, "worker-alpha"),
+            ])),
+            Some(&1),
+            "{completed_counts:?}"
+        );
+    }
 
     let durations: std::collections::BTreeMap<_, _> =
         f64_histogram_points(&snapshot, features::metrics::JOB_RUN_DURATION)

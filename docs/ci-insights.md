@@ -223,7 +223,8 @@ LIMIT 20;
 ### Runs that a retry saved
 
 `job_retries` has one row for each failed attempt that was retried, with its cause, its worker and
-why it ran again. This counts the runs of the last 3 days that turned green only because of
+why it ran again. An attempt that a worker gave back has the kind `given_back`. This counts the runs
+of the last 3 days that turned green only because of
 [automatic retries](worker.md#automatic-retries), and the runs that still failed on a cause that
 garimpo retries:
 
@@ -303,13 +304,6 @@ Dismissing one of these cards also hides the targets that would join it later.
 Until [#667](https://github.com/lorenzolfm/garimpo/issues/667), each target had its own cards for a
 stagnant corpus and for a drop in speed. The next sweep closes the ones that nobody started, which
 isn't a dismissal. Started cards keep their issue, their history and their follow-up.
-
-## Findings of Sentinel
-
-The sweep makes no card from a Sentinel finding, because the finding is already in the inbox. It used
-to, and it closes the old cards that nobody started: they expire, so they don't count as dismissed.
-Cards that someone started keep their issue and their follow-up. See
-[One Problem, One Item](inbox.md#one-problem-one-item).
 
 ## History and ownership
 

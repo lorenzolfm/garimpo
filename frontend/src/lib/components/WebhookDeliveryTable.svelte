@@ -399,11 +399,13 @@
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
-    WEBHOOK_EVENT_OPTIONS,
+    PAYLOAD_MISSING_REASON,
     WEBHOOK_STATUS_OPTIONS,
     formatPayloadBytes,
     formatWebhookPayload,
+    inspectDisabledReason,
     replayDisabledReason,
+    resolveWebhookEventOptions,
     shortSha,
     webhookPageHref,
     webhookStatusMeta,
@@ -443,6 +445,7 @@
 
   let statusFilter = $derived(selectedStatus ?? "");
   let eventFilter = $derived(selectedEvent ?? "");
+  let eventOptions = $derived(resolveWebhookEventOptions(selectedEvent));
   let inspectedDelivery = $derived(form?.intent === "inspect" ? (form.inspected ?? null) : null);
   let dismissedInspection = $state.raw<WebhookDeliveryDetailView | null>(null);
   let visibleInspectedDelivery = $derived(
@@ -618,8 +621,11 @@
     <AlertBanner tone="ok" title="Webhook replayed">
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <span>
-          Replayed <code class="font-mono text-fg-primary">{form.replayedSourceId}</code> as
-          <code class="font-mono text-fg-primary">{replayed.deliveryId}</code>:
+          Replayed
+          <code class="max-w-full break-all font-mono text-fg-primary">{form.replayedSourceId}</code
+          >
+          as
+          <code class="max-w-full break-all font-mono text-fg-primary">{replayed.deliveryId}</code>:
         </span>
         <StatusBadge tone={replayMeta.tone} label={replayMeta.label} size="sm" live={false} />
         {#if replayed.reason}
@@ -636,29 +642,33 @@
 
   <SurfaceCard padding="sm">
     <form method="GET" action={basePath} class="flex flex-wrap items-end gap-3">
-      <div class="min-w-44 flex-1 space-y-1">
-        <label for="webhook-status-filter" class="block text-xs font-medium text-fg-secondary">
-          Outcome
-        </label>
-        <SelectInput id="webhook-status-filter" name="status" size="sm" value={statusFilter}>
-          <option value="">All outcomes</option>
-          {#each WEBHOOK_STATUS_OPTIONS as option (option.value)}
-            <option value={option.value}>{option.label}</option>
-          {/each}
-        </SelectInput>
-      </div>
+      <SelectInput
+        id="webhook-status-filter"
+        name="status"
+        label="Outcome"
+        size="sm"
+        wrapperClass="min-w-44 flex-1"
+        value={statusFilter}
+      >
+        <option value="">All outcomes</option>
+        {#each WEBHOOK_STATUS_OPTIONS as option (option.value)}
+          <option value={option.value}>{option.label}</option>
+        {/each}
+      </SelectInput>
 
-      <div class="min-w-44 flex-1 space-y-1">
-        <label for="webhook-event-filter" class="block text-xs font-medium text-fg-secondary">
-          Event
-        </label>
-        <SelectInput id="webhook-event-filter" name="event" size="sm" value={eventFilter}>
-          <option value="">All events</option>
-          {#each WEBHOOK_EVENT_OPTIONS as eventName (eventName)}
-            <option value={eventName}>{eventName}</option>
-          {/each}
-        </SelectInput>
-      </div>
+      <SelectInput
+        id="webhook-event-filter"
+        name="event"
+        label="Event"
+        size="sm"
+        wrapperClass="min-w-44 flex-1"
+        value={eventFilter}
+      >
+        <option value="">All events</option>
+        {#each eventOptions as eventName (eventName)}
+          <option value={eventName}>{eventName}</option>
+        {/each}
+      </SelectInput>
 
       <div class="flex items-center gap-2">
         <Button type="submit" variant="primary" size="sm">Apply filters</Button>
@@ -695,6 +705,7 @@
         {@const meta = webhookStatusMeta(delivery.status)}
         {@const runId = linkedRunId(delivery)}
         {@const disabledReason = replayDisabledReason(delivery)}
+        {@const inspectBlockedReason = inspectDisabledReason(delivery)}
         {@const sha = shortSha(delivery.headSha)}
         {@const isInspected = visibleInspectedDelivery?.delivery.deliveryId === delivery.deliveryId}
         {@const isInspecting = isDeliveryInspecting(inspectSubmissions, delivery.deliveryId)}
@@ -723,8 +734,8 @@
                   {/if}
                   {#if delivery.replayedFromDeliveryId}
                     <span
-                      class="rounded border border-border-strong bg-surface-elevated px-2 py-0.5
-                             font-mono text-xs text-fg-primary"
+                      class="max-w-full break-all rounded border border-border-strong
+                             bg-surface-elevated px-2 py-0.5 font-mono text-xs text-fg-primary"
                     >
                       replayed from {delivery.replayedFromDeliveryId}
                     </span>
@@ -732,8 +743,11 @@
                 </div>
 
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
-                  <span class="inline-flex items-center gap-1.5 font-mono text-fg-primary">
-                    <span>{delivery.deliveryId}</span>
+                  <span
+                    class="inline-flex max-w-full flex-wrap items-center gap-1.5 font-mono
+                           text-fg-primary"
+                  >
+                    <span class="break-all">{delivery.deliveryId}</span>
                     <CopyButton
                       value={delivery.deliveryId}
                       label="Copy ID"
@@ -749,7 +763,7 @@
                     <span class="font-mono">repo #{delivery.githubRepoId}</span>
                   {/if}
                   {#if delivery.refName}
-                    <span class="font-mono">{delivery.refName}</span>
+                    <span class="max-w-full break-all font-mono">{delivery.refName}</span>
                   {/if}
                   {#if sha}
                     <span class="font-mono">{sha}</span>
@@ -760,7 +774,7 @@
                 </div>
 
                 {#if delivery.reason}
-                  <p class="text-xs text-fg-secondary">{delivery.reason}</p>
+                  <p class="break-words text-xs text-fg-secondary">{delivery.reason}</p>
                 {/if}
               </div>
 
@@ -778,6 +792,7 @@
                     const deliveryId = delivery.deliveryId;
                     if (
                       destroyed ||
+                      inspectBlockedReason !== null ||
                       isDeliveryInspecting(inspectSubmissions, deliveryId) ||
                       inspectSubmissions.pendingTokens.size >= INSPECT_SUBMISSIONS_MAX
                     ) {
@@ -830,7 +845,8 @@
                     type="submit"
                     variant="secondary"
                     size="sm"
-                    disabled={isInspecting}
+                    disabled={inspectBlockedReason !== null || isInspecting}
+                    title={inspectBlockedReason ?? "Inspect stored webhook payload"}
                     aria-expanded={isInspected}
                     aria-controls={isInspected ? payloadPanelId(delivery.deliveryId) : undefined}
                     aria-label={isInspecting
@@ -986,7 +1002,7 @@
                            text-fg-primary">{inspectedPrettyJson}</pre>
                 {:else}
                   <p class="text-xs text-fg-secondary">
-                    {disabledReason ?? "No raw payload is stored for this delivery."}
+                    {disabledReason ?? PAYLOAD_MISSING_REASON}
                   </p>
                 {/if}
               </div>

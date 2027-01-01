@@ -3,7 +3,7 @@ name = "garimpo"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
-description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform"
+description = "Self-hosted CI, fuzzing, and binary cache platform"
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
 
@@ -19,7 +19,6 @@ bytes = { workspace = true }
 database = { workspace = true }
 database_runtime = { workspace = true }
 features = { workspace = true }
-futures-core = { workspace = true }
 getrandom = { workspace = true }
 handlers = { workspace = true }
 hmac = { workspace = true }
@@ -27,7 +26,6 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-integrations = { workspace = true }
 nix_cache_core = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
@@ -37,7 +35,6 @@ ring = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 seal = { workspace = true }
-sentinel = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -54,7 +51,6 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
-tokio-postgres = { workspace = true }
 tokio-rustls = { workspace = true }
 tonic = { workspace = true, features = ["server"] }
 tonic-health = { workspace = true }
@@ -76,7 +72,6 @@ doctest_macros = { workspace = true }
 ed25519-dalek = { workspace = true }
 flate2 = { workspace = true }
 garimpo = { path = ".", features = ["testing"] }
-garimpo-analyst = { path = "analyst", features = ["testing"] }
 garimpo-worker = { path = "worker" }
 hmac = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
@@ -105,7 +100,6 @@ workspace = true
 
 [workspace]
 members = [
-  "analyst",
   "artifacts",
   "blind_index",
   "cli",
@@ -117,7 +111,6 @@ members = [
   "features",
   "fuzz",
   "handlers",
-  "integrations",
   "json_logging",
   "keytext",
   "merge_queue",
@@ -128,7 +121,6 @@ members = [
   "runner",
   "scheduler",
   "seal",
-  "sentinel",
   "stop",
   "telemetry",
   "totp",
@@ -201,7 +193,6 @@ http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.12.0", features = ["client", "http1"], default-features = false }
 hyper-util = { version = "0.1.21", features = ["tokio"], default-features = false }
 indexmap = { version = "2.14.2", features = ["std"], default-features = false }
-integrations = { path = "integrations" }
 json_logging = { path = "json_logging" }
 keytext = { path = "keytext" }
 libfuzzer-sys = { version = "0.4.13", features = ["link_libfuzzer"], default-features = false }
@@ -246,7 +237,6 @@ rustls = { version = "0.23.49", features = ["ring", "std", "tls12"], default-fea
 rustls-pki-types = { version = "1.16.0", features = ["std"], default-features = false }
 scheduler = { path = "scheduler" }
 seal = { path = "seal" }
-sentinel = { path = "sentinel" }
 serde = { version = "1.0.229", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.154", features = [
   "float_roundtrip",
@@ -254,6 +244,7 @@ serde_json = { version = "1.0.154", features = [
 ], default-features = false }
 sha1 = { version = "0.11.0", features = ["zeroize"], default-features = false }
 sha2 = { version = "0.11.1", features = ["zeroize"], default-features = false }
+socket2 = { version = "0.6.5", default-features = false }
 stop = { path = "stop" }
 telemetry = { path = "telemetry" }
 time = { version = "0.3.55", features = ["std"], default-features = false }

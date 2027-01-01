@@ -1088,7 +1088,7 @@ async fn collect_garbage_when_idle(context: &Context) -> bool {
         .await
 }
 
-async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
+pub(crate) async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
     while !context.shutdown.is_cancelled() {
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
             context.prepares.stop(crate::prepare::StopReason::Draining);
@@ -1122,7 +1122,6 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             || !context.gate.check_before_lease(&context.heartbeat_wake).await
         {
             drop(turn);
-            drop(permit);
             pause(&context, context.poll_every).await;
             continue;
         }
@@ -1185,7 +1184,6 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             },
             Ok(crate::proto::LeaseJobResponse { assignment: None, prepares }) => {
                 drop(turn);
-                drop(permit);
                 if context.options.is_deploy_worker()
                     && let Some(waiting) = prepares
                 {
@@ -1195,7 +1193,6 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             },
             Err(status) => {
                 drop(turn);
-                drop(permit);
                 tracing::warn!(slot, %status, "leasing a job failed; trying again");
                 pause(&context, RETRY_AFTER).await;
             },
@@ -1525,13 +1522,11 @@ pub async fn serve_with_runtime(
     let probe = Probe { host, nix, nix_eval_jobs, podman, batch_lane };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
-    let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
-        .map_err(Error::Endpoint)?
-        .connect_timeout(CONNECT_TIMEOUT)
-        .tcp_keepalive(Some(KEEPALIVE))
-        .http2_keep_alive_interval(KEEPALIVE)
-        .keep_alive_while_idle(true)
-        .connect_lazy();
+    let channel = build_channel(
+        options.server.clone(),
+        options.bind_interface.clone(),
+        options.bind_address,
+    )?;
     let headroom = crate::headroom::HeadroomSampler::new(
         host.cpu_cores().get(),
         probe.nix,
@@ -1701,6 +1696,29 @@ pub async fn serve_with_runtime(
     assert!(beating.is_empty());
     tracing::info!("garimpo-worker stopped");
     slot_result
+}
+
+pub(crate) fn build_channel(
+    server: String,
+    bind_interface: Option<String>,
+    bind_address: Option<std::net::IpAddr>,
+) -> Result<tonic::transport::Channel, Error> {
+    let endpoint = tonic::transport::Endpoint::from_shared(server)
+        .map_err(Error::Endpoint)?
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(KEEPALIVE))
+        .http2_keep_alive_interval(KEEPALIVE)
+        .keep_alive_while_idle(true);
+    if bind_interface.is_none() && bind_address.is_none() {
+        return Ok(endpoint.connect_lazy());
+    }
+    let connector = crate::bound_grpc::BoundConnector {
+        bind_interface,
+        bind_address,
+        connect_timeout: CONNECT_TIMEOUT,
+        keepalive: KEEPALIVE,
+    };
+    Ok(endpoint.connect_with_connector_lazy(connector))
 }
 
 #[cfg(test)]
@@ -1949,5 +1967,44 @@ mod tests {
             cache.try_begin_probe(&key_a),
             crate::agent::FlakeProbeClaim::StartProbe(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn build_channel_uses_bound_connector_and_fails_closed_on_invalid_binding() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+
+        let unbound = crate::agent::build_channel(server_url.clone(), None, None).unwrap();
+        drop(unbound);
+
+        let bad_iface = crate::agent::build_channel(
+            server_url.clone(),
+            Some("no_such_iface0".to_owned()),
+            None,
+        )
+        .unwrap();
+        let mut client = crate::proto::worker_service_client::WorkerServiceClient::new(bad_iface);
+        let status = client
+            .pair(crate::proto::PairRequest::default())
+            .await
+            .err()
+            .expect("expected bad interface connect failure");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+
+        let mismatched = crate::agent::build_channel(
+            server_url,
+            None,
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+        )
+        .unwrap();
+        let mut client = crate::proto::worker_service_client::WorkerServiceClient::new(mismatched);
+        let status = client
+            .pair(crate::proto::PairRequest::default())
+            .await
+            .err()
+            .expect("expected mismatched address family connect failure");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        drop(listener);
     }
 }

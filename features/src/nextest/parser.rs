@@ -2,7 +2,6 @@ const LINE_BYTES: usize = 4096;
 const NAME_BYTES: usize = 512;
 const SLOWEST: usize = 10;
 const SUITES: usize = 8;
-const FAILURES: usize = 100;
 
 #[derive(Default)]
 pub(super) struct Parser {
@@ -280,70 +279,6 @@ impl<'l> TestLine<'l> {
         }
         Some(Self { retry, status, progress, name })
     }
-
-    fn failed(&self) -> Option<bool> {
-        match self.status {
-            "PASS" | "LEAK" | "XFAIL" | "TIMEOUT-PASS" | "TMPASS" => Some(false),
-            "XPASS" | "SIGTERM" | "SIGINT" | "SIGHUP" | "SIGKILL" => None,
-            _ => Some(true),
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Failures {
-    line: Vec<u8>,
-    oversized: bool,
-    failed: std::collections::BTreeSet<String>,
-}
-
-impl Failures {
-    pub(super) fn feed(&mut self, bytes: &[u8]) {
-        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-            self.oversized |= self.line.len() + part.len() > LINE_BYTES;
-            if !self.oversized {
-                self.line.extend_from_slice(part);
-            }
-            if part.ends_with(b"\n") {
-                self.end_line();
-            }
-        }
-    }
-
-    fn end_line(&mut self) {
-        let line = std::mem::take(&mut self.line);
-        if std::mem::take(&mut self.oversized) {
-            return;
-        }
-        let Ok(line) = std::str::from_utf8(&line) else { return };
-        let clean = crate::github::strip_ansi(line);
-        let line = clean.trim();
-        let line = line
-            .split_once("> ")
-            .filter(|(prefix, _)| !prefix.chars().any(char::is_whitespace))
-            .map_or(line, |(_, body)| body.trim_start());
-        let Some((status, rest)) = line.split_once('[') else { return };
-        let Some((seconds, rest)) = rest.split_once(']') else { return };
-        if milliseconds(seconds.trim()).is_none() {
-            return;
-        }
-        let Some(test) = TestLine::parse(status.trim(), rest.trim_start()) else { return };
-        match test.failed() {
-            Some(true) if self.failed.len() < FAILURES => {
-                self.failed.insert(test.name.to_owned());
-            },
-            Some(false) => {
-                self.failed.remove(test.name);
-            },
-            Some(true) | None => {},
-        }
-    }
-
-    pub(super) fn finish(mut self) -> Vec<String> {
-        self.end_line();
-        assert!(self.failed.len() <= FAILURES);
-        self.failed.into_iter().collect()
-    }
 }
 
 fn milliseconds(value: &str) -> Option<u32> {
@@ -414,31 +349,6 @@ mod tests {
         assert_eq!(suites[1].slowest[0].name, "lib b");
         assert_eq!(suites[1].last.as_ref().unwrap().alone_ms, Some(2000));
         assert_eq!(samples["left"]["lib a"], Some(2000));
-    }
-
-    #[test]
-    fn failed_tests_are_the_ones_whose_last_status_is_a_failure() {
-        let mut failures = crate::nextest::parser::Failures::default();
-        let log = concat!(
-            "tested>         FAIL [   1.2s] (1/9) garimpo::serve shutdown::drains\n",
-            "tested>         PASS [   1.2s] (2/9) garimpo::serve starts\n",
-            "tested>    TRY 1 FAIL [   1.2s] (3/9) lib retried\n",
-            "tested>    TRY 2 PASS [   1.2s] (3/9) lib retried\n",
-            "tested>      TIMEOUT [  60.0s] (4/9) lib slow\n",
-            "tested>      SIGTERM [   0.3s] (5/9) lib stopped by fail-fast\n",
-            "tested>      SIGSEGV [   0.3s] (6/9) lib crashes\n",
-            "tested>      Summary [  61.0s] 9 tests run: 4 passed, 5 failed\n",
-            "tested>         FAIL [   1.2s] (1/9) garimpo::serve shutdown::drains\n",
-            "FAIL [not a time] (1/9) lib other\n",
-            "\x1b[31mFAIL\x1b[0m [ 2s] lib last",
-        );
-        for bytes in log.as_bytes().chunks(7) {
-            failures.feed(bytes);
-        }
-        assert_eq!(
-            failures.finish(),
-            ["garimpo::serve shutdown::drains", "lib crashes", "lib last", "lib slow"]
-        );
     }
 
     #[test]

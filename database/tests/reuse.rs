@@ -200,20 +200,28 @@ impl Bench {
             actor: database::types::GithubActor::try_from(actor)?,
             jobs: vec![eval],
         };
-        let created = self
+        let run_id = self
             .pool
             .write(async |connection| {
                 if by_webhook {
-                    database::queries::ci_runs::create_webhook_run(connection, &input).await
+                    match database::queries::ci_runs::create_webhook_run(connection, &input).await?
+                    {
+                        database::queries::ci_runs::CreateWebhookRunOutcome::Created(run) => {
+                            Ok(Ok(run.run.id))
+                        },
+                        other => Ok(Err(format!("expected Created, got {other:?}"))),
+                    }
                 } else {
-                    database::queries::ci_runs::create_run(connection, &input).await
+                    match database::queries::ci_runs::create_run(connection, &input).await? {
+                        database::queries::ci_runs::CreateRunOutcome::Created(run) => {
+                            Ok(Ok(run.run.id))
+                        },
+                        other => Ok(Err(format!("expected Created, got {other:?}"))),
+                    }
                 }
             })
-            .await?;
-        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
-            return Err(format!("expected Created, got {created:?}").into());
-        };
-        Ok(run.run.id)
+            .await??;
+        Ok(run_id)
     }
 
     async fn start(

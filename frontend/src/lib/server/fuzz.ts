@@ -14,9 +14,11 @@ import type {
   ProjectFuzzingSummaryView,
   ProjectFuzzingView,
   ProjectHeaderView,
+  TargetAdmissibilityView,
   TargetLastRunView,
 } from "$lib/fuzz";
-import type { DomainProject } from "$lib/proto/garimpo/v1/projects";
+import type { DomainProject, TargetAdmissibility } from "$lib/proto/garimpo/v1/projects";
+import { TargetAdmissibilityStatus } from "$lib/proto/garimpo/v1/projects";
 import type {
   CrashGroup,
   CrashOccurrence,
@@ -37,7 +39,7 @@ import { JobState, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
 import { enumName, iso, requireProjectMode } from "$lib/server/proto";
 
-const ARTIFACT_PAYLOAD_BYTES_MAX = 16_777_216;
+const ARTIFACT_PAYLOAD_BYTES_MAX = 33_554_432;
 const ARTIFACT_CHUNKS_MAX = 4_096;
 const ARTIFACT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -179,6 +181,27 @@ function targetLastRunView(lastRun: TargetLastRun | undefined): TargetLastRunVie
   };
 }
 
+export function targetAdmissibilityView(
+  admissibility: TargetAdmissibility | undefined,
+): TargetAdmissibilityView | null {
+  if (admissibility === undefined) {
+    return null;
+  }
+  switch (admissibility.status) {
+    case TargetAdmissibilityStatus.ADMISSIBLE:
+      return { status: "admissible" };
+    case TargetAdmissibilityStatus.INADMISSIBLE:
+      if (!admissibility.reason?.trim()) {
+        throw new InvalidResponseError("Inadmissible target missing a reason");
+      }
+      return { status: "inadmissible", reason: admissibility.reason };
+    case TargetAdmissibilityStatus.UNKNOWN:
+      return { status: "unknown" };
+    default:
+      return null;
+  }
+}
+
 function fuzzTargetSummaryView(summary: FuzzTargetSummary): FuzzTargetSummaryView {
   const target = summary.target;
   if (target === undefined) {
@@ -191,6 +214,7 @@ function fuzzTargetSummaryView(summary: FuzzTargetSummary): FuzzTargetSummaryVie
     cpuMillicores: target.cpuMillicores,
     memoryMib: target.memoryMib,
     defaultDurationSeconds: target.defaultDurationSeconds,
+    admissibility: targetAdmissibilityView(target.admissibility),
     lastRun: targetLastRunView(summary.lastRun),
   };
 }

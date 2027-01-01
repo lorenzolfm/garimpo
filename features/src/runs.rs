@@ -1,12 +1,22 @@
 use sha2::Digest as _;
 
 pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = artifacts::report::CRASH_PAYLOAD_BYTES_MAX;
+pub const MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX: usize = artifacts::mutants::OUTCOMES_JSON_BYTES_MAX;
 pub const ARTIFACT_CHUNK_BYTES_MAX: usize = 65_536;
 
 const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
 const _: () =
     assert!(ARTIFACT_PAYLOAD_BYTES_MAX == database::queries::runs::ARTIFACT_PAYLOAD_BYTES_MAX);
+const _: () = assert!(
+    MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX
+        == database::queries::runs::MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX
+);
 const _: () = assert!(ARTIFACT_CHUNK_BYTES_MAX > 0);
+
+#[must_use]
+pub const fn artifact_payload_bytes_max(kind: database::types::ArtifactKind) -> usize {
+    database::queries::runs::artifact_payload_bytes_max(kind)
+}
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -713,7 +723,7 @@ pub async fn record_job_artifact_for_lease(
     payload: Option<Vec<u8>>,
 ) -> Result<UploadJobArtifactOutcome, database::Error> {
     if let Some(bytes) = payload.as_ref() {
-        if bytes.len() > ARTIFACT_PAYLOAD_BYTES_MAX {
+        if bytes.len() > artifact_payload_bytes_max(input.kind) {
             return Ok(UploadJobArtifactOutcome::PayloadTooLarge);
         }
         let expected_size = usize::try_from(*input.size_bytes).ok();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -28,11 +28,7 @@ let WebhookDeliveryTable;
 let webhookDeliveryTableModule;
 
 before(async () => {
-  vite = await createServer({
-    server: { middlewareMode: true },
-    appType: "custom",
-    logLevel: "error",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   webhooks = await vite.ssrLoadModule("/src/lib/webhooks.ts");
   serverWebhooks = /** @type {typeof serverWebhooks} */ (
     await vite.ssrLoadModule("/src/lib/server/webhooks.ts")
@@ -72,6 +68,30 @@ describe("webhook delivery helpers", () => {
     assert.equal(webhooks.parseWebhookEventFilter("pull_request"), "pull_request");
     assert.equal(webhooks.parseWebhookEventFilter("   "), null);
     assert.equal(webhooks.parseWebhookEventFilter("x".repeat(65)), null);
+  });
+
+  it("resolves webhook event options without duplicating presets", () => {
+    assert.deepEqual(webhooks.resolveWebhookEventOptions(null), webhooks.WEBHOOK_EVENT_OPTIONS);
+    assert.deepEqual(webhooks.resolveWebhookEventOptions("push"), webhooks.WEBHOOK_EVENT_OPTIONS);
+    assert.deepEqual(webhooks.resolveWebhookEventOptions("workflow_run"), [
+      ...webhooks.WEBHOOK_EVENT_OPTIONS,
+      "workflow_run",
+    ]);
+    assert.throws(() => webhooks.resolveWebhookEventOptions(" workflow_run "), /parsed filter/);
+    assert.throws(() => webhooks.resolveWebhookEventOptions(""), /parsed filter/);
+  });
+
+  it("blocks inspection only when no payload is stored", () => {
+    const stored = { status: "accepted", payloadAvailable: true, payloadExpired: false };
+    assert.equal(webhooks.inspectDisabledReason(stored), null);
+    assert.equal(
+      webhooks.inspectDisabledReason({ ...stored, payloadAvailable: false, payloadExpired: true }),
+      "Stored payload expired: the newest 500 are kept, for up to 7 days.",
+    );
+    assert.equal(
+      webhooks.inspectDisabledReason({ ...stored, payloadAvailable: false }),
+      webhooks.PAYLOAD_MISSING_REASON,
+    );
   });
 
   it("keeps the active filters in page links and bounds the cursor", () => {
@@ -412,6 +432,133 @@ describe("webhook admin shell and delivery table", () => {
         `<button[^>]*id="${webhookDeliveryTableModule.hidePayloadId(expiredDelivery.deliveryId)}"` +
           `[^>]*aria-label="Hide payload for delivery ${expiredDelivery.deliveryId}"`,
       ),
+    );
+  });
+
+  it("wraps long identifiers, preserves custom events, and disables missing inspect", () => {
+    const unavailableDelivery = {
+      ...sampleDelivery,
+      deliveryId: "12345678-1234-5678-9abc-1234567890ab",
+      replayedFromDeliveryId: "abcdef01-2345-6789-abcd-ef0123456789",
+      refName: "refs/heads/feature/very-long-branch-name-that-must-wrap-on-mobile",
+      reason: "Rejected because repository_identifier_without_spaces_exceeds_viewport",
+      payloadAvailable: false,
+      payloadExpired: true,
+    };
+
+    const html = render(WebhookDeliveryTable, {
+      props: {
+        mode: "project",
+        basePath: "/projects/demo/webhooks",
+        deliveriesState: {
+          kind: "loaded",
+          deliveries: [sampleDelivery, unavailableDelivery],
+          nextBeforeDeliveryId: null,
+        },
+        selectedStatus: null,
+        selectedEvent: "workflow_run",
+        beforeDeliveryId: null,
+        form: {
+          intent: "replay",
+          replayed: unavailableDelivery,
+          replayedSourceId: "abcdef01-2345-6789-abcd-ef0123456789",
+        },
+      },
+    }).body;
+
+    assert.match(
+      html,
+      new RegExp(
+        `<label[^>]*for="webhook-status-filter"[^>]*text-\\[11px\\]` +
+          `[^>]*group-focus-within:text-fg-primary[^>]*>(?:<!--.*?-->|\\s)*Outcome`,
+      ),
+    );
+    assert.match(
+      html,
+      new RegExp(
+        `<label[^>]*for="webhook-event-filter"[^>]*text-\\[11px\\]` +
+          `[^>]*group-focus-within:text-fg-primary[^>]*>(?:<!--.*?-->|\\s)*Event`,
+      ),
+    );
+
+    const eventSelectMatch = html.match(
+      /<select[^>]*id="webhook-event-filter"[^>]*>[\s\S]*?<\/select>/,
+    );
+    assert.ok(eventSelectMatch, "expected event filter select");
+    assert.match(
+      eventSelectMatch[0],
+      /<option[^>]*value="workflow_run"[^>]*>workflow_run<\/option>/,
+    );
+
+    const presetHtml = render(WebhookDeliveryTable, {
+      props: {
+        mode: "project",
+        basePath: "/projects/demo/webhooks",
+        deliveriesState: { kind: "loaded", deliveries: [], nextBeforeDeliveryId: null },
+        selectedStatus: null,
+        selectedEvent: "push",
+        beforeDeliveryId: null,
+        form: null,
+      },
+    }).body;
+    const presetEventSelect = presetHtml.match(
+      /<select[^>]*id="webhook-event-filter"[^>]*>[\s\S]*?<\/select>/,
+    )?.[0];
+    assert.ok(presetEventSelect, "expected preset event filter select");
+    assert.equal((presetEventSelect.match(/value="push"/g) ?? []).length, 1);
+
+    assert.match(
+      html,
+      /<code[^>]*max-w-full[^>]*break-all[^>]*>abcdef01-2345-6789-abcd-ef0123456789<\/code>/,
+    );
+    assert.match(
+      html,
+      /<code[^>]*max-w-full[^>]*break-all[^>]*>12345678-1234-5678-9abc-1234567890ab<\/code>/,
+    );
+    assert.match(
+      html,
+      new RegExp(
+        `<span[^>]*max-w-full[^>]*break-all[^>]*>\\s*` +
+          `replayed from abcdef01-2345-6789-abcd-ef0123456789\\s*</span>`,
+      ),
+    );
+    assert.match(
+      html,
+      new RegExp(
+        `<span[^>]*inline-flex[^>]*max-w-full[^>]*flex-wrap[^>]*>\\s*` +
+          `<span[^>]*break-all[^>]*>12345678-1234-5678-9abc-1234567890ab</span>`,
+      ),
+    );
+    assert.match(
+      html,
+      new RegExp(
+        `<span[^>]*max-w-full[^>]*break-all[^>]*>` +
+          `refs/heads/feature/very-long-branch-name-that-must-wrap-on-mobile</span>`,
+      ),
+    );
+    assert.match(
+      html,
+      new RegExp(
+        `<p[^>]*break-words[^>]*>` +
+          `Rejected because repository_identifier_without_spaces_exceeds_viewport</p>`,
+      ),
+    );
+
+    const enabledInspectTag = html.match(
+      new RegExp(`<button[^>]*id="inspect-webhook-${sampleDelivery.deliveryId}"[^>]*>`),
+    )?.[0];
+    assert.ok(enabledInspectTag, "expected inspect button for available payload");
+    assert.doesNotMatch(enabledInspectTag, /\sdisabled(?=[\s=>])/);
+    assert.match(enabledInspectTag, /title="Inspect stored webhook payload"/);
+
+    const disabledInspectTag = html.match(
+      new RegExp(`<button[^>]*id="inspect-webhook-${unavailableDelivery.deliveryId}"[^>]*>`),
+    )?.[0];
+    assert.ok(disabledInspectTag, "expected inspect button for unavailable payload");
+    assert.match(disabledInspectTag, /\sdisabled(?=[\s=>])/);
+    assert.match(
+      disabledInspectTag,
+      /title="Stored payload expired: the newest 500 are kept, for up to 7 days\."/,
     );
   });
 

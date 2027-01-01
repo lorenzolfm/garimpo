@@ -22,7 +22,7 @@ const _: () = assert!(
 );
 const _: () = assert!(
     UPLOAD_ARTIFACT_CHUNKS_MAX * features::runs::ARTIFACT_CHUNK_BYTES_MAX
-        >= features::runs::ARTIFACT_PAYLOAD_BYTES_MAX
+        >= features::runs::MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX
 );
 
 #[expect(
@@ -33,6 +33,73 @@ const _: () = assert!(
     (JOB_LOG_PAGES_MAX as u64) * (database::queries::ci_runs::LOG_CHUNKS_PAGE_MAX as u64)
         > (database::types::ci::JOB_LOG_TOTAL_BYTES_MAX as u64)
 );
+
+struct ActiveUnstartedLease {
+    database: database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+}
+
+struct LeaseDropGuard {
+    active: Option<ActiveUnstartedLease>,
+}
+
+impl LeaseDropGuard {
+    const fn arm(
+        database: database::Pool,
+        worker_id: database::types::WorkerId,
+        job_id: database::types::JobId,
+        lease_id: database::types::LeaseId,
+    ) -> Self {
+        Self { active: Some(ActiveUnstartedLease { database, worker_id, job_id, lease_id }) }
+    }
+
+    fn disarm(&mut self) {
+        self.active = None;
+    }
+}
+
+impl Drop for LeaseDropGuard {
+    fn drop(&mut self) {
+        let Some(ActiveUnstartedLease { database, worker_id, job_id, lease_id }) =
+            self.active.take()
+        else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                drop(handle.spawn(async move {
+                    if let Err(release_error) = database::within(
+                        database::Budget::of(1),
+                        features::ci_runs::release_unstarted_lease(
+                            &database, worker_id, job_id, lease_id,
+                        ),
+                    )
+                    .await
+                    {
+                        tracing::error!(
+                            worker_id = *worker_id,
+                            job_id = *job_id,
+                            lease_id = lease_id.get(),
+                            error = %release_error,
+                            "failed to release unstarted lease after lease_job cancellation"
+                        );
+                    }
+                }));
+            },
+            Err(error) => {
+                tracing::error!(
+                    worker_id = *worker_id,
+                    job_id = *job_id,
+                    lease_id = lease_id.get(),
+                    %error,
+                    "no tokio runtime available to release unstarted lease on drop"
+                );
+            },
+        }
+    }
+}
 
 pub(crate) struct WorkerGrpc {
     state: crate::state::AppState,
@@ -1525,6 +1592,7 @@ const fn proto_retry_kind(kind: database::types::RetryKind) -> crate::proto::Job
         database::types::RetryKind::Automatic => crate::proto::JobRetryKind::Automatic,
         database::types::RetryKind::Setting => crate::proto::JobRetryKind::Setting,
         database::types::RetryKind::Manual => crate::proto::JobRetryKind::Manual,
+        database::types::RetryKind::GivenBack => crate::proto::JobRetryKind::GivenBack,
     }
 }
 
@@ -2311,6 +2379,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     mut project,
                     secrets,
                 } => {
+                    let mut lease_guard = LeaseDropGuard::arm(
+                        self.state.database.clone(),
+                        worker.id,
+                        leased.job.id,
+                        leased.lease_id,
+                    );
                     let needs_clone_token =
                         !leased.job.kind.is_batch() || leased.job.mutation_diff_spec().is_some();
                     let clone_token = if needs_clone_token {
@@ -2333,6 +2407,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                         "failed to release unstarted lease after clone token error"
                                     );
                                 }
+                                lease_guard.disarm();
                                 return Err(status);
                             },
                         }
@@ -2405,6 +2480,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                         "failed to release lease without its cache machines"
                                     );
                                 }
+                                lease_guard.disarm();
                                 return Err(crate::grpc::retried_database_status(&error));
                             },
                         }
@@ -2418,6 +2494,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                 .map(|key| key.as_str().to_owned())
                                 .collect()
                         });
+                    lease_guard.disarm();
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
                         cache_machines,
@@ -2666,7 +2743,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .await
             .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
-                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
+                database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run, .. }
                 | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
                     job, run, ..
                 } => Ok(tonic::Response::new(crate::proto::ReleaseLeaseResponse {
@@ -3380,8 +3457,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
 
         let payload = if meta.has_payload {
-            let max_bytes = u64::try_from(features::runs::ARTIFACT_PAYLOAD_BYTES_MAX)
-                .unwrap_or_else(|_| unreachable!("ARTIFACT_PAYLOAD_BYTES_MAX fits in u64"));
+            let max_bytes = u64::try_from(features::runs::artifact_payload_bytes_max(kind))
+                .unwrap_or_else(|_| unreachable!("artifact payload max fits in u64"));
             if meta.size_bytes > max_bytes {
                 return Err(tonic::Status::resource_exhausted(format!(
                     "artifact payload exceeds maximum of {max_bytes} bytes"
@@ -7332,5 +7409,267 @@ mod tests {
         };
         let (_, patch) = super::parse_worker_update(omitted).unwrap();
         assert_eq!(patch.fallback, None);
+    }
+
+    struct BlockingCloneTokenMinter {
+        entered: std::sync::Arc<tokio::sync::Notify>,
+        gate: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    impl features::github::CloneTokenMinter for BlockingCloneTokenMinter {
+        fn mint_clone_token<'a>(
+            &'a self,
+            _: &'a database::types::GithubLogin,
+            _: &'a database::types::GithubRepoName,
+            _: Option<database::types::PositiveBigint>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            features::github::MintedCloneToken,
+                            features::github::CloneTokenError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let entered = std::sync::Arc::clone(&self.entered);
+            let gate = std::sync::Arc::clone(&self.gate);
+            Box::pin(async move {
+                entered.notify_one();
+                gate.notified().await;
+                Ok(features::github::MintedCloneToken {
+                    token: zeroize::Zeroizing::new("ghs_never_returned".to_owned()),
+                    refreshed_installation_id: None,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_job_releases_unstarted_lease_when_cancelled_during_clone_token_mint() {
+        use crate::grpc::whole::public::ControlService as _;
+        use crate::grpc::whole::public::WorkerService as _;
+
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let minter = std::sync::Arc::new(BlockingCloneTokenMinter {
+            entered: std::sync::Arc::clone(&entered),
+            gate: std::sync::Arc::clone(&gate),
+        });
+        let state = crate::state::AppState {
+            database: pool.clone(),
+            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            commit: features::admin_logs::RunningCommit::NONE,
+            run_watch: features::watch::Hub::stopped(),
+            job_logs_watch: features::watch::Hub::stopped(),
+            job_logs: features::job_logs::new().0,
+            clone_token_minter: Some(minter),
+            accessible_repo_lister: None,
+            repo_file_fetcher: None,
+            issue_opener: None,
+            cache_url: None,
+            nar_writer: None,
+            nar_reader: None,
+            cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
+            notification_sender: None,
+            webhook_trusted_senders: std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            ),
+        };
+        let timings = features::nextest::Reports::new(pool.clone());
+        let control = super::ControlGrpc::new(state.clone(), timings.clone());
+        let worker_grpc = std::sync::Arc::new(super::WorkerGrpc::new(state, timings));
+
+        let trust_policy =
+            crate::grpc::whole::public::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                crate::grpc::whole::public::TrustedAuthorsPolicyInput {
+                    trusted_authors: vec!["lorenzolfm".to_owned()],
+                    allow_forks: false,
+                },
+            );
+        let project = database::within(
+            database::Budget::of(4),
+            control.upsert_project(tonic::Request::new(
+                crate::grpc::whole::public::UpsertProjectRequest {
+                    slug: "garimpo".to_owned(),
+                    github_owner: "lorenzolfm".to_owned(),
+                    github_repo: "garimpo".to_owned(),
+                    github_repo_id: 424_242,
+                    installation_id: 777,
+                    visibility:
+                        crate::grpc::whole::public::upsert_project_request::Visibility::Private(()),
+                    trust_policy,
+                    default_labels: vec![],
+                    config_override_toml: None,
+                    enabled: true,
+                    cache_name: None,
+                    create_only: false,
+                    mode: None,
+                    default_branch: None,
+                },
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+        let issued = database::within(
+            database::Budget::of(4),
+            features::ci_workers::create_pairing_token(
+                &pool,
+                &database::types::ci::Labels::empty(),
+                &database::types::ci::CodeRule::AnyRun,
+                None,
+                database::queries::ci_workers::PairingTokenTtl::try_new(
+                    std::time::Duration::from_secs(300),
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let paired = database::within(
+            database::Budget::of(4),
+            features::ci_workers::pair_worker(
+                &pool,
+                &issued.token,
+                database::types::WorkerName::try_from("cancel-worker".to_owned()).unwrap(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                database::queries::ci_workers::WorkerHardware {
+                    cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                    memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+                    disk_free_mib: database::types::NonNegativeBigint::try_from(50_000).unwrap(),
+                },
+                database::types::ci::WorkerCapabilities::new(
+                    database::types::ci::NixCapability::Available { eval_jobs: true },
+                    false,
+                    false,
+                ),
+                database::types::ci::Labels::empty(),
+                database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        let features::ci_workers::PairOutcome::Paired { bearer_token: worker_token, .. } = paired
+        else {
+            panic!("expected Paired outcome");
+        };
+
+        let run = database::within(
+            database::Budget::of(4),
+            control.trigger_run(tonic::Request::new(
+                crate::grpc::whole::public::TriggerRunRequest {
+                    project_id: project.id,
+                    trigger: crate::grpc::whole::public::trigger_run_request::Trigger::Manual(
+                        crate::grpc::whole::public::ManualTriggerInput {
+                            base_sha: None,
+                            inputs: std::collections::HashMap::new(),
+                        },
+                    ),
+                    ref_name: "refs/heads/main".to_owned(),
+                    head_sha: "a".repeat(40),
+                    actor: "lorenzolfm".to_owned(),
+                    jobs: vec![crate::grpc::whole::public::NewJobInput {
+                        name: "nix-eval".to_owned(),
+                        kind: crate::grpc::whole::public::JobKindInput {
+                            kind: crate::grpc::whole::public::job_kind_input::Kind::NixEval(()),
+                        },
+                        depends_on: vec![],
+                        required_arch: crate::grpc::whole::public::WorkerArchInput {
+                            arch: crate::grpc::whole::public::worker_arch_input::Arch::X8664(()),
+                        },
+                        required_labels: vec![],
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
+                    }],
+                },
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+        let run_id = database::types::RunId::try_from(run.id).unwrap();
+
+        let lease_task = tokio::spawn({
+            let worker_grpc = std::sync::Arc::clone(&worker_grpc);
+            async move {
+                let mut request =
+                    tonic::Request::new(crate::grpc::whole::public::LeaseJobRequest {
+                        lease_ttl: None,
+                        lane: None,
+                    });
+                let header: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+                    format!("Bearer {}", worker_token.as_str()).parse().unwrap();
+                request.metadata_mut().insert("authorization", header);
+                database::within(database::Budget::of(4), worker_grpc.lease_job(request)).await
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
+
+        let features::ci_runs::GetRunOutcome::Found(while_leased) = Box::pin(database::within(
+            database::Budget::of(1),
+            features::ci_runs::get_run(&pool, run_id),
+        ))
+        .await
+        .unwrap() else {
+            panic!("run disappeared");
+        };
+        assert!(
+            matches!(
+                while_leased.jobs[0].lifecycle,
+                database::queries::ci_runs::JobLifecycle::Leased { .. }
+            ),
+            "expected job to be Leased while minting clone token: {:?}",
+            while_leased.jobs[0].lifecycle
+        );
+
+        lease_task.abort();
+        let Err(join_error) = lease_task.await else {
+            panic!("expected lease_task cancellation");
+        };
+        assert!(join_error.is_cancelled(), "expected lease_task cancellation, got {join_error:?}");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let features::ci_runs::GetRunOutcome::Found(details) = Box::pin(database::within(
+                    database::Budget::of(1),
+                    features::ci_runs::get_run(&pool, run_id),
+                ))
+                .await
+                .unwrap() else {
+                    panic!("run disappeared");
+                };
+                if matches!(
+                    details.jobs[0].lifecycle,
+                    database::queries::ci_runs::JobLifecycle::Queued { .. }
+                ) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 const TOKEN = "test-schedule-admin-token";
 const COOKIE = `garimpo_session=${TOKEN}`;
@@ -122,10 +122,7 @@ before(async () => {
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
 
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  vite = await createTestViteServer();
 
   scheduleLib = /** @type {typeof scheduleLib} */ (
     await vite.ssrLoadModule("/src/lib/schedule.ts")
@@ -4334,5 +4331,109 @@ describe("schedule batch-lane inline warnings and guards", () => {
     assert.match(fittingSlotWithOversizedPausedSchedule.body, /role="status"/);
     assert.doesNotMatch(fittingSlotWithOversizedPausedSchedule.body, /Start now unavailable:/);
     assert.match(fittingSlotWithOversizedPausedSchedule.body, disabledResumeButton);
+  });
+});
+
+describe("idle fuzzing runs on /schedule", () => {
+  /** @type {import("../src/lib/schedule").IdleRunView} */
+  const activeIdleRun = {
+    id: "901",
+    publicId: "01950000-0000-7000-8000-000000000901",
+    projectId: "1",
+    projectSlug: "elo",
+    trigger: "idle",
+    state: "running",
+    createdAt: "2026-12-27T11:55:00.000Z",
+    startedAt: "2026-12-27T11:55:05.000Z",
+    finishedAt: null,
+  };
+  /** @type {import("../src/lib/schedule").IdleRunView} */
+  const completedIdleRun = {
+    id: "900",
+    publicId: "01950000-0000-7000-8000-000000000900",
+    projectId: "2",
+    projectSlug: "other",
+    trigger: "idle",
+    state: "succeeded",
+    createdAt: "2026-12-27T10:00:00.000Z",
+    startedAt: "2026-12-27T10:00:02.000Z",
+    finishedAt: "2026-12-27T10:30:00.000Z",
+  };
+
+  it("classifies active idle runs and filters by project and kind", () => {
+    assert.equal(scheduleLib.isActiveIdleRun(activeIdleRun), true);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...activeIdleRun, state: "pending" }), true);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...activeIdleRun, state: "waiting" }), true);
+    assert.equal(scheduleLib.isActiveIdleRun(completedIdleRun), false);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...completedIdleRun, state: "failed" }), false);
+    assert.equal(scheduleLib.isActiveIdleRun({ ...completedIdleRun, state: "cancelled" }), false);
+
+    const all = [activeIdleRun, completedIdleRun];
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: null }).length, 2);
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "fuzz" }).length, 2);
+    assert.equal(scheduleLib.filterIdleRuns(all, { project: null, kind: "mutation" }).length, 0);
+    const eloOnly = scheduleLib.filterIdleRuns(all, { project: "ELO", kind: null });
+    assert.deepEqual(
+      eloOnly.map((run) => run.id),
+      ["901"],
+    );
+    const missingSlugRun = { ...completedIdleRun, id: "902", projectId: "99", projectSlug: null };
+    assert.equal(
+      scheduleLib.filterIdleRuns([missingSlugRun], { project: null, kind: null }).length,
+      1,
+    );
+    assert.equal(
+      scheduleLib.filterIdleRuns([missingSlugRun], { project: "elo", kind: null }).length,
+      0,
+    );
+  });
+
+  it("renders active Idle badge in Next up and recent Idle fuzzing runs section", () => {
+    /** @type {import("../src/lib/schedule").IdleRunView} */
+    const unresolvedProjectRun = {
+      ...completedIdleRun,
+      id: "902",
+      projectId: "99",
+      projectSlug: null,
+    };
+    const { body } = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+          ciScheduleRuns: [],
+          ciScheduleRunsProblem: null,
+          idleRuns: [activeIdleRun, completedIdleRun, unresolvedProjectRun],
+          idleRunsProblem: null,
+          loadedAt: "2026-12-27T12:00:00.000Z",
+          weekStart: "2026-12-28",
+          machineFilter: "homelab-2",
+          projectFilter: null,
+          kindFilter: null,
+          selectedSlotId: null,
+          queryPrefill: { openBooking: false },
+          selectedSlotState: { kind: "none" },
+          projects: [],
+          workers: [],
+          schedules: [],
+          slots: [],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /Idle fuzzing runs/);
+    assert.match(body, /border-dashed/);
+    assert.match(body, />Idle</);
+    assert.match(body, /href="\/runs\/901"/);
+    assert.match(body, /href="\/runs\?trigger=idle"/);
+    assert.match(body, />#99</);
+    assert.doesNotMatch(body, /\/projects\/%2399/);
+    const idleSectionStart = body.indexOf("Idle fuzzing runs");
+    assert.ok(idleSectionStart >= 0);
+    const idleSection = body.slice(idleSectionStart, idleSectionStart + 600);
+    assert.doesNotMatch(idleSection, /Filtered: homelab-2/);
   });
 });

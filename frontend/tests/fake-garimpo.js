@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 export const token = "test-admin-token";
 
@@ -24,10 +24,7 @@ export async function startFakeGarimpo() {
   });
   process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
   const http = createHttpServer();
-  const vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: { server: http } },
-  });
+  const vite = await createTestViteServer({ wsServer: http });
   http.on("request", vite.middlewares);
   http.listen(0, "127.0.0.1");
   await once(http, "listening");

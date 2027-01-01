@@ -190,6 +190,12 @@ async fn start_worker(
         job_timeout: std::time::Duration::from_secs(60),
         nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
         nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch,
@@ -1282,39 +1288,6 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
     assert_eq!(summary_err.code(), tonic::Code::InvalidArgument);
 }
 
-async fn sentinel_findings(served: &crate::testing::Served) -> Vec<sentinel::finding::Finding> {
-    let (database, closer) = database_runtime::Database::build(
-        served.test_database.database_url(),
-        crate::databases::COMMAND,
-    );
-    let config = sentinel::config::parse(
-        r#"
-[sentinel]
-default_repo = "acme/ops"
-
-[[test_probe]]
-name = "tests"
-project = "fuzzdemo"
-consecutive_failures = 1
-"#,
-    )
-    .unwrap();
-    let tests = database::within(
-        database::Budget::of(1),
-        features::sentinel::signals::load(
-            &database.pool(),
-            Some(&config),
-            features::sentinel::signals::Scope::All,
-        ),
-    )
-    .await
-    .unwrap();
-    closer.close();
-    assert_eq!(tests.failures, []);
-    assert_eq!(tests.repos, [sentinel::config::Repo::parse("lorenzolfm/fuzzdemo").unwrap()]);
-    tests.findings
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowledge() {
     let served = crate::testing::Served::start().await.unwrap();
@@ -1498,19 +1471,6 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
     assert!(report.inline_reproducer_script.is_some());
     assert!(report.regression_test.starts_with("#[test]\nfn regression_cbor_reader_panic_"));
 
-    let findings = sentinel_findings(&served).await;
-    assert_eq!(findings.len(), 1);
-    let sentinel::finding::Evidence::Test {
-        signal: sentinel::finding::TestSignal::Crash { signature, reproducer, regression_test, .. },
-        ..
-    } = findings[0].evidence()
-    else {
-        panic!("expected a crash")
-    };
-    assert_eq!(signature, &grouped.signature);
-    assert_eq!(reproducer, report.inline_reproducer_script.as_ref().unwrap());
-    assert_eq!(regression_test, &report.regression_test);
-
     let (_, downloaded) =
         read_artifact_payload(&mut runs, &grouped.latest_artifact_public_id).await;
     assert_eq!(downloaded, night_two_bytes);
@@ -1531,7 +1491,6 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(sentinel_findings(&served).await.len(), 0);
     assert_eq!(after_ack.unacknowledged_crashes.len(), 0);
     assert_eq!(after_ack.acknowledged_crashes.len(), 1);
     assert_eq!(after_ack.acknowledged_crashes[0].occurrence_count, 2);
@@ -1740,19 +1699,20 @@ async fn mutation_shards_keep_survivors_until_caught_or_removed() {
         let run = done.run.unwrap();
         assert_eq!(run.state, i32::from(crate::proto::RunState::Succeeded));
         release_test_window(&served, run.id).await;
-        let findings = sentinel_findings(&served).await;
-        assert_eq!(findings.len(), usize::from(!expected.is_empty()), "night {night}");
-        if !expected.is_empty() {
-            let sentinel::finding::Evidence::Test {
-                signal: sentinel::finding::TestSignal::Mutants { function, survivors, .. },
-                ..
-            } = findings[0].evidence()
-            else {
-                panic!("expected survivors")
-            };
-            assert_eq!(function, "add");
-            assert_eq!(survivors, expected);
-        }
+        let report = runs
+            .get_mutation_report(crate::proto::GetMutationReportRequest {
+                job_id: done.jobs[0].id,
+                offset: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let actual: Vec<_> = report
+            .survivors
+            .iter()
+            .map(|m| format!("{}:{} {}", m.line, m.column, m.replacement))
+            .collect();
+        assert_eq!(actual, expected, "night {night}");
     }
     shutdown.cancel();
     task.await.unwrap().unwrap();
@@ -1925,18 +1885,8 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
         assert_eq!((report.missed, report.caught, report.timeout, report.unviable), (1, 1, 1, 1));
         assert_eq!(report.total, Some(if partial { 5 } else { 4 }));
         assert_eq!(report.previous_run_id, previous);
+        assert_eq!(report.survivors.len(), 1);
         assert_eq!(report.survivors[0].newly_missed, partial);
-        let findings = sentinel_findings(&served).await;
-        assert_eq!(findings.len(), 1);
-        let sentinel::finding::Evidence::Test {
-            signal: sentinel::finding::TestSignal::Mutants { function, survivors, .. },
-            ..
-        } = findings[0].evidence()
-        else {
-            panic!("expected survivors")
-        };
-        assert_eq!(function, "add");
-        assert_eq!(survivors, &["1:2 *"]);
         assert_eq!(report.survivors[0].diff.as_deref(), partial.then_some("-a+b\n+a-b\n"));
         assert_eq!(report.next_offset, None);
         assert_eq!(report.actionable_survivors, 1);
@@ -2016,8 +1966,6 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
     std::fs::write(temp.path().join("inventory"), "[{},{},{},{},{}]").unwrap();
     drop(std::fs::remove_file(temp.path().join("ready")));
     drop(std::fs::remove_file(temp.path().join("stopped")));
-    let before_stop = sentinel_findings(&served).await;
-    assert_eq!(before_stop.len(), 1);
     let sharded_sched = schedules
         .create_schedule(bearer_request(
             crate::proto::CreateScheduleRequest {
@@ -2083,7 +2031,6 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
     )
     .await;
     assert_eq!(sharded_done.jobs[0].state, i32::from(crate::proto::JobState::Incomplete));
-    assert_eq!(sentinel_findings(&served).await, before_stop);
     let sharded_args = std::fs::read_to_string(temp.path().join("args")).unwrap();
     let mutants = "elo-mutants:main cargo mutants --package elo";
     assert!(
@@ -2118,7 +2065,7 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
         .into_inner()
         .schedule
         .unwrap();
-    assert_eq!(updated_sched.next_shard, Some(1));
+    assert_eq!(updated_sched.next_shard, Some(0));
     let updated_coverage = updated_sched.shard_coverage.unwrap();
     assert_eq!(updated_coverage.recent_slots_count, 1);
     assert_eq!(updated_coverage.covered_shards, vec![0]);
@@ -2354,6 +2301,12 @@ esac
         job_timeout: std::time::Duration::from_secs(60),
         nix_binary: nix_eval_stub.to_string_lossy().into_owned(),
         nix_eval_jobs_binary: nix_eval_stub.to_string_lossy().into_owned(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: Some(garimpo_worker::options::BatchConfig {
@@ -2445,7 +2398,6 @@ esac
     let (_, adv_summary) =
         features::github::check_run_output_header("https://ci.example", &adv_ctx);
     assert!(adv_summary.contains("src/lib.rs:1:37"), "{adv_summary}");
-    assert_eq!(sentinel_findings(&served).await.len(), 0);
     let project_mutations = runs
         .list_mutation_jobs(crate::proto::ListMutationJobsRequest {
             scope: Some(crate::proto::list_mutation_jobs_request::Scope::ProjectId(project.id)),
@@ -2598,7 +2550,8 @@ async fn mutation_allow_overrun_outlasts_window_and_force_kill_preserves_partial
     let (project, _) = setup_fuzz_project(&mut projects).await;
     let config = include_str!("../../garimpo.toml")
         .replace("slug = \"garimpo\"", "slug = \"fuzzdemo\"")
-        .replace("github.com/lorenzolfm/garimpo", "github.com/lorenzolfm/fuzzdemo");
+        .replace("github.com/lorenzolfm/garimpo", "github.com/lorenzolfm/fuzzdemo")
+        .replace("idle_eligible = true", "idle_eligible = false");
     projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: project.slug.clone(),
@@ -2701,6 +2654,24 @@ esac
         std::time::Duration::from_secs(3),
     )
     .await;
+    let pair_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        assert!(!worker_task.is_finished(), "mut-overrun-worker exited before pairing");
+        let workers = control
+            .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        if workers.iter().any(|worker| worker.name == "mut-overrun-worker") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < pair_deadline,
+            "mut-overrun-worker did not pair in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let (db, _close) = database_runtime::Database::build_with_budgeting(
         served.test_database.database_url(),
         crate::databases::COMMAND,
@@ -2722,7 +2693,7 @@ esac
                 kind: Some(crate::proto::BatchKindChoice {
                     kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
                 }),
-                capacity_unit: "overrun-unit-a".to_owned(),
+                capacity_unit: "mut-overrun-worker".to_owned(),
                 starts_at: Some(prost_types::Timestamp { seconds: now + 3600, nanos: 0 }),
                 ends_at: Some(prost_types::Timestamp { seconds: now + 3602, nanos: 0 }),
             },
@@ -2780,6 +2751,7 @@ esac
 
     let tick_done = features::batch::tick_batch_scheduler(&db.pool()).await.unwrap();
     assert_eq!(tick_done.slots_completed, 1);
+    assert_eq!(tick_done.idle_started, 0);
 
     let partial_results = serde_json::json!({
         "outcomes": [
@@ -2843,7 +2815,7 @@ esac
                 kind: Some(crate::proto::BatchKindChoice {
                     kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
                 }),
-                capacity_unit: "overrun-unit-b".to_owned(),
+                capacity_unit: "mut-overrun-worker".to_owned(),
                 starts_at: Some(prost_types::Timestamp { seconds: now + 7200, nanos: 0 }),
                 ends_at: Some(prost_types::Timestamp { seconds: now + 10800, nanos: 0 }),
             },
@@ -3035,6 +3007,12 @@ ci_slot_weight = 3
         job_timeout: std::time::Duration::from_secs(60),
         nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
         nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: std::num::NonZeroU32::new(2_048).unwrap(),
         batch: Some(garimpo_worker::options::BatchConfig {
@@ -3932,7 +3910,7 @@ esac
             {
                 "scenario": {
                     "Mutant": {
-                        "file": "sentinel/src/lib.rs",
+                        "file": "features/src/lib.rs",
                         "replacement": "false",
                         "function": "check",
                         "span": {
@@ -3947,7 +3925,7 @@ esac
             {
                 "scenario": {
                     "Mutant": {
-                        "file": "sentinel/src/lib.rs",
+                        "file": "features/src/lib.rs",
                         "replacement": "true",
                         "function": "other",
                         "span": {
@@ -4047,7 +4025,7 @@ esac
     assert_eq!((report.missed, report.caught, report.timeout, report.unviable), (1, 1, 0, 0));
     assert_eq!(report.total, Some(5));
     assert_eq!(report.survivors.len(), 1);
-    assert_eq!(report.survivors[0].file, "sentinel/src/lib.rs");
+    assert_eq!(report.survivors[0].file, "features/src/lib.rs");
     assert_eq!(report.survivors[0].diff.as_deref(), Some("-a+b\n+a-b\n"));
 
     std::fs::remove_file(temp.path().join("write_partial")).unwrap();

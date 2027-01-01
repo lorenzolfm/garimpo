@@ -75,7 +75,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   - `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
   - `deployScript` (x86_64 Linux): `nix/deploy.sh` and `nix/publish-batch-images.sh` against a fake
     homelab, registry and `image_deploy.py`, each with the secrets `ci.toml` gives it, and
-    `scripts/evaluate-first.sh` against a fake `nix`
+    `scripts/evaluate-first.sh` and `scripts/filters.sh` against a fake `nix`
   - `devLint`: `dev lint --without-base` (every rule of `dev lint` that needs no base commit)
   - `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`)
   - `fmtProto`: `dev fmt --check` (`buf format --diff --exit-code`)
@@ -95,11 +95,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 - `shared-ci-*`: `nix flake check` (all six `prototypes/shared-ci` flake checks)
 - `webCheck`: `npm --prefix frontend run check`, `npm --prefix frontend run format:check`,
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
-- `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker and analyst deploy
+- `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker deploy
   change detection and transitive crate coverage)
-- `sentinelProbes`: `nix build .#checks.<sys>.sentinelProbes` (each metric probe of
-  `examples/sentinel-homelab.toml` gives the answers that `sentinel/tests/probes.toml` expects, in
-  `promtool` and `logcli`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
   compiled without the `testing` feature)
 - `runnerEntrypoint`: `nix build .#checks.<sys>.runnerEntrypoint` (`garimpo-job-run`
@@ -133,7 +130,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   - `quickstartFlags` checks that each command, option, setting and worker module in
     `docs/quickstart.md` still exists
   - `serviceClosures` lists the service binaries and the web app, so their closures get cached
-  - `deploy` (x86_64 Linux) is the deploy script with the four service images
+  - `deploy` (x86_64 Linux) is the deploy script with the three service images
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
@@ -145,7 +142,9 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   `nix flake check --no-build` can't do
 - CI `filters`: `scripts/filters.sh` builds what is too slow for every run, so only pull requests
   that change how the checks are built, nightly runs and manual runs have it. It runs on the desktop
-  (the label `big`), because garimpo doesn't count the memory of what a step builds:
+  (the label `big`), because garimpo doesn't count the memory of what a step builds. It evaluates
+  once, then runs one job for each CPU and each 8 GiB that the machine and the worker's cgroups have
+  free, from 2 to 8. `GARIMPO_FILTERS_MAX_JOBS` sets another number:
   - `.#lib.jobsIgnoreCommit.<sys>.vmTests.{quickstart,worker}`: the same comparison for the VM tests
   - `.#lib.oneJobPerBuild.<sys>`: no two jobs compile the same derivation of the repository's code
   - `.#lib.filters.<sys>.<check>-without-<part>`: a check fails without each part of its files
@@ -233,21 +232,20 @@ Additional `dev` commands (`dev help` lists all):
 - `dev migrate`: run pending migrations on local Postgres
 - `dev mutants`: run `cargo mutants` on nextest
 - `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
-- `dev publish`: push five images (`garimpo`, `-web`, `-worker`, `-analyst`, `-fuzz`) of a
+- `dev publish`: push four images (`garimpo`, `-web`, `-worker`, `-fuzz`) of a
   clean `HEAD` to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
   `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
 
-In a manual run of `ci.yml` on `main`, once `nix` passes, GitHub Actions publishes the four
+In a manual run of `ci.yml` on `main`, once `nix` passes, GitHub Actions publishes the three
 homelab images with `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and
 `sha-<commit>`, plus `main` when the commit is still the branch tip. The `attest` job signs their
 provenance. The `deploy` job deploys `garimpo` and `garimpo-web` through an auto-merged homelab
-pull request, also pinning `garimpo-worker` and `garimpo-analyst` in the same pull request
-whenever their build inputs changed since the commit in `apps/garimpo/worker.yaml` or
-`analyst.yaml`. Without an `analyst.yaml` in homelab, it skips the analyst.
+pull request. It pins `garimpo-worker` in the same pull request when its build inputs changed
+since the commit in `apps/garimpo/worker.yaml`.
 
 ## Deploying from garimpo
 
-On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the four images that
+On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the three images that
 homelab pins, uploads the server, the web app and the worker to the public cache
 `garimpo.cachix.org`, and moves the pins in one pull request. Once a day, and in a manual run of
 `main`, the `publish-batch-images` step (`nix/publish-batch-images.sh`) pushes `garimpo-fuzz` and
@@ -259,7 +257,7 @@ is broken.
   package to `extra_outputs` if no gate builds it or its runtime closure needs a separate cache
   upload. garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix`
   also rejects unknown names and covers `publish-batch-images`, which never runs on a push. In the
-  `server` check, `deploy` references all four service images and `serviceClosures` references the
+  `server` check, `deploy` references all three service images and `serviceClosures` references the
   service binaries and web app. `devShell` references `dev`. The entrypoint check writes an empty
   file, so `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by
   derivation path and rejects duplicate jobs when evaluating `server`, `deploy` or
@@ -306,7 +304,7 @@ is broken.
   every worker that evaluates garimpo, or that worker refuses the evaluation. Raise homelab-2's
   ceiling in homelab first. The `server` check alone needs about 4 GiB, because
   `nix/deploy-gates.nix` forces every check.
-- `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
+- `ci.yml` has its own copy of the worker's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.
 
 ## The `database` Crates

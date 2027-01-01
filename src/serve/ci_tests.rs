@@ -4454,7 +4454,10 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
 
     let fetched_ready =
         control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
-    assert_eq!(fetched_ready.jobs[0].wait_reason, None);
+    assert_eq!(
+        fetched_ready.jobs[0].wait_reason.as_deref(),
+        Some("waiting for next worker poll on macbook")
+    );
 }
 
 #[tokio::test]
@@ -5117,6 +5120,12 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         job_timeout: std::time::Duration::from_secs(30),
         nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
         nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,

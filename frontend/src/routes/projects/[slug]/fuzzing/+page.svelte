@@ -282,10 +282,24 @@
                     disabled
                   </span>
                 {/if}
+                {#if target.admissibility?.status === "inadmissible"}
+                  <StatusBadge
+                    tone="warning"
+                    label="not admissible"
+                    size="sm"
+                    live={false}
+                    title={target.admissibility.reason}
+                  />
+                {/if}
               </div>
               <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
                 {formatTargetResources(target)}
               </p>
+              {#if target.admissibility?.status === "inadmissible"}
+                <p class="mt-1 max-w-md text-xs text-status-warning-text">
+                  {target.admissibility.reason}
+                </p>
+              {/if}
             </td>
 
             <td class="px-4 py-3 align-top">

@@ -1,14 +1,15 @@
 # garimpo
 
-> Self-hosted CI for repositories with a Nix flake. A server receives GitHub webhooks and stores
-> runs in Postgres. Workers on your own machines build the flake's checks and run the steps in
-> `ci.toml`. Agents read runs and logs through MCP.
+> Self-hosted CI for any repository with a `ci.toml` file, a Nix flake, or both. A server receives
+> GitHub webhooks and stores runs in Postgres. Workers on your own machines run the steps in
+> `ci.toml` and build any flake checks. Agents read runs and logs through MCP.
 
-To set up garimpo for somebody, follow the quick start from top to bottom. It has the exact files
-and commands, and a check after each step.
+To try garimpo locally in 60 seconds without a server, start at the top of the quick start. To set
+up a full self-hosted instance for somebody, follow the numbered steps from section 1 onward; they
+have the exact files and commands, and a check after each step.
 
-- [Quick start](docs/quickstart.md): server, GitHub App, first worker, first repository, MCP, and
-  the commonest failures
+- [Quick start](docs/quickstart.md): 60-second local run, server, GitHub App, first worker, first
+  repository, MCP, and the commonest failures
 
 ## Reference
 
@@ -23,7 +24,5 @@ and commands, and a check after each step.
 
 - [Observability](docs/observability.md): metrics, logs and traces
 - [CI insights](docs/ci-insights.md): tracked changes in CI speed
-- [Analyst](docs/analyst.md): an agent that studies one project
-- [Inbox](docs/inbox.md) covers findings, CI insights, grades and checks after a deploy.
-- [Integrations](docs/integrations.md): the database, GitHub and website that such an agent may read
+- [Inbox](docs/inbox.md) covers CI insights, grades and checks after a merge.
 - [Agent guide](AGENTS.md): how to change garimpo itself

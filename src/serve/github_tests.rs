@@ -133,6 +133,14 @@ struct MockGithubRepo {
     archived: bool,
 }
 
+#[derive(Debug, Clone)]
+struct MockCheckRun {
+    id: i64,
+    name: String,
+    head_sha: String,
+    external_id: Option<String>,
+}
+
 struct MockGithubState {
     queued_response: tokio::sync::Mutex<()>,
     in_progress_response: tokio::sync::Mutex<()>,
@@ -146,11 +154,13 @@ struct MockGithubState {
     rate_limit_repo_lookup: std::sync::atomic::AtomicBool,
     token_per_installation: std::sync::atomic::AtomicBool,
     fail_first_check_run_create: std::sync::atomic::AtomicBool,
+    timeout_first_check_run_create_after_creating: std::sync::atomic::AtomicBool,
     fail_first_clone_token: std::sync::atomic::AtomicBool,
     fail_first_contents_fetch: std::sync::atomic::AtomicBool,
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    created_check_runs: tokio::sync::Mutex<Vec<MockCheckRun>>,
     open_pulls: tokio::sync::Mutex<Vec<serde_json::Value>>,
     pull_request_labels: tokio::sync::Mutex<std::collections::BTreeMap<u64, Vec<String>>>,
     hook: webhook_recovery::MockHook,
@@ -177,11 +187,15 @@ impl MockGithubState {
             rate_limit_repo_lookup: std::sync::atomic::AtomicBool::new(false),
             token_per_installation: std::sync::atomic::AtomicBool::new(false),
             fail_first_check_run_create: std::sync::atomic::AtomicBool::new(fail_first_create),
+            timeout_first_check_run_create_after_creating: std::sync::atomic::AtomicBool::new(
+                false,
+            ),
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
             fail_first_contents_fetch: std::sync::atomic::AtomicBool::new(false),
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            created_check_runs: tokio::sync::Mutex::new(Vec::new()),
             open_pulls: tokio::sync::Mutex::new(Vec::new()),
             pull_request_labels: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
             hook: webhook_recovery::MockHook::default(),
@@ -509,6 +523,52 @@ async fn mock_github_handler(
             .into_response();
     }
 
+    if method == axum::http::Method::GET
+        && let Some(rest) = path.strip_prefix("/repos/")
+        && let Some((_, commit_part)) = rest.split_once("/commits/")
+        && let Some(head_sha) = commit_part.strip_suffix("/check-runs")
+    {
+        if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                auth.starts_with("Bearer ghs_checks_token_inst_"),
+                "unexpected check-runs auth header: {auth}"
+            );
+        } else {
+            assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
+        }
+        let check_name = uri.query().and_then(|query| {
+            query.split('&').find_map(|pair| {
+                pair.strip_prefix("check_name=").map(|encoded| {
+                    encoded.replace("%20", " ").replace("%2F", "/").replace("%2f", "/")
+                })
+            })
+        });
+        let matching: Vec<serde_json::Value> = state
+            .created_check_runs
+            .lock()
+            .await
+            .iter()
+            .filter(|run| {
+                run.head_sha == head_sha
+                    && check_name.as_deref().is_none_or(|wanted| run.name == wanted)
+            })
+            .map(|run| {
+                serde_json::json!({
+                    "id": run.id,
+                    "external_id": run.external_id,
+                })
+            })
+            .collect();
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "total_count": matching.len(),
+                "check_runs": matching,
+            })),
+        )
+            .into_response();
+    }
+
     if method == axum::http::Method::POST && path.ends_with("/check-runs") {
         if state.token_per_installation.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
@@ -529,6 +589,18 @@ async fn mock_github_handler(
             drop(tokio::time::timeout(WAIT_MAX, state.queued_response.lock()).await.unwrap());
         }
         let id = state.next_check_run_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        state.created_check_runs.lock().await.push(MockCheckRun {
+            id,
+            name: parsed["name"].as_str().unwrap_or_default().to_owned(),
+            head_sha: parsed["head_sha"].as_str().unwrap_or_default().to_owned(),
+            external_id: parsed["external_id"].as_str().map(ToOwned::to_owned),
+        });
+        if state
+            .timeout_first_check_run_create_after_creating
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+        }
         return (axum::http::StatusCode::CREATED, axum::Json(serde_json::json!({ "id": id })))
             .into_response();
     }
@@ -672,21 +744,11 @@ impl WalkingHarness {
             accessible_repo_lister: Some(lister),
             repo_file_fetcher: Some(fetcher),
             issue_opener: Some(opener),
-            data_source_connector: std::sync::Arc::new(
-                garimpo::data_sources::GrafanaConnector::new(
-                    garimpo::github::client::SharedTls::default(),
-                ),
-            ),
-            signal_reader: None,
-            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
-            grafana_webhook_secret: None,
-            sentinel_config: None,
-            sentinel_sweeper: None,
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
@@ -713,7 +775,6 @@ impl WalkingHarness {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
             notifications: None,
-            sentinel: None,
         };
 
         let mut tasks = stop::Tasks::new();
@@ -883,6 +944,18 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
     )
     .await
     .unwrap();
+    for (id, trigger_event) in [(5, "idle"), (6, "schedule"), (7, "manual")] {
+        db.execute(
+            "INSERT INTO runs \
+             (public_id, project_id, trigger_event, ref_name, head_sha, actor, state, version, \
+              created_at, started_at, finished_at, updated_at) \
+             VALUES ($1::text::uuid, $2, $3::text::run_trigger_event, 'refs/heads/stable', \
+                     repeat('a', 40), 'alice', 'failed', 1, now(), now(), now(), now())",
+            &[&format!("018f0000-0000-7000-8000-{id:012}"), &public.id, &trigger_event],
+        )
+        .await
+        .unwrap();
+    }
 
     for path in [
         "/badges/demo.svg",
@@ -896,7 +969,20 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
         assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
         assert_eq!(headers["x-content-type-options"], "nosniff");
         let svg = String::from_utf8(body).unwrap();
-        assert!(svg.contains("<title>build: passing</title>"), "{svg}");
+        assert!(svg.contains("<title>garimpo: passing</title>"), "{svg}");
+    }
+    let path = "/badges/demo.svg?label=ci%20%26%20cd";
+    let (status, get_headers, body) =
+        send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    let svg = String::from_utf8(body).unwrap();
+    assert!(svg.contains("<title>ci &amp; cd: passing</title>"), "{svg}");
+    let (status, head_headers, body) =
+        send_with_headers(addr, http::Method::HEAD, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(body, Vec::<u8>::new());
+    for name in ["content-type", "content-length", "cache-control", "x-content-type-options"] {
+        assert_eq!(head_headers[name], get_headers[name], "{name}");
     }
 
     let (status, headers, missing_body) =
@@ -910,28 +996,117 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
         "/badges/%FF.svg",
         "/badges/!.svg",
         "/badges/demo/extra.svg",
+        "/badges/missing/fuzz.svg",
+        "/badges/secret/fuzz.svg",
+        "/badges/!/fuzz.svg",
     ] {
         let (status, headers, body) =
             send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
         assert_eq!(status, http::StatusCode::NOT_FOUND, "{path}");
         assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL, "{path}");
         assert_eq!(body, missing_body, "{path}");
+        let (status, _) = send_http(addr, http::Method::HEAD, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::NOT_FOUND, "{path}");
     }
     harness.close_badges.close();
-    let (status, headers, _) =
-        send_with_headers(addr, http::Method::GET, "/badges/demo.svg", &[], Vec::new()).await;
-    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
-
-    for method in [http::Method::POST, http::Method::HEAD] {
-        let (status, _) = send_http(addr, method, "/badges/demo.svg", &[], Vec::new()).await;
-        assert_eq!(status, http::StatusCode::METHOD_NOT_ALLOWED);
+    for path in ["/badges/demo.svg", "/badges/demo/fuzz.svg"] {
+        let (status, headers, _) =
+            send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL, "{path}");
+        let (status, _) = send_http(addr, http::Method::POST, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        for method in [http::Method::GET, http::Method::HEAD] {
+            let (status, _) = send_http(addr, method, path, &[], vec![1]).await;
+            assert_eq!(status, http::StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
     }
-    let (status, _) = send_http(addr, http::Method::GET, "/badges/demo.svg", &[], vec![1]).await;
-    assert_eq!(status, http::StatusCode::PAYLOAD_TOO_LARGE);
     let (status, _) =
         send_http(addr, http::Method::POST, "/webhooks/grafana", &[], Vec::new()).await;
     assert_eq!(status, http::StatusCode::NOT_FOUND);
+}
+
+async fn fuzz_badge_title(addr: std::net::SocketAddr) -> String {
+    let path = "/badges/demo/fuzz.svg";
+    let (status, headers, body) =
+        send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(headers["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    let svg = String::from_utf8(body).unwrap();
+    let (_, rest) = svg.split_once("<title>").unwrap();
+    let (title, _) = rest.split_once("</title>").unwrap();
+    title.to_owned()
+}
+
+#[tokio::test]
+async fn webhook_fuzz_badge_shows_the_worst_latest_result_of_the_enabled_targets() {
+    let harness = WalkingHarness::start(false).await;
+    let addr = harness.webhook_addr;
+    let project =
+        super::rest_tests::upsert_badge_project(&harness.grpc_url, "demo", 91001, false, "stable")
+            .await;
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let mut targets = Vec::new();
+    for (name, enabled) in [("parser", true), ("codec", true), ("retired", false)] {
+        let row = db
+            .query_one(
+                "INSERT INTO targets \
+                 (public_id, project_id, name, kind, cpu_millicores, memory_mib, \
+                  default_duration_seconds, enabled, created_at, updated_at) \
+                 VALUES (uuidv7(), $1, $2::text::target_name, 'fuzz', 1000, 512, 60, $3, \
+                         now(), now()) \
+                 RETURNING id",
+                &[&project.id, &name, &enabled],
+            )
+            .await
+            .unwrap();
+        targets.push(row.get::<_, i64>(0));
+    }
+    let [parser, codec, retired] = targets[..] else {
+        unreachable!("three targets were inserted");
+    };
+    let mut run_number = 0;
+    let mut fuzzed = async |target: i64, branch: &str, state: &str| {
+        run_number += 1;
+        let public_id = format!("018f0000-0000-7000-8000-{run_number:012}");
+        let ref_name = format!("refs/heads/{branch}");
+        super::rest_tests::insert_run(&db, project.id, &public_id, &ref_name, "pending").await;
+        db.execute(
+            "INSERT INTO jobs \
+             (public_id, run_id, target_id, name, kind, depends_on, required_arch, \
+              required_labels, spec_json, state, attempt, max_attempts, lease_id, summary_json, \
+              created_at, finished_at, updated_at) \
+             SELECT uuidv7(), id, $2, 'fuzz:target', 'fuzz', '{}', 'x86_64', '{}', '{}', \
+                    $3::text::job_state, 0, 1, 0, '{}', now(), \
+                    CASE WHEN $3::text = 'queued' THEN NULL ELSE now() END, now() \
+               FROM runs WHERE public_id = $1::text::uuid",
+            &[&public_id, &target, &state],
+        )
+        .await
+        .unwrap();
+    };
+
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: unknown");
+    fuzzed(retired, "stable", "cancelled").await;
+    fuzzed(parser, "other", "cancelled").await;
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: unknown");
+    fuzzed(parser, "stable", "queued").await;
+    fuzzed(codec, "stable", "cancelled").await;
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: pending");
+    fuzzed(parser, "stable", "cancelled").await;
+    assert_eq!(fuzz_badge_title(addr).await, "garimpo fuzz: cancelled");
+
+    let path = "/badges/demo/fuzz.svg?label=fuzzing";
+    let (status, body) = send_http(addr, http::Method::GET, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert!(String::from_utf8(body).unwrap().contains("<title>fuzzing: cancelled</title>"));
+    let (status, body) = send_http(addr, http::Method::HEAD, path, &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(body, Vec::<u8>::new());
 }
 
 #[tokio::test]
@@ -1403,7 +1578,6 @@ async fn deliver_from_another_reporter(
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
         notifications: None,
-        sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
     Box::pin(database::within(
@@ -5744,6 +5918,12 @@ async fn spawn_test_worker(
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: nix_eval_jobs_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -6872,6 +7052,12 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         job_timeout: std::time::Duration::from_mins(1),
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: eval_script.display().to_string(),
+        nix_cores: None,
+        nix_max_jobs: None,
+        cache_url: None,
+        bind_interface: None,
+        bind_address: None,
+        caffeinate_per_job: None,
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
@@ -6898,7 +7084,14 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         let check_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
                 && req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("success")
-                && req.body["output"]["title"].as_str() == Some("garimpo / check: passed")
+                && req.body["output"]["title"].as_str()
+                    == Some("garimpo / check: passed (attempt 2/2)")
+                && req.body["output"]["summary"].as_str().is_some_and(|summary| {
+                    summary.contains(
+                        "- Attempt 1 on `homelab-restart` (infrastructure, given back by the \
+                         worker): `The worker stopped this step before it ended.`",
+                    )
+                })
         });
         let run_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
@@ -7466,11 +7659,18 @@ github_repo_id = 7003
     )
     .await
     .unwrap();
-    let features::projects::GetProjectOutcome::Found { project: elo_proj, targets: elo_targets } =
-        elo
+    let features::projects::GetProjectOutcome::Found {
+        project: elo_proj,
+        targets: elo_targets,
+        admissibility,
+    } = elo
     else {
         panic!("expected elo project");
     };
+    assert_eq!(admissibility.len(), elo_targets.len());
+    for target in &elo_targets {
+        assert_eq!(admissibility[&target.id], features::batch::BatchTargetAdmissibility::Unknown);
+    }
     assert_eq!(elo_proj.config_sync_error, None);
     assert_eq!(elo_proj.config_sync_error_at, None);
     let elo_names: std::collections::BTreeSet<&str> =
@@ -7491,7 +7691,7 @@ github_repo_id = 7003
         )
         .await
         .unwrap();
-        let features::projects::GetProjectOutcome::Found { project, targets } = found else {
+        let features::projects::GetProjectOutcome::Found { project, targets, .. } = found else {
             panic!("expected {slug} project");
         };
         assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");
@@ -8149,7 +8349,6 @@ async fn prepare_config_sync(
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
         notifications: None,
-        sentinel: None,
     };
     Box::pin(database::within(
         features::github::SyncProjectConfig::TRANSACTIONS,
@@ -9732,4 +9931,130 @@ async fn push_webhook_with_skip_ci_directive_is_ignored_and_logged() {
         Some("commit message skip-ci directive"),
     );
     assert_eq!(recorded.get::<_, Option<i64>>(4), None);
+}
+
+#[tokio::test]
+async fn check_run_retry_after_timeout_reconciles_existing_check_run_by_external_id() {
+    let harness = WalkingHarness::start(false).await;
+    harness
+        .mock_state
+        .timeout_first_check_run_create_after_creating
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+
+    let head_sha = "c".repeat(40);
+    let body = push_payload(REPO_ID, "lorenzolfm", "main", &head_sha);
+    let signature = sign_webhook(WEBHOOK_SECRET, &body);
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-reconcile-timeout"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &signature),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded
+                .iter()
+                .any(|req| req.method == "PATCH" && req.path.ends_with("/check-runs/9000"))
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let recorded = harness.mock_state.recorded().await;
+    let eval_posts: Vec<_> = recorded
+        .iter()
+        .filter(|req| {
+            req.method == "POST"
+                && req.path.ends_with("/check-runs")
+                && req.body["name"] == "garimpo / nix-eval"
+        })
+        .collect();
+    let list_path = format!("/repos/lorenzolfm/garimpo/commits/{head_sha}/check-runs");
+    let lists: Vec<_> =
+        recorded.iter().filter(|req| req.method == "GET" && req.path == list_path).collect();
+    let patches: Vec<_> = recorded
+        .iter()
+        .filter(|req| req.method == "PATCH" && req.path.ends_with("/check-runs/9000"))
+        .collect();
+    assert_eq!(eval_posts.len(), 1, "expected only one POST for nix-eval: {eval_posts:?}");
+    assert!(!lists.is_empty(), "expected GET commits/{{sha}}/check-runs on retry");
+    assert_eq!(patches.len(), 1, "expected PATCH on recovered check run 9000: {patches:?}");
+    let created_eval_count = harness
+        .mock_state
+        .created_check_runs
+        .lock()
+        .await
+        .iter()
+        .filter(|run| run.name == "garimpo / nix-eval")
+        .count();
+    assert_eq!(created_eval_count, 1);
+}
+
+#[tokio::test]
+async fn in_progress_reconciles_existing_check_run_after_queued_timeout_and_skip() {
+    let harness = WalkingHarness::start(false).await;
+    harness
+        .mock_state
+        .timeout_first_check_run_create_after_creating
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let head_sha = "d".repeat(40);
+    let accepted = push_commit(&harness, "main", &head_sha).await;
+    let job_id = accepted["job_id"].as_i64().unwrap();
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            if !harness.mock_state.created_check_runs.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    tokio::time::timeout(WAIT_MAX * 2, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            if recorded.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.path.ends_with("/check-runs/9000")
+                    && req.body["status"] == "in_progress"
+            }) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let created_eval_count = harness
+        .mock_state
+        .created_check_runs
+        .lock()
+        .await
+        .iter()
+        .filter(|run| run.name == "garimpo / nix-eval")
+        .count();
+    assert_eq!(created_eval_count, 1);
 }

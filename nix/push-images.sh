@@ -33,6 +33,23 @@ copy_image() {
     copy --quiet --retry-times 3 "$@" >&2
 }
 
+tag_pushed_image() {
+  local name="$1" digest="$2" tag="$3" pause
+  for pause in 1 2 4 8 16 0; do
+    if copy_image --preserve-digests \
+      "docker://$registry/$name@$digest" "docker://$registry/$name:$tag" \
+      2>"$work/refusal-$name"; then
+      return
+    fi
+    cat "$work/refusal-$name" >&2
+    if [ "$pause" -eq 0 ] || ! grep --quiet 'manifest unknown' "$work/refusal-$name"; then
+      return 1
+    fi
+    echo "ghcr.io doesn't show $name@$digest yet: trying again in ${pause}s" >&2
+    sleep "$pause"
+  done
+}
+
 push_image() {
   local name="$1" digest
   copy_image --digestfile "$work/digest-$name" \
@@ -41,8 +58,7 @@ push_image() {
   if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     stop "skopeo gave no digest for $name: $digest"
   fi
-  copy_image --preserve-digests \
-    "docker://$registry/$name@$digest" "docker://$registry/$name:$sha"
+  tag_pushed_image "$name" "$digest" "$sha"
   echo "pushed $registry/$name:$sha@$digest"
 }
 
@@ -75,8 +91,7 @@ push_images() {
     return
   fi
   for name in "${!digests[@]}"; do
-    copy_image --preserve-digests \
-      "docker://$registry/$name@${digests[$name]}" "docker://$registry/$name:main"
+    tag_pushed_image "$name" "${digests[$name]}" main
   done
 }
 

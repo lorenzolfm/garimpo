@@ -544,6 +544,87 @@ async fn a_slot_counts_by_what_its_run_left_unless_a_person_cancelled_it() -> Te
 }
 
 #[tokio::test]
+async fn mutation_incomplete_counts_as_failed_and_stale_schedules_are_reported() -> TestResult {
+    let ci = Ci::new().await?;
+    let garimpo = ci.project("garimpo").await?;
+    let elo = ci.project("elo").await?;
+    let insert_schedule = async |project: i64,
+                                 kind: &str,
+                                 unit: &str,
+                                 enabled: bool,
+                                 created_days_ago: i32|
+           -> Result<i64, tokio_postgres::Error> {
+        let row = ci
+            .client
+            .query_one(
+                "INSERT INTO schedules (
+                   public_id, project_id, kind, capacity_unit, days_of_week, start_minute_of_day,
+                   time_zone, duration_seconds, enabled, shard_count, next_shard, created_at,
+                   updated_at
+                 ) VALUES (
+                   uuidv7(), $1, $2::text::batch_kind, $3::text::capacity_unit_id, 127, 60, 'UTC',
+                   3600, $4, CASE WHEN $2 = 'mutation' THEN 7::mutation_shard_count END,
+                   CASE WHEN $2 = 'mutation' THEN 0::mutation_shard_index END,
+                   now() - make_interval(days => $5), now() - make_interval(days => $5)
+                 ) RETURNING id",
+                &[&project, &kind, &unit, &enabled, &created_days_ago],
+            )
+            .await?;
+        Ok(row.get(0))
+    };
+    let active_mutation = insert_schedule(elo, "mutation", "unit-elo", true, 30).await?;
+    let stale_mutation = insert_schedule(garimpo, "mutation", "unit-garimpo", true, 30).await?;
+    let _new_mutation = insert_schedule(garimpo, "mutation", "unit-new", true, 27).await?;
+    let _disabled_mutation =
+        insert_schedule(garimpo, "mutation", "unit-disabled", false, 30).await?;
+    let _stale_fuzz = insert_schedule(garimpo, "fuzz", "unit-fuzz", true, 30).await?;
+
+    let incomplete_run = ci.run(elo, ("schedule", "main", "succeeded"), 24 * 60).await?;
+    ci.job(incomplete_run, "mutation:elo", ("mutation", "{}", "incomplete"), (24 * 60, 30)).await?;
+    let clean_run = ci.run(elo, ("schedule", "main", "succeeded"), 48 * 60).await?;
+    ci.job(clean_run, "mutation:elo", ("mutation", "{}", "succeeded"), (48 * 60, 30)).await?;
+
+    for (days_ago, run) in [(1_i32, incomplete_run), (2_i32, clean_run)] {
+        ci.client
+            .execute(
+                "INSERT INTO slots (
+                   public_id, schedule_id, schedule_date, project_id, kind, capacity_unit,
+                   starts_at, ends_at, status, run_id, created_at, updated_at
+                 ) VALUES (
+                   uuidv7(), $1, current_date - $3::int, $2, 'mutation', 'unit-elo',
+                   now() - make_interval(days => $3),
+                   now() - make_interval(days => $3, hours => -1),
+                   'completed'::slot_status, $4, now() - INTERVAL '30 days', now()
+                 )",
+                &[&active_mutation, &elo, &days_ago, &run],
+            )
+            .await?;
+    }
+
+    let (ended, stale) = ci
+        .read(async |connection| {
+            Ok((
+                database::queries::delivery::list_ended_scheduled_slots(connection).await?,
+                database::queries::delivery::list_stale_mutation_schedules(connection).await?,
+            ))
+        })
+        .await?;
+    let results: Vec<database::queries::delivery::SlotResult> =
+        ended.iter().map(|slot| slot.result).collect();
+    assert_eq!(
+        results,
+        [
+            database::queries::delivery::SlotResult::Failed,
+            database::queries::delivery::SlotResult::Worked,
+        ],
+    );
+    let stale_ids: Vec<(i64, &str)> =
+        stale.iter().map(|row| (*row.schedule_id, row.project_slug.as_str())).collect();
+    assert_eq!(stale_ids, [(stale_mutation, "garimpo")]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_heartbeat_dates_the_build_from_when_the_worker_first_reported_it() -> TestResult {
     let ci = Ci::new().await?;
     let id = database::types::WorkerId::try_from(ci.worker)?;

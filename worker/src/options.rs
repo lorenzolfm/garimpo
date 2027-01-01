@@ -8,6 +8,14 @@ pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1
 pub const JOB_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_hours(3);
 pub const JOB_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 pub const MAX_CONCURRENCY_MAX: u16 = 256;
+pub const NIX_CORES_MAX: u32 = 256;
+pub const NIX_MAX_JOBS_MAX: u32 = 256;
+pub const BIND_INTERFACE_LEN_MAX: usize = 15;
+pub const ENV_NIX_CORES: &str = "GARIMPO_WORKER_NIX_CORES";
+pub const ENV_NIX_MAX_JOBS: &str = "GARIMPO_WORKER_NIX_MAX_JOBS";
+pub const ENV_CACHE_URL: &str = "GARIMPO_WORKER_CACHE_URL";
+pub const ENV_BIND_INTERFACE: &str = "GARIMPO_WORKER_BIND_INTERFACE";
+pub const ENV_BIND_ADDRESS: &str = "GARIMPO_WORKER_BIND_ADDRESS";
 pub const BUDGET_CORES_MILLICORES_MIN: u32 = 1_000;
 pub const BUDGET_CORES_MILLICORES_MAX: u32 = 256_000;
 pub const BUDGET_MEMORY_MIB_MIN: u32 = 256;
@@ -95,6 +103,12 @@ pub struct RunOptions {
     pub job_timeout: std::time::Duration,
     pub nix_binary: String,
     pub nix_eval_jobs_binary: String,
+    pub nix_cores: Option<std::num::NonZeroU32>,
+    pub nix_max_jobs: Option<std::num::NonZeroU32>,
+    pub cache_url: Option<crate::machines::CacheOrigin>,
+    pub bind_interface: Option<String>,
+    pub bind_address: Option<std::net::IpAddr>,
+    pub caffeinate_per_job: Option<std::path::PathBuf>,
     pub memory_ceiling_mib: std::num::NonZeroU32,
     pub ci_slot_memory_mib: std::num::NonZeroU32,
     pub batch: Option<BatchConfig>,
@@ -153,6 +167,12 @@ struct Given {
     job_timeout_secs: Option<String>,
     nix_binary: Option<String>,
     nix_eval_jobs_binary: Option<String>,
+    nix_cores: Option<String>,
+    nix_max_jobs: Option<String>,
+    cache_url: Option<String>,
+    bind_interface: Option<String>,
+    bind_address: Option<String>,
+    caffeinate_per_job: Option<String>,
     memory_ceiling_mib: Option<String>,
     ci_slot_memory_mib: Option<String>,
     batch_backend: Option<String>,
@@ -227,6 +247,19 @@ impl RunOptions {
     }
 
     pub fn parse(arguments: Vec<String>) -> Result<Self, OptionError> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "worker CLI options fall back to GARIMPO_WORKER_* runtime env vars"
+        )]
+        let env =
+            |key: &str| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned());
+        Self::parse_with_env(arguments, env)
+    }
+
+    pub fn parse_with_env(
+        arguments: Vec<String>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, OptionError> {
         let mut given = Given::default();
         let mut iter = arguments.into_iter();
         while let Some(flag) = iter.next() {
@@ -244,6 +277,12 @@ impl RunOptions {
                 "--job-timeout-secs" => "--job-timeout-secs",
                 "--nix-binary" => "--nix-binary",
                 "--nix-eval-jobs" => "--nix-eval-jobs",
+                "--nix-cores" => "--nix-cores",
+                "--nix-max-jobs" => "--nix-max-jobs",
+                "--cache-url" => "--cache-url",
+                "--bind-interface" => "--bind-interface",
+                "--bind-address" => "--bind-address",
+                "--caffeinate-per-job" => "--caffeinate-per-job",
                 "--memory-ceiling-mib" => "--memory-ceiling-mib",
                 "--ci-slot-memory-mib" => "--ci-slot-memory-mib",
                 "--batch-backend" => "--batch-backend",
@@ -291,6 +330,12 @@ impl RunOptions {
                 "--job-timeout-secs" => set_once(&mut given.job_timeout_secs, name, value)?,
                 "--nix-binary" => set_once(&mut given.nix_binary, name, value)?,
                 "--nix-eval-jobs" => set_once(&mut given.nix_eval_jobs_binary, name, value)?,
+                "--nix-cores" => set_once(&mut given.nix_cores, name, value)?,
+                "--nix-max-jobs" => set_once(&mut given.nix_max_jobs, name, value)?,
+                "--cache-url" => set_once(&mut given.cache_url, name, value)?,
+                "--bind-interface" => set_once(&mut given.bind_interface, name, value)?,
+                "--bind-address" => set_once(&mut given.bind_address, name, value)?,
+                "--caffeinate-per-job" => set_once(&mut given.caffeinate_per_job, name, value)?,
                 "--memory-ceiling-mib" => set_once(&mut given.memory_ceiling_mib, name, value)?,
                 "--ci-slot-memory-mib" => set_once(&mut given.ci_slot_memory_mib, name, value)?,
                 "--batch-backend" => set_once(&mut given.batch_backend, name, value)?,
@@ -348,10 +393,13 @@ impl RunOptions {
                 _ => unreachable!("{name} is matched above"),
             }
         }
-        Self::from_given(given)
+        Self::from_given(given, &env)
     }
 
-    fn from_given(given: Given) -> Result<Self, OptionError> {
+    fn from_given(
+        given: Given,
+        env: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, OptionError> {
         let server = given.server.ok_or(OptionError::Missing("--server"))?;
         if server.starts_with("https://") {
             return Err(OptionError::Invalid {
@@ -470,6 +518,58 @@ impl RunOptions {
             },
             Some(raw) => raw,
         };
+        let env_unless_empty = |key: &str| env(key).filter(|value| !value.is_empty());
+        let nix_cores = given
+            .nix_cores
+            .or_else(|| env_unless_empty(ENV_NIX_CORES))
+            .map(|raw| {
+                raw.parse::<std::num::NonZeroU32>()
+                    .ok()
+                    .filter(|value| value.get() <= NIX_CORES_MAX)
+                    .ok_or(OptionError::Invalid {
+                        flag: "--nix-cores",
+                        reason: "must be a whole number in 1..=256",
+                    })
+            })
+            .transpose()?;
+        let nix_max_jobs = given
+            .nix_max_jobs
+            .or_else(|| env_unless_empty(ENV_NIX_MAX_JOBS))
+            .map(|raw| {
+                raw.parse::<std::num::NonZeroU32>()
+                    .ok()
+                    .filter(|value| value.get() <= NIX_MAX_JOBS_MAX)
+                    .ok_or(OptionError::Invalid {
+                        flag: "--nix-max-jobs",
+                        reason: "must be a whole number in 1..=256",
+                    })
+            })
+            .transpose()?;
+        let cache_url = given
+            .cache_url
+            .or_else(|| env_unless_empty(ENV_CACHE_URL))
+            .map(|raw| {
+                crate::machines::CacheOrigin::parse(&raw).ok_or(OptionError::Invalid {
+                    flag: "--cache-url",
+                    reason: "must be an http:// or https:// origin without credentials, path, \
+                             query, or fragment",
+                })
+            })
+            .transpose()?;
+        let bind_interface = given
+            .bind_interface
+            .or_else(|| env(ENV_BIND_INTERFACE))
+            .map(|raw| parse_bind_interface("--bind-interface", raw))
+            .transpose()?;
+        let bind_address = given
+            .bind_address
+            .or_else(|| env(ENV_BIND_ADDRESS))
+            .map(|raw| parse_bind_address("--bind-address", &raw))
+            .transpose()?;
+        let caffeinate_per_job = given
+            .caffeinate_per_job
+            .map(|raw| absolute_path("--caffeinate-per-job", raw))
+            .transpose()?;
         let memory_ceiling_mib = match given.memory_ceiling_mib {
             None => crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
             Some(raw) => raw
@@ -575,6 +675,12 @@ impl RunOptions {
             job_timeout,
             nix_binary,
             nix_eval_jobs_binary,
+            nix_cores,
+            nix_max_jobs,
+            cache_url,
+            bind_interface,
+            bind_address,
+            caffeinate_per_job,
             memory_ceiling_mib,
             ci_slot_memory_mib,
             batch,
@@ -588,6 +694,37 @@ impl RunOptions {
             pause_file,
         })
     }
+}
+
+fn parse_bind_interface(flag: &'static str, raw: String) -> Result<String, OptionError> {
+    let bytes = raw.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= BIND_INTERFACE_LEN_MAX
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    if !valid {
+        return Err(OptionError::Invalid {
+            flag,
+            reason: "must be 1..=15 ASCII characters matching [A-Za-z0-9_][A-Za-z0-9._-]*",
+        });
+    }
+    Ok(raw)
+}
+
+fn parse_bind_address(flag: &'static str, raw: &str) -> Result<std::net::IpAddr, OptionError> {
+    let ip: std::net::IpAddr = raw.parse().map_err(|_| OptionError::Invalid {
+        flag,
+        reason: "must be a valid local IPv4 or IPv6 address",
+    })?;
+    if ip.is_unspecified() {
+        return Err(OptionError::Invalid {
+            flag,
+            reason: "must be a concrete local IP address, not 0.0.0.0 or ::",
+        });
+    }
+    Ok(ip)
 }
 
 fn parse_pressure(values: &[String]) -> Result<crate::pressure::Thresholds, OptionError> {
@@ -1518,5 +1655,156 @@ mod tests {
             assert!(run(refused).is_err(), "{refused:?}");
         }
         assert!(run(&["--label", "deploy"]).unwrap().is_deploy_worker());
+    }
+
+    #[test]
+    fn parses_workstation_nix_limits_cache_url_bind_and_caffeinate_with_env_fallbacks() {
+        let parse_env = |extra: &[&str], vars: &[(&str, &str)]| {
+            let args: Vec<String> =
+                [&REQUIRED[..], extra].concat().into_iter().map(str::to_owned).collect();
+            let map: std::collections::BTreeMap<&str, &str> = vars.iter().copied().collect();
+            crate::options::RunOptions::parse_with_env(args, move |key| {
+                map.get(key).map(|value| (*value).to_owned())
+            })
+        };
+
+        let defaults = parse_env(&[], &[]).unwrap();
+        assert_eq!(defaults.nix_cores, None);
+        assert_eq!(defaults.nix_max_jobs, None);
+        assert_eq!(defaults.cache_url, None);
+        assert_eq!(defaults.bind_interface, None);
+        assert_eq!(defaults.bind_address, None);
+        assert_eq!(defaults.caffeinate_per_job, None);
+
+        let from_env = parse_env(
+            &[],
+            &[
+                (crate::options::ENV_NIX_CORES, "4"),
+                (crate::options::ENV_NIX_MAX_JOBS, "2"),
+                (crate::options::ENV_CACHE_URL, "https://cache.tail.ts.net/"),
+                (crate::options::ENV_BIND_INTERFACE, "utun4"),
+                (crate::options::ENV_BIND_ADDRESS, "100.64.0.10"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(from_env.nix_cores, std::num::NonZeroU32::new(4));
+        assert_eq!(from_env.nix_max_jobs, std::num::NonZeroU32::new(2));
+        assert_eq!(
+            from_env.cache_url.as_ref().map(crate::machines::CacheOrigin::as_str),
+            Some("https://cache.tail.ts.net")
+        );
+        assert_eq!(from_env.bind_interface.as_deref(), Some("utun4"));
+        assert_eq!(
+            from_env.bind_address,
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(100, 64, 0, 10)))
+        );
+
+        let cli_overrides = parse_env(
+            &[
+                "--nix-cores",
+                "6",
+                "--nix-max-jobs",
+                "3",
+                "--cache-url",
+                "http://[::1]:8083/",
+                "--bind-interface",
+                "tailscale0",
+                "--bind-address",
+                "::1",
+                "--caffeinate-per-job",
+                "/usr/bin/caffeinate",
+            ],
+            &[
+                (crate::options::ENV_NIX_CORES, "2"),
+                (crate::options::ENV_NIX_MAX_JOBS, "1"),
+                (crate::options::ENV_CACHE_URL, "https://ignored.example"),
+                (crate::options::ENV_BIND_INTERFACE, "utun0"),
+                (crate::options::ENV_BIND_ADDRESS, "127.0.0.1"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(cli_overrides.nix_cores, std::num::NonZeroU32::new(6));
+        assert_eq!(cli_overrides.nix_max_jobs, std::num::NonZeroU32::new(3));
+        assert_eq!(
+            cli_overrides.cache_url.as_ref().map(crate::machines::CacheOrigin::as_str),
+            Some("http://[::1]:8083")
+        );
+        assert_eq!(cli_overrides.bind_interface.as_deref(), Some("tailscale0"));
+        assert_eq!(
+            cli_overrides.bind_address,
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+        );
+        assert_eq!(
+            cli_overrides.caffeinate_per_job,
+            Some(std::path::PathBuf::from("/usr/bin/caffeinate"))
+        );
+
+        let empty_env = parse_env(
+            &[],
+            &[
+                (crate::options::ENV_NIX_CORES, ""),
+                (crate::options::ENV_NIX_MAX_JOBS, ""),
+                (crate::options::ENV_CACHE_URL, ""),
+            ],
+        )
+        .unwrap();
+        assert_eq!(empty_env.nix_cores, None);
+        assert_eq!(empty_env.nix_max_jobs, None);
+        assert_eq!(empty_env.cache_url, None);
+
+        for (variable, flag) in [
+            (crate::options::ENV_BIND_INTERFACE, "--bind-interface"),
+            (crate::options::ENV_BIND_ADDRESS, "--bind-address"),
+        ] {
+            for unresolved in ["", "\u{fffd}"] {
+                let refused = parse_env(&[], &[(variable, unresolved)]).unwrap_err();
+                assert!(
+                    matches!(refused, crate::options::OptionError::Invalid { flag: at, .. }
+                        if at == flag),
+                    "{variable}={unresolved:?}: {refused}"
+                );
+            }
+        }
+
+        for invalid in [
+            &["--nix-cores", "0"][..],
+            &["--nix-cores", "257"][..],
+            &["--nix-cores", "four"][..],
+            &["--nix-max-jobs", "0"][..],
+            &["--nix-max-jobs", "257"][..],
+            &["--cache-url", "ftp://cache.example"][..],
+            &["--cache-url", "https://user@cache.example"][..],
+            &["--cache-url", "https://cache.example/cache/main"][..],
+            &["--cache-url", "https://cache.example?foo=1"][..],
+            &["--cache-url", "https://cache.example#frag"][..],
+            &["--cache-url", "https://:8083"][..],
+            &["--cache-url", "https://cache.example:0"][..],
+            &["--bind-interface", ""][..],
+            &["--bind-interface", "this-interface-name-is-too-long"][..],
+            &["--bind-interface", "-bad"][..],
+            &["--bind-interface", "utun4/0"][..],
+            &["--bind-address", "not-an-ip"][..],
+            &["--bind-address", "0.0.0.0"][..],
+            &["--bind-address", "::"][..],
+            &["--caffeinate-per-job", "caffeinate"][..],
+        ] {
+            assert!(
+                matches!(parse_env(invalid, &[]), Err(crate::options::OptionError::Invalid { .. })),
+                "{invalid:?}"
+            );
+        }
+
+        assert!(matches!(
+            parse_env(&[], &[(crate::options::ENV_NIX_CORES, "0")]),
+            Err(crate::options::OptionError::Invalid { flag: "--nix-cores", .. })
+        ));
+        assert!(matches!(
+            parse_env(&[], &[(crate::options::ENV_CACHE_URL, "https://cache.example/path")]),
+            Err(crate::options::OptionError::Invalid { flag: "--cache-url", .. })
+        ));
+        assert!(matches!(
+            parse_env(&[], &[(crate::options::ENV_BIND_ADDRESS, "0.0.0.0")]),
+            Err(crate::options::OptionError::Invalid { flag: "--bind-address", .. })
+        ));
     }
 }

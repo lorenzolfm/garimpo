@@ -9,6 +9,7 @@ pub const JOBS_PER_RUN_MAX: u16 = 256;
 pub const ARTIFACTS_PER_QUERY_MAX: u16 = 500;
 pub const ARTIFACTS_PER_JOB_MAX: i64 = 64;
 pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = 16_777_216;
+pub const MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX: usize = 33_554_432;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
 pub const MUTATION_REPORT_JOBS_BATCH_MAX: u16 = JOBS_PER_RUN_MAX;
@@ -17,6 +18,18 @@ pub const STOPPED_MUTATION_FLUSH_GRACE: time::Duration = time::Duration::seconds
 
 const _: () = assert!(ARTIFACTS_PER_JOB_MAX > 0);
 const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
+const _: () = assert!(MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX >= ARTIFACT_PAYLOAD_BYTES_MAX);
+
+#[must_use]
+pub const fn artifact_payload_bytes_max(kind: crate::types::ArtifactKind) -> usize {
+    match kind {
+        crate::types::ArtifactKind::MutationReport => MUTATION_ARTIFACT_PAYLOAD_BYTES_MAX,
+        crate::types::ArtifactKind::Crash
+        | crate::types::ArtifactKind::CorpusSummary
+        | crate::types::ArtifactKind::JunitReport
+        | crate::types::ArtifactKind::StepArtifact => ARTIFACT_PAYLOAD_BYTES_MAX,
+    }
+}
 const _: () = assert!(STOPPED_MUTATION_FLUSH_GRACE.whole_seconds() > 0);
 const _: () = assert!(MUTATION_REPORT_JOBS_BATCH_MAX > 0);
 const _: () = assert!(MUTATION_REPORT_CHUNK_JOBS > 0);
@@ -577,7 +590,10 @@ pub async fn record_job_artifact_for_lease(
 ) -> Result<RecordJobArtifactOutcome, crate::Error> {
     assert!(input.metadata_json.is_object(), "artifact metadata_json must be a JSON object");
     if let Some(bytes) = payload {
-        assert!(bytes.len() <= ARTIFACT_PAYLOAD_BYTES_MAX, "artifact payload exceeds max bytes");
+        assert!(
+            bytes.len() <= artifact_payload_bytes_max(input.kind),
+            "artifact payload exceeds max bytes"
+        );
         assert_eq!(
             i64::try_from(bytes.len()).ok(),
             Some(*input.size_bytes),
@@ -873,7 +889,9 @@ pub async fn artifact_payload(
         .await?;
     if let Some(bytes) = payload.as_ref() {
         let len_i64 = i64::try_from(bytes.len()).ok();
-        if bytes.len() > ARTIFACT_PAYLOAD_BYTES_MAX || len_i64 != Some(*artifact.size_bytes) {
+        if bytes.len() > artifact_payload_bytes_max(artifact.kind)
+            || len_i64 != Some(*artifact.size_bytes)
+        {
             return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
                 format!(
                     "artifact {} payload length {} disagrees with size_bytes {}",
@@ -1375,50 +1393,6 @@ pub async fn mutation_report_payload_if_within(
         .filter(crate::schema::job_artifacts::size_bytes.le(max_bytes))
         .select(crate::schema::job_artifact_payloads::content)
         .load_at_most_one(connection)
-        .await
-}
-
-#[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs)]
-pub struct TargetOutcome {
-    pub run_id: crate::types::RunId,
-    pub state: crate::types::JobState,
-    #[diesel(select_expression = crate::schema::runs::public_id)]
-    pub run_public_id: crate::types::Uuidv7,
-    #[diesel(select_expression = crate::schema::runs::head_sha)]
-    pub head_sha: crate::types::Commit,
-}
-
-pub async fn has_crash_artifact(
-    connection: &mut crate::ReadConnection<'_>,
-    target_id: crate::types::TargetId,
-    run_ids: &[crate::types::RunId],
-) -> Result<bool, crate::Error> {
-    let crashes = crate::schema::job_artifacts::table
-        .inner_join(crate::schema::jobs::table)
-        .filter(crate::schema::jobs::target_id.eq(target_id))
-        .filter(crate::schema::jobs::run_id.eq_any(run_ids))
-        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::Crash));
-    diesel::select(diesel::dsl::exists(crashes)).load_one(connection).await
-}
-
-pub async fn recent_target_runs(
-    connection: &mut crate::ReadConnection<'_>,
-    target_id: crate::types::TargetId,
-    limit: std::num::NonZeroU16,
-) -> Result<Vec<TargetOutcome>, crate::Error> {
-    crate::schema::jobs::table
-        .inner_join(crate::schema::runs::table)
-        .filter(crate::schema::jobs::target_id.eq(target_id))
-        .filter(crate::schema::runs::finished_at.is_not_null())
-        .filter(crate::schema::jobs::finished_at.is_not_null())
-        .distinct_on(crate::schema::jobs::run_id)
-        .order((
-            crate::schema::jobs::run_id.desc(),
-            crate::schema::jobs::state.eq(crate::types::JobState::Failed).asc(),
-        ))
-        .select(TargetOutcome::as_select())
-        .load_up_to(connection, limit)
         .await
 }
 

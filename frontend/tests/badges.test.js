@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
-import { createServer } from "vite";
+import { createTestViteServer } from "./vite-server.js";
 
 /** @type {import("node:http").Server | undefined} */
 let mockRest;
@@ -90,11 +90,7 @@ before(async () => {
   process.env.GARIMPO_GRPC_URL = "127.0.0.1:1";
   process.env.GARIMPO_ADMIN_GRPC_URL = "127.0.0.1:1";
 
-  vite = await createServer({
-    server: { middlewareMode: true, hmr: false },
-    appType: "custom",
-    logLevel: "error",
-  });
+  vite = await createTestViteServer({ appType: "custom" });
   badges = /** @type {typeof import("../src/lib/badges")} */ (
     await vite.ssrLoadModule("/src/lib/badges.ts")
   );
@@ -125,11 +121,11 @@ describe("project status badge", () => {
   const hooks = "https://garimpo-hooks.lorenzo.sh";
   const rest = "http://localhost:8080";
 
-  it("uses the public listener and GitHub commits without REST or a query", () => {
+  it("uses the public listener and Garimpo attribution without REST or a query", () => {
     const src = hooks + "/badges/demo.svg";
     assert.deepEqual(badges.projectBadge(project, page, hooks + "/", undefined), {
       src,
-      markdown: `[![Build status](${src})](https://github.com/owner/repo/commits/release/v1)`,
+      markdown: `[![Garimpo CI](${src})](https://garimpo.lorenzo.sh)`,
     });
   });
 
@@ -150,8 +146,8 @@ describe("project status badge", () => {
     assert.ok(body.includes(`src="${hooks}/badges/demo.svg"`));
     assert.ok(body.includes("No fuzz targets synced yet."));
     assert.doesNotMatch(body, /undefined/);
-    const target = "https://github.com/owner/repo/commits/release/v1";
-    assert.ok(body.includes(`[![Build status](${hooks}/badges/demo.svg)](${target})`));
+    const target = "https://garimpo.lorenzo.sh";
+    assert.ok(body.includes(`[![Garimpo CI](${hooks}/badges/demo.svg)](${target})`));
     const hidden = render(component, { props: { data: { ...data, badge: null } } });
     assert.ok(hidden.body.includes("Recent runs"));
     assert.doesNotMatch(hidden.body, /status-badge-heading|<img|Copy Markdown/);
@@ -239,6 +235,15 @@ describe("public /badges/[slug] route", () => {
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     assert.equal(await response.text(), SAMPLE_SVG);
     assert.deepEqual(upstreamRequests, [{ url: "/badges/garimpo.svg?branch=main", method: "GET" }]);
+  });
+
+  it("forwards a custom label to REST and drops unknown parameters", async () => {
+    upstreamRequests.length = 0;
+    const response = await fetch(`${origin}/badges/garimpo.svg?label=ci%20%26%20cd&other=1`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(upstreamRequests, [
+      { url: "/badges/garimpo.svg?label=ci+%26+cd", method: "GET" },
+    ]);
   });
 
   it("keeps browser credentials out of REST and sandboxes SVG documents", async () => {

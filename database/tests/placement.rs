@@ -433,7 +433,7 @@ impl Fleet {
                 database::queries::ci_runs::create_webhook_run(connection, &input).await
             })
             .await?;
-        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+        let database::queries::ci_runs::CreateWebhookRunOutcome::Created(run) = created else {
             return Err(format!("expected Created, got {created:?}").into());
         };
         assert_eq!(run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Held);
@@ -1011,14 +1011,15 @@ async fn a_refused_commit_never_reaches_the_restricted_worker() -> TestResult {
     assert_eq!(
         fleet.waits(by_bot).await?,
         [Some(
-            "not taking jobs: homelab-2; desktop does not accept this commit: a bot pushed it"
+            "homelab-2 is paused by an operator; desktop does not accept this commit: \
+             a bot pushed it"
                 .to_owned()
         )]
     );
     assert_eq!(
         fleet.waits(unseen).await?,
         [Some(
-            "not taking jobs: homelab-2; desktop does not accept this commit: \
+            "homelab-2 is paused by an operator; desktop does not accept this commit: \
              garimpo did not see who pushed it"
                 .to_owned()
         )]
@@ -1049,7 +1050,11 @@ async fn a_person_who_starts_a_held_run_vouches_for_its_commit_in_that_run_only(
     let by_person = fleet.held_run(2, vec![build("person")?]).await?;
     assert_eq!(fleet.ask(laptop).await?, None, "a held run waits for a person");
     fleet.start_held(by_person, database::queries::ci_runs::HeldRunStart::ByPerson).await?;
-    assert_eq!(fleet.waits(by_person).await?, [None]);
+    assert_eq!(
+        fleet.waits(by_person).await?,
+        [Some("waiting for next worker poll on laptop".to_owned())],
+        "the laptop refuses the other queued job, so that one is not ahead of this one",
+    );
     let (name, _) = fleet.ask(laptop).await?.ok_or("a vouched run reaches the laptop")?;
     assert_eq!(name, "person");
 
@@ -1082,7 +1087,11 @@ async fn only_the_release_can_change_whether_a_person_vouched() -> TestResult {
         .expect_err("the vouch stays with the run");
     assert_eq!(error.as_db_error().and_then(|e| e.constraint()), Some("runs_check_vouch"));
     let laptop = fleet.pair("laptop", &database::types::ci::CodeRule::PersonPushed).await?;
-    assert_eq!(fleet.waits(by_person).await?, [None]);
+    assert_eq!(
+        fleet.waits(by_person).await?,
+        [Some("waiting for next worker poll on laptop".to_owned())],
+        "the laptop refuses the other queued job, so that one is not ahead of this one",
+    );
     let (name, _) = fleet.ask(laptop).await?.ok_or("a vouch covers an unknown pusher")?;
     assert_eq!(name, "person");
     Ok(())
@@ -1140,7 +1149,10 @@ async fn a_job_is_not_starved_when_the_better_worker_never_asks() -> TestResult 
         assert_eq!(fleet.ask(full).await?, None);
         fleet.advance(1);
     }
-    assert_eq!(fleet.waits(run).await?, [None]);
+    assert_eq!(
+        fleet.waits(run).await?,
+        [Some("waiting for next worker poll on full, silent".to_owned())]
+    );
     let (_, placement) = fleet.ask(full).await?.ok_or("any able worker takes it after 15 s")?;
     assert_eq!(placement, "offered to silent, which did not take it within 15 s");
     Ok(())
@@ -2570,11 +2582,110 @@ async fn homelab_2_downloads_a_job_that_it_could_never_build() -> TestResult {
         ..build("test")?
     };
     let run = fleet.run(1, vec![cached]).await?;
-    assert_eq!(fleet.waits(run).await?, [None]);
+    assert_eq!(
+        fleet.waits(run).await?,
+        [Some("waiting for next worker poll on homelab-2".to_owned())]
+    );
 
     let lane = database::queries::ci_runs::LeaseRequestLane::CachedBuild;
     let leased = fleet.ask_lane(homelab, lane).await?.ok_or("a download needs no memory")?;
     assert_eq!(leased.job.name.as_str(), "test");
+    Ok(())
+}
+
+fn sized_fuzz(
+    name: &str,
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    let size = serde_json::json!({ "cpu_millicores": 2_000, "memory_mib": 4 * GIB });
+    Ok(database::queries::ci_runs::NewJobSpec {
+        spec_json: database::types::ci::JobSpecJson::try_new(size)?,
+        ..job(name, database::types::JobKind::Fuzz, vec![])?
+    })
+}
+
+#[tokio::test]
+async fn a_ready_job_counts_only_the_jobs_of_its_own_queue() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let homelab = fleet.pair_any("homelab-2").await?;
+    let spec = serde_json::json!({ "cache_status": "cached" });
+    let cached = database::queries::ci_runs::NewJobSpec {
+        spec_json: database::types::ci::JobSpecJson::try_new(spec)?,
+        ..build("cached")?
+    };
+    let poll = Some("waiting for next worker poll on homelab-2".to_owned());
+    let mixed = fleet.run(1, vec![cached, build("first")?]).await?;
+    assert_eq!(fleet.waits(mixed).await?, [poll.clone(), poll.clone()]);
+
+    let other = fleet.run(2, vec![build("second")?]).await?;
+    let shared = Some(
+        "waiting with 1 other ready job of the same or higher priority for homelab-2".to_owned(),
+    );
+    assert_eq!(fleet.waits(mixed).await?, [poll.clone(), shared.clone()]);
+    assert_eq!(fleet.waits(other).await?, [shared]);
+
+    assert!(fleet.ask(homelab).await?.is_some());
+    let waits = [fleet.waits(mixed).await?, fleet.waits(other).await?].concat();
+    assert_eq!(waits.iter().filter(|wait| **wait == poll).count(), 2);
+    assert_eq!(waits.iter().filter(|wait| wait.is_none()).count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_job_waits_behind_ci_and_for_the_batch_slot_but_not_for_a_ci_slot() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let homelab = fleet.pair_any("homelab-2").await?;
+    let builds = ["one", "two", "three", "four"].map(build);
+    let builds = builds.into_iter().collect::<Result<Vec<_>, _>>()?;
+    fleet.run(1, builds).await?;
+    let fuzz = fleet.run(2, vec![sized_fuzz("fuzz:first")?]).await?;
+    assert_eq!(
+        fleet.waits(fuzz).await?,
+        [Some("waiting behind 4 ready CI jobs for homelab-2".to_owned())]
+    );
+    for _ in 0..4 {
+        let (name, _) = fleet.ask(homelab).await?.ok_or("a build goes first")?;
+        assert!(!name.starts_with("fuzz:"), "CI goes before batch jobs: {name}");
+    }
+
+    assert_eq!(
+        fleet.waits(fuzz).await?,
+        [Some("waiting for next worker poll on homelab-2".to_owned())],
+        "a batch job has a slot of its own beside the full CI slots",
+    );
+    let (name, _) = fleet.ask(homelab).await?.ok_or("the batch slot is free")?;
+    assert_eq!(name, "fuzz:first");
+
+    let next = fleet.run(3, vec![sized_fuzz("fuzz:second")?]).await?;
+    assert_eq!(fleet.ask(homelab).await?, None);
+    assert_eq!(fleet.waits(next).await?, [Some("no free batch slot on homelab-2".to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_budget_without_fresh_headroom_or_a_size_keeps_batch_jobs_waiting() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    let away = database::types::WorkerOwnerBudget::Away;
+    fleet.heartbeat_for_owner(desktop, free(32, 16), away, (16, 32)).await?;
+    let unsized_run =
+        fleet.run(1, vec![job("fuzz:unsized", database::types::JobKind::Fuzz, vec![])?]).await?;
+    assert_eq!(fleet.ask(desktop).await?, None);
+    assert_eq!(
+        fleet.waits(unsized_run).await?,
+        [Some("desktop: its owner's budget needs a job that states its size".to_owned())]
+    );
+
+    let sized_run = fleet.run(2, vec![sized_fuzz("fuzz:sized")?]).await?;
+    fleet.advance(31);
+    assert_eq!(fleet.ask(desktop).await?, None);
+    assert_eq!(
+        fleet.waits(sized_run).await?,
+        [Some("desktop: how much of its owner's budget is free is unknown".to_owned())]
+    );
+
+    fleet.heartbeat_for_owner(desktop, free(32, 16), away, (16, 32)).await?;
+    let (name, _) = fleet.ask(desktop).await?.ok_or("the budget has room for the sized job")?;
+    assert_eq!(name, "fuzz:sized");
     Ok(())
 }
 

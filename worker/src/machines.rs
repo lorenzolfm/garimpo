@@ -32,11 +32,54 @@ impl Machine {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Machines(Vec<Machine>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Served<'lease> {
     pub name: &'lease str,
-    pub url: &'lease str,
+    pub url: String,
     pub public_key: &'lease str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheOrigin(String);
+
+impl CacheOrigin {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let origin = raw.trim_end_matches('/');
+        let uri = origin.parse::<tonic::codegen::http::Uri>().ok()?;
+        let authority = uri.authority()?;
+        let valid = matches!(uri.scheme_str(), Some("http" | "https"))
+            && !authority.as_str().contains('@')
+            && !authority.host().is_empty()
+            && (authority.as_str() == authority.host()
+                || matches!(authority.port_u16(), Some(1..)))
+            && uri.path() == "/"
+            && uri.query().is_none()
+            && !origin.contains(['#', ' ', '\n', '\r', '\t']);
+        valid.then(|| Self(origin.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn rewrite(&self, leased_url: &str) -> Option<String> {
+        let uri = leased_url.parse::<tonic::codegen::http::Uri>().ok()?;
+        uri.authority()?;
+        if uri.query().is_some() || leased_url.contains(['#', ' ', '\n', '\r', '\t']) {
+            return None;
+        }
+        Some(format!("{}{}", self.0, uri.path()))
+    }
+}
+
+#[must_use]
+pub fn reachable_url(leased_url: &str, cache_origin: Option<&CacheOrigin>) -> Option<String> {
+    match cache_origin {
+        Some(origin) => origin.rewrite(leased_url),
+        None => Some(leased_url.to_owned()),
+    }
 }
 
 fn is_key_text(text: &str) -> bool {
@@ -54,6 +97,7 @@ fn is_key_text(text: &str) -> bool {
 pub fn served<'lease>(
     machines: &'lease [crate::proto::CacheMachine],
     cache: &crate::proto::CacheSubstituter,
+    cache_origin: Option<&CacheOrigin>,
 ) -> Vec<Served<'lease>> {
     let cache_key = cache.public_key.split_once(':').map_or("", |(name, _)| name);
     machines
@@ -64,18 +108,28 @@ pub fn served<'lease>(
                 return None;
             };
             let key = crate::cache_push::SigningKey::parse(&machine.public_key)?;
-            (is_key_text(&machine.public_key)
+            let valid = is_key_text(&machine.public_key)
                 && key.name() != cache_key
                 && crate::job::is_valid_server_name(&machine.name, KEY_NAME_BYTES_MAX)
-                && *url == format!("{}/machines/{}", cache.url, machine.name))
-            .then_some(Served { name: &machine.name, url, public_key: &machine.public_key })
+                && *url == format!("{}/machines/{}", cache.url, machine.name);
+            if !valid {
+                return None;
+            }
+            Some(Served {
+                name: &machine.name,
+                url: reachable_url(url, cache_origin)?,
+                public_key: &machine.public_key,
+            })
         })
         .collect()
 }
 
 impl Machines {
     #[must_use]
-    pub fn parse(machines: &[crate::proto::CacheMachine]) -> Self {
+    pub fn parse(
+        machines: &[crate::proto::CacheMachine],
+        cache_origin: Option<&CacheOrigin>,
+    ) -> Self {
         let parsed = machines.iter().take(MACHINES_MAX).filter_map(|machine| {
             let key = crate::cache_push::SigningKey::parse(&machine.public_key);
             if key.is_none() {
@@ -86,7 +140,8 @@ impl Machines {
                 key: key?,
                 access: match &machine.access {
                     Some(crate::proto::cache_machine::Access::ServedUrl(url)) => {
-                        Access::Served { url: url.clone() }
+                        reachable_url(url, cache_origin)
+                            .map_or(Access::Unserved, |url| Access::Served { url })
                     },
                     Some(crate::proto::cache_machine::Access::Revoked(())) => Access::Revoked,
                     Some(crate::proto::cache_machine::Access::Unserved(())) | None => {
@@ -300,10 +355,10 @@ mod tests {
 
     #[test]
     fn origins_come_from_valid_signatures_and_a_revoked_machine_refuses_the_job() {
-        let machines = crate::machines::Machines::parse(&[
-            machine("desktop", 1, false),
-            machine("laptop", 2, true),
-        ]);
+        let machines = crate::machines::Machines::parse(
+            &[machine("desktop", 1, false), machine("laptop", 2, true)],
+            None,
+        );
         let path = |name: &str| format!("/nix/store/{}-{name}", "1".repeat(32));
         let ci = info(&path("ci"), None);
         let desktop = info(&path("desktop"), Some(("desktop-1", 1)));
@@ -352,7 +407,8 @@ mod tests {
         desktop.access = Some(crate::proto::cache_machine::Access::ServedUrl(
             "http://cache.test/cache/main/machines/desktop".to_owned(),
         ));
-        let machines = crate::machines::Machines::parse(&[desktop, machine("laptop", 2, true)]);
+        let machines =
+            crate::machines::Machines::parse(&[desktop, machine("laptop", 2, true)], None);
         let mut invocation = crate::cache_push::extract_nix_invocation(&[]);
         invocation.nix_binary = "/nonexistent/nix".to_owned();
         let built = crate::cache_push::Built {
@@ -385,5 +441,39 @@ mod tests {
         let text = crate::machines::listed(&paths);
         assert!(text.ends_with("\n  p19\n  and 5 more"), "{text}");
         assert!(crate::machines::listed(&paths[..20]).ends_with("\n  p19"));
+    }
+
+    #[test]
+    fn cache_origin_override_rewrites_served_machine_urls_consistently() {
+        let mut desktop = machine("desktop", 1, false);
+        desktop.access = Some(crate::proto::cache_machine::Access::ServedUrl(
+            "http://garimpo.default.svc.cluster.local:8083/cache/main/machines/desktop".to_owned(),
+        ));
+        let mut spoofed = machine("evil", 2, false);
+        spoofed.access = Some(crate::proto::cache_machine::Access::ServedUrl(
+            "http://other.example/cache/main/machines/evil".to_owned(),
+        ));
+        let cache = crate::proto::CacheSubstituter {
+            url: "http://garimpo.default.svc.cluster.local:8083/cache/main".to_owned(),
+            public_key: machine("main", 3, false).public_key.replace("main-1:", "main:"),
+        };
+        let list = [desktop.clone(), spoofed];
+        let origin = crate::machines::CacheOrigin::parse("https://cache.tail.ts.net").unwrap();
+        let served = crate::machines::served(&list, &cache, Some(&origin));
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].name, "desktop");
+        assert_eq!(served[0].url, "https://cache.tail.ts.net/cache/main/machines/desktop");
+        assert_eq!(served[0].public_key, desktop.public_key);
+
+        let mut malformed = desktop.clone();
+        malformed.access = Some(crate::proto::cache_machine::Access::ServedUrl(
+            "http://garimpo.default.svc.cluster.local:8083/cache/main?machines=desktop".to_owned(),
+        ));
+        let parsed = crate::machines::Machines::parse(&[desktop, malformed], Some(&origin));
+        assert_eq!(parsed.0[1].access, crate::machines::Access::Unserved);
+        assert_eq!(
+            parsed.0[0].served_url(),
+            Some("https://cache.tail.ts.net/cache/main/machines/desktop")
+        );
     }
 }

@@ -5,6 +5,7 @@ pub const JOB_NETWORK_FAILURES: &str = "garimpo.job.network_failures";
 pub const DEPLOY_LAST_DURATION: &str = "garimpo.deploy.last.duration";
 pub const DEPLOY_LAST_FAILED: &str = "garimpo.deploy.last.failed";
 pub const SCHEDULE_FAILING_SLOTS: &str = "garimpo.schedule.failing_slots";
+pub const SCHEDULE_STALE: &str = "garimpo.schedule.stale";
 pub const WORKER_UNAVAILABLE: &str = "garimpo.worker.unavailable";
 pub const WORKER_BUILD_BEHIND: &str = "garimpo.worker.build.behind";
 
@@ -25,7 +26,7 @@ struct Instrument {
     description: &'static str,
 }
 
-const INSTRUMENTS: [Instrument; 9] = [
+const INSTRUMENTS: [Instrument; 10] = [
     Instrument {
         name: JOB_RUNNING_DURATION,
         unit: "s",
@@ -61,6 +62,12 @@ const INSTRUMENTS: [Instrument; 9] = [
         name: SCHEDULE_FAILING_SLOTS,
         unit: "{slot}",
         description: "Latest scheduled slots in a row that failed or didn't run",
+    },
+    Instrument {
+        name: SCHEDULE_STALE,
+        unit: "{schedule}",
+        description: "Enabled mutation schedules, older than 28 days, with no slot that ended \
+                      in the last 28 days",
     },
     Instrument {
         name: WORKER_UNAVAILABLE,
@@ -149,14 +156,7 @@ pub async fn read(
     let mut readings = read_long_running_jobs(connection, now).await?;
     for lane in database::queries::delivery::QueueLane::ALL {
         let queued = database::queries::delivery::list_oldest_queued_jobs(connection, lane).await?;
-        readings.extend(queued.into_iter().map(|job| Reading {
-            metric: JOB_QUEUED_OLDEST,
-            labels: vec![
-                (crate::metrics::ATTR_PROJECT_SLUG, (*job.project_slug).to_owned()),
-                (ATTR_JOB_LANE, lane.as_str().to_owned()),
-            ],
-            value: seconds_between(job.queued_at, now),
-        }));
+        readings.extend(queued.into_iter().map(|job| queued_reading(&job, lane, now)));
     }
     let network_failures = database::queries::delivery::count_network_failures(connection).await?;
     readings.extend(network_failures.into_iter().map(|failures| {
@@ -172,10 +172,27 @@ pub async fn read(
     readings.extend(deploys.iter().flat_map(deploy_readings));
     let slots = database::queries::delivery::list_ended_scheduled_slots(connection).await?;
     readings.extend(failing_slots(&slots));
+    let stale = database::queries::delivery::list_stale_mutation_schedules(connection).await?;
+    readings.extend(stale_schedules(&stale));
     let workers = database::queries::delivery::list_worker_standings(connection).await?;
     readings.extend(workers.iter().filter_map(|worker| unavailable(worker, now)));
     readings.extend(builds_behind(&workers, now));
     Ok(readings)
+}
+
+fn queued_reading(
+    job: &database::queries::delivery::OldestQueuedJob,
+    lane: database::queries::delivery::QueueLane,
+    now: time::OffsetDateTime,
+) -> Reading {
+    Reading {
+        metric: JOB_QUEUED_OLDEST,
+        labels: vec![
+            (crate::metrics::ATTR_PROJECT_SLUG, (*job.project_slug).to_owned()),
+            (ATTR_JOB_LANE, lane.as_str().to_owned()),
+        ],
+        value: seconds_between(job.queued_at, now),
+    }
 }
 
 fn seconds_between(from: time::OffsetDateTime, to: time::OffsetDateTime) -> f64 {
@@ -269,6 +286,29 @@ fn failing_slots(newest_first: &[database::queries::delivery::EndedSlot]) -> Vec
                 (crate::metrics::ATTR_JOB_KIND, kind.to_owned()),
             ],
             value: f64::from(failing),
+        })
+        .collect()
+}
+
+fn stale_schedules(stale: &[database::queries::delivery::StaleMutationSchedule]) -> Vec<Reading> {
+    let mut projects: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    for schedule in stale {
+        let count = projects.entry(&schedule.project_slug).or_insert(0);
+        *count += 1;
+    }
+    assert!(projects.len() <= stale.len());
+    projects
+        .into_iter()
+        .map(|(project, count)| Reading {
+            metric: SCHEDULE_STALE,
+            labels: vec![
+                (crate::metrics::ATTR_PROJECT_SLUG, project.to_owned()),
+                (
+                    crate::metrics::ATTR_JOB_KIND,
+                    database::types::BatchKind::Mutation.as_str().to_owned(),
+                ),
+            ],
+            value: f64::from(count),
         })
         .collect()
 }
@@ -436,5 +476,104 @@ mod tests {
         let counted: Vec<(&str, f64)> =
             readings.iter().map(|reading| (reading.labels[1].1.as_str(), reading.value)).collect();
         assert_eq!(counted, [("fuzz", 0.0), ("mutation", 2.0)]);
+    }
+
+    #[test]
+    fn stale_schedules_counts_the_stale_mutation_schedules_of_each_project() {
+        let schedule = |id: i64, slug: &str| database::queries::delivery::StaleMutationSchedule {
+            schedule_id: id.try_into().unwrap(),
+            project_slug: slug.parse().unwrap(),
+        };
+        let readings = super::stale_schedules(&[
+            schedule(1, "garimpo"),
+            schedule(2, "garimpo"),
+            schedule(3, "elo"),
+        ]);
+        let shown: Vec<(&str, &str, &str, f64)> = readings
+            .iter()
+            .map(|reading| {
+                (
+                    reading.metric,
+                    reading.labels[0].1.as_str(),
+                    reading.labels[1].1.as_str(),
+                    reading.value,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (super::SCHEDULE_STALE, "elo", "mutation", 1.0),
+                (super::SCHEDULE_STALE, "garimpo", "mutation", 2.0),
+            ],
+        );
+    }
+
+    #[test]
+    fn grafana_alerts_depend_on_these_names_units_and_labels() {
+        let deploy = database::queries::delivery::FinishedDeploy {
+            project_slug: "elo".parse().unwrap(),
+            name: "deploy".parse().unwrap(),
+            state: database::types::JobState::Failed,
+            started_at: Some(at(0)),
+            finished_at: at(5),
+        };
+        let queued = database::queries::delivery::OldestQueuedJob {
+            project_slug: deploy.project_slug.clone(),
+            queued_at: at(0),
+        };
+        let slot = database::queries::delivery::EndedSlot {
+            schedule_id: 1_i64.try_into().unwrap(),
+            project_slug: deploy.project_slug.clone(),
+            kind: database::types::BatchKind::Mutation,
+            result: database::queries::delivery::SlotResult::Missed,
+        };
+        let mut readings = super::deploy_readings(&deploy);
+        readings.extend(super::failing_slots(&[slot]));
+        readings.extend(super::stale_schedules(&[
+            database::queries::delivery::StaleMutationSchedule {
+                schedule_id: 1_i64.try_into().unwrap(),
+                project_slug: deploy.project_slug.clone(),
+            },
+        ]));
+        readings.push(super::unavailable(&worker("desktop", OFFLINE, None), at(1)).unwrap());
+        readings.push(super::queued_reading(
+            &queued,
+            database::queries::delivery::QueueLane::Build,
+            at(1),
+        ));
+
+        let exported = readings
+            .iter()
+            .map(|reading| {
+                let instrument =
+                    super::INSTRUMENTS.iter().find(|i| i.name == reading.metric).unwrap();
+                let mut name = instrument.name.replace('.', "_");
+                if instrument.unit == "s" {
+                    name.push_str("_seconds");
+                }
+                let labels = reading
+                    .labels
+                    .iter()
+                    .map(|(key, value)| format!("{}={value}", key.replace('.', "_")))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{name}{{{labels}}}")
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            exported,
+            [
+                "garimpo_deploy_last_failed{project_slug=elo,check_name=deploy}",
+                "garimpo_deploy_last_duration_seconds{project_slug=elo,check_name=deploy}",
+                "garimpo_schedule_failing_slots{project_slug=elo,job_kind=mutation}",
+                "garimpo_schedule_stale{project_slug=elo,job_kind=mutation}",
+                "garimpo_worker_unavailable_seconds{worker_name=desktop,worker_status=offline,\
+             worker_gate=none}",
+                "garimpo_job_queued_oldest_seconds{project_slug=elo,job_lane=build}",
+            ]
+            .map(str::to_owned)
+            .into()
+        );
     }
 }

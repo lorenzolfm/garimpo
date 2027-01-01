@@ -449,7 +449,10 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
     let served = crate::testing::Served::start().await.unwrap();
     let project = setup_project(&served.grpc_url).await;
     let (_ended, admin_token) = create_admin_session(&served).await;
+    let worker_token =
+        pair_batch_worker(&served.grpc_url, "worker-shard-grpc-0", Some((4_000, 4_096))).await;
     let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
 
     let mutation_choice = || crate::proto::BatchKindChoice {
         kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
@@ -522,6 +525,56 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
         let spec: serde_json::Value = serde_json::from_str(&started.jobs[0].spec_json).unwrap();
         assert_eq!(spec["shard_index"], expected);
         assert_eq!(spec["shard_count"], 3);
+
+        let leased = worker
+            .lease_job(with_worker_bearer(
+                crate::proto::LeaseJobRequest {
+                    lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+                    lane: None,
+                },
+                &worker_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        let leased_job_id = leased.job.unwrap().id;
+        worker
+            .renew_lease(with_worker_bearer(
+                crate::proto::RenewLeaseRequest {
+                    job_id: leased_job_id,
+                    lease_id: leased.lease_id,
+                    lease_ttl: None,
+                    mark_running: true,
+                },
+                &worker_token,
+            ))
+            .await
+            .unwrap();
+        worker
+            .complete_job(with_worker_bearer(
+                crate::proto::CompleteJobRequest {
+                    job_id: leased_job_id,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: None },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &worker_token,
+            ))
+            .await
+            .unwrap();
+        let completed = schedules
+            .cancel_slot(with_bearer(
+                crate::proto::CancelSlotRequest { public_id: active_slot.public_id.clone() },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(completed.code(), tonic::Code::FailedPrecondition, "{completed:?}");
 
         if expected < 2 {
             let updated = schedules
@@ -1207,13 +1260,28 @@ memory_mib = 1536
 
     let legacy_token = pair_batch_worker(&served.grpc_url, "homelab-legacy", None).await;
     assert_ne!(legacy_token, "");
-    projects
+    let mixed_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: "elo".to_owned(),
             config_toml: oversized_toml.to_owned(),
         })
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(mixed_err.code(), tonic::Code::InvalidArgument);
+    assert!(mixed_err.message().contains("homelab-2"), "{}", mixed_err.message());
+
+    let current = projects
+        .get_project(crate::proto::GetProjectRequest {
+            lookup: Some(crate::proto::get_project_request::Lookup::Slug("elo".to_owned())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.targets.len(), 1);
+    assert_eq!(current.targets[0].name, "garimpo-mutants");
+    let decision = current.targets[0].admissibility.as_ref().unwrap();
+    assert_eq!(decision.status(), crate::proto::TargetAdmissibilityStatus::Inadmissible);
+    assert!(decision.reason.as_deref().unwrap().contains("1024 MiB"));
 
     let tiny_toml = r#"
 [project]
@@ -1254,6 +1322,7 @@ memory_mib = 512
         ))
         .await
         .unwrap();
+    pair_batch_worker(&served.grpc_url, "large-worker", Some((4_000, 4_096))).await;
     let pinned_sync_err = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: "elo".to_owned(),

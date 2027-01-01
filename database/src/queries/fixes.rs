@@ -1,8 +1,8 @@
 use crate::Run as _;
 use diesel::PgExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
-use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const READINGS_PER_STAGE_MAX: usize = 32;
@@ -19,8 +19,12 @@ const _: () = assert!(ROUNDS_MAX == 20 && READINGS_PER_STAGE_MAX * (1 + 20 * 6) 
 struct WatchRow {
     id: crate::types::FixWatchId,
     public_id: crate::types::Uuidv7,
-    finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
-    insight_id: Option<crate::types::InsightId>,
+    #[diesel(
+        select_expression = crate::schema::fix_watches::insight_id.assume_not_null(),
+        select_expression_type =
+            diesel::dsl::AssumeNotNull<crate::schema::fix_watches::insight_id>,
+    )]
+    insight_id: crate::types::InsightId,
     solution: Option<crate::types::NonEmptyText>,
     plan_json: serde_json::Value,
     started_at: time::OffsetDateTime,
@@ -122,10 +126,7 @@ impl Watch {
         Self {
             id: row.id,
             public_id: row.public_id,
-            item: crate::queries::inbox::Item::from_columns(
-                row.finding_fingerprint,
-                row.insight_id,
-            ),
+            item: crate::queries::inbox::Item::Insight(row.insight_id),
             solution: row.solution,
             plan: row.plan_json,
             started_at: row.started_at,
@@ -159,11 +160,6 @@ impl Watch {
     }
 
     #[must_use]
-    pub fn next_round(&self) -> crate::types::NonNegativeSmallint {
-        after(self.round)
-    }
-
-    #[must_use]
     pub const fn is_open(&self) -> bool {
         !matches!(self.phase, Phase::Judged { .. })
     }
@@ -187,13 +183,12 @@ pub async fn open(
     new: &NewWatch,
 ) -> Result<Option<crate::types::FixWatchId>, crate::Error> {
     let now = connection.now();
-    let (fingerprint, insight) = new.item.columns();
+    let crate::queries::inbox::Item::Insight(insight) = new.item;
     let first = crate::types::NonNegativeSmallint::try_from(0)
         .unwrap_or_else(|_| unreachable!("zero is not negative"));
     diesel::insert_into(crate::schema::fix_watches::table)
         .values((
             crate::schema::fix_watches::public_id.eq(crate::types::Uuidv7::new(now)),
-            crate::schema::fix_watches::finding_fingerprint.eq(fingerprint),
             crate::schema::fix_watches::insight_id.eq(insight),
             crate::schema::fix_watches::solution.eq(new.solution.as_ref()),
             crate::schema::fix_watches::plan_json.eq(&new.plan),
@@ -215,11 +210,7 @@ pub async fn due(
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<crate::types::FixWatchId>, crate::Error> {
     crate::schema::fix_watches::table
-        .filter(
-            crate::schema::fix_watches::finding_fingerprint
-                .is_not_null()
-                .or(crate::schema::fix_watches::insight_id.is_not_null()),
-        )
+        .filter(crate::schema::fix_watches::insight_id.is_not_null())
         .filter(crate::schema::fix_watches::state.ne(crate::types::fixes::FixWatchState::Judged))
         .filter(crate::schema::fix_watches::next_look_at.le(now))
         .order((
@@ -236,11 +227,7 @@ pub async fn watch(
     id: crate::types::FixWatchId,
 ) -> Result<Option<Watch>, crate::Error> {
     let row = crate::schema::fix_watches::table
-        .filter(
-            crate::schema::fix_watches::finding_fingerprint
-                .is_not_null()
-                .or(crate::schema::fix_watches::insight_id.is_not_null()),
-        )
+        .filter(crate::schema::fix_watches::insight_id.is_not_null())
         .filter(crate::schema::fix_watches::id.eq(id))
         .select(WatchRow::as_select())
         .load_at_most_one(connection)
@@ -256,12 +243,6 @@ pub async fn watches_of(
         .select(WatchRow::as_select())
         .order(crate::schema::fix_watches::id.desc());
     let rows = match item {
-        crate::queries::inbox::Item::Finding(fingerprint) => {
-            watches
-                .filter(crate::schema::fix_watches::finding_fingerprint.eq(fingerprint))
-                .load_up_to(connection, WATCHES_PER_ITEM_MAX)
-                .await?
-        },
         crate::queries::inbox::Item::Insight(id) => {
             watches
                 .filter(crate::schema::fix_watches::insight_id.eq(id))
@@ -279,14 +260,6 @@ pub async fn latest(
     let watches = crate::schema::fix_watches::table.select(WatchRow::as_select());
     let newest = crate::schema::fix_watches::id.desc();
     let rows = match kind {
-        crate::queries::inbox::Kind::Finding => {
-            watches
-                .filter(crate::schema::fix_watches::finding_fingerprint.is_not_null())
-                .distinct_on(crate::schema::fix_watches::finding_fingerprint)
-                .order((crate::schema::fix_watches::finding_fingerprint.asc(), newest))
-                .load_up_to(connection, LATEST_MAX)
-                .await?
-        },
         crate::queries::inbox::Kind::Insight => {
             watches
                 .filter(crate::schema::fix_watches::insight_id.is_not_null())
@@ -342,7 +315,7 @@ pub async fn save_readings(
     round: crate::types::NonNegativeSmallint,
     stage: crate::types::fixes::FixStage,
     at: time::OffsetDateTime,
-    reads: &[Option<Read>],
+    reads: &[Read],
 ) -> Result<(), crate::Error> {
     assert!(reads.len() <= READINGS_PER_STAGE_MAX, "{} readings", reads.len());
     assert_eq!(stage == crate::types::fixes::FixStage::Before, *round == 0);
@@ -364,7 +337,6 @@ pub async fn save_readings(
     let rows: Vec<_> = reads
         .iter()
         .zip(0_i16..)
-        .filter_map(|(read, position)| Some((read.as_ref()?, position)))
         .map(|(read, position)| {
             let position = crate::types::NonNegativeSmallint::try_from(position)
                 .unwrap_or_else(|_| unreachable!("a position starts at zero"));
@@ -564,45 +536,6 @@ pub async fn deployed(
     .await
 }
 
-pub async fn runs_now(
-    connection: &mut crate::WriteConnection<'_>,
-    id: crate::types::FixWatchId,
-    version: &crate::types::fixes::RunningVersion,
-) -> Result<bool, crate::Error> {
-    diesel::update(
-        crate::schema::fix_watches::table
-            .filter(crate::schema::fix_watches::id.eq(id))
-            .filter(
-                crate::schema::fix_watches::state.eq(crate::types::fixes::FixWatchState::Watching),
-            )
-            .filter(crate::schema::fix_watches::deployed_version.is_distinct_from(version)),
-    )
-    .set(crate::schema::fix_watches::deployed_version.eq(version))
-    .execute_at_most_one(connection)
-    .await
-}
-
-pub async fn rolled_back(
-    connection: &mut crate::WriteConnection<'_>,
-    id: crate::types::FixWatchId,
-    reason: &crate::types::NonEmptyText,
-) -> Result<bool, crate::Error> {
-    diesel::update(
-        crate::schema::fix_watches::table.filter(crate::schema::fix_watches::id.eq(id)).filter(
-            crate::schema::fix_watches::state.eq(crate::types::fixes::FixWatchState::Watching),
-        ),
-    )
-    .set((
-        crate::schema::fix_watches::state.eq(crate::types::fixes::FixWatchState::Waiting),
-        crate::schema::fix_watches::deployed_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::fix_watches::deployed_version
-            .eq(None::<crate::types::fixes::RunningVersion>),
-        crate::schema::fix_watches::stuck_reason.eq(reason),
-    ))
-    .execute_at_most_one(connection)
-    .await
-}
-
 pub async fn judge(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::FixWatchId,
@@ -644,24 +577,4 @@ pub async fn overrule(
     ))
     .execute_at_most_one(connection)
     .await
-}
-
-pub async fn count_finished_runs(
-    connection: &mut crate::ReadConnection<'_>,
-    project_id: crate::types::ProjectId,
-    since: time::OffsetDateTime,
-    until: time::OffsetDateTime,
-) -> Result<u32, crate::Error> {
-    let count: i64 = crate::schema::runs::table
-        .filter(crate::schema::runs::project_id.eq(project_id))
-        .filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
-        )
-        .filter(crate::schema::runs::created_at.ge(since))
-        .filter(crate::schema::runs::created_at.lt(until))
-        .count()
-        .load_one(connection)
-        .await?;
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }

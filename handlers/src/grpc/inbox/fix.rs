@@ -1,23 +1,23 @@
-const fn proto_verdict(verdict: sentinel::check::Verdict) -> crate::proto::FixVerdict {
+const fn proto_verdict(verdict: features::check::Verdict) -> crate::proto::FixVerdict {
     match verdict {
-        sentinel::check::Verdict::Fixed => crate::proto::FixVerdict::Fixed,
-        sentinel::check::Verdict::NotFixed => crate::proto::FixVerdict::NotFixed,
-        sentinel::check::Verdict::Worse => crate::proto::FixVerdict::Worse,
-        sentinel::check::Verdict::CantTell => crate::proto::FixVerdict::CantTell,
+        features::check::Verdict::Fixed => crate::proto::FixVerdict::Fixed,
+        features::check::Verdict::NotFixed => crate::proto::FixVerdict::NotFixed,
+        features::check::Verdict::Worse => crate::proto::FixVerdict::Worse,
+        features::check::Verdict::CantTell => crate::proto::FixVerdict::CantTell,
     }
 }
 
 pub(in crate::grpc) fn parse_verdict(
     raw: crate::proto::FixVerdict,
-) -> Result<sentinel::check::Verdict, tonic::Status> {
+) -> Result<features::check::Verdict, tonic::Status> {
     match raw {
         crate::proto::FixVerdict::Unspecified => {
-            Err(crate::grpc::analyses::invalid("verdict", "must be given"))
+            Err(crate::grpc::inbox::invalid("verdict", "must be given"))
         },
-        crate::proto::FixVerdict::Fixed => Ok(sentinel::check::Verdict::Fixed),
-        crate::proto::FixVerdict::NotFixed => Ok(sentinel::check::Verdict::NotFixed),
-        crate::proto::FixVerdict::Worse => Ok(sentinel::check::Verdict::Worse),
-        crate::proto::FixVerdict::CantTell => Ok(sentinel::check::Verdict::CantTell),
+        crate::proto::FixVerdict::Fixed => Ok(features::check::Verdict::Fixed),
+        crate::proto::FixVerdict::NotFixed => Ok(features::check::Verdict::NotFixed),
+        crate::proto::FixVerdict::Worse => Ok(features::check::Verdict::Worse),
+        crate::proto::FixVerdict::CantTell => Ok(features::check::Verdict::CantTell),
     }
 }
 
@@ -26,62 +26,44 @@ pub(in crate::grpc) fn parse_answer(
 ) -> Result<features::fixes::acts::Answer, tonic::Status> {
     match raw {
         crate::proto::FixAnswer::Unspecified => {
-            Err(crate::grpc::analyses::invalid("answer", "must be given"))
+            Err(crate::grpc::inbox::invalid("answer", "must be given"))
         },
         crate::proto::FixAnswer::Comment => Ok(features::fixes::acts::Answer::Comment),
         crate::proto::FixAnswer::Reopen => Ok(features::fixes::acts::Answer::Reopen),
     }
 }
 
-const fn proto_comparison(comparison: sentinel::config::Comparison) -> crate::proto::FixComparison {
+const fn proto_comparison(comparison: features::check::Comparison) -> crate::proto::FixComparison {
     match comparison {
-        sentinel::config::Comparison::Above => crate::proto::FixComparison::Above,
-        sentinel::config::Comparison::AtLeast => crate::proto::FixComparison::AtLeast,
-        sentinel::config::Comparison::Below => crate::proto::FixComparison::Below,
-        sentinel::config::Comparison::AtMost => crate::proto::FixComparison::AtMost,
+        features::check::Comparison::Above => crate::proto::FixComparison::Above,
+        features::check::Comparison::AtLeast => crate::proto::FixComparison::AtLeast,
+        features::check::Comparison::Below => crate::proto::FixComparison::Below,
+        features::check::Comparison::AtMost => crate::proto::FixComparison::AtMost,
     }
 }
 
 fn parse_comparison(
     raw: crate::proto::FixComparison,
-) -> Result<sentinel::config::Comparison, tonic::Status> {
+) -> Result<features::check::Comparison, tonic::Status> {
     match raw {
         crate::proto::FixComparison::Unspecified => {
-            Err(crate::grpc::analyses::invalid("comparison", "must be given"))
+            Err(crate::grpc::inbox::invalid("comparison", "must be given"))
         },
-        crate::proto::FixComparison::Above => Ok(sentinel::config::Comparison::Above),
-        crate::proto::FixComparison::AtLeast => Ok(sentinel::config::Comparison::AtLeast),
-        crate::proto::FixComparison::Below => Ok(sentinel::config::Comparison::Below),
-        crate::proto::FixComparison::AtMost => Ok(sentinel::config::Comparison::AtMost),
+        crate::proto::FixComparison::Above => Ok(features::check::Comparison::Above),
+        crate::proto::FixComparison::AtLeast => Ok(features::check::Comparison::AtLeast),
+        crate::proto::FixComparison::Below => Ok(features::check::Comparison::Below),
+        crate::proto::FixComparison::AtMost => Ok(features::check::Comparison::AtMost),
     }
 }
 
-pub(super) fn proto_proposal(proposal: sentinel::check::Proposal) -> crate::proto::FixProposal {
-    let source = match proposal.source {
-        sentinel::check::Source::Metrics => crate::proto::FixSource::Metrics,
-        sentinel::check::Source::Logs => crate::proto::FixSource::Logs,
-        sentinel::check::Source::Database => crate::proto::FixSource::Database,
-    };
-    crate::proto::FixProposal {
-        title: proposal.title,
-        source: source.into(),
-        query: proposal.query,
-        comparison: proto_comparison(proposal.comparison).into(),
-        threshold: proposal.threshold,
-    }
-}
-
-fn proto_check(check: sentinel::check::Check) -> crate::proto::FixCheck {
+fn proto_check(check: features::check::Check) -> crate::proto::FixCheck {
     let role = match check.role {
-        sentinel::check::Role::Problem => crate::proto::FixRole::Problem,
-        sentinel::check::Role::Guard => crate::proto::FixRole::Guard,
-        sentinel::check::Role::Traffic => crate::proto::FixRole::Traffic,
+        features::check::Role::Problem => crate::proto::FixRole::Problem,
     };
     crate::proto::FixCheck {
         source: check.place.label().to_owned(),
         title: check.title,
         role: role.into(),
-        query: check.query,
         comparison: proto_comparison(check.comparison).into(),
         threshold: check.threshold,
         window_minutes: check.window_minutes,
@@ -89,17 +71,14 @@ fn proto_check(check: sentinel::check::Check) -> crate::proto::FixCheck {
     }
 }
 
-pub(super) fn proto_plan(plan: sentinel::check::Plan) -> crate::proto::FixPlan {
+pub(super) fn proto_plan(plan: features::check::Plan) -> crate::proto::FixPlan {
     let digest = features::fixes::plan::digest(&plan);
     let starts = features::fixes::plan::starts(&plan);
-    let checks_max = u32::try_from(sentinel::check::CHECKS_MAX)
-        .unwrap_or_else(|_| unreachable!("a plan has few checks"));
     crate::proto::FixPlan {
         digest,
         watch_hours: plan.watch_hours,
         watch_hours_min: plan.watch_hours_least(),
-        watch_hours_max: sentinel::check::WATCH_HOURS_MAX,
-        checks_max,
+        watch_hours_max: features::check::WATCH_HOURS_MAX,
         starts: starts.to_owned(),
         checks: plan.checks.into_iter().map(proto_check).collect(),
         notes: plan.notes,
@@ -108,9 +87,9 @@ pub(super) fn proto_plan(plan: sentinel::check::Plan) -> crate::proto::FixPlan {
 
 fn proto_reading(label: &str, cell: features::fixes::view::Cell) -> crate::proto::FixReading {
     let outcome = match cell.reading {
-        sentinel::check::Reading::Found(value) => crate::proto::fix_reading::Outcome::Value(value),
-        sentinel::check::Reading::Quiet => crate::proto::fix_reading::Outcome::Quiet(()),
-        sentinel::check::Reading::Unreadable(why) => {
+        features::check::Reading::Found(value) => crate::proto::fix_reading::Outcome::Value(value),
+        features::check::Reading::Quiet => crate::proto::fix_reading::Outcome::Quiet(()),
+        features::check::Reading::Unreadable(why) => {
             crate::proto::fix_reading::Outcome::Unreadable(why)
         },
     };
@@ -187,47 +166,24 @@ pub(super) fn proto_fix(fix: features::fixes::view::Fix) -> crate::proto::InboxF
     }
 }
 
-fn parse_proposal(
-    raw: crate::grpc::whole::public::FixProposal,
-) -> Result<sentinel::check::Proposal, tonic::Status> {
-    let source = match raw.source {
-        crate::proto::FixSource::Unspecified => {
-            return Err(crate::grpc::analyses::invalid("source", "must be given"));
-        },
-        crate::proto::FixSource::Metrics => sentinel::check::Source::Metrics,
-        crate::proto::FixSource::Logs => sentinel::check::Source::Logs,
-        crate::proto::FixSource::Database => sentinel::check::Source::Database,
-    };
-    Ok(sentinel::check::Proposal {
-        title: raw.title,
-        source,
-        query: raw.query,
-        comparison: parse_comparison(raw.comparison)?,
-        threshold: raw.threshold,
-    })
-}
-
 pub(in crate::grpc) fn parse_edit(
     raw: crate::grpc::whole::public::FixPlanEdit,
 ) -> Result<features::fixes::plan::Edited, tonic::Status> {
-    if raw.checks.len() > sentinel::check::CHECKS_MAX {
+    if raw.checks.len() > features::check::CHECKS_MAX {
         let many = features::fixes::plan::BadPlan::TooManyChecks;
-        return Err(crate::grpc::analyses::invalid("plan", many));
+        return Err(crate::grpc::inbox::invalid("plan", many));
     }
     let mut checks = Vec::with_capacity(raw.checks.len());
     for edit in raw.checks {
         checks.push(match edit.check {
             crate::grpc::whole::public::fix_check_edit::Check::Kept(kept) => {
                 let position = usize::try_from(kept.position)
-                    .map_err(|error| crate::grpc::analyses::invalid("position", error))?;
-                features::fixes::plan::KeptOrNew::Kept {
+                    .map_err(|error| crate::grpc::inbox::invalid("position", error))?;
+                features::fixes::plan::Kept {
                     position,
                     comparison: parse_comparison(kept.comparison)?,
                     threshold: kept.threshold,
                 }
-            },
-            crate::grpc::whole::public::fix_check_edit::Check::Added(added) => {
-                features::fixes::plan::KeptOrNew::New(parse_proposal(added)?)
             },
         });
     }
@@ -268,13 +224,6 @@ pub(in crate::grpc) fn audited_plan(
                 "position": kept.position,
                 "comparison": kept.comparison.as_str_name(),
                 "threshold": kept.threshold,
-            }),
-            crate::grpc::whole::public::fix_check_edit::Check::Added(added) => serde_json::json!({
-                "title": added.title,
-                "source": added.source.as_str_name(),
-                "query": added.query,
-                "comparison": added.comparison.as_str_name(),
-                "threshold": added.threshold,
             }),
         })
         .collect();
