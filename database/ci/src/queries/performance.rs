@@ -10,7 +10,7 @@ use diesel::query_dsl::QueryDsl as _;
 const WINDOW_RUNS_MAX: u16 = 5_000;
 const WINDOW_JOBS_MAX: u16 = 20_000;
 const WINDOW_WORKERS_MAX: u16 = 256;
-pub const BATCH_WINDOW_PROJECTS_MAX: u16 = crate::queries::ci_projects::DECLARED_PROJECTS_MAX;
+const BATCH_WINDOW_PROJECTS_MAX: u16 = crate::types::insights::INSIGHT_PROJECTS_MAX;
 
 const WINDOW_RUNS_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(WINDOW_RUNS_MAX) {
     Some(value) => value,
@@ -20,7 +20,10 @@ const WINDOW_JOBS_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new
     Some(value) => value,
     None => unreachable!(),
 };
-const BATCH_WINDOW_JOBS_MAX_NZ: std::num::NonZeroU16 = std::num::NonZeroU16::MAX;
+const QUEUE_PAGE_MAX: std::num::NonZeroU16 = match std::num::NonZeroU16::new(2 * WINDOW_JOBS_MAX) {
+    Some(value) => value,
+    None => unreachable!(),
+};
 const WINDOW_WORKERS_MAX_NZ: std::num::NonZeroU16 =
     match std::num::NonZeroU16::new(WINDOW_WORKERS_MAX) {
         Some(value) => value,
@@ -39,7 +42,7 @@ const _: () = assert!(WINDOW_RUNS_MAX > 0);
 const _: () = assert!(WINDOW_JOBS_MAX >= WINDOW_RUNS_MAX);
 const _: () = assert!(WINDOW_WORKERS_MAX > 0);
 const _: () = assert!(BATCH_WINDOW_PROJECTS_MAX > 0);
-const _: () = assert!(BATCH_WINDOW_JOBS_MAX_NZ.get() >= WINDOW_JOBS_MAX);
+const _: () = assert!(QUEUE_PAGE_MAX.get() >= WINDOW_JOBS_MAX);
 #[expect(clippy::as_conversions, reason = "a u16 widens to a usize, as `From` isn't const")]
 const _: () = assert!(
     crate::types::RunTriggerEvent::ALL.len() * (LATEST_REFS_PER_EVENT + 1)
@@ -313,67 +316,68 @@ pub async fn list_project_jobs_in_window(
         .collect())
 }
 
-pub async fn list_projects_jobs_in_window(
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs)]
+pub struct QueueJob {
+    #[diesel(select_expression = crate::schema::runs::project_id)]
+    #[diesel(select_expression_type = crate::schema::runs::project_id)]
+    project_id: crate::types::ProjectId,
+    pub run_id: crate::types::RunId,
+    pub name: crate::types::JobName,
+    pub depends_on: crate::types::ci::JobDependencies,
+    pub attempt: crate::types::NonNegativeSmallint,
+    pub created_at: time::OffsetDateTime,
+    pub started_at: Option<time::OffsetDateTime>,
+    pub finished_at: Option<time::OffsetDateTime>,
+}
+
+pub async fn for_each_project_queue_window(
     connection: &mut crate::ReadConnection<'_>,
     project_ids: &[crate::types::ProjectId],
-    kinds: crate::types::JobKinds,
     from: time::OffsetDateTime,
     to: time::OffsetDateTime,
-) -> Result<std::collections::BTreeMap<crate::types::ProjectId, Vec<PerformanceJob>>, crate::Error>
-{
+    mut observe: impl FnMut(&[QueueJob]),
+) -> Result<(), crate::Error> {
     assert!(to >= from);
     assert!(project_ids.len() <= usize::from(BATCH_WINDOW_PROJECTS_MAX));
-    if project_ids.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
+    assert!(project_ids.is_sorted_by(|a, b| a < b));
+    let limit = usize::from(WINDOW_JOBS_MAX);
+    let mut remaining = project_ids;
+    for _ in 0..project_ids.len() {
+        let page: crate::Page<QueueJob> = crate::schema::jobs::table
+            .inner_join(crate::schema::runs::table)
+            .filter(crate::schema::runs::project_id.eq_any(remaining))
+            .filter(crate::schema::runs::created_at.ge(from))
+            .filter(crate::schema::runs::created_at.le(to))
+            .order((
+                crate::schema::runs::project_id.asc(),
+                crate::schema::jobs::created_at.desc(),
+                crate::schema::jobs::id.desc(),
+            ))
+            .select(QueueJob::as_select())
+            .load_page(connection, QUEUE_PAGE_MAX)
+            .await?;
+        let page_boundary = page.more_after().map(|row| row.project_id);
+        let mut consumed = 0;
+        for jobs in page.rows().chunk_by(|a, b| a.project_id == b.project_id) {
+            let project_id = jobs[0].project_id;
+            if Some(project_id) == page_boundary && jobs.len() < limit {
+                break;
+            }
+            observe(&jobs[..jobs.len().min(limit)]);
+            consumed = remaining.partition_point(|id| *id <= project_id);
+        }
+        if page_boundary.is_none() {
+            return Ok(());
+        }
+        assert!(consumed > 0, "a full page always completes at least one project");
+        remaining = &remaining[consumed..];
+        if remaining.is_empty() {
+            return Ok(());
+        }
     }
-    let kind_slice = kinds.as_slice();
-    let rows: Vec<PerformanceJobRow> = crate::schema::jobs::table
-        .inner_join(
-            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
-        )
-        .filter(
-            crate::schema::runs::project_id
-                .eq_any(project_ids)
-                .and(crate::schema::jobs::kind.eq_any(kind_slice))
-                .and(crate::schema::runs::created_at.ge(from))
-                .and(crate::schema::runs::created_at.le(to)),
-        )
-        .order((crate::schema::jobs::created_at.desc(), crate::schema::jobs::id.desc()))
-        .select(PerformanceJobRow::as_select())
-        .load_up_to(connection, BATCH_WINDOW_JOBS_MAX_NZ)
-        .await?;
-    if rows.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
-    let attempts: Vec<AttemptOutcomeRow> = crate::schema::job_attempt_outcomes::table
-        .inner_join(crate::schema::jobs::table.inner_join(crate::schema::runs::table))
-        .filter(
-            crate::schema::runs::project_id
-                .eq_any(project_ids)
-                .and(crate::schema::jobs::kind.eq_any(kind_slice))
-                .and(crate::schema::runs::created_at.ge(from))
-                .and(crate::schema::runs::created_at.le(to)),
-        )
-        .order((
-            crate::schema::job_attempt_outcomes::finished_at.desc(),
-            crate::schema::job_attempt_outcomes::job_id.desc(),
-            crate::schema::job_attempt_outcomes::attempt.desc(),
-        ))
-        .select(AttemptOutcomeRow::as_select())
-        .load_up_to(connection, BATCH_WINDOW_JOBS_MAX_NZ)
-        .await?;
-    let mut earlier_attempts = group_earlier_attempts(attempts);
-    let mut by_project: std::collections::BTreeMap<crate::types::ProjectId, Vec<PerformanceJob>> =
-        std::collections::BTreeMap::new();
-    for row in rows {
-        assert!(kinds.contains(row.kind));
-        let project_id = row.project_id;
-        let job_attempts = earlier_attempts.remove(&row.id).unwrap_or_default();
-        by_project.entry(project_id).or_default().push(into_performance_job(row, job_attempts));
-    }
-    assert!(by_project.len() <= project_ids.len());
-    assert!(by_project.keys().all(|project_id| project_ids.contains(project_id)));
-    Ok(by_project)
+    assert_eq!(remaining, []);
+    Ok(())
 }
 
 fn group_earlier_attempts(
@@ -628,27 +632,31 @@ pub async fn list_workers_for_performance(
         .collect())
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs)]
-struct CompletedProjectRunCountRow {
-    project_id: crate::types::ProjectId,
-    #[diesel(select_expression = diesel::dsl::count_star())]
-    #[diesel(select_expression_type = diesel::dsl::count_star)]
-    count: i64,
-}
-
 pub async fn count_completed_project_runs_in_window(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
     from: time::OffsetDateTime,
     to: time::OffsetDateTime,
 ) -> Result<u64, crate::Error> {
+    count_completed_projects_runs_in_window(connection, &[project_id], from, to).await
+}
+
+pub async fn count_completed_projects_runs_in_window(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> Result<u64, crate::Error> {
     assert!(to >= from);
+    assert!(project_ids.len() <= usize::from(BATCH_WINDOW_PROJECTS_MAX));
+    if project_ids.is_empty() {
+        return Ok(0);
+    }
     let completed = [crate::types::RunState::Succeeded, crate::types::RunState::Failed];
     let count: i64 = crate::schema::runs::table
         .filter(
             crate::schema::runs::project_id
-                .eq(project_id)
+                .eq_any(project_ids)
                 .and(crate::schema::runs::created_at.ge(from))
                 .and(crate::schema::runs::created_at.le(to))
                 .and(crate::schema::runs::state.eq_any(completed)),
@@ -657,44 +665,6 @@ pub async fn count_completed_project_runs_in_window(
         .load_one(connection)
         .await?;
     Ok(u64::try_from(count).unwrap_or_else(|_| unreachable!("SQL count is non-negative")))
-}
-
-pub async fn count_completed_projects_runs_in_window(
-    connection: &mut crate::ReadConnection<'_>,
-    project_ids: &[crate::types::ProjectId],
-    from: time::OffsetDateTime,
-    to: time::OffsetDateTime,
-) -> Result<std::collections::BTreeMap<crate::types::ProjectId, u64>, crate::Error> {
-    assert!(to >= from);
-    assert!(project_ids.len() <= usize::from(BATCH_WINDOW_PROJECTS_MAX));
-    if project_ids.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
-    let limit = u16::try_from(project_ids.len())
-        .unwrap_or_else(|_| unreachable!("bounded by BATCH_WINDOW_PROJECTS_MAX"));
-    let completed = [crate::types::RunState::Succeeded, crate::types::RunState::Failed];
-    let rows: Vec<CompletedProjectRunCountRow> = crate::schema::runs::table
-        .filter(
-            crate::schema::runs::project_id
-                .eq_any(project_ids)
-                .and(crate::schema::runs::created_at.ge(from))
-                .and(crate::schema::runs::created_at.le(to))
-                .and(crate::schema::runs::state.eq_any(completed)),
-        )
-        .group_by(crate::schema::runs::project_id)
-        .select(CompletedProjectRunCountRow::as_select())
-        .load_at_most(connection, limit)
-        .await?;
-    let mut by_project = std::collections::BTreeMap::new();
-    for row in rows {
-        let runs =
-            u64::try_from(row.count).unwrap_or_else(|_| unreachable!("SQL count is non-negative"));
-        assert!(runs >= 1, "GROUP BY count(*) is positive: {runs}");
-        assert!(by_project.insert(row.project_id, runs).is_none(), "grouped by project_id");
-    }
-    assert!(by_project.len() <= project_ids.len());
-    assert!(by_project.keys().all(|project_id| project_ids.contains(project_id)));
-    Ok(by_project)
 }
 
 #[cfg(feature = "testing")]
