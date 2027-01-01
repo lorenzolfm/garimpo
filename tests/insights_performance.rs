@@ -1814,7 +1814,7 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     .await
     .unwrap();
     assert_eq!(mcp.len(), 1);
-    assert_eq!(mcp[0].id, fleet.id);
+    assert_eq!(mcp[0].insight.id, fleet.id);
     assert!(fleet.action.as_str().contains("garimpo/nix-flake-check"));
     let (_, body, _) = features::insights::render_handoff_issue(
         fleet,
