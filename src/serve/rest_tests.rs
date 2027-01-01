@@ -214,7 +214,7 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
         axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
     )
     .unwrap();
-    assert!(body.contains("<title>build: unknown</title>"), "{body}");
+    assert!(body.contains("<title>garimpo: unknown</title>"), "{body}");
 
     let db = served.look().await.unwrap();
     insert_run(
@@ -243,7 +243,7 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
         axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
     )
     .unwrap();
-    assert!(body.contains("<title>build: passing</title>"), "{body}");
+    assert!(body.contains("<title>garimpo: passing</title>"), "{body}");
 
     for branch in ["release", "refs/heads/release"] {
         let request = axum::http::Request::get(format!("/badges/public-demo.svg?branch={branch}"))
@@ -253,8 +253,17 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
         let svg = std::str::from_utf8(&body).unwrap();
-        assert!(svg.contains("<title>build: failing</title>"), "{svg}");
+        assert!(svg.contains("<title>garimpo: failing</title>"), "{svg}");
     }
+
+    let labelled = axum::http::Request::get("/badges/public-demo.svg?label=ci%20%26%20cd")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = served.rest(labelled).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+    let svg = std::str::from_utf8(&body).unwrap();
+    assert!(svg.contains("<title>ci &amp; cd: passing</title>"), "{svg}");
 
     let other_branch = axum::http::Request::get("/badges/public-demo.svg?branch=missing")
         .body(axum::body::Body::empty())
@@ -265,7 +274,7 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
         axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
     )
     .unwrap();
-    assert!(body.contains("<title>build: unknown</title>"), "{body}");
+    assert!(body.contains("<title>garimpo: unknown</title>"), "{body}");
 }
 
 #[tokio::test]
@@ -313,5 +322,5 @@ async fn private_badge_requires_valid_scoped_token_and_hides_unauthorized_projec
         axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
     )
     .unwrap();
-    assert!(body.contains("<title>build: running</title>"), "{body}");
+    assert!(body.contains("<title>garimpo: running</title>"), "{body}");
 }

@@ -761,41 +761,15 @@ fn descendants_of(root: i32, mut others: Vec<Process>) -> Vec<Process> {
 }
 
 #[cfg(target_os = "linux")]
-fn descendants() -> std::io::Result<Vec<Process>> {
-    let mut all = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        if !entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit) {
-            continue;
-        }
-        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-            continue;
-        };
-        if stat.is_empty() {
-            continue;
-        }
-        let stat = String::from_utf8_lossy(&stat);
-        all.push(Process::parse(&stat).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad stat: {stat}"))
-        })?);
-    }
-    Ok(descendants_of(rustix::process::getpid().as_raw_nonzero().get(), all))
-}
-
-#[cfg(target_os = "linux")]
-fn scan_direct_dead_children(
-    worker: PositivePid,
-    entry_limit: usize,
-) -> std::io::Result<DirectDeadScan> {
-    assert!(entry_limit > 0, "proc scan entry limit must be positive");
-    let worker_raw = worker.as_raw();
-    let mut dead_children = Vec::new();
+fn visit_proc_processes(
+    root: &std::path::Path,
+    entry_limit: Option<usize>,
+    mut visit: impl FnMut(Process),
+) -> std::io::Result<bool> {
     let mut scanned = 0_usize;
-    let mut truncated = false;
-    for entry in std::fs::read_dir("/proc")? {
-        if scanned >= entry_limit {
-            truncated = true;
-            break;
+    for entry in std::fs::read_dir(root)? {
+        if entry_limit.is_some_and(|limit| scanned >= limit) {
+            return Ok(true);
         }
         scanned = scanned.saturating_add(1);
         let entry = entry?;
@@ -812,10 +786,34 @@ fn scan_direct_dead_children(
         let process = Process::parse(&stat).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad stat: {stat}"))
         })?;
-        if process.parent == worker_raw && process.dead {
-            dead_children.push(DeadChild { id: process.identity(), group: process.group });
-        }
+        visit(process);
     }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn descendants() -> std::io::Result<Vec<Process>> {
+    let mut all = Vec::new();
+    let truncated =
+        visit_proc_processes(std::path::Path::new("/proc"), None, |process| all.push(process))?;
+    assert!(!truncated, "a proc scan without an entry limit must be complete");
+    Ok(descendants_of(rustix::process::getpid().as_raw_nonzero().get(), all))
+}
+
+#[cfg(target_os = "linux")]
+fn scan_direct_dead_children(
+    worker: PositivePid,
+    entry_limit: usize,
+) -> std::io::Result<DirectDeadScan> {
+    assert!(entry_limit > 0, "proc scan entry limit must be positive");
+    let worker_raw = worker.as_raw();
+    let mut dead_children = Vec::new();
+    let truncated =
+        visit_proc_processes(std::path::Path::new("/proc"), Some(entry_limit), |process| {
+            if process.parent == worker_raw && process.dead {
+                dead_children.push(DeadChild { id: process.identity(), group: process.group });
+            }
+        })?;
     assert!(dead_children.len() <= entry_limit);
     Ok(DirectDeadScan { dead_children, truncated })
 }
@@ -1125,6 +1123,113 @@ mod tests {
             .collect();
         found.sort_unstable();
         assert_eq!(found, [2, 3, 4, 5]);
+    }
+
+    fn write_stat(
+        root: &crate::nix::TempDirGuard,
+        entry: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let dir = root.path().join(entry);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("stat"), bytes)
+    }
+
+    fn stat_bytes(pid: i32, parent: i32, group: i32, state: &str, start_time: u64) -> Vec<u8> {
+        let fields = "0 -1 4 0 0 0 0 0 0 0 0 20 0 1 0";
+        format!("{pid} (proc) {state} {parent} {group} {group} {fields} {start_time} 0 0")
+            .into_bytes()
+    }
+
+    #[test]
+    fn visits_numeric_proc_entries_and_skips_missing_or_empty_stat_files() {
+        let root = crate::nix::TempDirGuard::create("garimpo-proc-filter").unwrap();
+        write_stat(&root, "self", b"malformed").unwrap();
+        std::fs::write(root.path().join("uptime"), b"123.45 67.89").unwrap();
+        std::fs::create_dir_all(root.path().join("303")).unwrap();
+        write_stat(&root, "404", b"").unwrap();
+        write_stat(&root, "101", &stat_bytes(101, 1, 101, "S", 11)).unwrap();
+        let mut non_utf8 =
+            b"202 (bad\xffname) Z 1 202 202 0 -1 4 0 0 0 0 0 0 0 0 20 0 1 0 22 0 0".to_vec();
+        non_utf8.push(b'\n');
+        write_stat(&root, "202", &non_utf8).unwrap();
+
+        let mut visited = Vec::new();
+        let truncated = crate::local_work::visit_proc_processes(root.path(), None, |proc_info| {
+            visited.push(proc_info);
+        })
+        .unwrap();
+        assert!(!truncated);
+        visited.sort_by_key(|proc_info| proc_info.pid);
+        assert_eq!(
+            visited,
+            vec![
+                crate::local_work::Process {
+                    pid: pid(101),
+                    parent: 1,
+                    group: 101,
+                    start_time: 11,
+                    dead: false,
+                },
+                crate::local_work::Process {
+                    pid: pid(202),
+                    parent: 1,
+                    group: 202,
+                    start_time: 22,
+                    dead: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn returns_invalid_data_for_malformed_stat_file() {
+        let root = crate::nix::TempDirGuard::create("garimpo-proc-malformed").unwrap();
+        write_stat(&root, "505", b"505 (broken").unwrap();
+
+        let error = crate::local_work::visit_proc_processes(root.path(), None, |_| {}).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn truncates_when_entries_exceed_limit_including_non_numeric_entries() {
+        let root = crate::nix::TempDirGuard::create("garimpo-proc-limit").unwrap();
+        write_stat(&root, "101", &stat_bytes(101, 1, 101, "S", 11)).unwrap();
+        write_stat(&root, "202", &stat_bytes(202, 1, 202, "S", 22)).unwrap();
+        write_stat(&root, "303", &stat_bytes(303, 1, 303, "S", 33)).unwrap();
+
+        let mut exact = Vec::new();
+        let truncated_exact =
+            crate::local_work::visit_proc_processes(root.path(), Some(3), |proc_info| {
+                exact.push(proc_info.pid.as_raw());
+            })
+            .unwrap();
+        assert!(!truncated_exact);
+        exact.sort_unstable();
+        assert_eq!(exact, [101, 202, 303]);
+
+        let mut bounded = Vec::new();
+        let truncated_bounded =
+            crate::local_work::visit_proc_processes(root.path(), Some(2), |proc_info| {
+                bounded.push(proc_info.pid.as_raw());
+            })
+            .unwrap();
+        assert!(truncated_bounded);
+        assert_eq!(bounded.len(), 2);
+
+        let non_numeric =
+            crate::nix::TempDirGuard::create("garimpo-proc-limit-non-numeric").unwrap();
+        std::fs::create_dir_all(non_numeric.path().join("self")).unwrap();
+        std::fs::write(non_numeric.path().join("cpuinfo"), b"processor : 0\n").unwrap();
+
+        let mut visited_non_numeric = Vec::new();
+        let truncated_non_numeric =
+            crate::local_work::visit_proc_processes(non_numeric.path(), Some(1), |proc_info| {
+                visited_non_numeric.push(proc_info.pid.as_raw());
+            })
+            .unwrap();
+        assert!(truncated_non_numeric);
+        assert_eq!(visited_non_numeric, Vec::<i32>::new());
     }
 
     #[test]
