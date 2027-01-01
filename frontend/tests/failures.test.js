@@ -356,18 +356,17 @@ describe("failure cause chart", () => {
     assert.match(body, /<th scope="col"[^>]*text-right[^>]*>Finished<\/th>/);
     assert.match(body, /<th scope="col"[^>]*text-right[^>]*>Failed<\/th>/);
     assert.match(body, /<th scope="col"[^>]*text-right[^>]*>Share<\/th>/);
+    const headers = body.match(/<th\b[^>]*>[\s\S]*?<\/th>/g) ?? [];
+    assert.doesNotMatch(body, /<th\b[^>]*\btitle=/);
     for (const [cause, label] of /** @type {const} */ ([
       ["code", "Code"],
       ["deploy", "Deploy"],
       ["network", "Network"],
     ])) {
-      const desc = failures.failureCauseDescription(cause);
-      assert.doesNotMatch(body, /<th[^>]*\btitle=/);
-      assert.match(
-        body,
-        new RegExp(`role="tooltip"[^>]*>[\\s\\S]*?${desc.replaceAll(".", "\\.")}`),
-      );
-      assert.match(body, new RegExp(`aria-label="${label} info"`));
+      const header = headers.find((cell) => cell.includes(`aria-label="${label} info"`));
+      assert.ok(header, `missing ${label} info button`);
+      const description = /role="tooltip"[^>]*>[\s\S]*?<span[^>]*>([^<]*)<\/span>/.exec(header);
+      assert.equal(description?.[1].trim(), failures.failureCauseDescription(cause));
     }
     assert.match(body, /<td[^>]*text-right[^>]*>10<\/td>/);
     assert.doesNotMatch(body, /role="slider"/);
