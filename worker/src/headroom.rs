@@ -35,6 +35,8 @@ struct SamplerState {
 }
 
 pub struct HeadroomSampler {
+    #[cfg(feature = "testing")]
+    test_memory_available_mib: Option<u32>,
     host_cores: u32,
     nix_daemon_cgroup: Option<std::path::PathBuf>,
     nix_daemon_observer: Option<std::path::PathBuf>,
@@ -86,6 +88,8 @@ impl HeadroomSampler {
         });
         Self {
             host_cores,
+            #[cfg(feature = "testing")]
+            test_memory_available_mib: None,
             nix_daemon_cgroup: resolved_nix_cgroup,
             nix_daemon_observer: None,
             owner_active_cmd,
@@ -154,7 +158,25 @@ impl HeadroomSampler {
         }
     }
 
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_test_memory(mut self, memory_mib: u32) -> Self {
+        assert!(memory_mib <= MEMORY_MIB_MAX);
+        self.test_memory_available_mib = Some(memory_mib);
+        self
+    }
+
     pub async fn node_pressure(&self) -> crate::pressure::Readings {
+        #[cfg(feature = "testing")]
+        if let Some(memory_mib) = self.test_memory_available_mib {
+            return [
+                (crate::pressure::Signal::MemoryAvailable, memory_mib.into()),
+                (crate::pressure::Signal::MemoryStall, 0.into()),
+                (crate::pressure::Signal::CpuStall, 0.into()),
+                (crate::pressure::Signal::IoStall, 0.into()),
+                (crate::pressure::Signal::Load, 0.into()),
+            ]
+            .into();
+        }
         if cfg!(target_os = "macos") {
             macos_pressure(self.host_cores).await
         } else {
@@ -209,6 +231,13 @@ impl HeadroomSampler {
         &self,
         gate_veto: Option<&crate::gate::GateVeto>,
     ) -> Option<crate::proto::WorkerHeadroomReport> {
+        #[cfg(feature = "testing")]
+        if let Some(memory_mib) = self.test_memory_available_mib {
+            return Some(crate::proto::WorkerHeadroomReport {
+                memory_available_mib: Some(memory_mib),
+                ..Default::default()
+            });
+        }
         let owner_override = match self.owner_active_cmd.as_deref() {
             Some(cmd) => OwnerPresenceOverride::Fixed(run_owner_active_cmd(cmd).await),
             None => OwnerPresenceOverride::Auto,

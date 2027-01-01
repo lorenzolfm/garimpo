@@ -5602,6 +5602,29 @@ async fn check_aging_case(
         held.push(HeldJob { job: chosen, leased, aged, leases_since: 0 });
         setup.advance(std::time::Duration::from_mins(step.elapsed_minutes));
     }
+    let unfinished_runs: std::collections::BTreeSet<database::types::RunId> = waiting
+        .iter()
+        .map(|waiting| waiting.job.run_id)
+        .chain(held.iter().map(|held| held.job.run_id))
+        .collect();
+    if !unfinished_runs.is_empty() {
+        pool.write(async |connection| {
+            for &run_id in &unfinished_runs {
+                let cancelled = database::queries::ci_runs::cancel_run(
+                    connection,
+                    run_id,
+                    database::types::RunCancelReason::UserRequested,
+                )
+                .await?;
+                assert!(matches!(
+                    cancelled,
+                    database::queries::ci_runs::CancelRunOutcome::Cancelled(_)
+                ));
+            }
+            Ok::<_, database::Error>(())
+        })
+        .await?;
+    }
     Ok(())
 }
 

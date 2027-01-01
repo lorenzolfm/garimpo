@@ -5301,7 +5301,13 @@ pub(super) async fn wait_for_worker(
 
 #[tokio::test]
 async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spare() {
-    let served = crate::testing::Served::start().await.unwrap();
+    let served = crate::testing::Served::start_on(crate::testing::Base {
+        sql: "",
+        connections_max: std::num::NonZeroU16::new(4).unwrap(),
+        idle_max: crate::testing::IDLE_MAX,
+    })
+    .await
+    .unwrap();
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
         .unwrap()
         .connect()
@@ -5396,19 +5402,29 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
         ["--pressure", "memory-available-mib=16777216:16777215"],
     ];
     let arguments = arguments.concat().into_iter().map(str::to_owned).collect();
-    let options = garimpo_worker::options::RunOptions::parse(arguments).unwrap();
+    let mut options = garimpo_worker::options::RunOptions::parse(arguments).unwrap();
+    let garimpo_worker::options::Role::Server(node) = &mut options.role else {
+        panic!("expected a server worker");
+    };
+    node.test_node = Some(garimpo_worker::node::TestNode {
+        memory_mib: 16_384,
+        memory_available_mib: 8_192,
+        heartbeat_every: std::time::Duration::from_millis(50),
+    });
     let shutdown = tokio_util::sync::CancellationToken::new();
-    let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+    let mut worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
         options,
         garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
         std::time::Duration::from_millis(50),
         shutdown.clone(),
     ));
 
-    let gated = wait_for_worker(&mut control, "that is gated", |worker| {
-        worker.status == i32::from(crate::proto::WorkerStatus::Gated)
-    })
-    .await;
+    let gated = tokio::select! {
+        result = &mut worker_task => panic!("worker exited before gating: {result:?}"),
+        worker = wait_for_worker(&mut control, "that is gated", |worker| {
+            worker.status == i32::from(crate::proto::WorkerStatus::Gated)
+        }) => worker,
+    };
     assert!(gated.budget_leasing);
     assert_eq!(
         gated.budget_limit,
@@ -5416,7 +5432,7 @@ async fn a_server_worker_leases_by_budget_only_while_its_node_has_memory_to_spar
     );
     let gate = gated.gate.unwrap();
     assert_eq!(gate.kind, i32::from(crate::proto::WorkerGateKind::Memory));
-    assert!(gate.reason.ends_with("MiB of memory available, limit 16777216 MiB"), "{gate:?}");
+    assert_eq!(gate.reason, "8192 MiB of memory available, limit 16777216 MiB");
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let state = async |control: &mut ControlClient| {
         let request = crate::proto::GetRunRequest { run_id: run.id };
