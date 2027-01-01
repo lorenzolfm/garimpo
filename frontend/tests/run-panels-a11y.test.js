@@ -164,6 +164,7 @@ describe("RunSummaryPanel accessibility, scrolling, and touch targets", () => {
     assert.match(scrollRegionTag, /\btabindex="0"/);
     assert.match(scrollRegionTag, /\brole="region"/);
     assert.match(scrollRegionTag, /\baria-label="Run summary annotations"/);
+    assert.match(scrollRegionTag, /\bscroll-py-7\b/);
     assert.match(scrollRegionTag, /\bfocus-visible:outline-2\b/);
     assert.match(scrollRegionTag, /\bfocus-visible:-outline-offset-2\b/);
     assert.match(body, /<div class="relative">\s*<div\b[^>]*\bid="run-summary-body"/);
@@ -213,11 +214,10 @@ describe("RunSummaryPanel accessibility, scrolling, and touch targets", () => {
       runSummarySource,
       /aria-controls=\{!collapsed \? "run-summary-body" : undefined\}/,
     );
-    assert.match(runSummarySource, /\bverticalScrollFades\(bodyElement\)/);
-    assert.match(runSummarySource, /\bonscroll=\{updateScrollFades\}/);
-    assert.match(runSummarySource, /\bnew ResizeObserver\(/);
-    assert.match(runSummarySource, /\bobserver\.disconnect\(\)/);
-    assert.match(runSummarySource, /verticalFades = NO_SCROLL_FADES/);
+    assert.match(
+      runSummarySource,
+      /return observeVerticalScrollFades\(bodyElement, contentElement,/,
+    );
     assert.match(runSummarySource, /data-run-summary-overflow-top="true"/);
     assert.match(runSummarySource, /data-run-summary-overflow-bottom="true"/);
     assert.match(
@@ -229,6 +229,11 @@ describe("RunSummaryPanel accessibility, scrolling, and touch targets", () => {
       /aria-hidden="true"[\s\S]*pointer-events-none absolute inset-x-0 bottom-0/,
     );
     assert.match(runSummarySource, /\bnextEnabledOptionIndex\(styleFilterOptions/);
+
+    assert.match(
+      runSummarySource,
+      /styleFilterGroup\?\.querySelector.*button\[aria-pressed="true"\]/,
+    );
 
     const options = [
       { value: "all", label: "All (2)" },
@@ -293,6 +298,7 @@ describe("RunArtifactsSection accessibility, scrolling, and touch targets", () =
     assert.match(scrollRegionTag, /\btabindex="0"/);
     assert.match(scrollRegionTag, /\brole="region"/);
     assert.match(scrollRegionTag, /\baria-label="Run artifacts"/);
+    assert.match(scrollRegionTag, /\bscroll-py-7\b/);
     assert.match(scrollRegionTag, /\bfocus-visible:outline-2\b/);
     assert.match(scrollRegionTag, /\bfocus-visible:-outline-offset-2\b/);
     assert.match(expandedBody, /<div class="relative">\s*<div\b[^>]*\bid="run-artifacts-body"/);
@@ -334,16 +340,15 @@ describe("RunArtifactsSection accessibility, scrolling, and touch targets", () =
     assert.match(collapsedBody, /<div\b[^>]*\bid="run-artifacts-body"[^>]*\bhidden\b/);
   });
 
-  it("wires SectionHeading, verticalScrollFades, and observer cleanup in source", () => {
+  it("wires the artifact heading and observes the scroll region and its content", () => {
     assert.match(
       runArtifactsSource,
       /<SectionHeading id="run-artifacts-heading" title="Artifacts"/,
     );
-    assert.match(runArtifactsSource, /\bverticalScrollFades\(bodyElement\)/);
-    assert.match(runArtifactsSource, /\bonscroll=\{updateScrollFades\}/);
-    assert.match(runArtifactsSource, /\bnew ResizeObserver\(/);
-    assert.match(runArtifactsSource, /\bobserver\.disconnect\(\)/);
-    assert.match(runArtifactsSource, /verticalFades = NO_SCROLL_FADES/);
+    assert.match(
+      runArtifactsSource,
+      /return observeVerticalScrollFades\(bodyElement, contentElement,/,
+    );
     assert.match(runArtifactsSource, /data-run-artifacts-overflow-top="true"/);
     assert.match(runArtifactsSource, /data-run-artifacts-overflow-bottom="true"/);
   });

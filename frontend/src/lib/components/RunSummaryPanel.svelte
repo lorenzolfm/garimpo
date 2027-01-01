@@ -12,7 +12,7 @@
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
   import { ssrOptionalViewers, type MarkdownSummaryComponent } from "$lib/runs-ssr-viewers";
   import { ANNOTATION_STYLES_BY_PRIORITY, type AnnotationStyle, type JobView } from "$lib/runs";
-  import { NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
+  import { NO_SCROLL_FADES, observeVerticalScrollFades } from "$lib/scroll-fades";
 
   type StyleFilter = "all" | AnnotationStyle;
 
@@ -38,8 +38,9 @@
   let activeStyleFilter = $state<StyleFilter>("all");
   let collapsedCardIds = $state.raw<ReadonlySet<string>>(new Set());
   let bodyElement = $state<HTMLDivElement | null>(null);
+  let contentElement = $state<HTMLDivElement | null>(null);
   let verticalFades = $state.raw(NO_SCROLL_FADES);
-  let styleFilterElements: Array<HTMLButtonElement | undefined> = [];
+  let styleFilterGroup = $state<HTMLDivElement>();
   const resolvedInitialMarkdownSummary = untrack(() =>
     initialMarkdownSummary !== undefined
       ? initialMarkdownSummary
@@ -82,7 +83,6 @@
       collapsed = false;
       activeStyleFilter = "all";
       collapsedCardIds = new Set();
-      verticalFades = NO_SCROLL_FADES;
       markdownSummaryLoader.resetFailed();
       scrollBodyToTop();
     };
@@ -124,53 +124,24 @@
   );
   const partitioned = $derived(partitionRunSummaryItems(filteredItems));
 
-  function updateScrollFades() {
-    if (collapsed || bodyElement === null || !bodyElement.isConnected) {
-      verticalFades = NO_SCROLL_FADES;
-      return;
-    }
-    verticalFades = verticalScrollFades(bodyElement);
-  }
-
-  $effect(() => {
-    const element = bodyElement;
-    if (collapsed || element === null) {
-      verticalFades = NO_SCROLL_FADES;
-      return;
-    }
-    updateScrollFades();
-    if (typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const observer = new ResizeObserver(() => {
-      updateScrollFades();
-    });
-    observer.observe(element);
-    return () => {
-      observer.disconnect();
-      verticalFades = NO_SCROLL_FADES;
-    };
-  });
-
   $effect(() => {
     void runId;
-    void effectiveStyleFilter;
-    void filteredItems;
-    void collapsedCardIds;
-    void markdownSummaryState;
-    if (collapsed || bodyElement === null) {
-      verticalFades = NO_SCROLL_FADES;
+    if (collapsed || bodyElement === null || contentElement === null) {
       return;
     }
-    void tick().then(() => {
-      updateScrollFades();
+    if (typeof ResizeObserver === "undefined") {
+      void filteredItems;
+      void collapsedCardIds;
+      void markdownSummaryState;
+    }
+    return observeVerticalScrollFades(bodyElement, contentElement, (fades) => {
+      verticalFades = fades;
     });
   });
 
   function scrollBodyToTop() {
     if (bodyElement !== null) {
       bodyElement.scrollTop = 0;
-      updateScrollFades();
     }
   }
 
@@ -196,18 +167,10 @@
       return;
     }
     event.preventDefault();
-    const nextFilter = styleFilterOptions[nextIndex]?.value;
-    if (nextFilter === undefined) {
-      return;
-    }
-    selectStyleFilter(nextFilter);
+    selectStyleFilter(styleFilterOptions[nextIndex].value);
     if (nextIndex !== currentIndex) {
       void tick().then(() => {
-        const targetIndex = styleFilters.indexOf(nextFilter);
-        const targetElement = targetIndex >= 0 ? styleFilterElements[targetIndex] : undefined;
-        if (targetElement && targetElement.isConnected && !targetElement.disabled) {
-          targetElement.focus();
-        }
+        styleFilterGroup?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus();
       });
     }
   }
@@ -411,13 +374,13 @@
       <div class="flex flex-wrap items-center gap-2">
         {#if showStyleFilters}
           <div
+            bind:this={styleFilterGroup}
             role="group"
             aria-label="Filter annotations by style"
             class="flex flex-wrap items-center gap-1"
           >
-            {#each styleFilters as filter, index (filter)}
+            {#each styleFilterOptions as { value: filter, label }, index (filter)}
               <Button
-                bind:element={styleFilterElements[index]}
                 type="button"
                 variant="plain"
                 aria-pressed={effectiveStyleFilter === filter}
@@ -433,9 +396,7 @@
                       "hover:border-fg-secondary hover:text-fg-primary",
                 ]}
               >
-                {STYLE_FILTER_LABELS[filter]} ({filter === "all"
-                  ? items.length
-                  : styleCounts[filter]})
+                {label}
               </Button>
             {/each}
           </div>
@@ -466,35 +427,37 @@
           tabindex="0"
           role="region"
           aria-label="Run summary annotations"
-          onscroll={updateScrollFades}
-          class="max-h-[32rem] space-y-4 overflow-y-auto p-5 focus-visible:outline-2
+          class="peer max-h-[32rem] scroll-py-7 overflow-y-auto p-5 focus-visible:outline-2
                  focus-visible:-outline-offset-2 focus-visible:outline-fg-primary"
         >
-          {#if partitioned.banners.length > 0}
-            <div class="space-y-3">
-              {#each partitioned.banners as item (item.id)}
-                {@render renderItemCard(item)}
-              {/each}
-            </div>
-          {/if}
-          {#if partitioned.cards.length > 0}
-            <div
-              class={partitioned.cards.length === 1
-                ? "grid grid-cols-1 gap-4"
-                : "grid grid-cols-1 gap-4 lg:grid-cols-2"}
-            >
-              {#each partitioned.cards as item (item.id)}
-                {@render renderItemCard(item)}
-              {/each}
-            </div>
-          {/if}
+          <div bind:this={contentElement} class="space-y-4">
+            {#if partitioned.banners.length > 0}
+              <div class="space-y-3">
+                {#each partitioned.banners as item (item.id)}
+                  {@render renderItemCard(item)}
+                {/each}
+              </div>
+            {/if}
+            {#if partitioned.cards.length > 0}
+              <div
+                class={partitioned.cards.length === 1
+                  ? "grid grid-cols-1 gap-4"
+                  : "grid grid-cols-1 gap-4 lg:grid-cols-2"}
+              >
+                {#each partitioned.cards as item (item.id)}
+                  {@render renderItemCard(item)}
+                {/each}
+              </div>
+            {/if}
+          </div>
         </div>
         {#if verticalFades.showStartFade}
           <div
             aria-hidden="true"
             data-run-summary-overflow-top="true"
             class="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-linear-to-b
-                   from-surface to-transparent"
+                   from-surface to-transparent peer-focus-visible:inset-x-0.5
+                   peer-focus-visible:top-0.5"
           ></div>
         {/if}
         {#if verticalFades.showEndFade}
@@ -502,7 +465,8 @@
             aria-hidden="true"
             data-run-summary-overflow-bottom="true"
             class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-linear-to-t
-                   from-surface to-transparent"
+                   from-surface to-transparent peer-focus-visible:inset-x-0.5
+                   peer-focus-visible:bottom-0.5"
           ></div>
         {/if}
       </div>
