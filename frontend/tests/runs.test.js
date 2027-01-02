@@ -1377,11 +1377,15 @@ describe("runs list page", () => {
     assert.ok(applyButton, "expected Apply button");
     assertMobileControlTarget(applyButton, "Apply button");
 
-    const clearButton = body.match(/<button\b[^>]*>[\s\S]*?Clear filters[\s\S]*?<\/button>/)?.[0];
+    const clearButton = body.match(
+      /<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?Clear filters(?:(?!<\/button>)[\s\S])*?<\/button>/,
+    )?.[0];
     assert.ok(clearButton, "expected Clear filters button");
     assertMobileControlTarget(clearButton, "Clear filters button");
 
-    const runIdCell = body.match(/<td\b[^>]*>[\s\S]*?id="run-link-142"[\s\S]*?<\/td>/)?.[0];
+    const runIdCell = body.match(
+      /<td\b[^>]*>(?:(?!<\/td>)[\s\S])*?id="run-link-142"(?:(?!<\/td>)[\s\S])*?<\/td>/,
+    )?.[0];
     assert.ok(runIdCell, "expected run #142 ID cell");
     assert.match(runIdCell, /^<td\b[^>]*\btabular-nums\b/);
 
@@ -1442,6 +1446,10 @@ describe("runs list page", () => {
       assert.match(buttonMatch, /type="button"/);
       assert.match(buttonMatch, /aria-expanded="false"/);
       assert.doesNotMatch(buttonMatch, /\btitle="/);
+      if (id === "run-failure-cause-hint-142") {
+        assert.match(buttonMatch, /\bflex\b/);
+        assert.match(buttonMatch, /\bw-fit\b/);
+      }
       assert.ok(buttonMatch.includes(buttonText), `expected ${buttonText} inside ${id} button`);
 
       const noteMatch = body.match(new RegExp(`<p\\b[^>]*id="${id}"[^>]*>[\\s\\S]*?<\\/p>`))?.[0];
@@ -1449,6 +1457,114 @@ describe("runs list page", () => {
       assert.match(noteMatch, /\bhidden\b/);
       assert.ok(noteMatch.includes(noteText), `expected hint text in ${id}`);
     }
+  });
+
+  it("manages run hint disclosure state, stale reconciliation, and Escape guards", () => {
+    const {
+      CLOSED_RUN_HINT_STATE,
+      isRunHintOpen,
+      resolveRunHintState,
+      runHintNoteId,
+      shouldDismissRunHintOnKeydown,
+      toggleRunHintState,
+    } = runsLib;
+
+    assert.equal(runHintNoteId("142", "failure-cause"), "run-failure-cause-hint-142");
+    assert.equal(runHintNoteId("142", "shadow"), "run-shadow-hint-142");
+    assert.equal(runHintNoteId("4821", "bot-prs-held"), "run-bot-prs-held-hint-4821");
+    assert.throws(() => runHintNoteId("", "shadow"), /runId/);
+    assert.throws(() => runHintNoteId("142 143", "shadow"), /runId/);
+    assert.throws(() => runHintNoteId("142", /** @type {any} */ ("invalid")), /RunHintKind/);
+
+    const opened = toggleRunHintState(CLOSED_RUN_HINT_STATE, "142", "shadow");
+    assert.deepEqual(opened, { kind: "open", runId: "142", hintKind: "shadow" });
+    assert.equal(isRunHintOpen(opened, "142", "shadow"), true);
+    assert.equal(isRunHintOpen(opened, "142", "failure-cause"), false);
+    assert.equal(isRunHintOpen(opened, "4821", "shadow"), false);
+
+    const switched = toggleRunHintState(opened, "4821", "bot-prs-held");
+    assert.deepEqual(switched, { kind: "open", runId: "4821", hintKind: "bot-prs-held" });
+    assert.equal(toggleRunHintState(switched, "4821", "bot-prs-held"), CLOSED_RUN_HINT_STATE);
+
+    const summaries = {
+      1: { mode: "shadow", holdBotPullRequests: false },
+      2: { mode: "gate", holdBotPullRequests: true },
+    };
+    const runs = [
+      {
+        id: "142",
+        projectId: "1",
+        state: "failed",
+        failureCause: /** @type {const} */ ("network"),
+      },
+      { id: "4821", projectId: "2", state: "held", failureCause: null },
+    ];
+    assert.deepEqual(resolveRunHintState(opened, runs, summaries), opened);
+    assert.deepEqual(resolveRunHintState(switched, runs, summaries), switched);
+    const failureOpened = toggleRunHintState(CLOSED_RUN_HINT_STATE, "142", "failure-cause");
+    assert.deepEqual(resolveRunHintState(failureOpened, runs, summaries), failureOpened);
+    assert.equal(
+      resolveRunHintState(
+        failureOpened,
+        [{ id: "142", projectId: "1", state: "failed", failureCause: null }],
+        summaries,
+      ),
+      CLOSED_RUN_HINT_STATE,
+    );
+    assert.equal(
+      resolveRunHintState(
+        switched,
+        [{ id: "4821", projectId: "2", state: "running", failureCause: null }],
+        summaries,
+      ),
+      CLOSED_RUN_HINT_STATE,
+    );
+    assert.equal(
+      resolveRunHintState(opened, runs, { 1: { mode: "gate", holdBotPullRequests: false } }),
+      CLOSED_RUN_HINT_STATE,
+    );
+    assert.equal(resolveRunHintState(opened, [], summaries), CLOSED_RUN_HINT_STATE);
+
+    const baseEscape = {
+      key: "Escape",
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      isComposing: false,
+      defaultPrevented: false,
+    };
+    assert.equal(shouldDismissRunHintOnKeydown(baseEscape, opened, false), true);
+    assert.equal(shouldDismissRunHintOnKeydown(baseEscape, CLOSED_RUN_HINT_STATE, false), false);
+    assert.equal(shouldDismissRunHintOnKeydown(baseEscape, opened, true), false);
+    assert.equal(
+      shouldDismissRunHintOnKeydown({ ...baseEscape, defaultPrevented: true }, opened, false),
+      false,
+    );
+    assert.equal(
+      shouldDismissRunHintOnKeydown({ ...baseEscape, isComposing: true }, opened, false),
+      false,
+    );
+    assert.equal(
+      shouldDismissRunHintOnKeydown({ ...baseEscape, ctrlKey: true }, opened, false),
+      false,
+    );
+    assert.equal(
+      shouldDismissRunHintOnKeydown({ ...baseEscape, altKey: true }, opened, false),
+      false,
+    );
+    assert.equal(
+      shouldDismissRunHintOnKeydown({ ...baseEscape, metaKey: true }, opened, false),
+      false,
+    );
+    assert.equal(
+      shouldDismissRunHintOnKeydown({ ...baseEscape, shiftKey: true }, opened, false),
+      false,
+    );
+    assert.equal(
+      shouldDismissRunHintOnKeydown({ ...baseEscape, key: "Enter" }, opened, false),
+      false,
+    );
   });
 });
 

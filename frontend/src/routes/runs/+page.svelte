@@ -15,9 +15,11 @@
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { failureCauseLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import { createLivePoll } from "$lib/live-poll.svelte";
   import {
+    CLOSED_RUN_HINT_STATE,
     RUN_TRIGGERS,
     RUNS_FILTER_FALLBACK_ID,
     RUNS_RELEASE_BANNER_LINK_ID,
@@ -26,6 +28,7 @@
     captureHeldRunFocusNeighbors,
     dismissReleaseBannerFocusCandidateIds,
     formatRunSeconds,
+    isRunHintOpen,
     isValidActorFilter,
     isValidBranchFilter,
     isValidShaFilter,
@@ -36,15 +39,21 @@
     pendingTextFilterFields,
     releaseRunButtonId,
     releaseRunFocusCandidateIds,
+    resolveRunHintState,
+    runHintNoteId,
     runRowLinkId,
     runTimes,
     shortSha,
+    shouldDismissRunHintOnKeydown,
     stateTone,
+    toggleRunHintState,
     triggerFilterParam,
+    type RunHintKind,
+    type RunHintState,
     type RunStateFilter,
     type RunsFilters,
   } from "$lib/runs";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { ActionData, PageData } from "./$types";
 
@@ -56,8 +65,6 @@
   const CELL_FILTER_LINK_CLASS =
     "inline-flex min-h-11 items-center rounded-sm underline decoration-dotted underline-offset-2 " +
     "transition-colors hover:text-fg-primary hover:decoration-solid sm:min-h-7";
-
-  type RunHintKind = "failure-cause" | "shadow" | "bot-prs-held";
 
   const runColumns: DataTableColumns = [
     { label: "run" },
@@ -92,7 +99,7 @@
   let loadOlderError = $state<string | null>(null);
   let filterError = $state<string | null>(null);
   let applyingFilters = $state(false);
-  let openHintKey = $state<string | null>(null);
+  let openHint = $state.raw<RunHintState>(CLOSED_RUN_HINT_STATE);
   const releasingRunIds = new SvelteSet<string>();
   let dismissedForm = $state.raw<ActionData>(null);
   let navigationToken = 0;
@@ -242,26 +249,32 @@
     return () => observer.disconnect();
   });
 
-  function runHintKey(runId: string, kind: RunHintKind): string {
-    return `${runId}:${kind}`;
-  }
-
-  function runHintNoteId(runId: string, kind: RunHintKind): string {
-    return `run-${kind}-hint-${runId}`;
-  }
+  const activeHint = $derived(resolveRunHintState(openHint, data.runs, data.projectSummaries));
 
   function toggleRunHint(runId: string, kind: RunHintKind): void {
-    const key = runHintKey(runId, kind);
-    openHintKey = openHintKey === key ? null : key;
+    openHint = toggleRunHintState(activeHint, runId, kind);
   }
 
   $effect(() => {
-    if (openHintKey === null) {
+    if (activeHint.kind === "closed") {
+      untrack(() => {
+        if (openHint.kind !== "closed") {
+          openHint = CLOSED_RUN_HINT_STATE;
+        }
+      });
+    }
+  });
+
+  $effect(() => {
+    if (activeHint.kind === "closed") {
       return;
     }
     const handleWindowKeydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        openHintKey = null;
+      const externalDialogOpen =
+        typeof document !== "undefined" && hasExternalOpenDialog(document, null);
+      if (shouldDismissRunHintOnKeydown(event, activeHint, externalDialogOpen)) {
+        event.preventDefault();
+        openHint = CLOSED_RUN_HINT_STATE;
       }
     };
     window.addEventListener("keydown", handleWindowKeydown);
@@ -274,7 +287,7 @@
     navigationToken += 1;
     loadOlderError = null;
     filterError = null;
-    openHintKey = null;
+    openHint = CLOSED_RUN_HINT_STATE;
   });
 
   onDestroy(() => {
@@ -659,11 +672,11 @@
         {@const commitFilter = commitShort.toLowerCase()}
         {@const times = runTimes(run, now)}
         {@const parsedTrigger = parseRunTriggerFilter(run.trigger)}
-        {@const failureHintOpen = openHintKey === runHintKey(run.id, "failure-cause")}
+        {@const failureHintOpen = isRunHintOpen(activeHint, run.id, "failure-cause")}
         {@const failureHintId = runHintNoteId(run.id, "failure-cause")}
-        {@const shadowHintOpen = openHintKey === runHintKey(run.id, "shadow")}
+        {@const shadowHintOpen = isRunHintOpen(activeHint, run.id, "shadow")}
         {@const shadowHintId = runHintNoteId(run.id, "shadow")}
-        {@const botPrsHeldHintOpen = openHintKey === runHintKey(run.id, "bot-prs-held")}
+        {@const botPrsHeldHintOpen = isRunHintOpen(activeHint, run.id, "bot-prs-held")}
         {@const botPrsHeldHintId = runHintNoteId(run.id, "bot-prs-held")}
         <tr class="transition-colors hover:bg-surface-subtle">
           <td class="px-4 py-3 font-mono text-xs tabular-nums">
@@ -691,7 +704,7 @@
                 aria-expanded={failureHintOpen}
                 aria-controls={failureHintId}
                 onclick={() => toggleRunHint(run.id, "failure-cause")}
-                class="mt-1 inline-flex min-h-11 items-center rounded-sm text-left text-xs
+                class="mt-1 flex w-fit min-h-11 items-center rounded-sm text-left text-xs
                        text-fg-secondary underline decoration-dotted underline-offset-2
                        hover:text-fg-primary hover:decoration-solid sm:min-h-7"
               >
