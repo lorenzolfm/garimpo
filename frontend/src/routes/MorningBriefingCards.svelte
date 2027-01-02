@@ -1,6 +1,5 @@
 <script lang="ts">
   import RelativeTime from "$lib/components/RelativeTime.svelte";
-  import GradeLabel from "$lib/components/inbox/GradeLabel.svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
@@ -35,11 +34,9 @@
       : "flex h-full flex-col justify-between",
   );
   const linkClass =
-    "inline-flex min-h-9 shrink-0 items-center gap-1 rounded-control px-2 -mx-2 py-1.5 text-xs " +
-    "font-medium whitespace-nowrap text-fg-primary underline underline-offset-4 " +
-    "transition-colors hover:bg-surface-subtle hover:decoration-2";
-  const inlineLinkClass =
-    "font-medium text-fg-primary underline underline-offset-2 transition-colors hover:decoration-2";
+    "inline-flex min-h-11 shrink-0 items-center gap-1 rounded-control px-2 -mx-2 py-1.5 " +
+    "text-xs font-medium whitespace-nowrap text-fg-primary underline underline-offset-4 " +
+    "transition-colors hover:bg-surface-subtle hover:decoration-2 sm:min-h-9";
   const rowLinkClass =
     "group flex items-center justify-between gap-2.5 rounded-control border " +
     "border-border-control bg-surface-subtle px-3 py-2 transition-colors " +
@@ -471,77 +468,70 @@
 
   <SurfaceCard padding="sm" class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
     <div>
-      <SectionHeading title="CI insights">
-        {#snippet icon()}
-          <svg
-            class="h-4 w-4"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.75"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-          </svg>
-        {/snippet}
-      </SectionHeading>
+      <div class="flex items-center justify-between gap-3">
+        <SectionHeading title="CI insights">
+          {#snippet icon()}
+            <svg
+              class="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            </svg>
+          {/snippet}
+        </SectionHeading>
+        <a href={kindHref("insight")} class={linkClass}>All insights</a>
+      </div>
 
       {#if state.kind === "ready"}
-        {@const alerts = state.briefing.alerts}
-        <div class="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2">
-          <div class="space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <h3
-                class="font-mono text-xs font-semibold tracking-wider text-fg-secondary uppercase"
-              >
-                Open Insights
-              </h3>
-              <a href={kindHref("insight")} class={linkClass}>All insights</a>
-            </div>
-
-            {#if alerts.insights.status === "error"}
-              {@render inlineError(alerts.insights.problem, "Retry loading insights")}
-            {:else}
-              {@const insights = alerts.insights.data}
-              <StatusBadge
-                size="sm"
-                live={false}
-                tone={insights.openCount > 0 ? "info" : "neutral"}
-                state={insights.openCount > 0 ? "suggested" : "done"}
-                label={`${insights.openCount}${insights.hasMore ? "+" : ""} open`}
-              />
-              {#if insights.items.length === 0}
-                <p class="text-sm leading-relaxed text-fg-secondary">
-                  No open insights waiting for triage.
-                </p>
-              {:else}
-                <ul class="space-y-2">
-                  {#each insights.items as insight (insight.id)}
-                    <li>
-                      <a href={insight.href} class={rowLinkClass}>
-                        <div class="min-w-0 flex-1 space-y-0.5">
-                          <p class={rowTitleClass}>
-                            {insight.title}
-                          </p>
-                          <p class="truncate font-mono text-xs text-fg-muted">
-                            {insight.projectSlug}
-                          </p>
-                        </div>
-                        <StatusBadge
-                          size="sm"
-                          live={false}
-                          tone={signalKindTone(insight.signalKind)}
-                          label={signalKindLabel(insight.signalKind)}
-                        />
-                      </a>
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
-            {/if}
+        {@const insightsSource = state.briefing.alerts.insights}
+        {#if insightsSource.status === "error"}
+          {@render inlineError(insightsSource.problem, "Retry loading insights")}
+        {:else}
+          {@const insights = insightsSource.data}
+          <div class="mt-3.5 flex flex-wrap items-center gap-1.5">
+            <StatusBadge
+              size="sm"
+              live={false}
+              tone={insights.openCount > 0 ? "info" : "neutral"}
+              state={insights.openCount > 0 ? "suggested" : "done"}
+              label={`${insights.openCount}${insights.hasMore ? "+" : ""} open`}
+            />
           </div>
-        </div>
+
+          {#if insights.items.length === 0}
+            <p class="mt-3.5 text-sm leading-relaxed text-fg-secondary">
+              No open insights waiting for triage.
+            </p>
+          {:else}
+            <ul class="mt-3.5 space-y-2">
+              {#each insights.items as insight (insight.id)}
+                <li>
+                  <a href={insight.href} class={rowLinkClass}>
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <p class={rowTitleClass}>
+                        {insight.title}
+                      </p>
+                      <p class="truncate font-mono text-xs text-fg-muted">
+                        {insight.projectSlug}
+                      </p>
+                    </div>
+                    <StatusBadge
+                      size="sm"
+                      live={false}
+                      tone={signalKindTone(insight.signalKind)}
+                      label={signalKindLabel(insight.signalKind)}
+                    />
+                  </a>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
       {:else}
         {@render fallbackCopy()}
       {/if}
