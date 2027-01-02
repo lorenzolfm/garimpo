@@ -41,10 +41,7 @@
     <InboxIcon name={icon} class="h-4 w-4 text-fg-primary" />
     <span class="min-w-0 truncate text-sm font-semibold text-fg-primary">{group.name}</span>
   </span>
-  <span
-    title="New items on each of the last 14 days"
-    class="flex items-center gap-2 text-xs text-fg-secondary"
-  >
+  <span class="flex items-center gap-2 text-xs text-fg-secondary">
     <svg
       viewBox={`-2 -2 ${CHART.width + 4} ${CHART.height + 4}`}
       class="h-4 w-16 shrink-0 text-fg-primary"
@@ -54,13 +51,15 @@
       <circle cx={line.last.x} cy={line.last.y} r="2" fill="currentColor" />
     </svg>
     <span>
-      <span class="font-semibold text-fg-primary">{week.thisWeek} new this week</span>,
+      <span class="sr-only">14-day trend: </span>
+      <span class="font-semibold text-fg-primary tabular-nums">{week.thisWeek} new this week</span>,
       {week.change}
     </span>
   </span>
   <span class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary sm:ml-auto">
-    <span>Suggested <b class="font-mono text-fg-primary">{group.suggested}</b></span>
-    <span>In progress <b class="font-mono text-fg-primary">{group.inProgress}</b></span>
+    <span>Suggested <b class="font-mono text-fg-primary tabular-nums">{group.suggested}</b></span>
+    <span>In progress <b class="font-mono text-fg-primary tabular-nums">{group.inProgress}</b></span
+    >
   </span>
 {/snippet}
 
@@ -96,8 +95,8 @@
         aria-controls={panelId}
         onclick={() => ontoggle(!isOpen)}
         class={[
-          "flex min-h-10 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1.5 rounded-card",
-          "bg-surface-subtle px-3.5 py-2 text-left hover:bg-surface-elevated",
+          "flex min-h-11 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1.5 rounded-card",
+          "bg-surface-subtle px-3.5 py-2 text-left hover:bg-surface-elevated sm:min-h-10",
           isOpen && "rounded-b-none",
         ]}
       >

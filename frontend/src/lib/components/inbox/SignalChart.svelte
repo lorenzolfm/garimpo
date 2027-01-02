@@ -132,7 +132,7 @@
 
 {#snippet valuesTable()}
   <details class="text-xs text-fg-secondary">
-    <summary class="min-h-7 cursor-pointer py-1.5 leading-4">
+    <summary class="flex min-h-11 cursor-pointer items-center py-1.5 leading-4 sm:min-h-7">
       Values ({points.length})
     </summary>
     <div class="mt-2">

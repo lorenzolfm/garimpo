@@ -45,10 +45,15 @@
             </ul>
           {/if}
           {#if event.url}
+            {@const external = !isInternal(event.url)}
             <a
-              class={[link, "text-sm"]}
+              class={[link, "inline-flex min-h-11 items-center text-sm sm:min-h-7"]}
               href={event.url}
-              rel={isInternal(event.url) ? undefined : "noopener noreferrer"}>Open it</a
+              aria-label={external
+                ? `Open: ${event.title} (opens in new tab)`
+                : `Open: ${event.title}`}
+              target={external ? "_blank" : undefined}
+              rel={external ? "noopener noreferrer" : undefined}>Open it</a
             >
           {/if}
         </div>

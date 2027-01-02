@@ -13,6 +13,9 @@
   import Button from "$lib/components/ui/Button.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SegmentedToggle, {
+    type SegmentedToggleOption,
+  } from "$lib/components/ui/SegmentedToggle.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import Skeleton from "$lib/components/ui/Skeleton.svelte";
   import StateIcon from "$lib/components/ui/StateIcon.svelte";
@@ -40,9 +43,10 @@
     rowKey,
     type CheckResultView,
     type CheckedSourceName,
+    type InboxGroupingName,
   } from "$lib/inbox";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
@@ -60,8 +64,14 @@
 
   let main = $state<HTMLDivElement>();
   let filterForm = $state<HTMLFormElement>();
+  let groupForm = $state<HTMLFormElement>();
   let clock = $state(0);
   let collapsed = $state<string[]>([]);
+  let selectedGrouping = $derived<InboxGroupingName>(data.grouping);
+
+  const groupingOptions: readonly SegmentedToggleOption<InboxGroupingName>[] = INBOX_GROUPINGS.map(
+    (grouping) => ({ value: grouping.id, label: grouping.label }),
+  );
 
   const now = $derived(Math.max(data.now, clock));
   const query = $derived(data.query);
@@ -128,6 +138,12 @@
     void goto(inboxHref(parseInboxQuery(params), { group: query.group }), {
       reset: false,
     });
+  }
+
+  async function changeGrouping(next: InboxGroupingName) {
+    selectedGrouping = next;
+    await tick();
+    groupForm?.requestSubmit();
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -249,33 +265,21 @@
 
     <div class="flex flex-wrap items-center gap-3 text-xs text-fg-secondary">
       <form
+        bind:this={groupForm}
         method="POST"
         action={`?/group${actionQuery}`}
         use:enhance
-        role="group"
-        aria-label="Group by"
         class="flex items-center gap-1.5"
       >
+        <HiddenInput name="by" value={selectedGrouping} />
         <span aria-hidden="true" class="text-fg-muted">Group by:</span>
-        <div
-          class="inline-flex items-center rounded-control border border-border-default
-                 bg-surface-subtle p-0.5"
-        >
-          {#each INBOX_GROUPINGS as grouping (grouping.id)}
-            <Button
-              type="submit"
-              name="by"
-              value={grouping.id}
-              variant="plain"
-              aria-pressed={grouping.id === data.grouping}
-              class="min-h-11 rounded-control border border-transparent px-2.5 font-medium
-                     text-fg-secondary hover:text-fg-primary aria-pressed:border-border-control
-                     aria-pressed:bg-surface aria-pressed:text-fg-primary sm:min-h-6"
-            >
-              {grouping.label}
-            </Button>
-          {/each}
-        </div>
+        <SegmentedToggle
+          label="Group by"
+          hideLabel
+          options={groupingOptions}
+          value={selectedGrouping}
+          onchange={changeGrouping}
+        />
       </form>
     </div>
   </section>
@@ -340,7 +344,11 @@
   <div aria-busy={isLoading} class="space-y-4">
     <Skeleton active={isLoading} variant="inbox" count={4} label="Loading the inbox…">
       {#if query.group !== null}
-        <p class="text-sm"><a class={link} href={inboxHref(query)}>← Every group</a></p>
+        <p class="text-sm">
+          <a class={[link, "inline-flex min-h-11 items-center sm:min-h-8"]} href={inboxHref(query)}>
+            ← Every group
+          </a>
+        </p>
       {/if}
       {#if data.groups.length > 0}
         {#each data.groups as group (group.key)}
@@ -363,18 +371,21 @@
           <nav aria-label="Pages of the group" class="flex flex-wrap items-center gap-4 text-sm">
             {#if query.skip > 0}
               <a
-                class={link}
+                class={[link, "inline-flex min-h-11 items-center sm:min-h-8"]}
                 href={inboxHref(query, {
                   group: query.group,
                   skip: Math.max(0, query.skip - ROWS_PER_PAGE),
                 })}>Previous</a
               >
             {/if}
-            <span class="text-fg-secondary">
+            <span class="text-fg-secondary tabular-nums">
               {openGroup.rows.length > 0 ? `${first}–${last}` : "None"} of {openGroup.rowsTotal}
             </span>
             {#if last < openGroup.rowsTotal && openGroup.rows.length > 0}
-              <a class={link} href={inboxHref(query, { group: query.group, skip: last })}>Next</a>
+              <a
+                class={[link, "inline-flex min-h-11 items-center sm:min-h-8"]}
+                href={inboxHref(query, { group: query.group, skip: last })}>Next</a
+              >
             {/if}
           </nav>
         {/if}
