@@ -41,15 +41,18 @@ async fn send_report(
     target: features::github::CheckRunTarget,
     is_retry: bool,
 ) -> Result<crate::github::SentCheckRun, crate::github::client::GithubError> {
+    assert_eq!(report.run.project_id, report.project.id);
+    assert_eq!(report.run.trigger.pr_number(), Some(report.pr_number));
     let labels =
         if report.depends_on_labels() { read_labels(github, report).await? } else { Vec::new() };
     let features::machine_minutes::RenderedReport { conclusion, title, summary, text } =
         report.render(&labels);
     let request = crate::github::client::UpdateCheckRunRequest {
         name: features::machine_minutes::CHECK_NAME.to_owned(),
-        details_url: features::github::details_url(
+        details_url: features::github::check_run_details_url(
             github.details_base_url().as_str(),
-            report.run.id,
+            &report.project,
+            &report.run,
         ),
         state: crate::github::check_run_state_for_mode(
             report.project.mode,

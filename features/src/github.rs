@@ -1003,22 +1003,46 @@ pub fn check_run_name(job_name: &database::types::JobName) -> String {
 }
 
 #[must_use]
-fn skip_summary(base_url: &str, reason: database::queries::ci_runs::SkipReason) -> String {
-    match reason {
-        database::queries::ci_runs::SkipReason::Replaced(id) => {
-            format!("Replaced by [run #{}]({}).", *id, details_url(base_url, id))
-        },
-        other => other.describe(),
+fn skip_summary(
+    base_url: &str,
+    visibility: database::types::ProjectVisibility,
+    reason: database::queries::ci_runs::SkipReason,
+) -> String {
+    let summary = match (visibility, reason) {
+        (
+            database::types::ProjectVisibility::Private,
+            database::queries::ci_runs::SkipReason::Replaced(id),
+        ) => format!("Replaced by [run #{}]({}).", *id, details_url(base_url, id)),
+        (_, other) => other.describe(),
+    };
+    if visibility == database::types::ProjectVisibility::Public {
+        assert!(!summary.contains("]("));
     }
+    assert_ne!(summary, "");
+    summary
 }
 
 #[must_use]
-fn reuse_summary(base_url: &str, source_run_id: database::types::RunId) -> String {
-    format!(
-        "Reused from [run #{}]({}), which passed on the same tree.",
-        *source_run_id,
-        details_url(base_url, source_run_id),
-    )
+fn reuse_summary(
+    base_url: &str,
+    visibility: database::types::ProjectVisibility,
+    source_run_id: database::types::RunId,
+) -> String {
+    let summary = match visibility {
+        database::types::ProjectVisibility::Private => format!(
+            "Reused from [run #{}]({}), which passed on the same tree.",
+            *source_run_id,
+            details_url(base_url, source_run_id),
+        ),
+        database::types::ProjectVisibility::Public => {
+            database::queries::ci_runs::describe_reuse(source_run_id)
+        },
+    };
+    if visibility == database::types::ProjectVisibility::Public {
+        assert!(!summary.contains("]("));
+    }
+    assert_ne!(summary, "");
+    summary
 }
 
 #[must_use]
@@ -1026,6 +1050,8 @@ pub fn run_check_run_output(
     base_url: &str,
     context: &database::queries::ci_runs::RunCheckContext,
 ) -> (String, String, Option<String>) {
+    assert_eq!(context.run.project_id, context.project.id);
+    let visibility = context.project.visibility;
     let total = context.jobs.len();
     let mut succeeded = 0_usize;
     let mut incomplete = 0_usize;
@@ -1245,11 +1271,11 @@ pub fn run_check_run_output(
                     (label, summary_markdown.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => {
-                    linked = skip_summary(base_url, *reason);
+                    linked = skip_summary(base_url, visibility, *reason);
                     ("skipped", linked.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
-                    linked = reuse_summary(base_url, *source_run_id);
+                    linked = reuse_summary(base_url, visibility, *source_run_id);
                     ("reused", linked.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Cancelled {
@@ -1310,11 +1336,44 @@ pub fn run_check_run_output(
 }
 
 #[must_use]
-pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
-    crate::console::ConsoleUrl::parse(base_url).map_or_else(
+fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
+    assert_ne!(base_url.trim_end_matches('/'), "");
+    let url = crate::console::ConsoleUrl::parse(base_url).map_or_else(
         |_| format!("{}/runs/{}", base_url.trim_end_matches('/'), *run_id),
         |console| console.run(*run_id),
-    )
+    );
+    assert!(url.ends_with(&format!("/runs/{}", *run_id)));
+    url
+}
+
+#[must_use]
+pub fn check_run_details_url(
+    base_url: &str,
+    project: &database::queries::ci_projects::Project,
+    run: &database::queries::ci_runs::RunRecord,
+) -> String {
+    assert_eq!(run.project_id, project.id);
+    match project.visibility {
+        database::types::ProjectVisibility::Public => {
+            let url = match run.trigger.pr_number() {
+                Some(pr_number) => format!(
+                    "https://github.com/{}/{}/pull/{}",
+                    project.github_owner.as_str(),
+                    project.github_repo.as_str(),
+                    *pr_number,
+                ),
+                None => format!(
+                    "https://github.com/{}/{}/commit/{}",
+                    project.github_owner.as_str(),
+                    project.github_repo.as_str(),
+                    run.head_sha.as_str(),
+                ),
+            };
+            assert!(url.starts_with("https://github.com/"));
+            url
+        },
+        database::types::ProjectVisibility::Private => details_url(base_url, run.id),
+    }
 }
 
 fn format_terminal_summary(
@@ -1517,8 +1576,11 @@ pub fn check_run_output_header(
     base_url: &str,
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
+    assert_eq!(context.run.project_id, context.project.id);
+    assert_eq!(context.job.run_id, context.run.id);
     let name = check_run_name(&context.job.name);
     let mode = context.project.mode;
+    let visibility = context.project.visibility;
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
     let (title, fallback_summary) = match &context.job.lifecycle {
@@ -1612,7 +1674,7 @@ pub fn check_run_output_header(
             (title, summary)
         },
         database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
-            let summary = reuse_summary(base_url, *source_run_id);
+            let summary = reuse_summary(base_url, visibility, *source_run_id);
             match mode {
                 database::types::ProjectMode::Gate => (
                     format!("{name}: passed (reused)"),
@@ -1626,7 +1688,10 @@ pub fn check_run_output_header(
         },
         database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => (
             format!("{name}: skipped"),
-            format!("{} Run #{run_id} on `{ref_name}`.", skip_summary(base_url, *reason)),
+            format!(
+                "{} Run #{run_id} on `{ref_name}`.",
+                skip_summary(base_url, visibility, *reason),
+            ),
         ),
         database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => {
             let title = match mode {
@@ -4273,6 +4338,88 @@ mod tests {
     }
 
     #[test]
+    fn check_run_details_url_depends_on_project_visibility() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+        let base_url = "https://ci.tailnet.ts.net/";
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let make_project = |visibility| database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            visibility,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            cache_name: None,
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
+            config_override_toml: None,
+            enabled: true,
+            managed_in_git: false,
+            hold_bot_pull_requests: false,
+            before_merge_check: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let make_run = |trigger| database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(42).unwrap(),
+            public_id: "01960000-0000-7000-8000-000000000042".parse().unwrap(),
+            project_id: database::types::ProjectId::try_from(1).unwrap(),
+            trigger,
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(sha).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            priority: database::types::ci::RunPriority::High,
+            lifecycle: database::queries::ci_runs::RunLifecycle::Pending,
+            activity: database::queries::ci_runs::RunActivity::starting_at(now),
+            version: database::types::PositiveBigint::try_from(1).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
+            root_flake_has_x86_64_linux_checks: None,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let public_project = make_project(database::types::ProjectVisibility::Public);
+        let private_project = make_project(database::types::ProjectVisibility::Private);
+        let pr_run = make_run(database::queries::ci_runs::RecordedRunTrigger::PullRequest {
+            sender: database::queries::ci_runs::RecordedPullRequestSender::Human,
+            pr_number: database::types::PositiveInteger::try_from(123).unwrap(),
+            base_sha: database::types::Commit::try_from("0".repeat(40)).unwrap(),
+        });
+        let push_run =
+            make_run(database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None });
+        let manual_run = make_run(database::queries::ci_runs::RecordedRunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        });
+
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &public_project, &pr_run),
+            "https://github.com/lorenzolfm/garimpo/pull/123",
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &public_project, &push_run),
+            format!("https://github.com/lorenzolfm/garimpo/commit/{sha}"),
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &public_project, &manual_run),
+            format!("https://github.com/lorenzolfm/garimpo/commit/{sha}"),
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &private_project, &pr_run),
+            "https://ci.tailnet.ts.net/runs/42",
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &private_project, &push_run),
+            "https://ci.tailnet.ts.net/runs/42",
+        );
+    }
+
+    #[test]
     fn shadow_mode_maps_every_terminal_lifecycle_to_neutral_conclusion() {
         let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
@@ -4615,6 +4762,50 @@ mod tests {
                 "shadow summary: {shadow_summary}"
             );
         }
+
+        let mut skipped_replaced_ctx = make_context(
+            database::types::ProjectMode::Gate,
+            database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Replaced(
+                    database::types::RunId::try_from(99).unwrap(),
+                ),
+                finished_at: now,
+            },
+        );
+        let (_, private_skip_summary) =
+            crate::github::check_run_output_header("https://ci.example", &skipped_replaced_ctx);
+        assert_eq!(
+            private_skip_summary,
+            "Replaced by [run #99](https://ci.example/runs/99). Run #42 on `refs/heads/main`.",
+        );
+        skipped_replaced_ctx.project.visibility = database::types::ProjectVisibility::Public;
+        let (_, public_skip_summary) =
+            crate::github::check_run_output_header("https://ci.example", &skipped_replaced_ctx);
+        assert_eq!(public_skip_summary, "Replaced by run #99. Run #42 on `refs/heads/main`.");
+        assert!(!public_skip_summary.contains("http"), "{public_skip_summary}");
+
+        let mut reused_ctx = make_context(
+            database::types::ProjectMode::Gate,
+            database::queries::ci_runs::JobLifecycle::Reused {
+                source_run_id: database::types::RunId::try_from(88).unwrap(),
+                finished_at: now,
+            },
+        );
+        let (_, private_reuse_summary) =
+            crate::github::check_run_output_header("https://ci.example", &reused_ctx);
+        assert_eq!(
+            private_reuse_summary,
+            "Reused from [run #88](https://ci.example/runs/88), which passed on the same tree. \
+             Run #42 on `refs/heads/main`.",
+        );
+        reused_ctx.project.visibility = database::types::ProjectVisibility::Public;
+        let (_, public_reuse_summary) =
+            crate::github::check_run_output_header("https://ci.example", &reused_ctx);
+        assert_eq!(
+            public_reuse_summary,
+            "Reused from run #88, which passed on the same tree. Run #42 on `refs/heads/main`.",
+        );
+        assert!(!public_reuse_summary.contains("http"), "{public_reuse_summary}");
 
         let lost_workers = database::types::ci::LostWorkers::parse(vec![
             "desktop".to_owned(),
@@ -5001,6 +5192,13 @@ mod tests {
         };
         let (_, _, text) = crate::github::run_check_run_output("https://ci.example", &context);
         assert!(text.unwrap().contains("Replaced by [run #42](https://ci.example/runs/42)."));
+        context.project.visibility = database::types::ProjectVisibility::Public;
+        let (_, _, public_text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
+        let public_table = public_text.unwrap();
+        assert!(public_table.contains("`skipped` | Replaced by run #42. |"), "{public_table}");
+        assert!(!public_table.contains("https://ci.example"), "{public_table}");
+        context.project.visibility = database::types::ProjectVisibility::Private;
 
         context.jobs[2].lifecycle = database::queries::ci_runs::JobLifecycle::Reused {
             source_run_id: database::types::RunId::try_from(41).unwrap(),
@@ -5012,6 +5210,14 @@ mod tests {
         let table = text.unwrap();
         let row = "`reused` | Reused from [run #41](https://ci.example/runs/41), which passed";
         assert!(table.contains(row), "{table}");
+        context.project.visibility = database::types::ProjectVisibility::Public;
+        let (_, _, public_text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
+        let public_table = public_text.unwrap();
+        let public_row = "`reused` | Reused from run #41, which passed on the same tree. |";
+        assert!(public_table.contains(public_row), "{public_table}");
+        assert!(!public_table.contains("https://ci.example"), "{public_table}");
+        context.project.visibility = database::types::ProjectVisibility::Private;
         assert_eq!(
             crate::github::conclusion_for_job(
                 context.project.mode,

@@ -9981,3 +9981,145 @@ async fn in_progress_reconciles_existing_check_run_after_queued_timeout_and_skip
         .count();
     assert_eq!(created_eval_count, 1);
 }
+
+#[tokio::test]
+async fn public_project_check_runs_link_to_github_and_omit_private_console_urls() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: REPO_ID,
+            installation_id: INSTALLATION_ID,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(
+                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                    crate::proto::TrustedAuthorsPolicyInput {
+                        trusted_authors: vec!["lorenzolfm".to_owned()],
+                        allow_forks: false,
+                    },
+                ),
+            ),
+            default_labels: vec!["ci-server".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap();
+
+    let push_sha = "1".repeat(40);
+    let push_accepted = push_commit(&harness, "main", &push_sha).await;
+    let push_job_id = push_accepted["job_id"].as_i64().unwrap();
+    let push_leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    assert_eq!(push_leased.job.as_ref().unwrap().id, push_job_id);
+    start_push_job(&mut worker, &bearer, push_job_id, push_leased.lease_id).await;
+    succeed_push_job(&mut worker, &bearer, push_job_id, push_leased.lease_id, None).await;
+
+    let expected_commit_url = format!("https://github.com/lorenzolfm/garimpo/commit/{push_sha}");
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let completed_count = recorded
+                .iter()
+                .filter(|req| {
+                    req.path.contains("/check-runs")
+                        && req.body["status"] == "completed"
+                        && req.body["details_url"] == expected_commit_url
+                })
+                .count();
+            if completed_count >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("public push check runs completed with GitHub commit URL");
+
+    let push_requests: Vec<RecordedRequest> = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| {
+            req.path.contains("/check-runs") && matches!(req.method.as_str(), "POST" | "PATCH")
+        })
+        .collect();
+    assert!(!push_requests.is_empty());
+    for req in &push_requests {
+        let serialized = serde_json::to_string(&req.body).unwrap();
+        assert!(!serialized.contains(DETAILS_BASE), "private console URL leaked: {serialized}");
+        assert_eq!(req.body["details_url"], expected_commit_url, "{serialized}");
+    }
+
+    let pr_sha = "2".repeat(40);
+    let base_sha = "3".repeat(40);
+    let repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+    let pr_body = pr_payload(REPO_ID, &repo, "lorenzolfm", "lorenzolfm", 77, &pr_sha, &base_sha);
+    let (status, pr_bytes) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-public-pr-77"),
+            ("x-github-event", "pull_request"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &pr_body)),
+        ],
+        pr_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let pr_accepted: serde_json::Value = serde_json::from_slice(&pr_bytes).unwrap();
+    let pr_job_id = pr_accepted["job_id"].as_i64().unwrap();
+    let pr_leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    assert_eq!(pr_leased.job.as_ref().unwrap().id, pr_job_id);
+    start_push_job(&mut worker, &bearer, pr_job_id, pr_leased.lease_id).await;
+    succeed_push_job(&mut worker, &bearer, pr_job_id, pr_leased.lease_id, None).await;
+
+    let expected_pr_url = "https://github.com/lorenzolfm/garimpo/pull/77";
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let completed_count = recorded
+                .iter()
+                .filter(|req| {
+                    req.path.contains("/check-runs")
+                        && req.body["status"] == "completed"
+                        && req.body["details_url"] == expected_pr_url
+                })
+                .count();
+            if completed_count >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("public pull request check runs completed with GitHub PR URL");
+
+    let all_requests: Vec<RecordedRequest> = harness
+        .mock_state
+        .recorded()
+        .await
+        .into_iter()
+        .filter(|req| {
+            req.path.contains("/check-runs") && matches!(req.method.as_str(), "POST" | "PATCH")
+        })
+        .collect();
+    let pr_requests = &all_requests[push_requests.len()..];
+    assert!(pr_requests.len() >= 2, "expected job and aggregate PR check runs: {pr_requests:?}");
+    for req in pr_requests {
+        let serialized = serde_json::to_string(&req.body).unwrap();
+        assert_eq!(req.body["details_url"], expected_pr_url, "{serialized}");
+    }
+    for req in &all_requests {
+        let serialized = serde_json::to_string(&req.body).unwrap();
+        assert!(!serialized.contains(DETAILS_BASE), "private console URL leaked: {serialized}");
+    }
+}

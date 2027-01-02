@@ -208,6 +208,17 @@ async fn send_check_run(
     let mut installation_id = project.installation_id;
     let owner = &project.github_owner;
     let repo = &project.github_repo;
+    if project.visibility == database::types::ProjectVisibility::Public {
+        assert!(
+            request.details_url.starts_with(&format!(
+                "https://github.com/{}/{}/",
+                owner.as_str(),
+                repo.as_str(),
+            )),
+            "public check run details_url must target the GitHub repository: {}",
+            request.details_url,
+        );
+    }
     let mut listed_refreshed = None;
     match target_state {
         CheckRunTargetState::Known(check_run_id) => {
@@ -1656,8 +1667,12 @@ async fn report_job_check_run_inner(
 ) -> Result<(), crate::outbox::Error> {
     assert_eq!(check_context.job.id, job_id);
     let check_name = features::github::check_run_name(&check_context.job.name);
-    let details_url =
-        features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
+    let details_base_url = github.details_base_url().as_str();
+    let details_url = features::github::check_run_details_url(
+        details_base_url,
+        &check_context.project,
+        &check_context.run,
+    );
 
     let mode = check_context.project.mode;
     let (check_state, output, mut remaining_batches) = match stage {
@@ -1697,10 +1712,8 @@ async fn report_job_check_run_inner(
                 );
                 return Ok(());
             };
-            let (title, summary) = features::github::check_run_output_header(
-                github.details_base_url().as_str(),
-                check_context,
-            );
+            let (title, summary) =
+                features::github::check_run_output_header(details_base_url, check_context);
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::InProgress { started_at: *started_at },
@@ -1733,10 +1746,8 @@ async fn report_job_check_run_inner(
             )
             .unwrap_or_else(|| unreachable!("terminal job lifecycle always has a conclusion"));
             let raw_state = RawCheckRunState::Completed { started_at, finished_at, conclusion };
-            let (title, summary) = features::github::check_run_output_header(
-                github.details_base_url().as_str(),
-                check_context,
-            );
+            let (title, summary) =
+                features::github::check_run_output_header(details_base_url, check_context);
             let tail = log_tail.unwrap_or(database::queries::ci_runs::LogTail {
                 bytes: Vec::new(),
                 truncated: false,
@@ -1844,8 +1855,12 @@ async fn report_run_check_run_inner(
 ) -> Result<(), crate::outbox::Error> {
     assert_eq!(check_context.run.id, run_id);
     let check_name = features::github::check_run_name(&features::github::AGGREGATE_JOB_NAME);
-    let details_url =
-        features::github::details_url(github.details_base_url().as_str(), check_context.run.id);
+    let details_base_url = github.details_base_url().as_str();
+    let details_url = features::github::check_run_details_url(
+        details_base_url,
+        &check_context.project,
+        &check_context.run,
+    );
     let mode = check_context.project.mode;
 
     let (check_state, output) = match stage {
@@ -1857,10 +1872,8 @@ async fn report_run_check_run_inner(
             {
                 return Ok(());
             }
-            let (title, summary, _) = features::github::run_check_run_output(
-                github.details_base_url().as_str(),
-                check_context,
-            );
+            let (title, summary, _) =
+                features::github::run_check_run_output(details_base_url, check_context);
             let check_state = if held {
                 crate::github::client::CheckRunState::Queued
             } else {
@@ -1891,10 +1904,8 @@ async fn report_run_check_run_inner(
                 );
                 return Ok(());
             };
-            let (title, summary, text) = features::github::run_check_run_output(
-                github.details_base_url().as_str(),
-                check_context,
-            );
+            let (title, summary, text) =
+                features::github::run_check_run_output(details_base_url, check_context);
             let check_state =
                 check_run_state_for_mode(mode, RawCheckRunState::InProgress { started_at });
             (
@@ -1913,10 +1924,8 @@ async fn report_run_check_run_inner(
                 );
                 return Ok(());
             };
-            let (title, summary, text) = features::github::run_check_run_output(
-                github.details_base_url().as_str(),
-                check_context,
-            );
+            let (title, summary, text) =
+                features::github::run_check_run_output(details_base_url, check_context);
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Completed { started_at, finished_at, conclusion },
