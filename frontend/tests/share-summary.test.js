@@ -14,6 +14,8 @@ let crashDetailPage;
 let mutationReportComponent;
 /** @type {import("svelte").Component<any>} */
 let projectMutantsPage;
+/** @type {import("svelte").Component<any>} */
+let performancePage;
 
 before(async () => {
   vite = await createTestViteServer({ appType: "custom" });
@@ -29,6 +31,7 @@ before(async () => {
   projectMutantsPage = (
     await vite.ssrLoadModule("/src/routes/projects/[slug]/mutants/+page.svelte")
   ).default;
+  performancePage = (await vite.ssrLoadModule("/src/routes/performance/+page.svelte")).default;
 });
 
 after(async () => {
@@ -163,6 +166,74 @@ function mutationSummary(overrides = {}) {
   });
 }
 
+/**
+ * @param {Partial<import("../src/lib/share-summary").PerformanceShareSummaryInput>} [overrides]
+ */
+function performanceSummary(overrides = {}) {
+  return shareSummary.formatPerformanceShareSummary({
+    project: PUBLIC_PROJECT,
+    windowDays: 30,
+    totalRuns: 64,
+    runP50Seconds: 120,
+    runP95Seconds: 420,
+    queueWaitP50Seconds: 4.2,
+    ...overrides,
+  });
+}
+
+/**
+ * @param {"public" | "private"} visibility
+ * @param {Partial<import("../src/lib/performance").PerformanceSummaryView>} [summaryOverrides]
+ */
+function samplePerformancePageData(visibility, summaryOverrides = {}) {
+  const project = {
+    id: "1",
+    slug: "garimpo",
+    repository: "lorenzolfm/garimpo",
+    visibility,
+  };
+  return {
+    pageTitle: "Performance",
+    windowDays: 30,
+    state: {
+      kind: /** @type {const} */ ("ready"),
+      selectedSlug: "garimpo",
+      selectedCheck: null,
+      projects: [project],
+      performance: {
+        project,
+        windowStart: "2026-11-14T00:00:00.000Z",
+        windowEnd: "2026-12-14T00:00:00.000Z",
+        summary: {
+          totalRuns: 64,
+          runP50Seconds: 120,
+          runP95Seconds: 420,
+          queueWaitP50Seconds: 4.2,
+          queueWaitP95Seconds: 18,
+          totalTerminalJobs: 128,
+          infraFailures: 0,
+          codeFailures: 0,
+          infraFailureRate: 0,
+          codeFailureRate: 0,
+          flakyPairs: 0,
+          evaluatedPairs: 60,
+          flakyRate: 0,
+          ...summaryOverrides,
+        },
+        runDurationDaily: [],
+        pushToResult: [],
+        checkDurationSeries: [],
+        queueWaitDaily: [],
+        workerUtilisation: [],
+        failureRateDaily: [],
+        flakyRateDaily: [],
+        flakyChecks: [],
+        insights: [],
+      },
+    },
+  };
+}
+
 describe("shareSummary unit formatting", () => {
   it("formats a public crash summary in Markdown and plain text", () => {
     assert.equal(
@@ -214,10 +285,105 @@ describe("shareSummary unit formatting", () => {
     );
   });
 
+  it("formats a public CI performance summary in Markdown and plain text", () => {
+    assert.equal(
+      performanceSummary(),
+      "CI performance on `lorenzolfm/garimpo` (30d, 64 runs): " +
+        "p50 2m 00s, p95 7m 00s, queue wait p50 4.2s.\n— garimpo.lorenzo.sh",
+    );
+    assert.equal(
+      performanceSummary({
+        windowDays: 7,
+        totalRuns: 1200,
+        runP50Seconds: 90,
+        runP95Seconds: 240,
+        queueWaitP50Seconds: 2.5,
+        format: "text",
+      }),
+      "CI performance on lorenzolfm/garimpo (7d, 1,200 runs): " +
+        "p50 1m 30s, p95 4m 00s, queue wait p50 2.5s.\n— garimpo.lorenzo.sh",
+    );
+  });
+
+  it("omits null latency fields and singularizes one run in performance summaries", () => {
+    assert.equal(
+      performanceSummary({
+        windowDays: 7,
+        totalRuns: 1,
+        runP50Seconds: 45,
+        runP95Seconds: null,
+        queueWaitP50Seconds: null,
+      }),
+      "CI performance on `lorenzolfm/garimpo` (7d, 1 run): p50 45s.\n— garimpo.lorenzo.sh",
+    );
+    assert.equal(
+      performanceSummary({
+        runP50Seconds: null,
+        runP95Seconds: Number.NaN,
+        queueWaitP50Seconds: 0,
+      }),
+      "CI performance on `lorenzolfm/garimpo` (30d, 64 runs): " +
+        "queue wait p50 0.0s.\n— garimpo.lorenzo.sh",
+    );
+  });
+
+  it("returns null for invalid performance windows, runs, or latencies", () => {
+    for (const totalRuns of [
+      0,
+      -1,
+      1.5,
+      0xffff_ffff + 1,
+      1e21,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      assert.equal(performanceSummary({ totalRuns }), null, `totalRuns ${String(totalRuns)}`);
+    }
+    for (const windowDays of [0, -7, 3, 7.5, 365, 1e25, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.equal(
+        performanceSummary({ windowDays: /** @type {any} */ (windowDays) }),
+        null,
+        `windowDays ${String(windowDays)}`,
+      );
+    }
+    assert.equal(
+      performanceSummary({
+        runP50Seconds: null,
+        runP95Seconds: null,
+        queueWaitP50Seconds: null,
+      }),
+      null,
+    );
+    assert.equal(
+      performanceSummary({
+        runP50Seconds: Number.NaN,
+        runP95Seconds: Number.POSITIVE_INFINITY,
+        queueWaitP50Seconds: -1,
+      }),
+      null,
+    );
+    assert.equal(
+      performanceSummary({
+        runP50Seconds: 1e25,
+        runP95Seconds: null,
+        queueWaitP50Seconds: null,
+      }),
+      null,
+    );
+    assert.equal(
+      performanceSummary({
+        runP50Seconds: 420,
+        runP95Seconds: 120,
+      }),
+      null,
+    );
+  });
+
   it("returns null for private projects", () => {
     const project = { ...PUBLIC_PROJECT, visibility: /** @type {const} */ ("private") };
     assert.equal(crashSummary({ project }), null);
     assert.equal(mutationSummary({ project }), null);
+    assert.equal(performanceSummary({ project }), null);
   });
 
   it("accepts every repository and target name that the database accepts", () => {
@@ -225,6 +391,7 @@ describe("shareSummary unit formatting", () => {
       const project = { ...PUBLIC_PROJECT, repository };
       assert.ok(crashSummary({ project })?.includes(`\`${repository}\``), repository);
       assert.ok(mutationSummary({ project })?.includes(`\`${repository}\``), repository);
+      assert.ok(performanceSummary({ project })?.includes(`\`${repository}\``), repository);
     }
     for (const name of ["a", "localhost-proxy", "runs_1", "a".repeat(64)]) {
       assert.ok(crashSummary({ targetName: name })?.includes(`\`${name}\``), name);
@@ -276,6 +443,7 @@ describe("shareSummary unit formatting", () => {
       const project = { ...PUBLIC_PROJECT, repository };
       assert.equal(crashSummary({ project }), null, `crash repository ${label}`);
       assert.equal(mutationSummary({ project }), null, `mutation repository ${label}`);
+      assert.equal(performanceSummary({ project }), null, `performance repository ${label}`);
     }
 
     for (const commitSha of ["", "not-a-sha", "05ad19835905", `${COMMIT_SHA}\n`]) {
@@ -372,5 +540,61 @@ describe("shareSummary SSR rendering", () => {
       },
     }).body;
     assert.doesNotMatch(privatePageHtml, /Copy shareable summary/);
+  });
+
+  it("renders Copy shareable summary on public performance pages with runs only", () => {
+    const publicHtml = render(performancePage, {
+      props: { data: samplePerformancePageData("public") },
+    }).body;
+    assert.match(publicHtml, /Copy shareable summary/);
+    assert.match(
+      publicHtml,
+      /aria-label="Copy shareable summary for lorenzolfm\/garimpo performance"/,
+    );
+    assert.match(publicHtml, /role="status"[^>]*aria-live="polite"/);
+
+    const privateHtml = render(performancePage, {
+      props: { data: samplePerformancePageData("private") },
+    }).body;
+    assert.doesNotMatch(privateHtml, /Copy shareable summary/);
+
+    const stalePublicListData = samplePerformancePageData("public");
+    stalePublicListData.state.performance.project = {
+      ...stalePublicListData.state.performance.project,
+      visibility: "private",
+    };
+    const stalePublicListHtml = render(performancePage, {
+      props: { data: stalePublicListData },
+    }).body;
+    assert.doesNotMatch(stalePublicListHtml, /Copy shareable summary/);
+
+    const zeroRunsHtml = render(performancePage, {
+      props: { data: samplePerformancePageData("public", { totalRuns: 0 }) },
+    }).body;
+    assert.doesNotMatch(zeroRunsHtml, /Copy shareable summary/);
+
+    const errorHtml = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 30,
+          state: {
+            kind: "performance_error",
+            selectedSlug: "garimpo",
+            selectedCheck: null,
+            projects: [
+              {
+                id: "1",
+                slug: "garimpo",
+                repository: "lorenzolfm/garimpo",
+                visibility: "public",
+              },
+            ],
+            problem: "upstream error",
+          },
+        },
+      },
+    }).body;
+    assert.doesNotMatch(errorHtml, /Copy shareable summary/);
   });
 });

@@ -188,6 +188,38 @@ describe("shared server proto helpers and preserved module exports", () => {
     );
   });
 
+  it("projectVisibility fails closed on missing/UNSPECIFIED and rejects unknown values", () => {
+    const { ProjectVisibility } = protoTypes;
+
+    assert.equal(proto.projectVisibility(ProjectVisibility.PUBLIC), "public");
+    assert.equal(proto.projectVisibility(ProjectVisibility.PRIVATE), "private");
+    assert.equal(proto.projectVisibility(ProjectVisibility.UNSPECIFIED), "private");
+    assert.equal(proto.projectVisibility(undefined), "private");
+
+    assert.throws(
+      () => proto.projectVisibility(/** @type {any} */ (99)),
+      (err) =>
+        err instanceof Error &&
+        !(err instanceof grpc.InvalidResponseError) &&
+        err.message === "unexpected ProjectVisibility enum value: 99",
+    );
+
+    assert.equal(proto.requireProjectVisibility(ProjectVisibility.PUBLIC), "public");
+    assert.equal(proto.requireProjectVisibility(ProjectVisibility.PRIVATE), "private");
+    assert.throws(
+      () => proto.requireProjectVisibility(ProjectVisibility.UNSPECIFIED),
+      (err) =>
+        err instanceof grpc.InvalidResponseError &&
+        err.message === "Unexpected ProjectVisibility value: 0",
+    );
+    assert.throws(
+      () => proto.requireProjectVisibility(/** @type {any} */ (99)),
+      (err) =>
+        err instanceof grpc.InvalidResponseError &&
+        err.message === "Unexpected ProjectVisibility value: 99",
+    );
+  });
+
   it("names every worker gate kind that the server can send", () => {
     const { WorkerGateKind } = protoTypes;
     const kinds = Object.values(WorkerGateKind).filter((kind) => typeof kind === "number");

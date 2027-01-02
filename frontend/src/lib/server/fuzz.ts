@@ -35,9 +35,9 @@ import type {
   TargetLastRun,
 } from "$lib/proto/garimpo/v1/runs";
 import { CrashKind } from "$lib/proto/garimpo/v1/runs";
-import { JobState, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
+import { JobState } from "$lib/proto/garimpo/v1/types";
 import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
-import { enumName, iso, requireProjectMode } from "$lib/server/proto";
+import { enumName, iso, requireProjectMode, requireProjectVisibility } from "$lib/server/proto";
 
 const ARTIFACT_PAYLOAD_BYTES_MAX = 33_554_432;
 const ARTIFACT_CHUNKS_MAX = 4_096;
@@ -79,17 +79,6 @@ function crashKindName(kind: CrashKind): CrashKindName {
   }
 }
 
-function projectVisibility(visibility: ProjectVisibility): "public" | "private" {
-  switch (visibility) {
-    case ProjectVisibility.PUBLIC:
-      return "public";
-    case ProjectVisibility.PRIVATE:
-      return "private";
-    default:
-      throw new InvalidResponseError(`Unexpected ProjectVisibility value: ${String(visibility)}`);
-  }
-}
-
 export function domainProjectHeaderView(project: DomainProject): ProjectHeaderView {
   return {
     id: project.id.toString(),
@@ -97,7 +86,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     slug: project.slug,
     repository: `${project.githubOwner}/${project.githubRepo}`,
     defaultBranch: project.defaultBranch,
-    visibility: projectVisibility(project.visibility),
+    visibility: requireProjectVisibility(project.visibility),
     mode: requireProjectMode(project.mode),
     enabled: project.enabled,
     appVisible: project.installationId !== undefined && project.githubRepoId !== undefined,

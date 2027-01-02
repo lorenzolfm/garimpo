@@ -11,6 +11,7 @@ import {
 import { parseFailureTrendFilter, type FailureTrendState } from "$lib/failures";
 import { getFailureTrend, getProjectPerformance, grpcProblem, listProjects } from "$lib/server/ci";
 import { handleCreateInsightAction } from "$lib/server/insights";
+import { projectVisibility } from "$lib/server/proto";
 import type { Actions, PageServerLoad } from "./$types";
 
 export type { CreateInsightFailure };
@@ -64,6 +65,7 @@ export const load: PageServerLoad = async ({ url, depends }) => {
     id: project.id.toString(),
     slug: project.slug,
     repository: `${project.githubOwner}/${project.githubRepo}`,
+    visibility: projectVisibility(project.visibility),
   }));
   const [firstRaw] = rawProjects;
   const [firstProject, ...restProjects] = mapped;

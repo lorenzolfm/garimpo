@@ -6,6 +6,7 @@
   } from "$lib/components/performance/PerformanceDashboardHost.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
+  import CopyButton from "$lib/components/ui/CopyButton.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
@@ -16,6 +17,7 @@
     type PerformancePageState,
     type WindowDays,
   } from "$lib/performance";
+  import { formatPerformanceShareSummary } from "$lib/share-summary";
   import type { Snippet } from "svelte";
   import type { PageData } from "./$types";
 
@@ -28,6 +30,22 @@
   const selectedProject = $derived(
     projectControls?.projects.find((project) => project.slug === projectControls?.selectedSlug),
   );
+
+  const shareablePerformance = $derived.by(() => {
+    if (data.state.kind !== "ready") {
+      return null;
+    }
+    const { project, summary } = data.state.performance;
+    const text = formatPerformanceShareSummary({
+      project,
+      windowDays: data.windowDays,
+      totalRuns: summary.totalRuns,
+      runP50Seconds: summary.runP50Seconds,
+      runP95Seconds: summary.runP95Seconds,
+      queueWaitP50Seconds: summary.queueWaitP50Seconds,
+    });
+    return text === null ? null : { repository: project.repository, summary: text };
+  });
 
   function toHostState(
     pageState: PerformancePageState,
@@ -150,6 +168,25 @@
             </label>
 
             {@render windowButtons()}
+
+            {#if shareablePerformance}
+              <CopyButton
+                value={shareablePerformance.summary}
+                label="Copy shareable summary"
+                ariaLabels={{
+                  idle: `Copy shareable summary for ${shareablePerformance.repository} performance`,
+                  copied:
+                    `Copied shareable summary for ${shareablePerformance.repository} ` +
+                    "performance",
+                  failed:
+                    "Copy failed for shareable summary for " +
+                    `${shareablePerformance.repository} performance`,
+                }}
+                statusMessage="Copied shareable summary"
+                variant="secondary"
+                size="sm"
+              />
+            {/if}
 
             {#if selectedProject}
               {@const { slug, id } = selectedProject}

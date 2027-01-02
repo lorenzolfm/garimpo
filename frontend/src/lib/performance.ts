@@ -254,6 +254,7 @@ export type PerformanceProjectOption = {
   id: string;
   slug: string;
   repository: string;
+  visibility: "public" | "private";
 };
 
 export type NonEmptyPerformanceProjects = [PerformanceProjectOption, ...PerformanceProjectOption[]];
