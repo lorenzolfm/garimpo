@@ -114,6 +114,15 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
     );
     assert.doesNotMatch(body, /<nav[^>]*flex-wrap/);
 
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/projects"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b' +
+          '[^"]*"[^>]*>\\s*← Projects\\s*</a>',
+      ),
+    );
+
     for (const [href, label] of [
       ["/projects/garimpo", "Overview"],
       ["/projects/garimpo/fuzzing", "Fuzzing"],
@@ -126,15 +135,41 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
       assert.match(
         body,
         new RegExp(
-          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\bmin-h-10\\b[^"]*\\bshrink-0\\b` +
-            `[^"]*\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>[\\s\\S]*?${label}`,
+          `<a[^>]*href="${escapedHref}"[^>]*` +
+            `class="(?!(?:[^"]*\\s)?min-h-10(?:\\s|"))[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-10\\b` +
+            `[^"]*\\bshrink-0\\b[^"]*\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>` +
+            `[\\s\\S]*?${label}`,
         ),
       );
     }
 
     assert.match(body, /href="\/projects\/garimpo\/fuzzing"[^>]*aria-current="page"/);
     assert.equal(body.match(/aria-current="page"/g)?.length, 1);
-    assert.match(body, /href="\/projects\/garimpo\/fuzzing"[\s\S]*?>2<\/span>/);
+    assert.match(
+      body,
+      new RegExp(
+        'href="/projects/garimpo/fuzzing"[\\s\\S]*?>2</span>[\\s\\S]*?' +
+          '<span class="sr-only">\\s*unacknowledged fuzz crashes\\s*</span>',
+      ),
+    );
+
+    const singleCrash = render(projectLayout, {
+      context,
+      props: { data: makeProjectData(1), children: child },
+    });
+    assert.match(
+      singleCrash.body,
+      new RegExp(
+        'href="/projects/garimpo/fuzzing"[\\s\\S]*?>1</span>[\\s\\S]*?' +
+          '<span class="sr-only">\\s*unacknowledged fuzz crash\\s*</span>',
+      ),
+    );
+
+    const zeroCrashes = render(projectLayout, {
+      context,
+      props: { data: makeProjectData(0), children: child },
+    });
+    assert.doesNotMatch(zeroCrashes.body, /unacknowledged fuzz crash/);
 
     assert.match(body, /data-scroll-fade="start"[^>]*data-visible="false"/);
     assert.match(body, /data-scroll-fade="end"[^>]*data-visible="false"/);
@@ -148,8 +183,10 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
       assert.match(
         body,
         new RegExp(
-          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\brounded-control\\b[^"]*\\bmin-h-9\\b` +
-            `[^"]*"[^>]*>(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
+          `<a[^>]*href="${escapedHref}"[^>]*` +
+            `class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b` +
+            `[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>` +
+            `(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
         ),
       );
     }
@@ -171,8 +208,9 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
     assert.match(
       body,
       new RegExp(
-        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
-          '[^"]*\\bbg-status-warning-bg\\b[^"]*\\bmin-h-9\\b[^"]*"[^>]*>' +
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-status-warning-bg\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
           "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
       ),
     );

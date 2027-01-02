@@ -154,28 +154,34 @@ export type ProjectHeaderStatusInput = {
   readonly appVisible: boolean;
 };
 
+type ProjectHeaderDispatchPolicy =
+  | { readonly canDispatch: true; readonly dispatchBlockedReason: null }
+  | { readonly canDispatch: false; readonly dispatchBlockedReason: string };
+
 const PROJECT_HEADER_STATUSES = {
   disabled: {
     ...PROJECT_STATUSES.disabled,
     canDispatch: false,
+    dispatchBlockedReason: "Manual dispatch is unavailable while this project is disabled.",
   },
   app_access_needed: {
     ...PROJECT_STATUSES.app_access_needed,
     canDispatch: false,
+    dispatchBlockedReason: "Manual dispatch requires GitHub App access for this repository.",
   },
   enabled: {
     kind: "enabled",
     label: "Enabled",
     tone: "ok",
     canDispatch: true,
+    dispatchBlockedReason: null,
   },
 } as const satisfies {
   [Kind in ProjectHeaderStatusKind]: {
-    kind: Kind;
-    label: string;
-    tone: StatusTone;
-    canDispatch: boolean;
-  };
+    readonly kind: Kind;
+    readonly label: string;
+    readonly tone: StatusTone;
+  } & ProjectHeaderDispatchPolicy;
 };
 
 export type ProjectHeaderStatus = (typeof PROJECT_HEADER_STATUSES)[ProjectHeaderStatusKind];

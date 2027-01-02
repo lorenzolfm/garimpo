@@ -564,7 +564,20 @@ describe("MutationReport and project mutants page SSR", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
-          targets: [],
+          targets: [
+            {
+              publicId: "tgt_1",
+              name: "mutants-paused",
+              enabled: false,
+              cpuMillicores: 2000,
+              memoryMib: 4096,
+              timeoutSeconds: 1800,
+              admissibility: {
+                status: "inadmissible",
+                reason: "Requires 8192 MiB RAM, exceeding batch lane limit.",
+              },
+            },
+          ],
           reports: [report],
           schedules: [],
         },
@@ -593,11 +606,33 @@ describe("MutationReport and project mutants page SSR", () => {
       },
     });
 
-    assert.match(body, /href="\/inbox\?project=garimpo&amp;kind=insight"/);
-    assert.match(body, /CI insights in the inbox →/);
     assert.match(
       body,
-      /href="\/schedule\?project=garimpo&amp;kind=mutation"[^>]*>[\s\S]*?Book a mutation slot/,
+      new RegExp(
+        '<span[^>]*class="[^"]*\\brounded-full\\b[^"]*\\bbg-status-neutral-bg\\b[^"]*"[^>]*>' +
+          "[\\s\\S]*?>disabled</span></span>",
+      ),
+    );
+    assert.match(body, />not admissible<\/span>/);
+    assert.doesNotMatch(body, /title="Requires 8192 MiB RAM/);
+    assert.match(body, /Requires 8192 MiB RAM, exceeding batch lane limit\./);
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/inbox\\?project=garimpo&amp;kind=insight"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*CI insights in the inbox →(?:<!--.*?-->|\\s)*</a>",
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/schedule\\?project=garimpo&amp;kind=mutation"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-accent\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "[\\s\\S]*?Book a mutation slot",
+      ),
     );
     assert.match(body, /Insight added/);
     assert.match(body, /href="\/inbox\/insight\/501"[^>]*>[\s\S]*?Open the insight →/);

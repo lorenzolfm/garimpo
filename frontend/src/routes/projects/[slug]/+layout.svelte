@@ -104,7 +104,7 @@
     updateScrollFades();
   });
   const tabLinkClass = [
-    "relative inline-flex min-h-10 shrink-0 snap-start items-center rounded-sm px-3.5",
+    "relative inline-flex min-h-11 sm:min-h-10 shrink-0 snap-start items-center rounded-sm px-3.5",
     "text-sm font-medium whitespace-nowrap text-fg-secondary transition-colors",
     "hover:text-fg-primary focus-visible:-outline-offset-2",
     "aria-[current=page]:text-fg-primary",
@@ -118,8 +118,9 @@
   <div class="space-y-3">
     <a
       href="/projects"
-      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 text-xs font-medium
-             text-fg-secondary transition-colors hover:bg-surface-elevated hover:text-fg-primary"
+      class="-ml-2 inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-control px-2
+             text-xs font-medium text-fg-secondary transition-colors hover:bg-surface-elevated
+             hover:text-fg-primary"
     >
       ← Projects
     </a>
@@ -154,40 +155,44 @@
         </p>
       </div>
 
-      <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
-        <Button
-          type="button"
-          variant="primary"
-          size="sm"
-          class="min-h-9"
-          disabled={dispatchSubmitting || !headerStatus.canDispatch}
-          aria-haspopup="dialog"
-          aria-label={`Run now for ${slug}`}
-          onclick={() => {
-            dispatchModalOpen = true;
-          }}
-        >
-          Run now
-        </Button>
-        <Button
-          href={`/runs?project=${encodeURIComponent(slug)}`}
-          variant="secondary"
-          size="sm"
-          class="min-h-9"
-        >
-          Runs
-        </Button>
-        <Button
-          href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
-          variant="secondary"
-          size="sm"
-          class="min-h-9"
-        >
-          Schedule
-        </Button>
-        <Button href={kindHref(null, slug)} variant="secondary" size="sm" class="min-h-9">
-          Inbox
-        </Button>
+      <div class="flex w-full flex-col gap-1.5 sm:w-auto sm:items-end">
+        <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            disabled={dispatchSubmitting || !headerStatus.canDispatch}
+            aria-haspopup="dialog"
+            aria-label={`Run now for ${slug}`}
+            aria-describedby={headerStatus.dispatchBlockedReason !== null
+              ? "project-dispatch-blocked-reason"
+              : undefined}
+            onclick={() => {
+              if (dispatchSubmitting || !headerStatus.canDispatch) {
+                return;
+              }
+              dispatchModalOpen = true;
+            }}
+          >
+            Run now
+          </Button>
+          <Button href={`/runs?project=${encodeURIComponent(slug)}`} variant="secondary" size="sm">
+            Runs
+          </Button>
+          <Button
+            href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
+            variant="secondary"
+            size="sm"
+          >
+            Schedule
+          </Button>
+          <Button href={kindHref(null, slug)} variant="secondary" size="sm">Inbox</Button>
+        </div>
+        {#if headerStatus.dispatchBlockedReason !== null}
+          <p id="project-dispatch-blocked-reason" class="text-xs text-fg-secondary sm:text-right">
+            {headerStatus.dispatchBlockedReason}
+          </p>
+        {/if}
       </div>
     </div>
 
@@ -209,6 +214,9 @@
               <span>{tab.label}</span>
               {#if unackedCount > 0}
                 <StatusBadge tone="error" label={String(unackedCount)} size="sm" live={false} />
+                <span class="sr-only">
+                  {unackedCount === 1 ? "unacknowledged fuzz crash" : "unacknowledged fuzz crashes"}
+                </span>
               {/if}
             </a>
           {:else}
@@ -248,18 +256,20 @@
 
   {#if headerStatus.kind === "app_access_needed"}
     <AlertBanner tone="error" title="GitHub App access needed">
-      <p class="text-xs">
-        Manual dispatch and builds require GitHub App access for
-        <code class="font-mono text-fg-primary">{data.project.repository}</code>.
-        <a
+      {#snippet action()}
+        <Button
           href={GITHUB_APP_SETTINGS_URL}
           rel="noreferrer"
           target="_blank"
-          class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
-                 hover:decoration-2"
+          variant="secondary"
+          size="sm"
         >
-          Open GitHub App settings
-        </a>
+          Open GitHub App settings<span class="sr-only">{" (opens in new tab)"}</span>
+        </Button>
+      {/snippet}
+      <p class="text-xs">
+        Manual dispatch and builds require GitHub App access for
+        <code class="font-mono text-fg-primary">{data.project.repository}</code>.
       </p>
     </AlertBanner>
   {/if}
