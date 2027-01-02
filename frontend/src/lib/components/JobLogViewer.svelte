@@ -4,6 +4,7 @@
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
   import Button from "$lib/components/ui/Button.svelte";
+  import { CONTROL_HEIGHT_CLASSES } from "$lib/components/ui/form-control";
   import TextInput from "$lib/components/ui/TextInput.svelte";
   import { assertInvariant } from "$lib/invariant";
   import { resolveHorizontalLogNav, resolveRovingNavKey } from "$lib/log-keyboard-nav";
@@ -89,6 +90,13 @@
     "bg-canvas py-2 " +
     "font-mono text-xs leading-relaxed whitespace-pre-wrap break-all " +
     "focus-visible:-outline-offset-2";
+  const ERROR_STEPPER_CLASS =
+    `inline-flex ${CONTROL_HEIGHT_CLASSES.sm} items-center gap-1.5 rounded-control border ` +
+    "border-status-error-border bg-status-error-bg px-2 font-mono text-xs " +
+    "text-status-error-text tabular-nums";
+  const ERROR_STEPPER_BUTTON_CLASS =
+    `inline-flex ${CONTROL_HEIGHT_CLASSES.sm} min-w-11 sm:min-w-9 items-center justify-center ` +
+    "gap-1 rounded-xs px-2.5 sm:px-2 text-status-error-text hover:bg-surface/40";
 
   type GroupExpansion = "none" | "expanded" | "collapsed" | "mixed";
 
@@ -806,19 +814,13 @@
       {/if}
     </span>
     {#if firstErrorLine !== null && navigableErrorCount > 0}
-      <div
-        data-error-stepper
-        class="inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-control border
-               border-status-error-border bg-status-error-bg px-2 font-mono text-xs
-               text-status-error-text tabular-nums"
-      >
+      <div data-error-stepper class={ERROR_STEPPER_CLASS}>
         <span data-error-stepper-status>{errorStepperLabel}</span>
         <div class="flex items-center gap-1.5">
           <Button
             type="button"
             variant="plain"
-            class="inline-flex min-h-11 min-w-11 sm:min-h-9 sm:min-w-9 items-center justify-center
-                   gap-1 rounded-xs px-2.5 sm:px-2 text-status-error-text hover:bg-surface/40"
+            class={ERROR_STEPPER_BUTTON_CLASS}
             onclick={prevError}
             aria-keyshortcuts="Shift+E"
             aria-label={`Previous error in ${job.name} (${errorCount} total, ` +
@@ -836,8 +838,7 @@
           <Button
             type="button"
             variant="plain"
-            class="inline-flex min-h-11 min-w-11 sm:min-h-9 sm:min-w-9 items-center justify-center
-                   gap-1 rounded-xs px-2.5 sm:px-2 text-status-error-text hover:bg-surface/40"
+            class={ERROR_STEPPER_BUTTON_CLASS}
             onclick={nextError}
             aria-keyshortcuts="e"
             aria-label={`Next error in ${job.name} (${errorCount} total, ` +
@@ -1024,7 +1025,7 @@
           tabindex={rovingKey === key ? 0 : -1}
           data-log-nav="true"
           data-group-header="true"
-          aria-keyshortcuts={node.headerIndex === null ? undefined : "F2"}
+          aria-keyshortcuts={headerLine === undefined ? undefined : "F2"}
           data-group-id={group.id}
           data-group-continuation={node.headerIndex === null ? "true" : undefined}
           data-group-error={group.hasError ? "true" : undefined}
@@ -1035,8 +1036,9 @@
           onkeydown={onLineKeydown}
           class={[
             contentPlacementClass(hasHeaderTime),
-            "group flex min-h-11 sm:min-h-9 w-full cursor-pointer items-center justify-between",
-            "gap-3 rounded-xs text-left select-none focus-visible:-outline-offset-2",
+            CONTROL_HEIGHT_CLASSES.sm,
+            "group flex w-full cursor-pointer items-center justify-between gap-3 rounded-xs",
+            "text-left select-none focus-visible:-outline-offset-2",
           ]}
           ><span class="flex min-w-0 items-center gap-1.5"
             ><svg
@@ -1056,11 +1058,11 @@
                 class="shrink-0 text-[11px] font-normal text-fg-muted">(continued)</span
               >{/if}</span
           ><span class="flex shrink-0 items-center gap-2"
-            >{#if node.headerIndex !== null}<kbd
+            >{#if headerLine !== undefined}<kbd
                 aria-hidden="true"
                 class="hidden rounded-xs border border-border-default bg-canvas px-1.5 py-0.5
-                       font-mono text-[10px] leading-none font-normal text-fg-muted
-                       group-focus-visible:inline-flex">F2 line</kbd
+                       font-mono text-[10px] leading-none font-normal whitespace-nowrap
+                       text-fg-muted group-focus-visible:inline-flex">F2 line</kbd
               >{/if}<span class="font-mono text-[11px] font-normal text-fg-muted tabular-nums"
               >{formatGroupLineCount(group.lineCount)}</span
             ></span
