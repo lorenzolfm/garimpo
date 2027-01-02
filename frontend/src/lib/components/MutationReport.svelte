@@ -12,10 +12,13 @@
     filterMutationClusters,
     firstClusterSampleDiff,
     formatClusterHeading,
+    formatMutantLocation,
+    formatMutationScrollRegionLabel,
     mutationToolLabel,
     priorityTierFilterLabel,
     priorityTierLabel,
     priorityTierTone,
+    resolveMutantDiffLabels,
     resolveMutationClusters,
     resolveMutationTool,
     type ExclusionHelperView,
@@ -111,12 +114,27 @@
   }
 </script>
 
+{#snippet disclosureChevron()}
+  <svg
+    class="h-4 w-4 shrink-0 text-fg-secondary transition-transform
+           in-[details[open]>summary]:rotate-180"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.75"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M6 9l6 6 6-6" />
+  </svg>
+{/snippet}
+
 {#snippet exclusionSnippetPanel(
   exclusion: ExclusionHelperView,
   emphasize: boolean,
-  clusterLabel = "",
+  clusterLabel: string,
 )}
-  {@const regionTarget = clusterLabel.trim()}
   <div
     class={emphasize
       ? "space-y-2 rounded-control border border-status-warning-border bg-surface p-3"
@@ -134,9 +152,11 @@
     <pre
       tabindex="0"
       role="region"
-      aria-label={regionTarget
-        ? `.cargo/mutants.toml exclusion preview for ${regionTarget}`
-        : ".cargo/mutants.toml exclusion preview"}
+      aria-label={formatMutationScrollRegionLabel({
+        kind: "exclusion_preview",
+        clusterLabel,
+        cosmetic: emphasize,
+      })}
       class="overflow-x-auto rounded-control border border-border-subtle bg-canvas p-2 font-mono
              text-xs text-fg-secondary focus-visible:-outline-offset-2"><code
         >{exclusion.mutantsTomlSnippet}</code
@@ -147,6 +167,7 @@
 {#snippet clusterCard(cluster: MutantClusterView, cosmeticBucket: boolean)}
   {@const previewDiff = firstClusterSampleDiff(cluster)}
   {@const clusterLabel = formatClusterHeading(cluster.file, cluster.functionName)}
+  {@const mutantDiffLabels = resolveMutantDiffLabels(cluster.mutants)}
   <article
     class={cosmeticBucket
       ? "min-w-0 space-y-3 rounded-lg border border-status-warning-border bg-surface p-3.5"
@@ -197,7 +218,7 @@
             {#each cluster.mutantKinds as kindEntry}
               <span
                 class="rounded-control bg-surface-elevated px-2 py-0.5 font-mono text-[11px]
-                       text-fg-secondary"
+                       text-fg-secondary tabular-nums"
               >
                 {kindEntry.kind} ×{kindEntry.count}
               </span>
@@ -249,7 +270,6 @@
     </div>
 
     {#if previewDiff}
-      {@const previewTarget = clusterLabel.trim()}
       <div class="space-y-1">
         <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
           Sample diff preview
@@ -258,9 +278,11 @@
         <pre
           tabindex="0"
           role="region"
-          aria-label={previewTarget
-            ? `Sample diff preview for ${previewTarget}`
-            : "Sample diff preview"}
+          aria-label={formatMutationScrollRegionLabel({
+            kind: "sample_diff",
+            clusterLabel,
+            cosmetic: cosmeticBucket,
+          })}
           class="max-h-40 overflow-auto rounded-control border border-border-subtle bg-canvas p-2.5
                  font-mono text-xs text-fg-secondary focus-visible:-outline-offset-2"><code
             >{previewDiff}</code
@@ -270,25 +292,28 @@
 
     <details class="min-w-0 rounded-control border border-border-subtle bg-canvas/60">
       <summary
-        class="flex min-h-11 cursor-pointer items-center px-3 py-2 font-mono text-xs font-medium
-               text-fg-secondary transition-colors select-none hover:text-fg-primary
-               focus-visible:outline-2 focus-visible:-outline-offset-2
-               focus-visible:outline-fg-primary sm:min-h-9"
+        class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2
+               rounded-control px-3 py-2 font-mono text-xs font-medium text-fg-secondary
+               transition-colors select-none hover:text-fg-primary focus-visible:-outline-offset-2
+               sm:min-h-9 [&::-webkit-details-marker]:hidden"
       >
-        {#if cluster.mutants.length > 0}
-          Inspect {cluster.mutants.length}
-          {cluster.mutants.length === 1 ? "mutant" : "mutants"}{#if cluster.exclusion}
-            {" "}and exclusion snippet{/if}
-        {:else if cluster.exclusion}
-          Inspect exclusion snippet
-        {:else}
-          Inspect mutants
-        {/if}
+        <span class="tabular-nums">
+          {#if cluster.mutants.length > 0}
+            Inspect {cluster.mutants.length}
+            {cluster.mutants.length === 1 ? "mutant" : "mutants"}{#if cluster.exclusion}
+              {" "}and exclusion snippet{/if}
+          {:else if cluster.exclusion}
+            Inspect exclusion snippet
+          {:else}
+            Inspect mutants
+          {/if}
+        </span>
+        {@render disclosureChevron()}
       </summary>
 
       <div class="space-y-2.5 border-t border-border-subtle p-3">
-        {#each cluster.mutants as mutant}
-          {@const mutantLocation = `${mutant.file}:${mutant.line}:${mutant.column}`}
+        {#each cluster.mutants as mutant, mutantIndex}
+          {@const mutantLocation = formatMutantLocation(mutant.file, mutant.line, mutant.column)}
           <div
             class="min-w-0 space-y-2 rounded-control border border-border-default bg-surface p-2.5"
           >
@@ -313,7 +338,7 @@
               <pre
                 tabindex="0"
                 role="region"
-                aria-label={`Mutant diff for ${mutantLocation}`}
+                aria-label={mutantDiffLabels[mutantIndex]}
                 class="overflow-x-auto rounded-control border border-border-subtle bg-canvas p-2
                        font-mono text-xs text-fg-secondary focus-visible:-outline-offset-2"><code
                   >{mutant.diff}</code
@@ -381,8 +406,8 @@
       {/if}
       {#if projectPage}
         <a
-          class="inline-flex min-h-11 items-center text-fg-primary underline underline-offset-2
-                 hover:decoration-2 sm:min-h-0"
+          class="inline-flex min-h-11 min-w-11 items-center text-fg-primary underline
+                 underline-offset-2 tabular-nums hover:decoration-2 sm:min-h-0 sm:min-w-0"
           href={`/runs/${report.runId}?mutants=${report.jobId}#mutants-${report.jobId}`}
         >
           Run #{report.runId}
@@ -497,7 +522,7 @@
           {#snippet action()}
             <Button variant="secondary" size="sm" onclick={resetFilters}>Clear filters</Button>
           {/snippet}
-          <p class="text-xs text-fg-secondary">
+          <p class="text-xs text-fg-secondary tabular-nums">
             Showing 0 of {filtered.totalClusterCount}
             {filtered.totalClusterCount === 1 ? "cluster" : "clusters"}. Try switching priority tier
             or turning off Newly missed only.
@@ -529,7 +554,7 @@
             <div class="space-y-1">
               <svelte:element
                 this={headingLevels.cosmetic}
-                class="font-semibold text-status-warning-text"
+                class="font-semibold text-status-warning-text tabular-nums"
               >
                 Likely cosmetic / review for exclusion ({filtered.hasActiveFilter
                   ? `${filteredCosmeticSurvivorCount} of ${clustered.cosmeticCount}`

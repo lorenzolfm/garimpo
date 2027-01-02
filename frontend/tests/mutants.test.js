@@ -687,6 +687,116 @@ describe("MutationReport and project mutants page SSR", () => {
     );
   });
 
+  it("formats cluster headings, mutant locations, and unique scroll region labels", () => {
+    assert.equal(
+      mutantsLib.formatClusterHeading("auth/src/verify.rs", "verify_token"),
+      "auth/src/verify.rs::verify_token",
+    );
+    assert.equal(
+      mutantsLib.formatClusterHeading("telemetry/src/fmt.rs", ""),
+      "telemetry/src/fmt.rs",
+    );
+    assert.equal(mutantsLib.formatClusterHeading("   ", "verify_token"), "verify_token");
+    assert.equal(mutantsLib.formatClusterHeading(" \n\t ", "  "), "");
+
+    assert.equal(
+      mutantsLib.formatMutantLocation("auth/src/verify.rs", 42, 8),
+      "auth/src/verify.rs:42:8",
+    );
+    assert.equal(mutantsLib.formatMutantLocation("  ", 42, 8), "line 42, column 8");
+    assert.throws(
+      () => mutantsLib.formatMutantLocation("auth/src/verify.rs", -1, 8),
+      /invalid mutant line/,
+    );
+    assert.throws(
+      () => mutantsLib.formatMutantLocation("auth/src/verify.rs", 42, Number.NaN),
+      /invalid mutant column/,
+    );
+
+    assert.equal(
+      mutantsLib.formatMutationScrollRegionLabel({
+        kind: "sample_diff",
+        clusterLabel: "auth/src/verify.rs::verify_token",
+        cosmetic: false,
+      }),
+      "Sample diff preview for auth/src/verify.rs::verify_token",
+    );
+    assert.equal(
+      mutantsLib.formatMutationScrollRegionLabel({
+        kind: "sample_diff",
+        clusterLabel: "auth/src/verify.rs::verify_token",
+        cosmetic: true,
+      }),
+      "Sample diff preview for auth/src/verify.rs::verify_token (likely cosmetic)",
+    );
+    assert.equal(
+      mutantsLib.formatMutationScrollRegionLabel({
+        kind: "sample_diff",
+        clusterLabel: "  \t ",
+        cosmetic: false,
+      }),
+      "Sample diff preview",
+    );
+    assert.equal(
+      mutantsLib.formatMutationScrollRegionLabel({
+        kind: "exclusion_preview",
+        clusterLabel: "",
+        cosmetic: true,
+      }),
+      ".cargo/mutants.toml exclusion preview (likely cosmetic)",
+    );
+    assert.equal(
+      mutantsLib.formatMutationScrollRegionLabel({
+        kind: "mutant_diff",
+        location: "auth/src/verify.rs:42:8",
+        disambiguator: "delete\n!",
+      }),
+      "Mutant diff for auth/src/verify.rs:42:8 (delete !)",
+    );
+    assert.throws(
+      () =>
+        mutantsLib.formatMutationScrollRegionLabel(/** @type {any} */ ({ kind: "unknown_region" })),
+      /MutationScrollRegion/,
+    );
+
+    assert.deepEqual(
+      mutantsLib.resolveMutantDiffLabels([
+        { file: "auth/src/verify.rs", line: 42, column: 8, replacement: "delete !" },
+        { file: "auth/src/verify.rs", line: 42, column: 8, replacement: "replace with true" },
+        { file: "auth/src/verify.rs", line: 50, column: 3, replacement: "delete !" },
+      ]),
+      [
+        "Mutant diff for auth/src/verify.rs:42:8 (delete !)",
+        "Mutant diff for auth/src/verify.rs:42:8 (replace with true)",
+        "Mutant diff for auth/src/verify.rs:50:3",
+      ],
+    );
+    assert.deepEqual(
+      mutantsLib.resolveMutantDiffLabels([
+        { file: "auth/src/verify.rs", line: 42, column: 8, replacement: "delete !" },
+        { file: "auth/src/verify.rs", line: 42, column: 8, replacement: "delete !" },
+        { file: "auth/src/verify.rs", line: 42, column: 8, replacement: "" },
+      ]),
+      [
+        "Mutant diff for auth/src/verify.rs:42:8 (delete !, #1)",
+        "Mutant diff for auth/src/verify.rs:42:8 (delete !, #2)",
+        "Mutant diff for auth/src/verify.rs:42:8 (#3)",
+      ],
+    );
+    assert.throws(
+      () =>
+        mutantsLib.resolveMutantDiffLabels(
+          Array.from({ length: mutantsLib.CLUSTER_MUTANTS_DISPLAY_MAX + 1 }, (_, i) => ({
+            file: "a.rs",
+            line: i,
+            column: 1,
+            replacement: "",
+          })),
+        ),
+      /exceeds/,
+    );
+  });
+
   it("renders focusable scroll regions, 44px mobile touch targets, and tabular-nums", () => {
     const base = sampleReportView();
     const report = {
@@ -695,6 +805,19 @@ describe("MutationReport and project mutants page SSR", () => {
       details: {
         ...base.details,
         nextOffset: 20,
+        actionableClusters: [
+          {
+            ...base.details.actionableClusters[0],
+            mutants: [
+              base.details.actionableClusters[0].mutants[0],
+              {
+                ...base.details.actionableClusters[0].mutants[0],
+                replacement: "replace with true",
+                diff: "-  if !sig.is_valid() {\n+  if true {",
+              },
+            ],
+          },
+        ],
         cosmeticClusters: [
           {
             ...base.details.cosmeticClusters[0],
@@ -711,8 +834,8 @@ describe("MutationReport and project mutants page SSR", () => {
     const preTags = [...body.matchAll(/<pre\b[^>]*>/g)].map((match) => match[0]);
     assert.equal(
       preTags.length,
-      6,
-      "expected 3 scrollable <pre> blocks per cluster (sample diff, mutant diff, exclusion)",
+      7,
+      "expected 7 scrollable <pre> blocks across actionable (2 mutants) and cosmetic (1 mutant)",
     );
     const ariaLabels = [];
     for (const tag of preTags) {
@@ -732,58 +855,102 @@ describe("MutationReport and project mutants page SSR", () => {
       `expected distinct aria-labels across all <pre> regions, got: ${ariaLabels.join(", ")}`,
     );
     assert.ok(ariaLabels.includes("Sample diff preview for auth/src/verify.rs::verify_token"));
-    assert.ok(ariaLabels.includes("Mutant diff for auth/src/verify.rs:42:8"));
+    assert.ok(ariaLabels.includes("Mutant diff for auth/src/verify.rs:42:8 (delete !)"));
+    assert.ok(ariaLabels.includes("Mutant diff for auth/src/verify.rs:42:8 (replace with true)"));
     assert.ok(
       ariaLabels.includes(
         ".cargo/mutants.toml exclusion preview for auth/src/verify.rs::verify_token",
       ),
     );
-    assert.ok(ariaLabels.includes("Sample diff preview for telemetry/src/fmt.rs"));
+    assert.ok(
+      ariaLabels.includes("Sample diff preview for telemetry/src/fmt.rs (likely cosmetic)"),
+    );
     assert.ok(ariaLabels.includes("Mutant diff for telemetry/src/fmt.rs:12:5"));
     assert.ok(
-      ariaLabels.includes(".cargo/mutants.toml exclusion preview for telemetry/src/fmt.rs"),
+      ariaLabels.includes(
+        ".cargo/mutants.toml exclusion preview for telemetry/src/fmt.rs (likely cosmetic)",
+      ),
     );
 
-    const summaryTags = [...body.matchAll(/<summary\b[^>]*>/g)].map((match) => match[0]);
-    assert.equal(summaryTags.length, 2);
-    for (const tag of summaryTags) {
-      assert.match(tag, /\bflex\b/);
-      assert.match(tag, /\bmin-h-11\b/);
-      assert.match(tag, /\bitems-center\b/);
-      assert.match(tag, /\bsm:min-h-9\b/);
-      assert.match(tag, /\bfocus-visible:outline-2\b/);
-      assert.match(tag, /\bfocus-visible:-outline-offset-2\b/);
-      assert.match(tag, /\bfocus-visible:outline-fg-primary\b/);
+    const summaryBlocks = [...body.matchAll(/<summary\b([^>]*)>([\s\S]*?)<\/summary>/g)];
+    assert.equal(summaryBlocks.length, 2);
+    for (const [, attrs, innerHtml] of summaryBlocks) {
+      const classMatch = attrs.match(/\bclass="([^"]*)"/);
+      assert.ok(classMatch !== null, `expected class attribute on <summary>: ${attrs}`);
+      const decodedClasses = classMatch[1].replaceAll("&amp;", "&");
+      const tokens = new Set(decodedClasses.trim().split(/\s+/));
+      for (const requiredClass of [
+        "flex",
+        "min-h-11",
+        "list-none",
+        "items-center",
+        "justify-between",
+        "rounded-control",
+        "focus-visible:-outline-offset-2",
+        "sm:min-h-9",
+        "[&::-webkit-details-marker]:hidden",
+      ]) {
+        assert.ok(
+          tokens.has(requiredClass),
+          `expected <summary> class ${requiredClass} in "${decodedClasses}"`,
+        );
+      }
+      assert.equal(
+        tokens.has("focus-visible:outline-fg-primary"),
+        false,
+        "<summary> must not override app.css forced-colors Highlight focus outline",
+      );
+      assert.match(innerHtml, /<span\b[^>]*class="[^"]*\btabular-nums\b[^"]*"[^>]*>/);
+      assert.match(innerHtml, /<svg\b[\s\S]*?aria-hidden="true"/);
+      assert.match(innerHtml, /in-\[details\[open\](?:>|&gt;)summary\]:rotate-180/);
     }
 
-    const touchLink =
-      '<a\\b[^>]*class="[^"]*\\binline-flex\\b[^"]*\\bmin-h-11\\b[^"]*' +
-      '\\bitems-center\\b[^"]*\\bsm:min-h-0\\b[^"]*"';
-    assert.match(
-      body,
-      new RegExp(
-        `${touchLink}[^>]*href="/runs/99\\?mutants=42#mutants-42"[^>]*>\\s*Run #99\\s*</a>`,
-      ),
-    );
-    assert.match(
-      body,
-      new RegExp(
-        '<a\\b[^>]*class="[^"]*\\binline-flex\\b[^"]*\\bmin-h-11\\b[^"]*\\bitems-center\\b[^"]*' +
-          '\\btabular-nums\\b[^"]*\\bsm:min-h-0\\b[^"]*"[^>]*href="/runs/98"[^>]*>' +
-          "\\s*1 new since run #98\\s*</a>",
-      ),
-    );
-    assert.match(
-      body,
-      new RegExp(`${touchLink}[^>]*href="\\?mutants=42#mutants-42"[^>]*>\\s*First page\\s*</a>`),
-    );
-    assert.match(
-      body,
-      new RegExp(
-        `${touchLink}[^>]*href="\\?mutants=42&amp;offset=20#mutants-42"[^>]*>` +
-          "\\s*Next survivors →\\s*</a>",
-      ),
-    );
+    /**
+     * @param {string} html
+     * @param {string} expectedHref
+     * @param {string} expectedText
+     * @param {readonly string[]} expectedClasses
+     */
+    function assertTouchLink(html, expectedHref, expectedText, expectedClasses) {
+      const links = [...html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)];
+      const matching = links.filter(([, attrs, inner]) => {
+        const hrefMatch = attrs.match(/\bhref="([^"]*)"/);
+        const text = inner
+          .replace(/<!--[\s\S]*?-->/g, "")
+          .replace(/<[^>]+>/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        return hrefMatch?.[1] === expectedHref && text === expectedText;
+      });
+      assert.equal(
+        matching.length,
+        1,
+        `expected 1 link with href="${expectedHref}" and text "${expectedText}", ` +
+          `found ${matching.length}`,
+      );
+      const classMatch = matching[0][1].match(/\bclass="([^"]*)"/);
+      assert.ok(classMatch !== null, `expected class attribute on link "${expectedText}"`);
+      const tokens = new Set(classMatch[1].trim().split(/\s+/));
+      for (const token of expectedClasses) {
+        assert.ok(
+          tokens.has(token),
+          `expected class "${token}" on link "${expectedText}", got "${classMatch[1]}"`,
+        );
+      }
+    }
+
+    const baseTouchClasses = ["inline-flex", "min-h-11", "items-center", "sm:min-h-0"];
+    assertTouchLink(body, "/runs/99?mutants=42#mutants-42", "Run #99", [
+      ...baseTouchClasses,
+      "min-w-11",
+      "sm:min-w-0",
+      "tabular-nums",
+    ]);
+    assertTouchLink(body, "/runs/98", "1 new since run #98", [...baseTouchClasses, "tabular-nums"]);
+    assertTouchLink(body, "?mutants=42#mutants-42", "First page", baseTouchClasses);
+    assertTouchLink(body, "?mutants=42&amp;offset=20#mutants-42", "Next survivors →", [
+      ...baseTouchClasses,
+    ]);
 
     const collapsedBody = render(mutationReportComponent, {
       props: {
@@ -791,10 +958,7 @@ describe("MutationReport and project mutants page SSR", () => {
         projectPage: true,
       },
     }).body;
-    assert.match(
-      collapsedBody,
-      new RegExp(`${touchLink}[^>]*href="\\?mutants=42#mutants-42"[^>]*>\\s*Show report\\s*</a>`),
-    );
+    assertTouchLink(collapsedBody, "?mutants=42#mutants-42", "Show report", baseTouchClasses);
 
     assert.match(body, /<p\b[^>]*class="[^"]*\btabular-nums\b[^"]*"[^>]*>127 \/ 127 tested<\/p>/);
     const kpiDds = [...body.matchAll(/<dd\b[^>]*class="([^"]*)"[^>]*>/g)];
@@ -823,6 +987,21 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.match(body, /<span\b[^>]*class="[^"]*\btabular-nums\b[^"]*"[^>]*>\s*1 new\s*<\/span>/);
     assert.match(
       body,
+      /<span\b[^>]*class="[^"]*\btabular-nums\b[^"]*"[^>]*>\s*Negation ×2\s*<\/span>/,
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<h5\\b[^>]*class="[^"]*\\btabular-nums\\b[^"]*"[^>]*>' +
+          "\\s*Likely cosmetic / review for exclusion \\(1\\)\\s*(?:<!---->)?</h5>",
+      ),
+    );
+
+    const truncatedClusterBody = render(mutationReportComponent, {
+      props: { report: sampleReportView(), projectPage: true },
+    }).body;
+    assert.match(
+      truncatedClusterBody,
       new RegExp(
         '<p\\b[^>]*class="[^"]*\\btabular-nums\\b[^"]*"[^>]*>' +
           "\\s*Showing 1 of 2 survivors in this cluster\\.\\s*</p>",
