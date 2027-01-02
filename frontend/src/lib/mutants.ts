@@ -1,3 +1,4 @@
+import { assertInvariant, assertNever } from "./invariant.ts";
 import type {
   GetMutationReportResponse,
   MutationPriorityTier,
@@ -241,8 +242,153 @@ export function priorityTierTone(tier: PriorityTierName): StatusTone {
 }
 
 export function formatClusterHeading(file: string, functionName: string | null): string {
-  const trimmed = functionName?.trim() ?? "";
-  return trimmed.length > 0 ? `${file}::${trimmed}` : file;
+  const trimmedFile = sanitizeSingleLine(file);
+  const trimmedFunction = functionName === null ? "" : sanitizeSingleLine(functionName);
+  if (trimmedFile.length > 0 && trimmedFunction.length > 0) {
+    return `${trimmedFile}::${trimmedFunction}`;
+  }
+  if (trimmedFile.length > 0) {
+    return trimmedFile;
+  }
+  return trimmedFunction;
+}
+
+export const CLUSTER_MUTANTS_DISPLAY_MAX = 4096;
+
+export function formatMutantLocation(file: string, line: number, column: number): string {
+  assertInvariant(Number.isInteger(line) && line >= 0, `invalid mutant line ${String(line)}`);
+  assertInvariant(
+    Number.isInteger(column) && column >= 0,
+    `invalid mutant column ${String(column)}`,
+  );
+  const trimmedFile = sanitizeSingleLine(file);
+  if (trimmedFile.length > 0) {
+    return `${trimmedFile}:${line}:${column}`;
+  }
+  return `line ${line}, column ${column}`;
+}
+
+export type MutationScrollRegion =
+  | {
+      readonly kind: "sample_diff";
+      readonly clusterLabel: string;
+      readonly cosmetic: boolean;
+    }
+  | {
+      readonly kind: "exclusion_preview";
+      readonly clusterLabel: string;
+      readonly cosmetic: boolean;
+    }
+  | {
+      readonly kind: "mutant_diff";
+      readonly location: string;
+      readonly disambiguator?: string;
+    };
+
+export function formatMutationScrollRegionLabel(region: MutationScrollRegion): string {
+  let label: string;
+  switch (region.kind) {
+    case "sample_diff": {
+      const target = sanitizeSingleLine(region.clusterLabel);
+      const suffix = region.cosmetic ? " (likely cosmetic)" : "";
+      label =
+        target.length > 0
+          ? `Sample diff preview for ${target}${suffix}`
+          : `Sample diff preview${suffix}`;
+      break;
+    }
+    case "exclusion_preview": {
+      const target = sanitizeSingleLine(region.clusterLabel);
+      const suffix = region.cosmetic ? " (likely cosmetic)" : "";
+      label =
+        target.length > 0
+          ? `.cargo/mutants.toml exclusion preview for ${target}${suffix}`
+          : `.cargo/mutants.toml exclusion preview${suffix}`;
+      break;
+    }
+    case "mutant_diff": {
+      const target = sanitizeSingleLine(region.location);
+      const qualifier =
+        region.disambiguator === undefined ? "" : sanitizeSingleLine(region.disambiguator);
+      if (target.length > 0 && qualifier.length > 0) {
+        label = `Mutant diff for ${target} (${qualifier})`;
+      } else if (target.length > 0) {
+        label = `Mutant diff for ${target}`;
+      } else if (qualifier.length > 0) {
+        label = `Mutant diff (${qualifier})`;
+      } else {
+        label = "Mutant diff";
+      }
+      break;
+    }
+    default:
+      return assertNever(region, "MutationScrollRegion");
+  }
+
+  assertInvariant(label.length > 0, "scroll region aria-label must be non-empty");
+  assertInvariant(
+    !/[\u0000-\u001f\u007f]/.test(label),
+    "scroll region aria-label must not contain control characters",
+  );
+  return label;
+}
+
+export function resolveMutantDiffLabels(
+  mutants: readonly Pick<ClusteredMutantView, "file" | "line" | "column" | "replacement">[],
+): string[] {
+  assertInvariant(
+    mutants.length <= CLUSTER_MUTANTS_DISPLAY_MAX,
+    `mutant count ${mutants.length} exceeds ${CLUSTER_MUTANTS_DISPLAY_MAX}`,
+  );
+  const locations = mutants.map((mutant) =>
+    formatMutantLocation(mutant.file, mutant.line, mutant.column),
+  );
+  const locationCounts = new Map<string, number>();
+  const locationReplacementCounts = new Map<string, number>();
+  for (let index = 0; index < mutants.length; index += 1) {
+    const location = locations[index];
+    locationCounts.set(location, (locationCounts.get(location) ?? 0) + 1);
+    const replacement = sanitizeSingleLine(mutants[index].replacement);
+    if (replacement.length > 0) {
+      const pairKey = `${location}\0${replacement}`;
+      locationReplacementCounts.set(pairKey, (locationReplacementCounts.get(pairKey) ?? 0) + 1);
+    }
+  }
+
+  const seenPerLocation = new Map<string, number>();
+  const labels: string[] = [];
+  for (let index = 0; index < mutants.length; index += 1) {
+    const location = locations[index];
+    const totalAtLocation = locationCounts.get(location) ?? 0;
+    let disambiguator: string | undefined;
+    if (totalAtLocation > 1) {
+      const ordinal = (seenPerLocation.get(location) ?? 0) + 1;
+      seenPerLocation.set(location, ordinal);
+      const replacement = sanitizeSingleLine(mutants[index].replacement);
+      const pairKey = `${location}\0${replacement}`;
+      if (replacement.length > 0 && (locationReplacementCounts.get(pairKey) ?? 0) === 1) {
+        disambiguator = replacement;
+      } else if (replacement.length > 0) {
+        disambiguator = `${replacement}, #${ordinal}`;
+      } else {
+        disambiguator = `#${ordinal}`;
+      }
+    }
+    labels.push(
+      formatMutationScrollRegionLabel({
+        kind: "mutant_diff",
+        location,
+        disambiguator,
+      }),
+    );
+  }
+
+  assertInvariant(labels.length === mutants.length, "mutant diff label count must match mutants");
+  assertInvariant(
+    new Set(labels).size === labels.length,
+    "mutant diff labels within a cluster must be unique",
+  );
+  return labels;
 }
 
 function mapMutant(
