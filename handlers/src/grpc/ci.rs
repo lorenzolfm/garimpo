@@ -101,9 +101,83 @@ impl Drop for LeaseDropGuard {
     }
 }
 
+#[derive(Default)]
+struct WorkerLocks {
+    locks: std::sync::Mutex<
+        std::collections::BTreeMap<
+            database::types::WorkerId,
+            std::sync::Weak<tokio::sync::Mutex<()>>,
+        >,
+    >,
+}
+
+struct WorkerLockEntry<'a> {
+    locks: &'a WorkerLocks,
+    worker_id: database::types::WorkerId,
+    mutex: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl Drop for WorkerLockEntry<'_> {
+    fn drop(&mut self) {
+        let Some(mutex) = self.mutex.take() else {
+            return;
+        };
+        let weak = std::sync::Arc::downgrade(&mutex);
+        drop(mutex);
+        if weak.strong_count() == 0 {
+            let mut guard =
+                self.locks.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.get(&self.worker_id).is_some_and(|entry| {
+                entry.strong_count() == 0 && std::sync::Weak::ptr_eq(entry, &weak)
+            }) {
+                guard.remove(&self.worker_id);
+            }
+        }
+    }
+}
+
+struct WorkerLockGuard<'a> {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _entry: WorkerLockEntry<'a>,
+}
+
+impl WorkerLocks {
+    const fn new() -> Self {
+        Self { locks: std::sync::Mutex::new(std::collections::BTreeMap::new()) }
+    }
+
+    fn for_worker(
+        &self,
+        worker_id: database::types::WorkerId,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(&worker_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(worker_id, std::sync::Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn lock(&self, worker_id: database::types::WorkerId) -> WorkerLockGuard<'_> {
+        let mutex = self.for_worker(worker_id);
+        let entry =
+            WorkerLockEntry { locks: self, worker_id, mutex: Some(std::sync::Arc::clone(&mutex)) };
+        let guard = mutex.lock_owned().await;
+        WorkerLockGuard { _guard: guard, _entry: entry }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+}
+
 pub(crate) struct WorkerGrpc {
     state: crate::state::AppState,
     timings: features::nextest::Reports,
+    worker_locks: WorkerLocks,
 }
 
 impl WorkerGrpc {
@@ -111,7 +185,7 @@ impl WorkerGrpc {
         state: crate::state::AppState,
         timings: features::nextest::Reports,
     ) -> Self {
-        Self { state, timings }
+        Self { state, timings, worker_locks: WorkerLocks::new() }
     }
 
     async fn mint_clone_token(
@@ -2227,21 +2301,24 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     .map_err(|_| tonic::Status::invalid_argument("invalid rooted run id"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (outcome, release) = features::ci_workers::heartbeat_with_budget(
-            &self.state.database,
-            worker.id,
-            hardware,
-            capabilities,
-            request.accepting_work,
-            blocked_ci_slots,
-            rooted_runs,
-            gate,
-            headroom,
-            budget_report,
-            nix_daemon_memory,
-            build,
-        )
-        .await
+        let (outcome, release) = {
+            let _worker_lock = self.worker_locks.lock(worker.id).await;
+            features::ci_workers::heartbeat_with_budget(
+                &self.state.database,
+                worker.id,
+                hardware,
+                capabilities,
+                request.accepting_work,
+                blocked_ci_slots,
+                rooted_runs,
+                gate,
+                headroom,
+                budget_report,
+                nix_daemon_memory,
+                build,
+            )
+            .await
+        }
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
         match outcome {
             database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) => {
@@ -2319,14 +2396,17 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     database::queries::ci_runs::LeaseRequestLane::CachedBuild
                 },
             };
-            let outcome = features::ci_runs::lease_job_in_lane(
-                &self.state.database,
-                std::sync::Arc::clone(&self.state.cipher),
-                worker.id,
-                lease_ttl,
-                lane,
-            )
-            .await
+            let outcome = {
+                let _worker_lock = self.worker_locks.lock(worker.id).await;
+                features::ci_runs::lease_job_in_lane(
+                    &self.state.database,
+                    std::sync::Arc::clone(&self.state.cipher),
+                    worker.id,
+                    lease_ttl,
+                    lane,
+                )
+                .await
+            }
             .map_err(|error| secret_feature_status(&error, crate::grpc::retried_database_status))?;
             let assignment = match outcome {
                 features::ci_runs::LeaseAssignmentOutcome::Assigned {
@@ -7633,5 +7713,620 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_locks_serialize_same_worker_and_reclaim_idle_entries() {
+        let locks = std::sync::Arc::new(super::WorkerLocks::new());
+        let worker_id = database::types::WorkerId::try_from(101).unwrap();
+
+        let first_guard = locks.lock(worker_id).await;
+        assert_eq!(locks.len(), 1);
+
+        let acquired = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_second = std::sync::Arc::new(tokio::sync::Notify::new());
+        let second_task = tokio::spawn({
+            let locks = std::sync::Arc::clone(&locks);
+            let acquired = std::sync::Arc::clone(&acquired);
+            let release_second = std::sync::Arc::clone(&release_second);
+            async move {
+                let _guard = locks.lock(worker_id).await;
+                acquired.notify_one();
+                release_second.notified().await;
+            }
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), acquired.notified())
+                .await
+                .is_err(),
+            "second caller must wait while first caller holds the same worker lock"
+        );
+
+        drop(first_guard);
+        tokio::time::timeout(std::time::Duration::from_secs(2), acquired.notified()).await.unwrap();
+        assert_eq!(locks.len(), 1);
+
+        release_second.notify_one();
+        second_task.await.unwrap();
+        assert_eq!(locks.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_locks_allow_different_workers_in_parallel() {
+        let locks = std::sync::Arc::new(super::WorkerLocks::new());
+        let worker_a = database::types::WorkerId::try_from(201).unwrap();
+        let worker_b = database::types::WorkerId::try_from(202).unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let task_a = tokio::spawn({
+            let locks = std::sync::Arc::clone(&locks);
+            let barrier = std::sync::Arc::clone(&barrier);
+            async move {
+                let _guard = locks.lock(worker_a).await;
+                barrier.wait().await;
+            }
+        });
+        let task_b = tokio::spawn({
+            let locks = std::sync::Arc::clone(&locks);
+            let barrier = std::sync::Arc::clone(&barrier);
+            async move {
+                let _guard = locks.lock(worker_b).await;
+                barrier.wait().await;
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            task_a.await.unwrap();
+            task_b.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(locks.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_locks_cancel_waiter_does_not_block_or_leak() {
+        let locks = std::sync::Arc::new(super::WorkerLocks::new());
+        let worker_id = database::types::WorkerId::try_from(301).unwrap();
+
+        let holder = locks.lock(worker_id).await;
+        let waiter_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waiter = tokio::spawn({
+            let locks = std::sync::Arc::clone(&locks);
+            let waiter_started = std::sync::Arc::clone(&waiter_started);
+            async move {
+                waiter_started.notify_one();
+                let _guard = locks.lock(worker_id).await;
+            }
+        });
+        waiter_started.notified().await;
+        tokio::task::yield_now().await;
+
+        waiter.abort();
+        let Err(join_error) = waiter.await else {
+            panic!("expected waiter cancellation");
+        };
+        assert!(join_error.is_cancelled());
+
+        drop(holder);
+        assert_eq!(locks.len(), 0);
+
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), locks.lock(worker_id))
+            .await
+            .unwrap();
+        assert_eq!(locks.len(), 1);
+        drop(next);
+        assert_eq!(locks.len(), 0);
+    }
+
+    struct SerializationFailureCounter {
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct SerializationFailureVisitor {
+        matched: bool,
+    }
+
+    impl tracing::field::Visit for SerializationFailureVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "db.response.status_code" && matches!(value, "40001" | "40P01") {
+                self.matched = true;
+            }
+        }
+
+        fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for SerializationFailureCounter {
+        fn on_record(
+            &self,
+            _id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = SerializationFailureVisitor { matched: false };
+            values.record(&mut visitor);
+            if visitor.matched {
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn test_worker_app_state(
+        pool: &database::Pool,
+        clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>>,
+    ) -> crate::state::AppState {
+        crate::state::AppState {
+            database: pool.clone(),
+            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            commit: features::admin_logs::RunningCommit::NONE,
+            run_watch: features::watch::Hub::stopped(),
+            job_logs_watch: features::watch::Hub::stopped(),
+            job_logs: features::job_logs::new().0,
+            clone_token_minter,
+            accessible_repo_lister: None,
+            repo_file_fetcher: None,
+            issue_opener: None,
+            cache_url: None,
+            nar_writer: None,
+            nar_reader: None,
+            cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
+            notification_sender: None,
+            webhook_trusted_senders: std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            ),
+        }
+    }
+
+    async fn pair_test_worker(
+        pool: &database::Pool,
+        name: &str,
+        max_concurrency: i16,
+    ) -> (database::types::WorkerId, String) {
+        let issued = database::within(
+            database::Budget::of(4),
+            features::ci_workers::create_pairing_token(
+                pool,
+                &database::types::ci::Labels::empty(),
+                &database::types::ci::CodeRule::AnyRun,
+                None,
+                database::queries::ci_workers::PairingTokenTtl::try_new(
+                    std::time::Duration::from_secs(300),
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        let paired = database::within(
+            database::Budget::of(4),
+            features::ci_workers::pair_worker(
+                pool,
+                &issued.token,
+                database::types::WorkerName::try_from(name.to_owned()).unwrap(),
+                database::types::ci::WorkerTarget::X86_64Linux,
+                database::queries::ci_workers::WorkerHardware {
+                    cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                    memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+                    disk_free_mib: database::types::NonNegativeBigint::try_from(50_000).unwrap(),
+                },
+                database::types::ci::WorkerCapabilities::new(
+                    database::types::ci::NixCapability::Available { eval_jobs: true },
+                    false,
+                    false,
+                ),
+                database::types::ci::Labels::empty(),
+                database::types::ci::MaxConcurrency::try_new(max_concurrency).unwrap(),
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        let features::ci_workers::PairOutcome::Paired { worker, bearer_token } = paired else {
+            panic!("expected Paired outcome");
+        };
+        (worker.id, bearer_token.as_str().to_owned())
+    }
+
+    fn bearer_request<T>(token: &str, body: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(body);
+        let header: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+            format!("Bearer {token}").parse().unwrap();
+        request.metadata_mut().insert("authorization", header);
+        request
+    }
+
+    fn sample_heartbeat_request() -> crate::grpc::whole::public::HeartbeatRequest {
+        crate::grpc::whole::public::HeartbeatRequest {
+            hardware: crate::grpc::whole::public::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8192,
+                disk_free_mib: 50_000,
+            },
+            capabilities: crate::grpc::whole::public::WorkerCapabilities {
+                nix: true,
+                podman: false,
+                docker: false,
+                fuzz: false,
+                nix_eval_jobs: true,
+                batch_lane: None,
+            },
+            accepting_work: true,
+            active_jobs: 0,
+            blocked_ci_slots: 0,
+            blocked_ci_slots_by: None,
+            rooted_run_ids: vec![],
+            gate: None,
+            headroom: None,
+            supports_budget_leasing: false,
+            owner_budget: None,
+            build: None,
+            budget_limit: None,
+            nix_daemon_memory: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_lease_job_and_heartbeat_for_same_worker_serialize_without_conflicts() {
+        use crate::grpc::whole::public::ControlService as _;
+        use crate::grpc::whole::public::WorkerService as _;
+        use tracing::Instrument as _;
+        use tracing::instrument::WithSubscriber as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(8).unwrap(), wait)
+                .unwrap();
+
+        let state = test_worker_app_state(&pool, None);
+        let timings = features::nextest::Reports::new(pool.clone());
+        let control = super::ControlGrpc::new(state.clone(), timings.clone());
+        let worker_grpc = std::sync::Arc::new(super::WorkerGrpc::new(state, timings));
+
+        let trust_policy =
+            crate::grpc::whole::public::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                crate::grpc::whole::public::TrustedAuthorsPolicyInput {
+                    trusted_authors: vec!["lorenzolfm".to_owned()],
+                    allow_forks: false,
+                },
+            );
+        let project = database::within(
+            database::Budget::of(4),
+            control.upsert_project(tonic::Request::new(
+                crate::grpc::whole::public::UpsertProjectRequest {
+                    slug: "garimpo".to_owned(),
+                    github_owner: "lorenzolfm".to_owned(),
+                    github_repo: "garimpo".to_owned(),
+                    github_repo_id: 525_252,
+                    installation_id: 888,
+                    visibility:
+                        crate::grpc::whole::public::upsert_project_request::Visibility::Private(()),
+                    trust_policy,
+                    default_labels: vec![],
+                    config_override_toml: None,
+                    enabled: true,
+                    cache_name: None,
+                    create_only: false,
+                    mode: None,
+                    default_branch: None,
+                },
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+        let (_worker_id, worker_token) = pair_test_worker(&pool, "serialize-worker", 4).await;
+
+        let jobs = (0..4)
+            .map(|index| crate::grpc::whole::public::NewJobInput {
+                name: format!("nix-eval-{index}"),
+                kind: crate::grpc::whole::public::JobKindInput {
+                    kind: crate::grpc::whole::public::job_kind_input::Kind::NixEval(()),
+                },
+                depends_on: vec![],
+                required_arch: crate::grpc::whole::public::WorkerArchInput {
+                    arch: crate::grpc::whole::public::worker_arch_input::Arch::X8664(()),
+                },
+                required_labels: vec![],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+                reuse_key: None,
+            })
+            .collect();
+        database::within(
+            database::Budget::of(4),
+            control.trigger_run(tonic::Request::new(
+                crate::grpc::whole::public::TriggerRunRequest {
+                    project_id: project.id,
+                    trigger: crate::grpc::whole::public::trigger_run_request::Trigger::Manual(
+                        crate::grpc::whole::public::ManualTriggerInput {
+                            base_sha: None,
+                            inputs: std::collections::HashMap::new(),
+                        },
+                    ),
+                    ref_name: "refs/heads/main".to_owned(),
+                    head_sha: "b".repeat(40),
+                    actor: "lorenzolfm".to_owned(),
+                    jobs,
+                },
+            )),
+        )
+        .await
+        .unwrap();
+
+        let serialization_failures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(SerializationFailureCounter {
+            count: std::sync::Arc::clone(&serialization_failures),
+        });
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..8 {
+            let worker_grpc = std::sync::Arc::clone(&worker_grpc);
+            let worker_token = worker_token.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let dispatch = dispatch.clone();
+            tasks.spawn(async move {
+                let fut = async move {
+                    barrier.wait().await;
+                    if index % 2 == 0 {
+                        database::within(
+                            database::Budget::of(4),
+                            worker_grpc.lease_job(bearer_request(
+                                &worker_token,
+                                crate::grpc::whole::public::LeaseJobRequest {
+                                    lease_ttl: None,
+                                    lane: None,
+                                },
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                    } else {
+                        database::within(
+                            database::Budget::of(4),
+                            worker_grpc.heartbeat(bearer_request(
+                                &worker_token,
+                                sample_heartbeat_request(),
+                            )),
+                        )
+                        .await
+                        .unwrap();
+                    }
+                };
+                fut.instrument(tracing::info_span!("rpc")).with_subscriber(dispatch).await;
+            });
+        }
+
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(
+            serialization_failures.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "expected zero serialization failures for same-worker LeaseJob and Heartbeat RPCs"
+        );
+        assert_eq!(worker_grpc.worker_locks.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn lease_job_releases_worker_lock_before_mint_clone_token_and_handles_waiter_cancel() {
+        use crate::grpc::whole::public::ControlService as _;
+        use crate::grpc::whole::public::WorkerService as _;
+
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let minter = std::sync::Arc::new(BlockingCloneTokenMinter {
+            entered: std::sync::Arc::clone(&entered),
+            gate: std::sync::Arc::clone(&gate),
+        });
+        let state = test_worker_app_state(&pool, Some(minter));
+        let timings = features::nextest::Reports::new(pool.clone());
+        let control = super::ControlGrpc::new(state.clone(), timings.clone());
+        let worker_grpc = std::sync::Arc::new(super::WorkerGrpc::new(state, timings));
+
+        let trust_policy =
+            crate::grpc::whole::public::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                crate::grpc::whole::public::TrustedAuthorsPolicyInput {
+                    trusted_authors: vec!["lorenzolfm".to_owned()],
+                    allow_forks: false,
+                },
+            );
+        let project = database::within(
+            database::Budget::of(4),
+            control.upsert_project(tonic::Request::new(
+                crate::grpc::whole::public::UpsertProjectRequest {
+                    slug: "garimpo".to_owned(),
+                    github_owner: "lorenzolfm".to_owned(),
+                    github_repo: "garimpo".to_owned(),
+                    github_repo_id: 626_262,
+                    installation_id: 999,
+                    visibility:
+                        crate::grpc::whole::public::upsert_project_request::Visibility::Private(()),
+                    trust_policy,
+                    default_labels: vec![],
+                    config_override_toml: None,
+                    enabled: true,
+                    cache_name: None,
+                    create_only: false,
+                    mode: None,
+                    default_branch: None,
+                },
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+        let (worker_id, worker_token) = pair_test_worker(&pool, "mint-lock-worker", 2).await;
+
+        database::within(
+            database::Budget::of(4),
+            control.trigger_run(tonic::Request::new(
+                crate::grpc::whole::public::TriggerRunRequest {
+                    project_id: project.id,
+                    trigger: crate::grpc::whole::public::trigger_run_request::Trigger::Manual(
+                        crate::grpc::whole::public::ManualTriggerInput {
+                            base_sha: None,
+                            inputs: std::collections::HashMap::new(),
+                        },
+                    ),
+                    ref_name: "refs/heads/main".to_owned(),
+                    head_sha: "c".repeat(40),
+                    actor: "lorenzolfm".to_owned(),
+                    jobs: vec![crate::grpc::whole::public::NewJobInput {
+                        name: "nix-eval".to_owned(),
+                        kind: crate::grpc::whole::public::JobKindInput {
+                            kind: crate::grpc::whole::public::job_kind_input::Kind::NixEval(()),
+                        },
+                        depends_on: vec![],
+                        required_arch: crate::grpc::whole::public::WorkerArchInput {
+                            arch: crate::grpc::whole::public::worker_arch_input::Arch::X8664(()),
+                        },
+                        required_labels: vec![],
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                        reuse_key: None,
+                    }],
+                },
+            )),
+        )
+        .await
+        .unwrap();
+
+        let lease_task = tokio::spawn({
+            let worker_grpc = std::sync::Arc::clone(&worker_grpc);
+            let worker_token = worker_token.clone();
+            async move {
+                database::within(
+                    database::Budget::of(4),
+                    worker_grpc.lease_job(bearer_request(
+                        &worker_token,
+                        crate::grpc::whole::public::LeaseJobRequest { lease_ttl: None, lane: None },
+                    )),
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            database::within(
+                database::Budget::of(4),
+                worker_grpc.heartbeat(bearer_request(&worker_token, sample_heartbeat_request())),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        gate.notify_one();
+        lease_task.await.unwrap().unwrap();
+        assert_eq!(worker_grpc.worker_locks.len(), 0);
+
+        let held = worker_grpc.worker_locks.lock(worker_id).await;
+        let waiting_lease = tokio::spawn({
+            let worker_grpc = std::sync::Arc::clone(&worker_grpc);
+            let worker_token = worker_token.clone();
+            async move {
+                database::within(
+                    database::Budget::of(4),
+                    worker_grpc.lease_job(bearer_request(
+                        &worker_token,
+                        crate::grpc::whole::public::LeaseJobRequest { lease_ttl: None, lane: None },
+                    )),
+                )
+                .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waiting_lease.abort();
+        let Err(join_error) = waiting_lease.await else {
+            panic!("expected waiting lease_job cancellation");
+        };
+        assert!(join_error.is_cancelled());
+
+        drop(held);
+        assert_eq!(worker_grpc.worker_locks.len(), 0);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            database::within(
+                database::Budget::of(4),
+                worker_grpc.heartbeat(bearer_request(&worker_token, sample_heartbeat_request())),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(worker_grpc.worker_locks.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_lease_job_and_heartbeat_for_different_workers_run_in_parallel() {
+        use crate::grpc::whole::public::WorkerService as _;
+
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+
+        let state = test_worker_app_state(&pool, None);
+        let timings = features::nextest::Reports::new(pool.clone());
+        let worker_grpc = std::sync::Arc::new(super::WorkerGrpc::new(state, timings));
+
+        let (worker_a_id, _worker_a_token) = pair_test_worker(&pool, "worker-a", 2).await;
+        let (_worker_b_id, worker_b_token) = pair_test_worker(&pool, "worker-b", 2).await;
+
+        let held_a = worker_grpc.worker_locks.lock(worker_a_id).await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            database::within(
+                database::Budget::of(4),
+                worker_grpc.heartbeat(bearer_request(&worker_b_token, sample_heartbeat_request())),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            database::within(
+                database::Budget::of(4),
+                worker_grpc.lease_job(bearer_request(
+                    &worker_b_token,
+                    crate::grpc::whole::public::LeaseJobRequest { lease_ttl: None, lane: None },
+                )),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        drop(held_a);
+        assert_eq!(worker_grpc.worker_locks.len(), 0);
     }
 }
