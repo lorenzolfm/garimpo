@@ -1132,9 +1132,9 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(
       overviewResult.body,
       new RegExp(
-        '<a[^>]*href="/runs\\?project=garimpo&amp;state=held"[^>]*class="[^"]*' +
-          '\\brounded-control\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
-          "[\\s\\S]*?Review held runs",
+        '<a[^>]*href="/runs\\?project=garimpo&amp;state=held"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>[\\s\\S]*?Review held runs',
       ),
     );
   });
@@ -1238,8 +1238,9 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(
       ready.body,
       new RegExp(
-        '<button[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for garimpo"[^>]*>' +
-          "(?:<!--.*?-->|\\s)*Run now",
+        '<button[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for garimpo"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>(?:<!--.*?-->|\\s)*Run now',
       ),
     );
     assert.doesNotMatch(ready.body, /<button[^>]*disabled[^>]*aria-label="Run now for garimpo"/);
@@ -1323,7 +1324,15 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       disabledInvisible.body,
       new RegExp(
         '<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*' +
-          'aria-label="Run now for paused-invisible"',
+          'aria-label="Run now for paused-invisible"[^>]*' +
+          'aria-describedby="project-dispatch-blocked-reason"',
+      ),
+    );
+    assert.match(
+      disabledInvisible.body,
+      new RegExp(
+        '<p[^>]*id="project-dispatch-blocked-reason"[^>]*>' +
+          "Manual dispatch is unavailable while this project is disabled\\.</p>",
       ),
     );
     assert.match(disabledInvisible.body, />Disabled</);
@@ -1378,7 +1387,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       invisibleProject.body,
       new RegExp(
         `<a[^>]*href="${escapedSettingsUrl}"` +
-          `[^>]*rel="noreferrer"[^>]*target="_blank"[^>]*class="[^"]*\\brounded-control\\b` +
+          `[^>]*rel="noreferrer"[^>]*target="_blank"[^>]*` +
+          `class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b` +
           `[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>` +
           `(?:<!--.*?-->|\\s)*Open GitHub App settings` +
           `<span class="sr-only"> \\(opens in new tab\\)<\\/span>`,
@@ -1404,8 +1414,9 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(
       healthy.body,
       new RegExp(
-        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
-          '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-9\\b[^"]*"[^>]*>' +
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
           "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
       ),
     );
@@ -1419,9 +1430,11 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       assert.match(
         healthy.body,
         new RegExp(
-          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\brounded-control\\b` +
+          `<a[^>]*href="${escapedHref}"[^>]*` +
+            `class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b` +
             `[^"]*\\bbg-surface-subtle\\b[^"]*\\bpx-3\\.5\\b[^"]*\\bpy-1\\.5\\b` +
-            `[^"]*\\bmin-h-9\\b[^"]*"[^>]*>(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
+            `[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>` +
+            `(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
         ),
       );
     }
@@ -1442,7 +1455,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(
       withCrashes.body,
       new RegExp(
-        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
           '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
           "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
       ),
@@ -1450,7 +1464,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(
       withCrashes.body,
       new RegExp(
-        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
           '[^"]*\\bbg-status-warning-bg\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
           "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
       ),
@@ -1477,7 +1492,10 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
     assert.match(
       withBadge.body,
-      /<pre[^>]*tabindex="0"[^>]*aria-label="Status badge Markdown snippet"[^>]*overflow-x-auto/,
+      new RegExp(
+        '<pre[^>]*tabindex="0"[^>]*role="region"[^>]*' +
+          'aria-label="Status badge Markdown snippet"[^>]*overflow-x-auto',
+      ),
     );
   });
 });

@@ -154,6 +154,10 @@ export type ProjectHeaderStatusInput = {
   readonly appVisible: boolean;
 };
 
+type ProjectHeaderDispatchPolicy =
+  | { readonly canDispatch: true; readonly dispatchBlockedReason: null }
+  | { readonly canDispatch: false; readonly dispatchBlockedReason: string };
+
 const PROJECT_HEADER_STATUSES = {
   disabled: {
     ...PROJECT_STATUSES.disabled,
@@ -174,12 +178,10 @@ const PROJECT_HEADER_STATUSES = {
   },
 } as const satisfies {
   [Kind in ProjectHeaderStatusKind]: {
-    kind: Kind;
-    label: string;
-    tone: StatusTone;
-    canDispatch: boolean;
-    dispatchBlockedReason: string | null;
-  };
+    readonly kind: Kind;
+    readonly label: string;
+    readonly tone: StatusTone;
+  } & ProjectHeaderDispatchPolicy;
 };
 
 export type ProjectHeaderStatus = (typeof PROJECT_HEADER_STATUSES)[ProjectHeaderStatusKind];

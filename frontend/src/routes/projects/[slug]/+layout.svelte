@@ -164,10 +164,13 @@
             disabled={dispatchSubmitting || !headerStatus.canDispatch}
             aria-haspopup="dialog"
             aria-label={`Run now for ${slug}`}
-            aria-describedby={headerStatus.dispatchBlockedReason
+            aria-describedby={headerStatus.dispatchBlockedReason !== null
               ? "project-dispatch-blocked-reason"
               : undefined}
             onclick={() => {
+              if (dispatchSubmitting || !headerStatus.canDispatch) {
+                return;
+              }
               dispatchModalOpen = true;
             }}
           >
@@ -185,8 +188,8 @@
           </Button>
           <Button href={kindHref(null, slug)} variant="secondary" size="sm">Inbox</Button>
         </div>
-        {#if headerStatus.dispatchBlockedReason}
-          <p id="project-dispatch-blocked-reason" class="text-xs text-fg-secondary">
+        {#if headerStatus.dispatchBlockedReason !== null}
+          <p id="project-dispatch-blocked-reason" class="text-xs text-fg-secondary sm:text-right">
             {headerStatus.dispatchBlockedReason}
           </p>
         {/if}

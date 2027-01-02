@@ -619,18 +619,19 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.match(
       body,
       new RegExp(
-        '<a[^>]*href="/inbox\\?project=garimpo&amp;kind=insight"[^>]*class="[^"]*' +
-          '\\brounded-control\\b[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-11\\b' +
-          '[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+        '<a[^>]*href="/inbox\\?project=garimpo&amp;kind=insight"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
           "(?:<!--.*?-->|\\s)*CI insights in the inbox →(?:<!--.*?-->|\\s)*</a>",
       ),
     );
     assert.match(
       body,
       new RegExp(
-        '<a[^>]*href="/schedule\\?project=garimpo&amp;kind=mutation"[^>]*class="[^"]*' +
-          '\\brounded-control\\b[^"]*\\bbg-accent\\b[^"]*\\bmin-h-11\\b' +
-          '[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>[\\s\\S]*?Book a mutation slot',
+        '<a[^>]*href="/schedule\\?project=garimpo&amp;kind=mutation"[^>]*' +
+          'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-accent\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "[\\s\\S]*?Book a mutation slot",
       ),
     );
     assert.match(body, /Insight added/);

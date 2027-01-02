@@ -241,6 +241,7 @@
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
           tabindex="0"
+          role="region"
           aria-label="Status badge Markdown snippet"
           class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
                font-mono text-xs text-fg-primary"><code>{data.badge.markdown}</code></pre>
