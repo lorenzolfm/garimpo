@@ -180,7 +180,7 @@ const sampleJob = {
 };
 
 describe("operational contrast and target sizes", () => {
-  it("renders /runs/[id] with accessible tokens, min-h-9 targets, and log controls", () => {
+  it("renders /runs/[id] with accessible tokens, responsive targets, and log controls", () => {
     const { body } = render(runDetailPage, {
       props: {
         data: {
@@ -201,11 +201,11 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /<h2\b[^>]*>\s*nix-flake-check\s*<\/h2>/);
     assertSingleControl(body, "a", "← Runs", {
       attrs: { href: "/runs" },
-      classes: ["min-h-9"],
+      classes: ["min-h-11", "sm:min-h-9"],
     });
     assertSingleControl(body, "button", "Cancel run", {
       attrs: { type: "button" },
-      classes: ["min-h-9"],
+      classes: ["min-h-11", "sm:min-h-9"],
     });
     assert.doesNotMatch(body, /action="\?\/cancel"/);
     assertSingleControl(body, "button", "Copy logs", {
