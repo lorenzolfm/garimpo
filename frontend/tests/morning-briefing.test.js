@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { status as grpcStatus } from "@grpc/grpc-js";
 import { createTestViteServer } from "./vite-server.js";
@@ -724,6 +725,10 @@ describe("loadMorningBriefing parallel partial-failure isolation and auth", () =
 });
 
 describe("MorningBriefingCards SSR", () => {
+  const CARD_LINK_TARGET_SIZE_PATTERN =
+    '<a[^>]*class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\bmin-h-11\\b[^"]*\\bpx-2\\b[^"]*' +
+    '-mx-2[^"]*\\bpy-1\\.5\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>';
+
   it("renders all signal groups with one-click detail links and non-live badges", () => {
     const data = briefing.deriveMorningBriefing(
       makeSources({
@@ -772,13 +777,11 @@ describe("MorningBriefingCards SSR", () => {
     assert.equal(statusRegions.length, 1);
     assert.match(body, /<span role="status" class="sr-only">\s*<\/span>/);
 
-    const targetSizePattern =
-      '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
     for (const label of ["Machines", "All runs", "Projects", "All insights", "Schedule"]) {
       assert.match(
         body,
-        new RegExp(`${targetSizePattern}${label}</a>`),
-        `expected 36px target height classes on card link "${label}"`,
+        new RegExp(`${CARD_LINK_TARGET_SIZE_PATTERN}${label}</a>`),
+        `expected 44px mobile / 36px desktop target height classes on card link "${label}"`,
       );
     }
   });
@@ -795,13 +798,11 @@ describe("MorningBriefingCards SSR", () => {
       props: { state: { kind: "ready", briefing: data }, retrying: true, onRetry: () => {} },
     });
 
-    const targetSizePattern =
-      '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
     for (const label of ["Pair a machine", "Inspect recent runs", "Register a project"]) {
       assert.match(
         body,
-        new RegExp(`${targetSizePattern}${label}</a>`),
-        `expected 36px target height classes on empty-state link "${label}"`,
+        new RegExp(`${CARD_LINK_TARGET_SIZE_PATTERN}${label}</a>`),
+        `expected 44px mobile / 36px desktop target height classes on empty-state link "${label}"`,
       );
     }
     assert.match(body, /No open insights/);
@@ -1177,5 +1178,88 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /border-status-warning-border[\s\S]*?0 ready/);
     assert.doesNotMatch(body, /held by batch/);
     assert.doesNotMatch(body, /worker paused|workers paused/);
+  });
+
+  it("aligns CI insights header across all view states and uses a single-column body", () => {
+    const readyData = briefing.deriveMorningBriefing(
+      makeSources({
+        projects: {
+          status: "ok",
+          data: [{ id: "1", slug: "garimpo", defaultBranch: "main", enabled: true }],
+        },
+        insights: {
+          status: "ok",
+          data: [
+            makeInsight({ id: "11", title: "Intermittent timeout in integration suite" }),
+            makeInsight({ id: "12", title: "Cargo build cache eviction spikes after nightly GC" }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const states = [
+      { kind: "checking" },
+      { kind: "loading" },
+      { kind: "ready", briefing: readyData },
+      { kind: "disconnected" },
+    ];
+
+    const headerRowPattern = new RegExp(
+      '<div class="flex items-center justify-between gap-3">\\s*' +
+        "<div[^>]*>(?:(?!</div>)[\\s\\S])*?<h2[^>]*>\\s*CI insights\\s*</h2>\\s*</div>\\s*" +
+        '<a[^>]*href="/inbox\\?kind=insight"[^>]*' +
+        'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\bmin-h-11\\b[^"]*' +
+        '\\bsm:min-h-9\\b[^"]*"[^>]*>All insights</a>\\s*</div>',
+    );
+
+    for (const state of states) {
+      const { body } = render(cardsComponent, { props: { state } });
+      const clean = body.replace(/<!--[^>]*-->/g, "");
+      assert.match(
+        clean,
+        headerRowPattern,
+        `expected CI insights header row with All insights link in state "${state.kind}"`,
+      );
+      assert.doesNotMatch(clean, /\bsm:grid-cols-2\b/);
+      assert.doesNotMatch(clean, /<h3[^>]*>\s*Open Insights\s*<\/h3>/);
+    }
+
+    const errorData = briefing.deriveMorningBriefing(
+      makeSources({
+        insights: { status: "error", problem: "Insights unavailable." },
+      }),
+      NOW_ISO,
+    );
+    const { body: errorBody } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: errorData }, onRetry: () => {} },
+    });
+    const cleanErrorBody = errorBody.replace(/<!--[^>]*-->/g, "");
+    assert.match(
+      cleanErrorBody,
+      headerRowPattern,
+      "expected CI insights header row with All insights link when insights fail to load",
+    );
+    assert.doesNotMatch(cleanErrorBody, /\bsm:grid-cols-2\b/);
+    assert.doesNotMatch(cleanErrorBody, /<h3[^>]*>\s*Open Insights\s*<\/h3>/);
+    assert.match(cleanErrorBody, /Insights unavailable\./);
+    assert.match(cleanErrorBody, /aria-label="Retry loading insights"/);
+
+    const emptyData = briefing.deriveMorningBriefing(makeSources(), NOW_ISO);
+    const { body: emptyBody } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: emptyData } },
+    });
+    assert.match(
+      emptyBody,
+      new RegExp(`${CARD_LINK_TARGET_SIZE_PATTERN}Book a window</a>`),
+      'expected 44px mobile / 36px desktop target classes on empty-state link "Book a window"',
+    );
+
+    const source = readFileSync(
+      new URL("../src/routes/MorningBriefingCards.svelte", import.meta.url),
+      "utf8",
+    );
+    assert.doesNotMatch(source, /\bGradeLabel\b/);
+    assert.doesNotMatch(source, /\binlineLinkClass\b/);
   });
 });
