@@ -2836,28 +2836,35 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             job_id = tracing::field::Empty,
         );
         async move {
+            struct BoundLogBatch {
+                job_id: database::types::JobId,
+                lease_id: database::types::LeaseId,
+                chunks: Vec<database::queries::ci_runs::LogChunkInput>,
+            }
+
+            enum LogStreamEnd {
+                Closed,
+                Truncated,
+                Stopping,
+            }
+
             let mut stream = request.into_inner();
-            let mut bound_lease: Option<(database::types::JobId, database::types::LeaseId)> = None;
             let batch_max = usize::from(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX);
-            let mut batch = Vec::with_capacity(batch_max);
+            let mut bound: Option<BoundLogBatch> = None;
             let mut chunks_received = 0_u64;
             let mut chunks_accepted = 0_u64;
             let mut last_seq = None;
             let mut total_bytes = 0_u32;
             let mut truncated = false;
-            let mut shutting_down = false;
             let mut stopped = std::pin::pin!(self.stop.closed());
-            loop {
+            let end = loop {
                 let next = tokio::select! {
                     biased;
-                    () = &mut stopped => {
-                        shutting_down = true;
-                        break;
-                    },
+                    () = &mut stopped => break LogStreamEnd::Stopping,
                     message = stream.message() => message?,
                 };
                 let Some(chunk) = next else {
-                    break;
+                    break LogStreamEnd::Closed;
                 };
                 if chunks_received >= u64::from(STREAM_LOGS_CHUNKS_MAX) {
                     return Err(tonic::Status::resource_exhausted(
@@ -2868,18 +2875,24 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
                 let lease_id = database::types::LeaseId::try_from(chunk.lease_id)
                     .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
-                match bound_lease {
+                let batch = match &mut bound {
                     None => {
                         tracing::Span::current().record("job_id", *job_id);
-                        bound_lease = Some((job_id, lease_id));
+                        bound.insert(BoundLogBatch {
+                            job_id,
+                            lease_id,
+                            chunks: Vec::with_capacity(batch_max),
+                        })
                     },
-                    Some((bound_job, bound_id)) if bound_job != job_id || bound_id != lease_id => {
+                    Some(existing)
+                        if existing.job_id != job_id || existing.lease_id != lease_id =>
+                    {
                         return Err(tonic::Status::invalid_argument(
                             "stream_logs chunks must all target the same job_id and lease_id",
                         ));
                     },
-                    Some(_) => {},
-                }
+                    Some(existing) => existing,
+                };
                 let log_stream = parse_log_stream(&chunk.stream);
                 let data = database::types::ci::JobLogChunkData::try_new(chunk.data)
                     .map_err(|error| tonic::Status::invalid_argument(format!("data: {error}")))?;
@@ -2888,21 +2901,27 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     .received_at
                     .map(|at| crate::grpc::parse_timestamp("received_at", at))
                     .transpose()?;
-                batch.push(database::queries::ci_runs::LogChunkInput {
+                batch.chunks.push(database::queries::ci_runs::LogChunkInput {
                     received_at,
                     stream: log_stream,
                     data,
                     position,
                 });
                 chunks_received += 1;
-                if batch.len() == batch_max {
+                if batch.chunks.len() == batch_max {
                     let outcome = self
                         .state
                         .job_logs
-                        .append(&self.state.database, worker.id, job_id, lease_id, &batch)
+                        .append(
+                            &self.state.database,
+                            worker.id,
+                            batch.job_id,
+                            batch.lease_id,
+                            &batch.chunks,
+                        )
                         .await
                         .map_err(|error| crate::grpc::retried_database_status(&error))?;
-                    batch.clear();
+                    batch.chunks.clear();
                     match outcome {
                         database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
                             chunks_accepted += appended.chunks_accepted;
@@ -2910,8 +2929,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                             total_bytes = u32::try_from(*appended.total_bytes)
                                 .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"));
                             if appended.truncated {
-                                truncated = true;
-                                break;
+                                break LogStreamEnd::Truncated;
                             }
                         },
                         database::queries::ci_runs::AppendLogChunksOutcome::Refused(refusal) => {
@@ -2924,67 +2942,107 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         },
                     }
                 }
-            }
-            if shutting_down {
-                if !truncated && !batch.is_empty() {
-                    let Some((job_id, lease_id)) = bound_lease else {
-                        unreachable!("non-empty batch always binds job_id and lease_id");
-                    };
-                    match tokio::time::timeout(
-                        STREAM_LOGS_SHUTDOWN_FLUSH_MAX,
-                        self.state.job_logs.append(
-                            &self.state.database,
-                            worker.id,
-                            job_id,
-                            lease_id,
-                            &batch,
-                        ),
-                    )
-                    .await
+            };
+            match end {
+                LogStreamEnd::Stopping => {
+                    if let Some(batch) = &bound
+                        && !batch.chunks.is_empty()
                     {
-                        Ok(Ok(_)) => {},
-                        Ok(Err(error)) => {
-                            tracing::warn!(
-                                %error,
-                                "failed to flush buffered log chunks during shutdown",
-                            );
-                        },
-                        Err(_) => {
-                            tracing::warn!(
-                                "timed out flushing buffered log chunks during shutdown",
-                            );
-                        },
+                        match tokio::time::timeout(
+                            STREAM_LOGS_SHUTDOWN_FLUSH_MAX,
+                            self.state.job_logs.append(
+                                &self.state.database,
+                                worker.id,
+                                batch.job_id,
+                                batch.lease_id,
+                                &batch.chunks,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(
+                                database::queries::ci_runs::AppendLogChunksOutcome::Appended(_),
+                            )) => {},
+                            Ok(Ok(
+                                database::queries::ci_runs::AppendLogChunksOutcome::Refused(
+                                    refusal,
+                                ),
+                            )) => {
+                                tracing::warn!(
+                                    ?refusal,
+                                    "refused buffered log chunks during shutdown",
+                                );
+                            },
+                            Ok(Ok(
+                                database::queries::ci_runs::AppendLogChunksOutcome::StaleLease,
+                            )) => {
+                                tracing::warn!(
+                                    "stale lease while flushing log chunks during shutdown",
+                                );
+                            },
+                            Ok(Err(error)) => {
+                                tracing::warn!(
+                                    %error,
+                                    "failed to flush buffered log chunks during shutdown",
+                                );
+                            },
+                            Err(_) => {
+                                tracing::warn!(
+                                    "timed out flushing buffered log chunks during shutdown",
+                                );
+                            },
+                        }
                     }
-                }
-                return Err(tonic::Status::unavailable("server is shutting down"));
-            }
-            if !truncated && !batch.is_empty() {
-                let Some((job_id, lease_id)) = bound_lease else {
-                    unreachable!("non-empty batch always binds job_id and lease_id");
-                };
-                match self
-                    .state
-                    .job_logs
-                    .append(&self.state.database, worker.id, job_id, lease_id, &batch)
-                    .await
-                    .map_err(|error| crate::grpc::retried_database_status(&error))?
-                {
-                    database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
-                        chunks_accepted += appended.chunks_accepted;
-                        last_seq = appended.last_seq.map(|seq| *seq);
-                        total_bytes = u32::try_from(*appended.total_bytes)
-                            .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"));
-                        truncated = appended.truncated;
-                    },
-                    database::queries::ci_runs::AppendLogChunksOutcome::Refused(refusal) => {
-                        return Err(log_position_refused(refusal));
-                    },
-                    database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
-                        return Err(tonic::Status::failed_precondition(
-                            "stale or inactive job lease",
-                        ));
-                    },
-                }
+                    return Err(tonic::Status::unavailable("server is shutting down"));
+                },
+                LogStreamEnd::Truncated => {
+                    assert!(
+                        bound.as_ref().is_none_or(|batch| batch.chunks.is_empty()),
+                        "a truncated batch is cleared before ending the stream",
+                    );
+                    truncated = true;
+                },
+                LogStreamEnd::Closed => {
+                    if let Some(batch) = &bound
+                        && !batch.chunks.is_empty()
+                    {
+                        match self
+                            .state
+                            .job_logs
+                            .append(
+                                &self.state.database,
+                                worker.id,
+                                batch.job_id,
+                                batch.lease_id,
+                                &batch.chunks,
+                            )
+                            .await
+                            .map_err(|error| crate::grpc::retried_database_status(&error))?
+                        {
+                            database::queries::ci_runs::AppendLogChunksOutcome::Appended(
+                                appended,
+                            ) => {
+                                chunks_accepted += appended.chunks_accepted;
+                                last_seq = appended.last_seq.map(|seq| *seq);
+                                total_bytes =
+                                    u32::try_from(*appended.total_bytes).unwrap_or_else(|_| {
+                                        unreachable!("NonNegativeInteger fits in u32")
+                                    });
+                                truncated = appended.truncated;
+                            },
+                            database::queries::ci_runs::AppendLogChunksOutcome::Refused(
+                                refusal,
+                            ) => {
+                                return Err(log_position_refused(refusal));
+                            },
+                            database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
+                                return Err(tonic::Status::failed_precondition(
+                                    "stale or inactive job lease",
+                                ));
+                            },
+                        }
+                    }
+                },
             }
             Ok(tonic::Response::new(crate::proto::StreamLogsResponse {
                 chunks_accepted,
@@ -3513,15 +3571,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let deadline = tokio::time::Instant::now() + UPLOAD_ARTIFACT_TIMEOUT;
         let mut stream = request.into_inner();
         let mut stopped = std::pin::pin!(self.stop.closed());
-        let first_message = tokio::select! {
-            biased;
-            () = &mut stopped => {
-                return Err(tonic::Status::unavailable("server is shutting down"));
-            },
-            timed = tokio::time::timeout_at(deadline, stream.message()) => {
-                timed.map_err(|_| tonic::Status::deadline_exceeded("artifact upload timed out"))??
-            },
-        };
+        let first_message = next_artifact_message(&mut stream, stopped.as_mut(), deadline).await?;
         let Some(crate::grpc::whole::public::UploadJobArtifactRequest {
             payload:
                 crate::grpc::whole::public::upload_job_artifact_request::Payload::Metadata(meta),
@@ -3589,17 +3639,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 Vec::with_capacity(expected_len.min(features::runs::ARTIFACT_CHUNK_BYTES_MAX));
             let mut finished = false;
             for chunks_received in 0..=UPLOAD_ARTIFACT_CHUNKS_MAX {
-                let next_message = tokio::select! {
-                    biased;
-                    () = &mut stopped => {
-                        return Err(tonic::Status::unavailable("server is shutting down"));
-                    },
-                    timed = tokio::time::timeout_at(deadline, stream.message()) => {
-                        timed.map_err(|_| {
-                            tonic::Status::deadline_exceeded("artifact upload timed out")
-                        })??
-                    },
-                };
+                let next_message =
+                    next_artifact_message(&mut stream, stopped.as_mut(), deadline).await?;
                 let Some(message) = next_message else {
                     finished = true;
                     break;
@@ -3643,17 +3684,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             }
             Some(buffer)
         } else {
-            let trailing = tokio::select! {
-                biased;
-                () = &mut stopped => {
-                    return Err(tonic::Status::unavailable("server is shutting down"));
-                },
-                timed = tokio::time::timeout_at(deadline, stream.message()) => {
-                    timed.map_err(|_| {
-                        tonic::Status::deadline_exceeded("artifact upload timed out")
-                    })??
-                },
-            };
+            let trailing = next_artifact_message(&mut stream, stopped.as_mut(), deadline).await?;
             if trailing.is_some() {
                 return Err(tonic::Status::invalid_argument(
                     "upload_job_artifact with has_payload=false must not send chunks",
@@ -3955,6 +3986,20 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 ))
             },
         }
+    }
+}
+
+async fn next_artifact_message<F: Future<Output = ()>>(
+    stream: &mut crate::grpc::whole::WholeStream<crate::proto::UploadJobArtifactRequest>,
+    stopped: std::pin::Pin<&mut F>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<crate::grpc::whole::public::UploadJobArtifactRequest>, tonic::Status> {
+    tokio::select! {
+        biased;
+        () = stopped => Err(tonic::Status::unavailable("server is shutting down")),
+        timed = tokio::time::timeout_at(deadline, stream.message()) => {
+            timed.map_err(|_| tonic::Status::deadline_exceeded("artifact upload timed out"))?
+        },
     }
 }
 

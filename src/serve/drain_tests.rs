@@ -235,20 +235,27 @@ async fn active_worker_streams_terminate_with_unavailable_on_shutdown() {
         .await
         .unwrap();
 
-    let (log_tx, log_rx) = tokio::sync::mpsc::channel(4);
-    log_tx
-        .send(garimpo_worker::proto::StreamLogsRequest {
-            job_id,
-            lease_id,
-            stream: Some(garimpo_worker::proto::JobLogStreamInput {
-                stream: Some(garimpo_worker::proto::job_log_stream_input::Stream::Stdout(())),
-            }),
-            data: b"buffered before stop\n".to_vec(),
-            position: Some(garimpo_worker::proto::LogPosition { offset: 0, lost_before: 0 }),
-            received_at: None,
-        })
-        .await
-        .unwrap();
+    let look = served.look().await.unwrap();
+    let batch_max = usize::from(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX);
+    let (log_tx, log_rx) = tokio::sync::mpsc::channel(batch_max + 2);
+    for offset in 0..batch_max {
+        log_tx
+            .send(garimpo_worker::proto::StreamLogsRequest {
+                job_id,
+                lease_id,
+                stream: Some(garimpo_worker::proto::JobLogStreamInput {
+                    stream: Some(garimpo_worker::proto::job_log_stream_input::Stream::Stdout(())),
+                }),
+                data: b"x".to_vec(),
+                position: Some(garimpo_worker::proto::LogPosition {
+                    offset: u64::try_from(offset).unwrap(),
+                    lost_before: 0,
+                }),
+                received_at: None,
+            })
+            .await
+            .unwrap();
+    }
     let mut log_worker = worker.clone();
     let log_request =
         authorized(&paired.bearer_token, tokio_stream::wrappers::ReceiverStream::new(log_rx));
@@ -276,15 +283,61 @@ async fn active_worker_streams_terminate_with_unavailable_on_shutdown() {
         })
         .await
         .unwrap();
+    artifact_tx
+        .send(garimpo_worker::proto::UploadJobArtifactRequest {
+            payload: Some(garimpo_worker::proto::upload_job_artifact_request::Payload::Chunk(
+                vec![1_u8; 16],
+            )),
+        })
+        .await
+        .unwrap();
     let mut artifact_worker = worker.clone();
     let artifact_request =
         authorized(&paired.bearer_token, tokio_stream::wrappers::ReceiverStream::new(artifact_rx));
     let artifact_call =
         tokio::spawn(async move { artifact_worker.upload_job_artifact(artifact_request).await });
 
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    within("initial log batch flush and artifact stream send", async {
+        loop {
+            let count: i64 = look
+                .query_one("SELECT count(*) FROM job_log_chunks WHERE job_id = $1", &[&job_id])
+                .await
+                .unwrap()
+                .get(0);
+            if count == i64::try_from(batch_max).unwrap()
+                && artifact_tx.capacity() == artifact_tx.max_capacity()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 
-    let look = served.look().await.unwrap();
+    log_tx
+        .send(garimpo_worker::proto::StreamLogsRequest {
+            job_id,
+            lease_id,
+            stream: Some(garimpo_worker::proto::JobLogStreamInput {
+                stream: Some(garimpo_worker::proto::job_log_stream_input::Stream::Stdout(())),
+            }),
+            data: b"buffered before stop\n".to_vec(),
+            position: Some(garimpo_worker::proto::LogPosition {
+                offset: u64::try_from(batch_max).unwrap(),
+                lost_before: 0,
+            }),
+            received_at: None,
+        })
+        .await
+        .unwrap();
+    within("buffered log chunk send", async {
+        while log_tx.capacity() < log_tx.max_capacity() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
     let crate::testing::Served { test_database: _test_database, drain, tasks, .. } = served;
     drop(drain);
     let deadline = tokio::time::Instant::now() + crate::shutdown::WAIT_MIN;
@@ -300,9 +353,11 @@ async fn active_worker_streams_terminate_with_unavailable_on_shutdown() {
     drop(log_tx);
     drop(artifact_tx);
 
-    let rows =
-        look.query("SELECT data FROM job_log_chunks WHERE job_id = $1", &[&job_id]).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    let stored: Vec<u8> = rows[0].get(0);
+    let rows = look
+        .query("SELECT data FROM job_log_chunks WHERE job_id = $1 ORDER BY seq", &[&job_id])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), batch_max + 1);
+    let stored: Vec<u8> = rows[batch_max].get(0);
     assert_eq!(stored, b"buffered before stop\n");
 }

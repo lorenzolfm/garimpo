@@ -166,6 +166,8 @@ impl ControlRoutes {
 pub const STREAM_LOGS_SHUTDOWN_FLUSH_MAX: std::time::Duration =
     crate::grpc::ci::STREAM_LOGS_SHUTDOWN_FLUSH_MAX;
 
+pub const NAR_UPLOAD_CLEANUP_WAIT: std::time::Duration = crate::grpc::nar_upload::CLEANUP_WAIT;
+
 #[must_use]
 pub fn routes(state: crate::state::AppState, stop: stop::Stop) -> ControlRoutes {
     let timings = features::nextest::Reports::new(state.database.clone());
@@ -197,14 +199,16 @@ async fn admit(
 ) -> axum::response::Response {
     match request.uri().path().rsplit_once('/') {
         Some(
-            ("/garimpo.v1.GarimpoService", "Ping")
-            | ("/grpc.health.v1.Health", "Check" | "Watch")
-            | ("/grpc.reflection.v1.ServerReflection", "ServerReflectionInfo")
+            ("/grpc.reflection.v1.ServerReflection", "ServerReflectionInfo")
             | ("/garimpo.v1.WorkerService", "StreamLogs" | "UploadNar" | "UploadJobArtifact")
             | ("/garimpo.v1.MachineCacheService", "UploadMachineNar"),
         ) => {},
-        Some(("/garimpo.v1.WorkerService" | "/garimpo.v1.MachineCacheService", _)) => {
-            request = request.map(|body| ControlBody::bounded(body, admission.client_wait_max));
+        Some(
+            ("/garimpo.v1.GarimpoService", "Ping")
+            | ("/grpc.health.v1.Health", "Check" | "Watch")
+            | ("/garimpo.v1.WorkerService" | "/garimpo.v1.MachineCacheService", _),
+        ) => {
+            request = request.map(|body| RequestBody::bounded(body, admission.client_wait_max));
         },
         Some((
             "/garimpo.v1.ControlService"
@@ -223,7 +227,7 @@ async fn admit(
                     let previous = request.extensions_mut().insert(session);
                     assert!(previous.is_none(), "only admission sets the control session");
                     request =
-                        request.map(|body| ControlBody::bounded(body, admission.client_wait_max));
+                        request.map(|body| RequestBody::bounded(body, admission.client_wait_max));
                 },
                 Err(status) => return status.into_http(),
             }
@@ -233,12 +237,12 @@ async fn admit(
     next.run(request).await
 }
 
-struct ControlBody {
+struct RequestBody {
     data: axum::body::BodyDataStream,
     deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
-impl ControlBody {
+impl RequestBody {
     fn bounded(body: axum::body::Body, client_wait_max: std::time::Duration) -> axum::body::Body {
         axum::body::Body::from_stream(Self {
             data: body.into_data_stream(),
@@ -247,7 +251,7 @@ impl ControlBody {
     }
 }
 
-impl tonic::codegen::tokio_stream::Stream for ControlBody {
+impl tonic::codegen::tokio_stream::Stream for RequestBody {
     type Item = Result<axum::body::Bytes, axum::Error>;
 
     fn poll_next(
@@ -259,7 +263,7 @@ impl tonic::codegen::tokio_stream::Stream for ControlBody {
         };
         if deadline.as_mut().poll(context).is_ready() {
             self.deadline = None;
-            let status = tonic::Status::deadline_exceeded("control request body took too long");
+            let status = tonic::Status::deadline_exceeded("request body took too long");
             return std::task::Poll::Ready(Some(Err(axum::Error::new(status))));
         }
         let next = std::pin::Pin::new(&mut self.data).poll_next(context);
@@ -289,7 +293,7 @@ mod tests {
         let data = axum::body::Body::from("first").into_data_stream();
         let stalled = data.chain(tonic::codegen::tokio_stream::pending());
         let body = axum::body::Body::from_stream(stalled);
-        let mut stream = super::ControlBody::bounded(body, wait).into_data_stream();
+        let mut stream = super::RequestBody::bounded(body, wait).into_data_stream();
         let start = tokio::time::Instant::now();
         tokio::time::advance(std::time::Duration::from_secs(6)).await;
         assert_eq!(stream.next().await.unwrap().unwrap(), "first");
@@ -512,6 +516,84 @@ mod tests {
         assert!(aborted.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    struct SingleChunk(Option<Vec<u8>>);
+
+    impl crate::grpc::nar_upload::NarChunks for SingleChunk {
+        fn next_chunk(&mut self) -> impl Future<Output = Result<Option<Vec<u8>>, tonic::Status>> {
+            std::future::ready(Ok(self.0.take()))
+        }
+    }
+
+    struct HangingFinalizeNarWriter {
+        finished: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    impl features::nix_cache::NarWriter for HangingFinalizeNarWriter {
+        fn receive_and_store_nar<'a>(
+            &'a self,
+            _nar_sha256: database::types::Sha256Digest,
+            _expected_nar_size: database::types::PositiveBigint,
+            _expected_file_sha256: database::types::Sha256Digest,
+            _expected_file_size: database::types::PositiveBigint,
+            mut chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            features::nix_cache::StagedNar,
+                            features::nix_cache::NarWriteError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let finished = std::sync::Arc::clone(&self.finished);
+            Box::pin(async move {
+                while let Some(chunk) = chunks.recv().await {
+                    if matches!(chunk, features::nix_cache::NarUploadChunk::Finish) {
+                        finished.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }
+                Err(features::nix_cache::NarWriteError::Io("aborted".to_owned()))
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nar_upload_receive_returns_unavailable_on_stop_during_finalization() {
+        let finished = std::sync::Arc::new(tokio::sync::Notify::new());
+        let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> =
+            std::sync::Arc::new(HangingFinalizeNarWriter {
+                finished: std::sync::Arc::clone(&finished),
+            });
+        let declared = crate::grpc::nar_upload::declared_nar(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo".to_owned(),
+            vec![1_u8; 32],
+            128,
+            vec![2_u8; 32],
+            64,
+            &crate::grpc::whole::public::NarCompressionInput {
+                compression: crate::grpc::whole::public::nar_compression_input::Compression::Zstd(
+                    (),
+                ),
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let (stop, guard) = stop::new();
+        let mut stream = SingleChunk(Some(vec![7_u8; 64]));
+        let receive = tokio::spawn(async move {
+            crate::grpc::nar_upload::receive(&mut stream, writer, &declared, &stop).await
+        });
+        finished.notified().await;
+        let stopped_at = tokio::time::Instant::now();
+        drop(guard);
+        let status = receive.await.unwrap().err().unwrap();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(stopped_at.elapsed(), crate::grpc::NAR_UPLOAD_CLEANUP_WAIT);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn admit_bounds_non_streaming_worker_and_machine_cache_bodies_only() {
         use tonic::codegen::tokio_stream::StreamExt as _;
@@ -543,6 +625,9 @@ mod tests {
             .layer(axum::middleware::from_fn_with_state(admission, super::admit));
 
         for path in [
+            "/garimpo.v1.GarimpoService/Ping",
+            "/grpc.health.v1.Health/Check",
+            "/grpc.health.v1.Health/Watch",
             "/garimpo.v1.WorkerService/Heartbeat",
             "/garimpo.v1.WorkerService/GetUpstreamArtifact",
             "/garimpo.v1.MachineCacheService/QueryMachinePaths",
@@ -556,6 +641,7 @@ mod tests {
         }
 
         for path in [
+            "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
             "/garimpo.v1.WorkerService/StreamLogs",
             "/garimpo.v1.WorkerService/UploadNar",
             "/garimpo.v1.WorkerService/UploadJobArtifact",

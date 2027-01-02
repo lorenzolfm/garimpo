@@ -25,6 +25,8 @@ const _: () =
 const _: () =
     assert!(handlers::grpc::STREAM_LOGS_SHUTDOWN_FLUSH_MAX.as_nanos() < WAIT_MIN.as_nanos());
 
+const _: () = assert!(handlers::grpc::NAR_UPLOAD_CLEANUP_WAIT.as_nanos() < WAIT_MIN.as_nanos());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DrainWindow(std::time::Duration);
 

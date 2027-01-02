@@ -627,8 +627,8 @@ async fn serve(
         let signal = tokio::select! {
             signal = signals.next() => signal,
             failure = tasks.failure() => {
-                let signalled = tokio::time::Instant::now();
-                break 'ran fail_and_stop(signalled, &failure, drain, tasks, &mut signals).await;
+                let started = tokio::time::Instant::now();
+                break 'ran fail_and_stop(started, &failure, drain, tasks, &mut signals).await;
             },
         };
         let signalled = tokio::time::Instant::now();
@@ -641,8 +641,21 @@ async fn serve(
     let (code, flush_by) = match ran {
         Ran::Stopped { flush_by } => (std::process::ExitCode::SUCCESS, flush_by),
         Ran::Failed { flush_by } => (std::process::ExitCode::FAILURE, flush_by),
-        Ran::Interrupted(signal) => {
-            tracing::error!(signal = signal.name(), "a second signal, so the process exits now");
+        Ran::Interrupted { signal, trigger } => {
+            match trigger {
+                ShutdownTrigger::Signal => {
+                    tracing::error!(
+                        signal = signal.name(),
+                        "a second signal, so the process exits now",
+                    );
+                },
+                ShutdownTrigger::Failure => {
+                    tracing::error!(
+                        signal = signal.name(),
+                        "a signal during failure shutdown, so the process exits now",
+                    );
+                },
+            }
             let (exporters, stdout) = telemetry.split();
             let flush = crate::shutdown::STDOUT_FLUSH_MIN;
             drop(tokio::task::spawn_blocking(move || stdout.shutdown(flush)).await);
@@ -675,17 +688,23 @@ async fn serve(
     Ok(code)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownTrigger {
+    Signal,
+    Failure,
+}
+
 #[derive(Debug)]
 enum Ran {
     Stopped { flush_by: tokio::time::Instant },
     Failed { flush_by: tokio::time::Instant },
-    Interrupted(crate::shutdown::Signal),
+    Interrupted { signal: crate::shutdown::Signal, trigger: ShutdownTrigger },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Window {
-    RanItsCourse,
-    CutShort,
+enum BeforeStop {
+    Clean,
+    Failed,
 }
 
 async fn drain_and_stop(
@@ -696,19 +715,21 @@ async fn drain_and_stop(
     signals: &mut crate::shutdown::Signals,
 ) -> Ran {
     drop(drain);
-    let window = tokio::select! {
-        () = window => Window::RanItsCourse,
-        signal = signals.next() => return Ran::Interrupted(signal),
+    let before = tokio::select! {
+        () = window => BeforeStop::Clean,
+        signal = signals.next() => {
+            return Ran::Interrupted { signal, trigger: ShutdownTrigger::Signal };
+        },
         failure = tasks.failure() => {
             stopped(&failure);
-            Window::CutShort
+            BeforeStop::Failed
         },
     };
-    stop_and_wait(signalled, window, tasks, signals).await
+    stop_and_wait(signalled, ShutdownTrigger::Signal, before, tasks, signals).await
 }
 
 async fn fail_and_stop(
-    signalled: tokio::time::Instant,
+    started: tokio::time::Instant,
     failure: &stop::Failure,
     drain: stop::Drain,
     tasks: stop::Tasks,
@@ -716,34 +737,35 @@ async fn fail_and_stop(
 ) -> Ran {
     stopped(failure);
     drop(drain);
-    stop_and_wait(signalled, Window::CutShort, tasks, signals).await
+    stop_and_wait(started, ShutdownTrigger::Failure, BeforeStop::Failed, tasks, signals).await
 }
 
 async fn stop_and_wait(
-    signalled: tokio::time::Instant,
-    window: Window,
+    started: tokio::time::Instant,
+    trigger: ShutdownTrigger,
+    before: BeforeStop,
     tasks: stop::Tasks,
     signals: &mut crate::shutdown::Signals,
 ) -> Ran {
-    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+    let flush_by = started + crate::shutdown::SHUTDOWN_MAX;
     let stopping = tasks.stop();
 
     let waited = tokio::select! {
-        waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
-        signal = signals.next() => return Ran::Interrupted(signal),
+        waited = stopping.wait(started + crate::shutdown::FINISHED_BY) => waited,
+        signal = signals.next() => return Ran::Interrupted { signal, trigger },
     };
-    ended(window, waited, flush_by)
+    ended(before, waited, flush_by)
 }
 
 fn ended(
-    window: Window,
+    before: BeforeStop,
     waited: Result<(), stop::Failures>,
     flush_by: tokio::time::Instant,
 ) -> Ran {
     match waited {
-        Ok(()) => match window {
-            Window::RanItsCourse => Ran::Stopped { flush_by },
-            Window::CutShort => Ran::Failed { flush_by },
+        Ok(()) => match before {
+            BeforeStop::Clean => Ran::Stopped { flush_by },
+            BeforeStop::Failed => Ran::Failed { flush_by },
         },
         Err(failures) => {
             for failure in failures.iter() {
@@ -774,22 +796,22 @@ async fn bind(
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn the_run_stops_well_only_if_the_window_ran_its_course_and_every_task_finished() {
+    async fn the_run_stops_well_only_if_nothing_failed_before_stop_and_every_task_finished() {
         let flush_by = tokio::time::Instant::now();
 
-        let ran = crate::ended(crate::Window::RanItsCourse, Ok(()), flush_by);
+        let ran = crate::ended(crate::BeforeStop::Clean, Ok(()), flush_by);
         assert!(matches!(ran, crate::Ran::Stopped { flush_by: by } if by == flush_by));
-        let ran = crate::ended(crate::Window::CutShort, Ok(()), flush_by);
+        let ran = crate::ended(crate::BeforeStop::Failed, Ok(()), flush_by);
         assert!(matches!(ran, crate::Ran::Failed { flush_by: by } if by == flush_by));
-        for window in [crate::Window::RanItsCourse, crate::Window::CutShort] {
+        for before in [crate::BeforeStop::Clean, crate::BeforeStop::Failed] {
             let mut tasks = stop::Tasks::new();
             tasks.spawn("REST", |_| async { Err("refused".into()) });
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             let failures = tasks.stop().wait(deadline).await.unwrap_err();
-            let ran = crate::ended(window, Err(failures), flush_by);
+            let ran = crate::ended(before, Err(failures), flush_by);
             assert!(
                 matches!(ran, crate::Ran::Failed { flush_by: by } if by == flush_by),
-                "{window:?}"
+                "{before:?}"
             );
         }
     }
@@ -810,12 +832,12 @@ mod tests {
 
         let mut signals = crate::shutdown::Signals::new().unwrap();
         let failure = tasks.failure().await;
-        let signalled = tokio::time::Instant::now();
-        let ran = crate::fail_and_stop(signalled, &failure, drain, tasks, &mut signals).await;
+        let started = tokio::time::Instant::now();
+        let ran = crate::fail_and_stop(started, &failure, drain, tasks, &mut signals).await;
 
         assert!(draining.has_begun());
         assert!(sibling_stopped.load(std::sync::atomic::Ordering::SeqCst));
-        let expected_flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+        let expected_flush_by = started + crate::shutdown::SHUTDOWN_MAX;
         assert!(
             matches!(ran, crate::Ran::Failed { flush_by } if flush_by == expected_flush_by),
             "{ran:?}"
