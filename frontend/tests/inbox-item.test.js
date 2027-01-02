@@ -425,8 +425,25 @@ describe("item page", () => {
     for (const [button] of body.matchAll(/<button[^>]*aria-label="(?:Start|Edit)[^>]*>/g)) {
       assert.match(button, /min-h-11/);
     }
+    const sourceChips = [...body.matchAll(/<button[^>]*aria-label="Source: [^>]*>/g)];
+    assert.ok(sourceChips.length > 0, "expected source citation chips");
+    for (const [chip] of sourceChips) {
+      assert.match(chip, /\bmin-h-11\b/);
+      assert.match(chip, /\bmin-w-11\b/);
+      assert.match(chip, /\bsm:min-h-6\b/);
+      assert.match(chip, /\bsm:min-w-0\b/);
+    }
     assert.match(body, /aria-label="Prompt of solution A"[^>]*wrap-anywhere/s);
     assert.match(body, /aria-label="Next item[^>]*min-h-11 min-w-11/);
+  });
+
+  it("exposes collapsed disclosure semantics on SolutionCard Edit toggles", async () => {
+    const card = cardOf((await visit(path)).body);
+    const [editButton] =
+      card.match(/<button[^>]*aria-label="Edit the prompt of solution A"[^>]*>/) ?? [];
+    assert.ok(editButton, "expected Edit button in SolutionCard");
+    assert.match(editButton, /\baria-expanded="false"/);
+    assert.doesNotMatch(editButton, /\baria-controls=/);
   });
 
   it("refuses an address that is no item, and asks for a session", async () => {
@@ -736,6 +753,21 @@ describe("checking a fix", () => {
     assert.match(body, /href="https:\/\/github\.com\/acme\/ops\/pull\/8"/);
     assert.match(body, /Already tried[^]*Not fixed[^]*Way 9[^]*Still 9\./);
     assert.match(body, /garimpo checked the fix: \*\*Worse\*\*\./);
+    assert.match(
+      body,
+      new RegExp(
+        '<summary[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-0\\b[^"]*"[^>]*>' +
+          "\\s*Tell the issue on GitHub\\s*<\\/summary>",
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<pre[^>]*\\btabindex="0"[^>]*\\brole="region"[^>]*' +
+          '\\baria-label="GitHub issue comment"[^>]*' +
+          'class="[^"]*\\bmax-h-80\\b[^"]*\\boverflow-auto\\b[^"]*\\bborder-border-subtle\\b[^"]*"',
+      ),
+    );
     assert.doesNotMatch(body, />\s*Check now\s*</);
     for (const method of ["AnswerFixIssue", "OverruleFix", "CheckFixNow"]) {
       assert.equal(requestOf(method), undefined, "looking at the page does nothing");
@@ -791,18 +823,27 @@ describe("checking a fix", () => {
 
   it("has a name for each new state", async () => {
     const { InboxState: State } = proto;
-    for (const [state, name] of /** @type {const} */ ([
-      [State.VERIFYING, "Verifying"],
-      [State.FIXED, "Fixed"],
-      [State.NOT_FIXED, "Not fixed"],
-      [State.GOT_WORSE, "Got worse"],
-      [State.CANT_TELL, "Can't tell"],
-      [State.CHECK_NOW, "Check now"],
+    for (const [state, name, tone, icon] of /** @type {const} */ ([
+      [State.VERIFYING, "Verifying", "info", "verifying"],
+      [State.FIXED, "Fixed", "ok", "fixed"],
+      [State.NOT_FIXED, "Not fixed", "error", "not-fixed"],
+      [State.GOT_WORSE, "Got worse", "error", "got-worse"],
+      [State.CANT_TELL, "Can't tell", "warning", "cant-tell"],
+      [State.CHECK_NOW, "Check now", "error", "check-now"],
     ])) {
       assert.ok(item.member);
       item.member.state = state;
       const { body } = await visit(path);
-      assert.ok(body.includes(name), name);
+      const header = body.slice(0, body.indexOf("<h1"));
+      assert.ok(header.includes(name), name);
+      assert.match(
+        header,
+        new RegExp(
+          `<span[^>]*status-${tone}-bg[^>]*>[\\s\\S]*?data-state-icon="${icon}"` +
+            `[\\s\\S]*?>${name}[^<]*<\\/span>`,
+        ),
+        `${name} should render semantic ${tone} badge with StateIcon`,
+      );
     }
   });
 });
@@ -978,5 +1019,120 @@ describe("item helpers", () => {
       ),
     );
     assert.doesNotMatch(solutionCardSource, /aria-pressed=\{isEditing\}/);
+    assert.match(solutionCardSource, /<div id=\{editorId\} class="space-y-3">/);
+    assert.match(solutionCardSource, /bind:element=\{titleInput\}/);
+    assert.match(solutionCardSource, /bind:element=\{bodyInput\}/);
+    assert.match(
+      solutionCardSource,
+      new RegExp(
+        "<Button[\\s\\S]*?bind:element=\\{editButton\\}" +
+          "[\\s\\S]*?aria-expanded=\\{isEditing\\}" +
+          "[\\s\\S]*?aria-controls=\\{isEditing \\? editorId : undefined\\}" +
+          "[\\s\\S]*?onclick=\\{\\(\\) => void toggleEditing\\(\\)\\}",
+      ),
+    );
+    assert.match(
+      solutionCardSource,
+      new RegExp(
+        "async function toggleEditing\\(\\)[\\s\\S]*?focusGeneration \\+= 1;" +
+          "[\\s\\S]*?await tick\\(\\);" +
+          "[\\s\\S]*?focusGeneration !== generation \\|\\| isEditing !== next" +
+          "[\\s\\S]*?focusSolutionEditor\\(withTitle, titleInput, bodyInput\\);" +
+          '[\\s\\S]*?focusConnectedElement\\(editButton, "solution edit button"\\);',
+      ),
+    );
+    assert.match(
+      solutionCardSource,
+      new RegExp(
+        "async function resetEdits\\(\\)[\\s\\S]*?focusGeneration \\+= 1;" +
+          "[\\s\\S]*?onreset\\(\\);[\\s\\S]*?await tick\\(\\);" +
+          "[\\s\\S]*?focusGeneration !== generation" +
+          "[\\s\\S]*?isDocumentFocusLost\\(" +
+          "[\\s\\S]*?focusSolutionEditor\\(withTitle, titleInput, bodyInput\\)" +
+          '[\\s\\S]*?focusConnectedElement\\(editButton, "solution edit button"\\);',
+      ),
+    );
+    assert.match(
+      solutionCardSource,
+      /onclick=\{\(\) => void resetEdits\(\)\}[\s\S]*?Undo my edits/,
+    );
+  });
+
+  it("restores SolutionCard editor focus and detects lost document focus", () => {
+    const body = {};
+    const documentElement = {};
+    const connectedEl = { isConnected: true };
+    const detachedEl = { isConnected: false };
+
+    assert.equal(lib.isDocumentFocusLost(undefined), true);
+    assert.equal(lib.isDocumentFocusLost(null), true);
+    assert.equal(lib.isDocumentFocusLost({ activeElement: null, body, documentElement }), true);
+    assert.equal(lib.isDocumentFocusLost({ activeElement: body, body, documentElement }), true);
+    assert.equal(
+      lib.isDocumentFocusLost({ activeElement: documentElement, body, documentElement }),
+      true,
+    );
+    assert.equal(
+      lib.isDocumentFocusLost({ activeElement: detachedEl, body, documentElement }),
+      true,
+    );
+    assert.equal(
+      lib.isDocumentFocusLost({ activeElement: connectedEl, body, documentElement }),
+      false,
+    );
+    assert.equal(lib.isDocumentFocusLost({ activeElement: {}, body, documentElement }), false);
+    assert.throws(() => lib.isDocumentFocusLost(/** @type {any} */ ("bad")), /Invariant violation/);
+    assert.throws(
+      () => lib.isDocumentFocusLost({ activeElement: /** @type {any} */ ("bad"), body }),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        lib.isDocumentFocusLost({
+          activeElement: { isConnected: /** @type {any} */ ("yes") },
+          body,
+        }),
+      /Invariant violation/,
+    );
+
+    let titleFocused = 0;
+    let bodyFocused = 0;
+    const titleConnected = { isConnected: true, focus: () => (titleFocused += 1) };
+    const titleDisconnected = { isConnected: false, focus: () => (titleFocused += 1) };
+    const bodyConnected = { isConnected: true, focus: () => (bodyFocused += 1) };
+    const bodyDisconnected = { isConnected: false, focus: () => (bodyFocused += 1) };
+
+    assert.equal(lib.focusSolutionEditor(true, titleConnected, bodyConnected), true);
+    assert.deepEqual([titleFocused, bodyFocused], [1, 0]);
+
+    assert.equal(lib.focusSolutionEditor(true, titleDisconnected, bodyConnected), true);
+    assert.deepEqual([titleFocused, bodyFocused], [1, 1]);
+
+    assert.equal(lib.focusSolutionEditor(true, undefined, bodyConnected), true);
+    assert.deepEqual([titleFocused, bodyFocused], [1, 2]);
+
+    assert.equal(lib.focusSolutionEditor(false, titleConnected, bodyConnected), true);
+    assert.deepEqual([titleFocused, bodyFocused], [1, 3]);
+
+    assert.equal(lib.focusSolutionEditor(true, titleDisconnected, bodyDisconnected), false);
+    assert.deepEqual([titleFocused, bodyFocused], [1, 3]);
+
+    assert.throws(
+      () => lib.focusSolutionEditor(/** @type {any} */ (1), titleConnected, bodyConnected),
+      /Invariant violation/,
+    );
+    assert.throws(() => lib.focusConnectedElement(titleConnected, "   "), /Invariant violation/);
+    assert.throws(
+      () =>
+        lib.focusConnectedElement(
+          /** @type {any} */ ({ isConnected: "yes", focus: () => {} }),
+          "control",
+        ),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => lib.focusConnectedElement(/** @type {any} */ ({ isConnected: true, focus: null })),
+      /Invariant violation/,
+    );
   });
 });

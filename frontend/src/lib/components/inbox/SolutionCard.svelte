@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
+  import { tick } from "svelte";
   import InlineCode from "$lib/components/InlineCode.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import Button from "$lib/components/ui/Button.svelte";
@@ -9,7 +10,10 @@
   import TextInput from "$lib/components/ui/TextInput.svelte";
   import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
+    focusConnectedElement,
+    focusSolutionEditor,
     hasTitle,
+    isDocumentFocusLost,
     promptText,
     solutionHeading,
     solutionLetter,
@@ -18,6 +22,7 @@
     type SolutionView,
     type TagName,
   } from "$lib/inbox-item";
+  import { assertInvariant } from "$lib/invariant";
   import { type PlanEdit } from "$lib/fix-check";
   import { ISSUE_TITLE_MAX_LENGTH } from "$lib/solutions";
   import InboxIcon from "./InboxIcon.svelte";
@@ -62,7 +67,12 @@
   const TAG_NAMES = ["impact", "scope", "risk"] satisfies TagName[];
 
   const uid = $props.id();
+  const editorId = `${uid}-editor`;
   let isEditing = $state(false);
+  let focusGeneration = 0;
+  let editButton = $state<HTMLButtonElement>();
+  let titleInput = $state<HTMLInputElement>();
+  let bodyInput = $state<HTMLTextAreaElement>();
   const sentPlan = $derived(plan === null ? null : JSON.stringify(plan));
   const letter = $derived(solutionLetter(index));
   const isRated = $derived(isRecommended);
@@ -77,6 +87,41 @@
     })),
   );
   const notes = $derived(tags.filter(({ note }) => note !== ""));
+
+  async function toggleEditing(): Promise<void> {
+    const next = !isEditing;
+    focusGeneration += 1;
+    const generation = focusGeneration;
+    assertInvariant(generation > 0, "focus generation must stay positive");
+    isEditing = next;
+    await tick();
+    if (focusGeneration !== generation || isEditing !== next) {
+      return;
+    }
+    if (next) {
+      focusSolutionEditor(withTitle, titleInput, bodyInput);
+    } else {
+      focusConnectedElement(editButton, "solution edit button");
+    }
+  }
+
+  async function resetEdits(): Promise<void> {
+    focusGeneration += 1;
+    const generation = focusGeneration;
+    assertInvariant(generation > 0, "focus generation must stay positive");
+    onreset();
+    await tick();
+    if (focusGeneration !== generation) {
+      return;
+    }
+    if (!isDocumentFocusLost(typeof document === "undefined" ? undefined : document)) {
+      return;
+    }
+    if (isEditing && focusSolutionEditor(withTitle, titleInput, bodyInput)) {
+      return;
+    }
+    focusConnectedElement(editButton, "solution edit button");
+  }
 </script>
 
 <article
@@ -125,25 +170,29 @@
     <HiddenInput name="solution" value={solution.title} />
     {#if sentPlan !== null}<HiddenInput name="plan" value={sentPlan} />{/if}
     {#if isEditing}
-      {#if withTitle}
-        <TextInput
-          name="title"
-          label="Issue title"
+      <div id={editorId} class="space-y-3">
+        {#if withTitle}
+          <TextInput
+            bind:element={titleInput}
+            name="title"
+            label="Issue title"
+            required
+            maxlength={ISSUE_TITLE_MAX_LENGTH}
+            bind:value={() => draft.title, (title) => onedit({ title })}
+          />
+        {:else}
+          <HiddenInput name="title" value={draft.title} />
+        {/if}
+        <TextareaInput
+          bind:element={bodyInput}
+          name="body"
+          label="Prompt"
           required
-          maxlength={ISSUE_TITLE_MAX_LENGTH}
-          bind:value={() => draft.title, (title) => onedit({ title })}
+          rows={18}
+          mono
+          bind:value={() => draft.body, (next) => onedit({ body: next })}
         />
-      {:else}
-        <HiddenInput name="title" value={draft.title} />
-      {/if}
-      <TextareaInput
-        name="body"
-        label="Prompt"
-        required
-        rows={18}
-        mono
-        bind:value={() => draft.body, (next) => onedit({ body: next })}
-      />
+      </div>
     {:else}
       <HiddenInput name="title" value={draft.title} />
       <HiddenInput name="body" value={draft.body} />
@@ -174,11 +223,14 @@
     {/if}
     <div class="flex flex-wrap items-center gap-2">
       <Button
+        bind:element={editButton}
         variant="secondary"
         size="sm"
         class="min-h-11 sm:min-h-9"
+        aria-expanded={isEditing}
+        aria-controls={isEditing ? editorId : undefined}
         aria-label={`${isEditing ? "Close the editor" : "Edit the prompt"} of solution ${letter}`}
-        onclick={() => (isEditing = !isEditing)}
+        onclick={() => void toggleEditing()}
       >
         {isEditing ? "Done" : "Edit"}
       </Button>
@@ -193,7 +245,12 @@
         }}
       />
       {#if isEdited}
-        <Button variant="secondary" size="sm" class="min-h-11 sm:min-h-9" onclick={onreset}>
+        <Button
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          onclick={() => void resetEdits()}
+        >
           Undo my edits
         </Button>
       {/if}

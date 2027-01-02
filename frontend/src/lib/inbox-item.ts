@@ -363,22 +363,82 @@ export function shouldDismissArchiveOnKey(
   return event.key === "Escape";
 }
 
-export function restoreArchiveTriggerFocus(
-  button: { isConnected: boolean; focus: () => void } | null | undefined,
+export interface FocusableElement {
+  readonly isConnected: boolean;
+  focus: () => void;
+}
+
+export interface DocumentFocusSnapshot {
+  readonly activeElement: { readonly isConnected?: boolean } | null;
+  readonly body: unknown;
+  readonly documentElement?: unknown;
+}
+
+export function focusConnectedElement(
+  element: FocusableElement | null | undefined,
+  label = "element",
 ): boolean {
-  if (button === null || button === undefined) {
+  assertInvariant(
+    typeof label === "string" && label.trim().length > 0,
+    "focus target label must be non-empty",
+  );
+  if (element === null || element === undefined) {
     return false;
   }
   assertInvariant(
-    typeof button.isConnected === "boolean",
-    "archive trigger must expose boolean isConnected",
+    typeof element.isConnected === "boolean",
+    `${label} must expose boolean isConnected`,
   );
-  assertInvariant(typeof button.focus === "function", "archive trigger must expose a focus method");
-  if (!button.isConnected) {
+  assertInvariant(typeof element.focus === "function", `${label} must expose a focus method`);
+  if (!element.isConnected) {
     return false;
   }
-  button.focus();
+  element.focus();
   return true;
+}
+
+export function isDocumentFocusLost(doc: DocumentFocusSnapshot | null | undefined): boolean {
+  if (doc === null || doc === undefined) {
+    return true;
+  }
+  assertInvariant(typeof doc === "object", "document focus snapshot must be an object");
+  const { activeElement } = doc;
+  if (activeElement === null) {
+    return true;
+  }
+  assertInvariant(
+    typeof activeElement === "object",
+    "document activeElement must be an object or null",
+  );
+  if (activeElement === doc.body || activeElement === doc.documentElement) {
+    return true;
+  }
+  if (activeElement.isConnected !== undefined) {
+    assertInvariant(
+      typeof activeElement.isConnected === "boolean",
+      "activeElement.isConnected must be a boolean when present",
+    );
+    if (!activeElement.isConnected) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function focusSolutionEditor(
+  withTitle: boolean,
+  titleInput: FocusableElement | null | undefined,
+  bodyInput: FocusableElement | null | undefined,
+): boolean {
+  assertInvariant(typeof withTitle === "boolean", "withTitle must be a boolean");
+  if (withTitle && focusConnectedElement(titleInput, "solution title input")) {
+    return true;
+  }
+  return focusConnectedElement(bodyInput, "solution body input");
+}
+
+export function restoreArchiveTriggerFocus(button: FocusableElement | null | undefined): boolean {
+  return focusConnectedElement(button, "archive trigger");
 }
 export const SNOOZE_LENGTHS = [
   [24, "1 day"],

@@ -245,10 +245,16 @@
     <form method="POST" action="?/answerFix" use:enhance={submittingAnswer} class="space-y-2">
       <HiddenInput name="answer" value="comment" />
       <details class="text-sm">
-        <summary class="cursor-pointer py-1">Tell the issue on GitHub</summary>
+        <summary class="min-h-11 cursor-pointer py-3 hover:text-fg-primary sm:min-h-0 sm:py-1">
+          Tell the issue on GitHub
+        </summary>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
-          class="my-2 rounded-control bg-canvas p-4 font-mono text-xs whitespace-pre-wrap
-                 wrap-anywhere">{fix.comment}</pre>
+          tabindex="0"
+          role="region"
+          aria-label="GitHub issue comment"
+          class="my-2 max-h-80 overflow-auto rounded-control border border-border-subtle bg-canvas
+                 p-4 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{fix.comment}</pre>
         <Button
           type="submit"
           variant="secondary"
