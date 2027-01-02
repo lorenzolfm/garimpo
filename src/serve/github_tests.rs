@@ -10047,7 +10047,9 @@ async fn public_project_check_runs_link_to_github_and_omit_private_console_urls(
         .recorded()
         .await
         .into_iter()
-        .filter(|req| req.path.contains("/check-runs"))
+        .filter(|req| {
+            req.path.contains("/check-runs") && matches!(req.method.as_str(), "POST" | "PATCH")
+        })
         .collect();
     assert!(!push_requests.is_empty());
     for req in &push_requests {
@@ -10106,11 +10108,16 @@ async fn public_project_check_runs_link_to_github_and_omit_private_console_urls(
         .recorded()
         .await
         .into_iter()
-        .filter(|req| req.path.contains("/check-runs"))
+        .filter(|req| {
+            req.path.contains("/check-runs") && matches!(req.method.as_str(), "POST" | "PATCH")
+        })
         .collect();
-    let pr_requests: Vec<&RecordedRequest> =
-        all_requests.iter().filter(|req| req.body["details_url"] == expected_pr_url).collect();
+    let pr_requests = &all_requests[push_requests.len()..];
     assert!(pr_requests.len() >= 2, "expected job and aggregate PR check runs: {pr_requests:?}");
+    for req in pr_requests {
+        let serialized = serde_json::to_string(&req.body).unwrap();
+        assert_eq!(req.body["details_url"], expected_pr_url, "{serialized}");
+    }
     for req in &all_requests {
         let serialized = serde_json::to_string(&req.body).unwrap();
         assert!(!serialized.contains(DETAILS_BASE), "private console URL leaked: {serialized}");

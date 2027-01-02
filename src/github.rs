@@ -208,6 +208,17 @@ async fn send_check_run(
     let mut installation_id = project.installation_id;
     let owner = &project.github_owner;
     let repo = &project.github_repo;
+    if project.visibility == database::types::ProjectVisibility::Public {
+        assert!(
+            request.details_url.starts_with(&format!(
+                "https://github.com/{}/{}/",
+                owner.as_str(),
+                repo.as_str(),
+            )),
+            "public check run details_url must target the GitHub repository: {}",
+            request.details_url,
+        );
+    }
     let mut listed_refreshed = None;
     match target_state {
         CheckRunTargetState::Known(check_run_id) => {
@@ -1643,42 +1654,6 @@ async fn persist_check_run_outcome(
     Ok(Some(sent))
 }
 
-fn console_base_url_for_project(
-    github: &crate::github::Client,
-    visibility: database::types::ProjectVisibility,
-) -> Option<&str> {
-    match visibility {
-        database::types::ProjectVisibility::Public => None,
-        database::types::ProjectVisibility::Private => Some(github.details_base_url().as_str()),
-    }
-}
-
-fn check_run_details_url(
-    details_base_url: &str,
-    project: &database::queries::ci_projects::Project,
-    run: &database::queries::ci_runs::RunRecord,
-) -> String {
-    match project.visibility {
-        database::types::ProjectVisibility::Public => match run.trigger.pr_number() {
-            Some(pr_number) => format!(
-                "https://github.com/{}/{}/pull/{}",
-                project.github_owner.as_str(),
-                project.github_repo.as_str(),
-                *pr_number,
-            ),
-            None => format!(
-                "https://github.com/{}/{}/commit/{}",
-                project.github_owner.as_str(),
-                project.github_repo.as_str(),
-                run.head_sha.as_str(),
-            ),
-        },
-        database::types::ProjectVisibility::Private => {
-            features::github::details_url(details_base_url, run.id)
-        },
-    }
-}
-
 async fn report_job_check_run_inner(
     pool: &database::Pool,
     github: &crate::github::Client,
@@ -1692,9 +1667,9 @@ async fn report_job_check_run_inner(
 ) -> Result<(), crate::outbox::Error> {
     assert_eq!(check_context.job.id, job_id);
     let check_name = features::github::check_run_name(&check_context.job.name);
-    let console_base_url = console_base_url_for_project(github, check_context.project.visibility);
-    let details_url = check_run_details_url(
-        github.details_base_url().as_str(),
+    let details_base_url = github.details_base_url().as_str();
+    let details_url = features::github::check_run_details_url(
+        details_base_url,
         &check_context.project,
         &check_context.run,
     );
@@ -1738,7 +1713,7 @@ async fn report_job_check_run_inner(
                 return Ok(());
             };
             let (title, summary) =
-                features::github::check_run_output_header(console_base_url, check_context);
+                features::github::check_run_output_header(details_base_url, check_context);
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::InProgress { started_at: *started_at },
@@ -1772,7 +1747,7 @@ async fn report_job_check_run_inner(
             .unwrap_or_else(|| unreachable!("terminal job lifecycle always has a conclusion"));
             let raw_state = RawCheckRunState::Completed { started_at, finished_at, conclusion };
             let (title, summary) =
-                features::github::check_run_output_header(console_base_url, check_context);
+                features::github::check_run_output_header(details_base_url, check_context);
             let tail = log_tail.unwrap_or(database::queries::ci_runs::LogTail {
                 bytes: Vec::new(),
                 truncated: false,
@@ -1880,9 +1855,9 @@ async fn report_run_check_run_inner(
 ) -> Result<(), crate::outbox::Error> {
     assert_eq!(check_context.run.id, run_id);
     let check_name = features::github::check_run_name(&features::github::AGGREGATE_JOB_NAME);
-    let console_base_url = console_base_url_for_project(github, check_context.project.visibility);
-    let details_url = check_run_details_url(
-        github.details_base_url().as_str(),
+    let details_base_url = github.details_base_url().as_str();
+    let details_url = features::github::check_run_details_url(
+        details_base_url,
         &check_context.project,
         &check_context.run,
     );
@@ -1898,7 +1873,7 @@ async fn report_run_check_run_inner(
                 return Ok(());
             }
             let (title, summary, _) =
-                features::github::run_check_run_output(console_base_url, check_context);
+                features::github::run_check_run_output(details_base_url, check_context);
             let check_state = if held {
                 crate::github::client::CheckRunState::Queued
             } else {
@@ -1930,7 +1905,7 @@ async fn report_run_check_run_inner(
                 return Ok(());
             };
             let (title, summary, text) =
-                features::github::run_check_run_output(console_base_url, check_context);
+                features::github::run_check_run_output(details_base_url, check_context);
             let check_state =
                 check_run_state_for_mode(mode, RawCheckRunState::InProgress { started_at });
             (
@@ -1950,7 +1925,7 @@ async fn report_run_check_run_inner(
                 return Ok(());
             };
             let (title, summary, text) =
-                features::github::run_check_run_output(console_base_url, check_context);
+                features::github::run_check_run_output(details_base_url, check_context);
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Completed { started_at, finished_at, conclusion },
@@ -2244,79 +2219,5 @@ mod tests {
         disabled.enabled = false;
         assert!(crate::github::repo_matches_current(&disabled, &owner, &repo));
         assert!(!crate::github::metadata_matches_current(&disabled, &slug, &owner, &repo, &branch));
-    }
-
-    #[test]
-    fn check_run_details_url_depends_on_project_visibility() {
-        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
-        let base_url = "https://ci.tailnet.ts.net";
-        let sha = "abcdef0123456789abcdef0123456789abcdef01";
-        let make_project = |visibility| database::queries::ci_projects::Project {
-            id: database::types::ProjectId::try_from(1).unwrap(),
-            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
-            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
-            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
-            github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
-            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
-            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
-            visibility,
-            mode: database::types::ProjectMode::Gate,
-            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
-            default_labels: database::types::ci::Labels::empty(),
-            cache_name: None,
-            cache_push_branches: database::types::ci::CachePushBranches::default(),
-            config_override_toml: None,
-            enabled: true,
-            managed_in_git: false,
-            hold_bot_pull_requests: false,
-            before_merge_check: false,
-            created_at: now,
-            updated_at: now,
-        };
-        let make_run = |trigger| database::queries::ci_runs::RunRecord {
-            id: database::types::RunId::try_from(42).unwrap(),
-            public_id: "01960000-0000-7000-8000-000000000042".parse().unwrap(),
-            project_id: database::types::ProjectId::try_from(1).unwrap(),
-            trigger,
-            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
-            head_sha: database::types::Commit::try_from(sha).unwrap(),
-            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
-            priority: database::types::ci::RunPriority::High,
-            lifecycle: database::queries::ci_runs::RunLifecycle::Pending,
-            activity: database::queries::ci_runs::RunActivity::starting_at(now),
-            version: database::types::PositiveBigint::try_from(1).unwrap(),
-            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
-            root_flake_has_x86_64_linux_checks: None,
-            github_check_run_id: None,
-            created_at: now,
-            updated_at: now,
-        };
-
-        let public_project = make_project(database::types::ProjectVisibility::Public);
-        let private_project = make_project(database::types::ProjectVisibility::Private);
-        let pr_run = make_run(database::queries::ci_runs::RecordedRunTrigger::PullRequest {
-            sender: database::queries::ci_runs::RecordedPullRequestSender::Human,
-            pr_number: database::types::PositiveInteger::try_from(123).unwrap(),
-            base_sha: database::types::Commit::try_from("0".repeat(40)).unwrap(),
-        });
-        let push_run =
-            make_run(database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None });
-
-        assert_eq!(
-            crate::github::check_run_details_url(base_url, &public_project, &pr_run),
-            "https://github.com/lorenzolfm/garimpo/pull/123",
-        );
-        assert_eq!(
-            crate::github::check_run_details_url(base_url, &public_project, &push_run),
-            format!("https://github.com/lorenzolfm/garimpo/commit/{sha}"),
-        );
-        assert_eq!(
-            crate::github::check_run_details_url(base_url, &private_project, &pr_run),
-            "https://ci.tailnet.ts.net/runs/42",
-        );
-        assert_eq!(
-            crate::github::check_run_details_url(base_url, &private_project, &push_run),
-            "https://ci.tailnet.ts.net/runs/42",
-        );
     }
 }

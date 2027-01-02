@@ -1003,33 +1003,55 @@ pub fn check_run_name(job_name: &database::types::JobName) -> String {
 }
 
 #[must_use]
-fn skip_summary(base_url: Option<&str>, reason: database::queries::ci_runs::SkipReason) -> String {
-    match reason {
-        database::queries::ci_runs::SkipReason::Replaced(id) => match base_url {
-            Some(base_url) => format!("Replaced by [run #{}]({}).", *id, details_url(base_url, id)),
-            None => format!("Replaced by run #{}.", *id),
-        },
-        other => other.describe(),
+fn skip_summary(
+    base_url: &str,
+    visibility: database::types::ProjectVisibility,
+    reason: database::queries::ci_runs::SkipReason,
+) -> String {
+    let summary = match (visibility, reason) {
+        (
+            database::types::ProjectVisibility::Private,
+            database::queries::ci_runs::SkipReason::Replaced(id),
+        ) => format!("Replaced by [run #{}]({}).", *id, details_url(base_url, id)),
+        (_, other) => other.describe(),
+    };
+    if visibility == database::types::ProjectVisibility::Public {
+        assert!(!summary.contains("]("));
     }
+    assert_ne!(summary, "");
+    summary
 }
 
 #[must_use]
-fn reuse_summary(base_url: Option<&str>, source_run_id: database::types::RunId) -> String {
-    match base_url {
-        Some(base_url) => format!(
+fn reuse_summary(
+    base_url: &str,
+    visibility: database::types::ProjectVisibility,
+    source_run_id: database::types::RunId,
+) -> String {
+    let summary = match visibility {
+        database::types::ProjectVisibility::Private => format!(
             "Reused from [run #{}]({}), which passed on the same tree.",
             *source_run_id,
             details_url(base_url, source_run_id),
         ),
-        None => format!("Reused from run #{}, which passed on the same tree.", *source_run_id),
+        database::types::ProjectVisibility::Public => {
+            database::queries::ci_runs::describe_reuse(source_run_id)
+        },
+    };
+    if visibility == database::types::ProjectVisibility::Public {
+        assert!(!summary.contains("]("));
     }
+    assert_ne!(summary, "");
+    summary
 }
 
 #[must_use]
 pub fn run_check_run_output(
-    base_url: Option<&str>,
+    base_url: &str,
     context: &database::queries::ci_runs::RunCheckContext,
 ) -> (String, String, Option<String>) {
+    assert_eq!(context.run.project_id, context.project.id);
+    let visibility = context.project.visibility;
     let total = context.jobs.len();
     let mut succeeded = 0_usize;
     let mut incomplete = 0_usize;
@@ -1249,11 +1271,11 @@ pub fn run_check_run_output(
                     (label, summary_markdown.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => {
-                    linked = skip_summary(base_url, *reason);
+                    linked = skip_summary(base_url, visibility, *reason);
                     ("skipped", linked.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
-                    linked = reuse_summary(base_url, *source_run_id);
+                    linked = reuse_summary(base_url, visibility, *source_run_id);
                     ("reused", linked.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Cancelled {
@@ -1314,11 +1336,44 @@ pub fn run_check_run_output(
 }
 
 #[must_use]
-pub fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
-    crate::console::ConsoleUrl::parse(base_url).map_or_else(
+fn details_url(base_url: &str, run_id: database::types::RunId) -> String {
+    assert_ne!(base_url.trim_end_matches('/'), "");
+    let url = crate::console::ConsoleUrl::parse(base_url).map_or_else(
         |_| format!("{}/runs/{}", base_url.trim_end_matches('/'), *run_id),
         |console| console.run(*run_id),
-    )
+    );
+    assert!(url.ends_with(&format!("/runs/{}", *run_id)));
+    url
+}
+
+#[must_use]
+pub fn check_run_details_url(
+    base_url: &str,
+    project: &database::queries::ci_projects::Project,
+    run: &database::queries::ci_runs::RunRecord,
+) -> String {
+    assert_eq!(run.project_id, project.id);
+    match project.visibility {
+        database::types::ProjectVisibility::Public => {
+            let url = match run.trigger.pr_number() {
+                Some(pr_number) => format!(
+                    "https://github.com/{}/{}/pull/{}",
+                    project.github_owner.as_str(),
+                    project.github_repo.as_str(),
+                    *pr_number,
+                ),
+                None => format!(
+                    "https://github.com/{}/{}/commit/{}",
+                    project.github_owner.as_str(),
+                    project.github_repo.as_str(),
+                    run.head_sha.as_str(),
+                ),
+            };
+            assert!(url.starts_with("https://github.com/"));
+            url
+        },
+        database::types::ProjectVisibility::Private => details_url(base_url, run.id),
+    }
 }
 
 fn format_terminal_summary(
@@ -1518,11 +1573,14 @@ fn queued_check_run_output_header(
 
 #[must_use]
 pub fn check_run_output_header(
-    base_url: Option<&str>,
+    base_url: &str,
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
+    assert_eq!(context.run.project_id, context.project.id);
+    assert_eq!(context.job.run_id, context.run.id);
     let name = check_run_name(&context.job.name);
     let mode = context.project.mode;
+    let visibility = context.project.visibility;
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
     let (title, fallback_summary) = match &context.job.lifecycle {
@@ -1616,7 +1674,7 @@ pub fn check_run_output_header(
             (title, summary)
         },
         database::queries::ci_runs::JobLifecycle::Reused { source_run_id, .. } => {
-            let summary = reuse_summary(base_url, *source_run_id);
+            let summary = reuse_summary(base_url, visibility, *source_run_id);
             match mode {
                 database::types::ProjectMode::Gate => (
                     format!("{name}: passed (reused)"),
@@ -1630,7 +1688,10 @@ pub fn check_run_output_header(
         },
         database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => (
             format!("{name}: skipped"),
-            format!("{} Run #{run_id} on `{ref_name}`.", skip_summary(base_url, *reason)),
+            format!(
+                "{} Run #{run_id} on `{ref_name}`.",
+                skip_summary(base_url, visibility, *reason),
+            ),
         ),
         database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => {
             let title = match mode {
@@ -4277,6 +4338,88 @@ mod tests {
     }
 
     #[test]
+    fn check_run_details_url_depends_on_project_visibility() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
+        let base_url = "https://ci.tailnet.ts.net/";
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let make_project = |visibility| database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            visibility,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            cache_name: None,
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
+            config_override_toml: None,
+            enabled: true,
+            managed_in_git: false,
+            hold_bot_pull_requests: false,
+            before_merge_check: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let make_run = |trigger| database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(42).unwrap(),
+            public_id: "01960000-0000-7000-8000-000000000042".parse().unwrap(),
+            project_id: database::types::ProjectId::try_from(1).unwrap(),
+            trigger,
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(sha).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            priority: database::types::ci::RunPriority::High,
+            lifecycle: database::queries::ci_runs::RunLifecycle::Pending,
+            activity: database::queries::ci_runs::RunActivity::starting_at(now),
+            version: database::types::PositiveBigint::try_from(1).unwrap(),
+            annotations_version: database::types::NonNegativeBigint::try_from(0).unwrap(),
+            root_flake_has_x86_64_linux_checks: None,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let public_project = make_project(database::types::ProjectVisibility::Public);
+        let private_project = make_project(database::types::ProjectVisibility::Private);
+        let pr_run = make_run(database::queries::ci_runs::RecordedRunTrigger::PullRequest {
+            sender: database::queries::ci_runs::RecordedPullRequestSender::Human,
+            pr_number: database::types::PositiveInteger::try_from(123).unwrap(),
+            base_sha: database::types::Commit::try_from("0".repeat(40)).unwrap(),
+        });
+        let push_run =
+            make_run(database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None });
+        let manual_run = make_run(database::queries::ci_runs::RecordedRunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        });
+
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &public_project, &pr_run),
+            "https://github.com/lorenzolfm/garimpo/pull/123",
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &public_project, &push_run),
+            format!("https://github.com/lorenzolfm/garimpo/commit/{sha}"),
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &public_project, &manual_run),
+            format!("https://github.com/lorenzolfm/garimpo/commit/{sha}"),
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &private_project, &pr_run),
+            "https://ci.tailnet.ts.net/runs/42",
+        );
+        assert_eq!(
+            crate::github::check_run_details_url(base_url, &private_project, &push_run),
+            "https://ci.tailnet.ts.net/runs/42",
+        );
+    }
+
+    #[test]
     fn shadow_mode_maps_every_terminal_lifecycle_to_neutral_conclusion() {
         let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
@@ -4603,14 +4746,14 @@ mod tests {
 
         for (lifecycle, gate_suffix, shadow_suffix, shadow_summary_part) in cases {
             let (gate_title, gate_summary) = crate::github::check_run_output_header(
-                Some("https://ci.example"),
+                "https://ci.example",
                 &make_context(database::types::ProjectMode::Gate, lifecycle.clone()),
             );
             assert!(gate_title.ends_with(gate_suffix), "gate title: {gate_title}");
             assert!(!gate_summary.contains("not gating"), "gate summary: {gate_summary}");
 
             let (shadow_title, shadow_summary) = crate::github::check_run_output_header(
-                Some("https://ci.example"),
+                "https://ci.example",
                 &make_context(database::types::ProjectMode::Shadow, lifecycle),
             );
             assert!(shadow_title.ends_with(shadow_suffix), "shadow title: {shadow_title}");
@@ -4620,7 +4763,7 @@ mod tests {
             );
         }
 
-        let skipped_replaced_ctx = make_context(
+        let mut skipped_replaced_ctx = make_context(
             database::types::ProjectMode::Gate,
             database::queries::ci_runs::JobLifecycle::Skipped {
                 reason: database::queries::ci_runs::SkipReason::Replaced(
@@ -4629,20 +4772,19 @@ mod tests {
                 finished_at: now,
             },
         );
-        let (_, private_skip_summary) = crate::github::check_run_output_header(
-            Some("https://ci.example"),
-            &skipped_replaced_ctx,
-        );
+        let (_, private_skip_summary) =
+            crate::github::check_run_output_header("https://ci.example", &skipped_replaced_ctx);
         assert_eq!(
             private_skip_summary,
             "Replaced by [run #99](https://ci.example/runs/99). Run #42 on `refs/heads/main`.",
         );
+        skipped_replaced_ctx.project.visibility = database::types::ProjectVisibility::Public;
         let (_, public_skip_summary) =
-            crate::github::check_run_output_header(None, &skipped_replaced_ctx);
+            crate::github::check_run_output_header("https://ci.example", &skipped_replaced_ctx);
         assert_eq!(public_skip_summary, "Replaced by run #99. Run #42 on `refs/heads/main`.");
         assert!(!public_skip_summary.contains("http"), "{public_skip_summary}");
 
-        let reused_ctx = make_context(
+        let mut reused_ctx = make_context(
             database::types::ProjectMode::Gate,
             database::queries::ci_runs::JobLifecycle::Reused {
                 source_run_id: database::types::RunId::try_from(88).unwrap(),
@@ -4650,13 +4792,15 @@ mod tests {
             },
         );
         let (_, private_reuse_summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &reused_ctx);
+            crate::github::check_run_output_header("https://ci.example", &reused_ctx);
         assert_eq!(
             private_reuse_summary,
             "Reused from [run #88](https://ci.example/runs/88), which passed on the same tree. \
              Run #42 on `refs/heads/main`.",
         );
-        let (_, public_reuse_summary) = crate::github::check_run_output_header(None, &reused_ctx);
+        reused_ctx.project.visibility = database::types::ProjectVisibility::Public;
+        let (_, public_reuse_summary) =
+            crate::github::check_run_output_header("https://ci.example", &reused_ctx);
         assert_eq!(
             public_reuse_summary,
             "Reused from run #88, which passed on the same tree. Run #42 on `refs/heads/main`.",
@@ -4687,7 +4831,7 @@ mod tests {
         );
         lost_ctx.job.lost_on_workers = Some(lost_workers.clone());
         let (lost_title, lost_text) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &lost_ctx);
+            crate::github::check_run_output_header("https://ci.example", &lost_ctx);
         assert!(lost_title.ends_with(": worker lost"), "lost title: {lost_title}");
         assert!(lost_text.contains("desktop"), "{lost_text}");
         assert!(lost_text.contains("ci-server"), "{lost_text}");
@@ -4706,7 +4850,7 @@ mod tests {
         );
         spoofed_infra_ctx.job.lost_on_workers = Some(lost_workers);
         let (infra_title, _) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &spoofed_infra_ctx);
+            crate::github::check_run_output_header("https://ci.example", &spoofed_infra_ctx);
         assert!(
             infra_title.ends_with(": infrastructure failure"),
             "infra title must not be spoofable by matching lost-lease summary: {infra_title}",
@@ -4725,13 +4869,13 @@ mod tests {
             );
             context.waits_for_deploy_worker = true;
             let (waiting_title, summary) =
-                crate::github::check_run_output_header(Some("https://ci.example"), &context);
+                crate::github::check_run_output_header("https://ci.example", &context);
             assert!(waiting_title.ends_with(title), "title: {waiting_title}");
             assert!(summary.contains("only a worker with the `deploy` label runs it"), "{summary}");
 
             context.wait_reason = Some("deploy-01 is paused by an operator".to_owned());
             let (waiting_title, summary_with_reason) =
-                crate::github::check_run_output_header(Some("https://ci.example"), &context);
+                crate::github::check_run_output_header("https://ci.example", &context);
             assert!(waiting_title.ends_with(title), "title: {waiting_title}");
             assert!(
                 summary_with_reason.contains("only a worker with the `deploy` label runs it"),
@@ -4753,7 +4897,7 @@ mod tests {
         queued_with_reason.wait_reason =
             Some("\x1b[31mwaiting for jobs build, lint\x1b[0m".to_owned());
         let (queued_title, queued_summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &queued_with_reason);
+            crate::github::check_run_output_header("https://ci.example", &queued_with_reason);
         assert!(queued_title.ends_with(": queued"), "{queued_title}");
         assert!(
             queued_summary.contains("Waiting: waiting for jobs build, lint."),
@@ -4763,7 +4907,7 @@ mod tests {
 
         queued_with_reason.run.lifecycle = database::queries::ci_runs::RunLifecycle::Held;
         let (held_title, held_summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &queued_with_reason);
+            crate::github::check_run_output_header("https://ci.example", &queued_with_reason);
         assert!(held_title.ends_with(": held, waits for a person"), "{held_title}");
         assert!(!held_summary.contains("Waiting:"), "{held_summary}");
 
@@ -4783,23 +4927,19 @@ mod tests {
         .unwrap();
         retried.job.attempt = database::types::NonNegativeSmallint::try_from(2).unwrap();
         retried.job.max_attempts = database::types::ci::MaxAttempts::try_new(3).unwrap();
-        let (title, _) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &retried);
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
         assert!(title.ends_with("(attempt 2/3)"));
         retried.job.spec_json =
             database::types::ci::JobSpecJson::parse_str(r#"{"ci_toml_step":"flake-check"}"#)
                 .unwrap();
-        let (title, _) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &retried);
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
         assert!(title.ends_with("(attempt 2/3)"), "title: {title}");
         retried.job.attempt = database::types::NonNegativeSmallint::try_from(1).unwrap();
-        let (title, _) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &retried);
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
         assert!(!title.contains("attempt"), "title: {title}");
         retried.job.attempt = database::types::NonNegativeSmallint::try_from(2).unwrap();
         retried.job.automatic_retries = Some(1.try_into().unwrap());
-        let (title, _) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &retried);
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
         assert!(title.ends_with("(attempt 2/3)"), "title: {title}");
 
         let ansi_only =
@@ -4813,7 +4953,7 @@ mod tests {
             summary_markdown: Some(ansi_only),
         };
         let (_, gate_ansi_summary) = crate::github::check_run_output_header(
-            Some("https://ci.example"),
+            "https://ci.example",
             &make_context(database::types::ProjectMode::Gate, ansi_only_lifecycle.clone()),
         );
         assert!(
@@ -4821,7 +4961,7 @@ mod tests {
             "expected gate fallback summary, got: {gate_ansi_summary}"
         );
         let (_, shadow_ansi_summary) = crate::github::check_run_output_header(
-            Some("https://ci.example"),
+            "https://ci.example",
             &make_context(database::types::ProjectMode::Shadow, ansi_only_lifecycle),
         );
         assert!(
@@ -4870,7 +5010,7 @@ mod tests {
         };
         junit_ctx.test_report_json = Some(serde_json::to_value(&junit_report).unwrap());
         let (junit_title, junit_summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &junit_ctx);
+            crate::github::check_run_output_header("https://ci.example", &junit_ctx);
         assert!(junit_title.ends_with(": 13 failed, 5 passed"), "title: {junit_title}");
         assert!(
             junit_summary.contains("Tests: 5 passed, 12 failed, 1 errored, 2 skipped"),
@@ -4994,7 +5134,7 @@ mod tests {
             earlier_attempts: database::queries::retries::EarlierAttempts::new(),
         };
         let (title, summary, text) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
         assert!(summary.contains("1 timed out"));
         let table = text.expect("terminal run includes table");
@@ -5026,7 +5166,7 @@ mod tests {
             },
         ));
         let (_, summary, text) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert!(summary.contains("1 allowed failure, 1 skipped"));
         assert!(!summary.contains("all 1"));
         let table = text.unwrap();
@@ -5050,29 +5190,34 @@ mod tests {
             ),
             finished_at: now,
         };
-        let (_, _, text) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+        let (_, _, text) = crate::github::run_check_run_output("https://ci.example", &context);
         assert!(text.unwrap().contains("Replaced by [run #42](https://ci.example/runs/42)."));
-        let (_, _, public_text) = crate::github::run_check_run_output(None, &context);
+        context.project.visibility = database::types::ProjectVisibility::Public;
+        let (_, _, public_text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
         let public_table = public_text.unwrap();
         assert!(public_table.contains("`skipped` | Replaced by run #42. |"), "{public_table}");
         assert!(!public_table.contains("https://ci.example"), "{public_table}");
+        context.project.visibility = database::types::ProjectVisibility::Private;
 
         context.jobs[2].lifecycle = database::queries::ci_runs::JobLifecycle::Reused {
             source_run_id: database::types::RunId::try_from(41).unwrap(),
             finished_at: now,
         };
         let (_, summary, text) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert!(summary.contains("1 allowed failure, 1 reused"), "{summary}");
         let table = text.unwrap();
         let row = "`reused` | Reused from [run #41](https://ci.example/runs/41), which passed";
         assert!(table.contains(row), "{table}");
-        let (_, _, public_text) = crate::github::run_check_run_output(None, &context);
+        context.project.visibility = database::types::ProjectVisibility::Public;
+        let (_, _, public_text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
         let public_table = public_text.unwrap();
         let public_row = "`reused` | Reused from run #41, which passed on the same tree. |";
         assert!(public_table.contains(public_row), "{public_table}");
         assert!(!public_table.contains("https://ci.example"), "{public_table}");
+        context.project.visibility = database::types::ProjectVisibility::Private;
         assert_eq!(
             crate::github::conclusion_for_job(
                 context.project.mode,
@@ -5102,20 +5247,19 @@ mod tests {
         ] {
             context.run.lifecycle = lifecycle;
             let (title, summary, _) =
-                crate::github::run_check_run_output(Some("https://ci.example"), &context);
+                crate::github::run_check_run_output("https://ci.example", &context);
             assert_eq!(title, expected_title);
             assert!(summary.ends_with(" Step `deploy` waits for a deploy worker."), "{summary}");
         }
         context.deploy_waits.insert(context.jobs[3].id);
-        let (_, summary, _) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+        let (_, summary, _) = crate::github::run_check_run_output("https://ci.example", &context);
         assert!(summary.ends_with(" Steps `publish`, `deploy` wait for a deploy worker."));
 
         context.deploy_waits.clear();
         context.run.lifecycle = database::queries::ci_runs::RunLifecycle::Pending;
         context.wait_reasons.insert(context.jobs[3].id, "waiting for job build".to_owned());
         let (_, single_wait_summary, _) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert!(
             single_wait_summary.contains("Step `publish` waits: waiting for job build."),
             "{single_wait_summary}",
@@ -5123,7 +5267,7 @@ mod tests {
 
         context.wait_reasons.insert(context.jobs[4].id, "nix-builder-01 is draining".to_owned());
         let (_, multi_wait_summary, _) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert!(
             multi_wait_summary.contains(
                 "Waiting: `publish`: waiting for job build; `deploy`: nix-builder-01 is draining."
@@ -5133,7 +5277,7 @@ mod tests {
 
         context.wait_reasons.insert(context.jobs[4].id, "waiting for job build".to_owned());
         let (_, shared_wait_summary, _) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert!(
             shared_wait_summary.contains("Waiting: `publish`, `deploy`: waiting for job build."),
             "{shared_wait_summary}",
@@ -5141,7 +5285,7 @@ mod tests {
 
         context.run.lifecycle = database::queries::ci_runs::RunLifecycle::Held;
         let (held_title, held_summary, _) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &context);
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert_eq!(held_title, "garimpo / all: held, waits for a person");
         assert!(!held_summary.contains("Waiting: `publish`"), "{held_summary}");
     }
@@ -5277,7 +5421,7 @@ mod tests {
             earlier_attempts: auto_earlier.clone(),
         };
         let (title, summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &auto_ctx);
+            crate::github::check_run_output_header("https://ci.example", &auto_ctx);
         assert_eq!(title, "garimpo / build-step: passed (attempt 2/2)");
         assert!(summary.contains("all green"), "{summary}");
         assert!(summary.contains("Earlier attempts:"), "{summary}");
@@ -5321,7 +5465,7 @@ mod tests {
             earlier_attempts: manual_earlier.clone(),
         };
         let (manual_title, manual_summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &manual_ctx);
+            crate::github::check_run_output_header("https://ci.example", &manual_ctx);
         assert_eq!(manual_title, "garimpo / lint-step: in progress (attempt 2/2)");
         assert!(
             manual_summary.contains("- Attempt 1 on `worker-b` (code, manual retry)"),
@@ -5380,7 +5524,7 @@ mod tests {
             })
             .collect();
         let (_, bounded_summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &huge_ctx);
+            crate::github::check_run_output_header("https://ci.example", &huge_ctx);
         assert!(bounded_summary.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
         assert!(bounded_summary.contains("all green"));
         assert!(bounded_summary.contains("- Attempt 100 on"));
@@ -5399,7 +5543,7 @@ mod tests {
             ),
         };
         let (_, long_summary) =
-            crate::github::check_run_output_header(Some("https://ci.example"), &huge_ctx);
+            crate::github::check_run_output_header("https://ci.example", &huge_ctx);
         assert!(long_summary.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
         assert!(long_summary.starts_with("éé"));
         assert!(long_summary.ends_with("`The worker stopped this step before it ended.`"));
@@ -5415,8 +5559,7 @@ mod tests {
             wait_reasons: std::collections::BTreeMap::new(),
             earlier_attempts: earlier_map,
         };
-        let (_, _, table) =
-            crate::github::run_check_run_output(Some("https://ci.example"), &run_ctx);
+        let (_, _, table) = crate::github::run_check_run_output("https://ci.example", &run_ctx);
         let table = table.expect("terminal run includes table");
         assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
         assert!(
