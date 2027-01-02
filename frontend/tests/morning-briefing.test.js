@@ -725,6 +725,10 @@ describe("loadMorningBriefing parallel partial-failure isolation and auth", () =
 });
 
 describe("MorningBriefingCards SSR", () => {
+  const CARD_LINK_TARGET_SIZE_PATTERN =
+    '<a[^>]*class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\bmin-h-11\\b[^"]*\\bpx-2\\b[^"]*' +
+    '-mx-2[^"]*\\bpy-1\\.5\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>';
+
   it("renders all signal groups with one-click detail links and non-live badges", () => {
     const data = briefing.deriveMorningBriefing(
       makeSources({
@@ -773,13 +777,10 @@ describe("MorningBriefingCards SSR", () => {
     assert.equal(statusRegions.length, 1);
     assert.match(body, /<span role="status" class="sr-only">\s*<\/span>/);
 
-    const targetSizePattern =
-      '<a[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*' +
-      '\\bsm:min-h-9\\b[^"]*"[^>]*>';
     for (const label of ["Machines", "All runs", "Projects", "All insights", "Schedule"]) {
       assert.match(
         body,
-        new RegExp(`${targetSizePattern}${label}</a>`),
+        new RegExp(`${CARD_LINK_TARGET_SIZE_PATTERN}${label}</a>`),
         `expected 44px mobile / 36px desktop target height classes on card link "${label}"`,
       );
     }
@@ -797,13 +798,10 @@ describe("MorningBriefingCards SSR", () => {
       props: { state: { kind: "ready", briefing: data }, retrying: true, onRetry: () => {} },
     });
 
-    const targetSizePattern =
-      '<a[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*' +
-      '\\bsm:min-h-9\\b[^"]*"[^>]*>';
     for (const label of ["Pair a machine", "Inspect recent runs", "Register a project"]) {
       assert.match(
         body,
-        new RegExp(`${targetSizePattern}${label}</a>`),
+        new RegExp(`${CARD_LINK_TARGET_SIZE_PATTERN}${label}</a>`),
         `expected 44px mobile / 36px desktop target height classes on empty-state link "${label}"`,
       );
     }
@@ -1208,8 +1206,10 @@ describe("MorningBriefingCards SSR", () => {
     ];
 
     const headerRowPattern = new RegExp(
-      '<div class="flex items-center justify-between gap-3">[\\s\\S]*?CI insights[\\s\\S]*?' +
-        '<a[^>]*href="/inbox\\?kind=insight"[^>]*class="[^"]*\\bmin-h-11\\b[^"]*' +
+      '<div class="flex items-center justify-between gap-3">\\s*' +
+        "<div[^>]*>(?:(?!</div>)[\\s\\S])*?<h2[^>]*>\\s*CI insights\\s*</h2>\\s*</div>\\s*" +
+        '<a[^>]*href="/inbox\\?kind=insight"[^>]*' +
+        'class="(?!(?:[^"]*\\s)?min-h-9(?:\\s|"))[^"]*\\bmin-h-11\\b[^"]*' +
         '\\bsm:min-h-9\\b[^"]*"[^>]*>All insights</a>\\s*</div>',
     );
 
@@ -1225,16 +1225,33 @@ describe("MorningBriefingCards SSR", () => {
       assert.doesNotMatch(clean, /<h3[^>]*>\s*Open Insights\s*<\/h3>/);
     }
 
+    const errorData = briefing.deriveMorningBriefing(
+      makeSources({
+        insights: { status: "error", problem: "Insights unavailable." },
+      }),
+      NOW_ISO,
+    );
+    const { body: errorBody } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: errorData }, onRetry: () => {} },
+    });
+    const cleanErrorBody = errorBody.replace(/<!--[^>]*-->/g, "");
+    assert.match(
+      cleanErrorBody,
+      headerRowPattern,
+      "expected CI insights header row with All insights link when insights fail to load",
+    );
+    assert.doesNotMatch(cleanErrorBody, /\bsm:grid-cols-2\b/);
+    assert.doesNotMatch(cleanErrorBody, /<h3[^>]*>\s*Open Insights\s*<\/h3>/);
+    assert.match(cleanErrorBody, /Insights unavailable\./);
+    assert.match(cleanErrorBody, /aria-label="Retry loading insights"/);
+
     const emptyData = briefing.deriveMorningBriefing(makeSources(), NOW_ISO);
     const { body: emptyBody } = render(cardsComponent, {
       props: { state: { kind: "ready", briefing: emptyData } },
     });
-    const targetSizePattern =
-      '<a[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*' +
-      '\\bsm:min-h-9\\b[^"]*"[^>]*>';
     assert.match(
       emptyBody,
-      new RegExp(`${targetSizePattern}Book a window</a>`),
+      new RegExp(`${CARD_LINK_TARGET_SIZE_PATTERN}Book a window</a>`),
       'expected 44px mobile / 36px desktop target classes on empty-state link "Book a window"',
     );
 
