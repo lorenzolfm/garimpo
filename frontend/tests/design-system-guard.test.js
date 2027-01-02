@@ -31,6 +31,7 @@ const TAILWIND_PALETTE_CLASS_PATTERN = new RegExp(
 
 const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
 const RAW_DIALOG_PATTERN = /<(dialog)(?=[\s/>]|$)/g;
+const RAW_TABLE_PATTERN = /<(table)(?=[\s/>]|$)/g;
 const BACKDROP_CANVAS_PATTERN = /(?:^|[\s"'`{:!])(backdrop:bg-canvas\/[\w./[\]-]*)/g;
 const COPY_BUTTON_TAG_PATTERN = /<CopyButton\b([\s\S]*?)\/>/g;
 const SELECT_INPUT_TAG_PATTERN = /<SelectInput\b(?:=>|\S >=?\s|[^>])*>/g;
@@ -556,6 +557,42 @@ describe("design system token and primitive guard", () => {
       [],
       "backdrop:bg-canvas/ classes are forbidden outside src/lib/components/ui/ " +
         `(use OverlaySurface with bg-surface-overlay instead):\n${backdropViolations.join("\n")}`,
+    );
+  });
+
+  it("blocks raw <table> elements outside src/lib/components/ui/", async () => {
+    const sample = [
+      '<table class="w-full">',
+      "<table",
+      '  class="border-collapse"',
+      "></table>",
+      "<table-row></table-row>",
+      '<DataTable variant="embedded" caption="Metrics" columns={[{ label: "Name" }]} />',
+    ].join("\n");
+
+    assert.deepEqual(findMatchesByLine("sample.svelte", sample, RAW_TABLE_PATTERN), [
+      "sample.svelte:1: table",
+      "sample.svelte:2: table",
+    ]);
+
+    const files = await listSourceFiles(SRC_DIR);
+    /** @type {string[]} */
+    const tableViolations = [];
+
+    for (const file of files) {
+      const relative = path.relative(SRC_DIR, file).split(path.sep).join("/");
+      if (!relative.endsWith(".svelte") || relative.startsWith(UI_PRIMITIVES_PREFIX)) {
+        continue;
+      }
+      const content = await readFile(file, "utf8");
+      tableViolations.push(...findMatchesByLine(relative, content, RAW_TABLE_PATTERN));
+    }
+
+    assert.deepEqual(
+      tableViolations,
+      [],
+      "Raw <table> elements are forbidden outside src/lib/components/ui/ " +
+        `(use DataTable instead):\n${tableViolations.join("\n")}`,
     );
   });
 });

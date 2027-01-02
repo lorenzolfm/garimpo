@@ -103,13 +103,17 @@ describe("markdown GFM tables and safe links", () => {
     assert.deepEqual(markdownLib.parseInline(dense), [{ type: "text", text: dense }]);
   });
 
-  it("renders GFM tables and safe links without raw HTML in MarkdownSummary", () => {
+  it("renders GFM tables via DataTable and safe links without raw HTML in MarkdownSummary", () => {
     const { body } = render(MarkdownSummary, {
       props: {
         content: [
-          "| Suite | Pass |",
-          "| --- | ---: |",
-          "| `unit` | 100% |",
+          "| `Suite` | **Status** | [Pass](https://pass.example.com) |",
+          "| --- | :---: | ---: |",
+          "| `unit` | ok | 100% |",
+          "",
+          "```rust",
+          "fn main() {}",
+          "```",
           "",
           "Open [preview](https://preview.example.com) and " +
             "<script>alert(1)</script> [evil](data:text/html,1).",
@@ -117,29 +121,55 @@ describe("markdown GFM tables and safe links", () => {
         embedded: true,
       },
     });
+    assert.doesNotMatch(body, /\bsurface-card\b/);
+    assert.match(body, /class="[^"]*\bdata-table-frame\b[^"]*"/);
     assert.match(
       body,
       new RegExp(
         '<div[^>]*role="region"[^>]*aria-label="Summary table"[^>]*' +
-          'class="peer relative overflow-x-auto ' +
-          '[^"]*\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>' +
-          '\\s*<div class="w-fit min-w-full">[^]*?<table',
+          'class="[^"]*\\boverflow-x-auto\\b[^"]*\\bscroll-p-1\\b[^"]*' +
+          '\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>' +
+          "\\s*<table",
       ),
     );
     assert.doesNotMatch(body, /\btabindex=/, "a region that doesn't overflow is no tab stop");
+    assert.match(
+      body,
+      new RegExp(
+        '<div[^>]*role="region"[^>]*aria-label="rust code block"[^>]*' +
+          'class="peer relative overflow-x-auto scroll-p-1[^"]*' +
+          '\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>' +
+          '\\s*<div class="w-fit min-w-full">[^]*?<pre',
+      ),
+    );
     assert.match(body, /data-scroll-fade="start" data-visible="false"/);
     assert.match(body, /data-scroll-fade="end" data-visible="false"/);
     assert.match(
       body,
       /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Summary table\s*<\/caption>/,
     );
-    assert.match(body, /<th[^>]*scope="col"[^>]*>[\s\S]*Suite/);
+    const cleanBody = body.replace(/<!--[\s\S]*?-->/g, "");
+    assert.doesNotMatch(cleanBody, /<thead[^>]*class="[^"]*\buppercase\b[^"]*"/);
+    assert.match(cleanBody, /<th[^>]*scope="col"[^>]*><code[^>]*>Suite<\/code><\/th>/);
+    assert.match(
+      cleanBody,
+      /<th[^>]*scope="col"[^>]*class="[^"]*\btext-center\b[^"]*"[^>]*><strong[^>]*>Status/,
+    );
+    assert.match(
+      cleanBody,
+      new RegExp(
+        '<th[^>]*scope="col"[^>]*class="[^"]*\\btext-right\\b[^"]*"[^>]*>' +
+          '<a[^>]*href="https://pass\\.example\\.com/"',
+      ),
+    );
+    assert.match(cleanBody, /<td[^>]*class="[^"]*\btext-center\b[^"]*"[^>]*>\s*ok\s*<\/td>/);
     assert.match(body, /text-right tabular-nums/);
     assert.match(
       body,
       new RegExp(
         '<a[^>]*href="https://preview\\.example\\.com/"[^>]*target="_blank"[^>]*' +
-          'rel="noopener noreferrer"[^>]*class="relative [^"]*"[^>]*>[\\s\\S]*preview[\\s\\S]*' +
+          'rel="noopener noreferrer"[^>]*class="[^"]*\\bscroll-m-1\\b[^"]*' +
+          '\\bfocus-visible:outline-offset-0\\b[^"]*"[^>]*>[\\s\\S]*preview[\\s\\S]*' +
           '<span[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*> \\(opens in new tab\\)<\\/span><\\/a>',
       ),
     );
@@ -158,6 +188,15 @@ describe("markdown GFM tables and safe links", () => {
       customCaptionBody,
       /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Unit Coverage\s*<\/caption>/,
     );
+
+    const edgeCaseBody = render(MarkdownSummary, {
+      props: {
+        content: "| | Now | After |\n| --- | :---: | ---: |\n| short |",
+        embedded: true,
+      },
+    }).body;
+    assert.equal((edgeCaseBody.match(/<th\b/g) ?? []).length, 3);
+    assert.equal((edgeCaseBody.match(/<td\b/g) ?? []).length, 3);
   });
 
   it("gives each table and code block a distinct label", () => {

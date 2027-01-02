@@ -39,7 +39,8 @@
     tabindex={canScroll ? 0 : undefined}
     role="region"
     aria-label={label}
-    class="peer relative overflow-x-auto rounded-[inherit] focus-visible:-outline-offset-2"
+    class="peer relative overflow-x-auto scroll-p-1 rounded-[inherit]
+           focus-visible:-outline-offset-2"
   >
     <div bind:this={contentEl} class="w-fit min-w-full">
       {@render children()}

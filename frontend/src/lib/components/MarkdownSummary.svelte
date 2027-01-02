@@ -1,6 +1,12 @@
 <script lang="ts">
   import MarkdownScrollRegion from "$lib/components/MarkdownScrollRegion.svelte";
+  import DataTable, {
+    type DataTableColumn,
+    type DataTableColumns,
+  } from "$lib/components/ui/DataTable.svelte";
+  import { assertInvariant } from "$lib/invariant";
   import {
+    inlineText,
     labelRegions,
     parseMarkdown,
     type MarkdownInline,
@@ -29,6 +35,19 @@
     }
     return "text-left";
   }
+
+  function tableColumns(
+    headers: MarkdownInline[][],
+    alignments: TableAlignment[],
+  ): DataTableColumns {
+    const [firstHeader, ...restHeaders] = headers;
+    assertInvariant(firstHeader !== undefined, "markdown table must have at least one column");
+    const toColumn = (header: MarkdownInline[], index: number): DataTableColumn => ({
+      label: inlineText(header) || `Column ${index + 1}`,
+      align: alignments[index] ?? "left",
+    });
+    return [toColumn(firstHeader, 0), ...restHeaders.map((header, i) => toColumn(header, i + 1))];
+  }
 </script>
 
 {#snippet renderLeaf(node: MarkdownStrongChild)}
@@ -48,8 +67,8 @@
         href={node.href}
         target="_blank"
         rel="noopener noreferrer"
-        class="relative text-fg-primary underline underline-offset-2
-               hover:decoration-2"
+        class="relative scroll-m-1 rounded-xs text-fg-primary underline underline-offset-2
+               hover:decoration-2 focus-visible:outline-offset-0"
         >{#each node.children as child, childIdx (childIdx)}{@render renderLeaf(child)}{/each}<span
           class="sr-only">{" (opens in new tab)"}</span
         ></a
@@ -105,35 +124,32 @@
         {/each}
       </ul>
     {:else if block.type === "table"}
-      <MarkdownScrollRegion label={block.label}>
-        <table class="w-full border-collapse text-xs">
-          <caption class="sr-only">{block.label}</caption>
-          <thead>
-            <tr class="border-b border-border-subtle bg-surface-header/70">
-              {#each block.headers as header, colIdx (colIdx)}
-                <th
-                  scope="col"
-                  class={`px-3 py-2 font-mono text-[11px] font-medium text-fg-muted
-                          ${alignClass(block.alignments[colIdx])}`}
-                >
-                  {@render renderInline(header)}
-                </th>
-              {/each}
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border-subtle">
-            {#each block.rows as row, rowIdx (rowIdx)}
-              <tr class="hover:bg-surface-elevated/50">
-                {#each row as cell, colIdx (colIdx)}
-                  <td class={`px-3 py-2 text-fg-primary ${alignClass(block.alignments[colIdx])}`}>
-                    {@render renderInline(cell)}
-                  </td>
-                {/each}
-              </tr>
+      <DataTable
+        variant="embedded"
+        density="compact"
+        preserveHeaderCase={true}
+        caption={block.label}
+        columns={tableColumns(block.headers, block.alignments)}
+        class="rounded-md border border-border-subtle bg-canvas/70"
+      >
+        {#snippet headerCell(_column, colIdx)}
+          {@render renderInline(block.headers[colIdx])}
+        {/snippet}
+        {#each block.rows as row, rowIdx (rowIdx)}
+          <tr class="hover:bg-surface-elevated/50">
+            {#each block.headers as _header, colIdx (colIdx)}
+              {@const cell = row[colIdx]}
+              <td
+                class={`px-4 py-2 text-xs text-fg-primary ${alignClass(block.alignments[colIdx])}`}
+              >
+                {#if cell}
+                  {@render renderInline(cell)}
+                {/if}
+              </td>
             {/each}
-          </tbody>
-        </table>
-      </MarkdownScrollRegion>
+          </tr>
+        {/each}
+      </DataTable>
     {:else if block.type === "code_block"}
       <MarkdownScrollRegion label={block.label}>
         <pre

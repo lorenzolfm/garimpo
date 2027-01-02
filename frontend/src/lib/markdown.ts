@@ -433,7 +433,7 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
   return blocks;
 }
 
-function inlineText(nodes: MarkdownInline[]): string {
+export function inlineText(nodes: MarkdownInline[]): string {
   return nodes
     .flatMap((node) => (node.type === "strong" || node.type === "link" ? node.children : [node]))
     .map((leaf) => leaf.text)
