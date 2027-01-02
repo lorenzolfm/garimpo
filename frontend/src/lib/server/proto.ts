@@ -129,7 +129,16 @@ export function requireProjectMode(mode: ProjectMode): ProjectModeName {
 export function projectVisibility(
   visibility: ProjectVisibility | undefined,
 ): ProjectVisibilityName {
-  return visibility === ProjectVisibility.PUBLIC ? "public" : "private";
+  switch (visibility) {
+    case ProjectVisibility.PUBLIC:
+      return "public";
+    case ProjectVisibility.PRIVATE:
+    case ProjectVisibility.UNSPECIFIED:
+    case undefined:
+      return "private";
+    default:
+      throw new Error(`unexpected ProjectVisibility enum value: ${String(visibility)}`);
+  }
 }
 
 export function requireProjectVisibility(visibility: ProjectVisibility): ProjectVisibilityName {

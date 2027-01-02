@@ -31,18 +31,21 @@
     projectControls?.projects.find((project) => project.slug === projectControls?.selectedSlug),
   );
 
-  const shareableSummary = $derived(
-    data.state.kind === "ready" && selectedProject
-      ? formatPerformanceShareSummary({
-          project: selectedProject,
-          windowDays: data.windowDays,
-          totalRuns: data.state.performance.summary.totalRuns,
-          runP50Seconds: data.state.performance.summary.runP50Seconds,
-          runP95Seconds: data.state.performance.summary.runP95Seconds,
-          queueWaitP50Seconds: data.state.performance.summary.queueWaitP50Seconds,
-        })
-      : null,
-  );
+  const shareablePerformance = $derived.by(() => {
+    if (data.state.kind !== "ready") {
+      return null;
+    }
+    const { project, summary } = data.state.performance;
+    const text = formatPerformanceShareSummary({
+      project,
+      windowDays: data.windowDays,
+      totalRuns: summary.totalRuns,
+      runP50Seconds: summary.runP50Seconds,
+      runP95Seconds: summary.runP95Seconds,
+      queueWaitP50Seconds: summary.queueWaitP50Seconds,
+    });
+    return text === null ? null : { repository: project.repository, summary: text };
+  });
 
   function toHostState(
     pageState: PerformancePageState,
@@ -166,16 +169,18 @@
 
             {@render windowButtons()}
 
-            {#if shareableSummary && selectedProject}
+            {#if shareablePerformance}
               <CopyButton
-                value={shareableSummary}
+                value={shareablePerformance.summary}
                 label="Copy shareable summary"
                 ariaLabels={{
-                  idle: `Copy shareable summary for ${selectedProject.repository} performance`,
-                  copied: `Copied shareable summary for ${selectedProject.repository} performance`,
+                  idle: `Copy shareable summary for ${shareablePerformance.repository} performance`,
+                  copied:
+                    `Copied shareable summary for ${shareablePerformance.repository} ` +
+                    "performance",
                   failed:
                     "Copy failed for shareable summary for " +
-                    `${selectedProject.repository} performance`,
+                    `${shareablePerformance.repository} performance`,
                 }}
                 statusMessage="Copied shareable summary"
                 variant="secondary"

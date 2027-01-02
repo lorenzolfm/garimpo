@@ -327,12 +327,24 @@ describe("shareSummary unit formatting", () => {
     );
   });
 
-  it("returns null for invalid performance windows, zero runs, or missing latencies", () => {
-    for (const totalRuns of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+  it("returns null for invalid performance windows, runs, or latencies", () => {
+    for (const totalRuns of [
+      0,
+      -1,
+      1.5,
+      0xffff_ffff + 1,
+      1e21,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
       assert.equal(performanceSummary({ totalRuns }), null, `totalRuns ${String(totalRuns)}`);
     }
-    for (const windowDays of [0, -7, 7.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      assert.equal(performanceSummary({ windowDays }), null, `windowDays ${String(windowDays)}`);
+    for (const windowDays of [0, -7, 3, 7.5, 365, 1e25, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.equal(
+        performanceSummary({ windowDays: /** @type {any} */ (windowDays) }),
+        null,
+        `windowDays ${String(windowDays)}`,
+      );
     }
     assert.equal(
       performanceSummary({
@@ -347,6 +359,21 @@ describe("shareSummary unit formatting", () => {
         runP50Seconds: Number.NaN,
         runP95Seconds: Number.POSITIVE_INFINITY,
         queueWaitP50Seconds: -1,
+      }),
+      null,
+    );
+    assert.equal(
+      performanceSummary({
+        runP50Seconds: 1e25,
+        runP95Seconds: null,
+        queueWaitP50Seconds: null,
+      }),
+      null,
+    );
+    assert.equal(
+      performanceSummary({
+        runP50Seconds: 420,
+        runP95Seconds: 120,
       }),
       null,
     );
@@ -530,6 +557,16 @@ describe("shareSummary SSR rendering", () => {
       props: { data: samplePerformancePageData("private") },
     }).body;
     assert.doesNotMatch(privateHtml, /Copy shareable summary/);
+
+    const stalePublicListData = samplePerformancePageData("public");
+    stalePublicListData.state.performance.project = {
+      ...stalePublicListData.state.performance.project,
+      visibility: "private",
+    };
+    const stalePublicListHtml = render(performancePage, {
+      props: { data: stalePublicListData },
+    }).body;
+    assert.doesNotMatch(stalePublicListHtml, /Copy shareable summary/);
 
     const zeroRunsHtml = render(performancePage, {
       props: { data: samplePerformancePageData("public", { totalRuns: 0 }) },
