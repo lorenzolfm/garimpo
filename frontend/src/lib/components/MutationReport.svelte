@@ -111,7 +111,12 @@
   }
 </script>
 
-{#snippet exclusionSnippetPanel(exclusion: ExclusionHelperView, emphasize: boolean)}
+{#snippet exclusionSnippetPanel(
+  exclusion: ExclusionHelperView,
+  emphasize: boolean,
+  clusterLabel = "",
+)}
+  {@const regionTarget = clusterLabel.trim()}
   <div
     class={emphasize
       ? "space-y-2 rounded-control border border-status-warning-border bg-surface p-3"
@@ -125,9 +130,17 @@
         {exclusion.excludeRe}
       </code>
     </div>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <pre
+      tabindex="0"
+      role="region"
+      aria-label={regionTarget
+        ? `.cargo/mutants.toml exclusion preview for ${regionTarget}`
+        : ".cargo/mutants.toml exclusion preview"}
       class="overflow-x-auto rounded-control border border-border-subtle bg-canvas p-2 font-mono
-             text-xs text-fg-secondary"><code>{exclusion.mutantsTomlSnippet}</code></pre>
+             text-xs text-fg-secondary focus-visible:-outline-offset-2"><code
+        >{exclusion.mutantsTomlSnippet}</code
+      ></pre>
   </div>
 {/snippet}
 
@@ -166,12 +179,12 @@
           >
             {cluster.packageName}
           </span>
-          <span class="font-mono text-xs font-semibold text-fg-primary">
+          <span class="font-mono text-xs font-semibold text-fg-primary tabular-nums">
             {cluster.survivorCount}
             {cluster.survivorCount === 1 ? "survivor" : "survivors"}
           </span>
           {#if cluster.newlyMissedCount > 0}
-            <span class="font-mono text-xs text-status-warning-text">
+            <span class="font-mono text-xs text-status-warning-text tabular-nums">
               {cluster.newlyMissedCount} new
             </span>
           {/if}
@@ -236,20 +249,31 @@
     </div>
 
     {#if previewDiff}
+      {@const previewTarget = clusterLabel.trim()}
       <div class="space-y-1">
         <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
           Sample diff preview
         </div>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
+          tabindex="0"
+          role="region"
+          aria-label={previewTarget
+            ? `Sample diff preview for ${previewTarget}`
+            : "Sample diff preview"}
           class="max-h-40 overflow-auto rounded-control border border-border-subtle bg-canvas p-2.5
-                 font-mono text-xs text-fg-secondary"><code>{previewDiff}</code></pre>
+                 font-mono text-xs text-fg-secondary focus-visible:-outline-offset-2"><code
+            >{previewDiff}</code
+          ></pre>
       </div>
     {/if}
 
     <details class="min-w-0 rounded-control border border-border-subtle bg-canvas/60">
       <summary
-        class="cursor-pointer select-none px-3 py-2 font-mono text-xs font-medium text-fg-secondary
-               transition-colors hover:text-fg-primary"
+        class="flex min-h-11 cursor-pointer items-center px-3 py-2 font-mono text-xs font-medium
+               text-fg-secondary transition-colors select-none hover:text-fg-primary
+               focus-visible:outline-2 focus-visible:-outline-offset-2
+               focus-visible:outline-fg-primary sm:min-h-9"
       >
         {#if cluster.mutants.length > 0}
           Inspect {cluster.mutants.length}
@@ -285,9 +309,15 @@
               </span>
             </div>
             {#if mutant.diff}
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
               <pre
+                tabindex="0"
+                role="region"
+                aria-label={`Mutant diff for ${mutantLocation}`}
                 class="overflow-x-auto rounded-control border border-border-subtle bg-canvas p-2
-                       font-mono text-xs text-fg-secondary"><code>{mutant.diff}</code></pre>
+                       font-mono text-xs text-fg-secondary focus-visible:-outline-offset-2"><code
+                  >{mutant.diff}</code
+                ></pre>
             {:else}
               <p class="text-xs text-fg-secondary">Diff unavailable.</p>
             {/if}
@@ -314,12 +344,12 @@
           </div>
         {/each}
         {#if cluster.mutants.length < cluster.survivorCount}
-          <p class="font-mono text-xs text-fg-secondary">
+          <p class="font-mono text-xs text-fg-secondary tabular-nums">
             Showing {cluster.mutants.length} of {cluster.survivorCount} survivors in this cluster.
           </p>
         {/if}
         {#if cluster.exclusion}
-          {@render exclusionSnippetPanel(cluster.exclusion, cosmeticBucket)}
+          {@render exclusionSnippetPanel(cluster.exclusion, cosmeticBucket, clusterLabel)}
         {/if}
       </div>
     </details>
@@ -351,7 +381,8 @@
       {/if}
       {#if projectPage}
         <a
-          class="text-fg-primary underline underline-offset-2 hover:decoration-2"
+          class="inline-flex min-h-11 items-center text-fg-primary underline underline-offset-2
+                 hover:decoration-2 sm:min-h-0"
           href={`/runs/${report.runId}?mutants=${report.jobId}#mutants-${report.jobId}`}
         >
           Run #{report.runId}
@@ -379,12 +410,12 @@
   {#if details && clustered && filtered}
     {@const surviving = clustered.actionableCount + clustered.cosmeticCount}
     {@const tested = details.caught + details.missed + details.timeout + details.unviable}
-    <p class="font-mono text-fg-primary">{tested} / {details.total ?? "?"} tested</p>
+    <p class="font-mono text-fg-primary tabular-nums">{tested} / {details.total ?? "?"} tested</p>
     <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4">
       {#each metrics as metric}
         <div class="rounded-control border border-border-subtle bg-surface p-3">
           <dt class="capitalize text-fg-secondary">{metric}</dt>
-          <dd class="font-mono text-lg text-fg-primary">
+          <dd class="font-mono text-lg text-fg-primary tabular-nums">
             {details[metric]}
           </dd>
         </div>
@@ -396,14 +427,15 @@
           Surviving mutant clusters
         </svelte:element>
         {#if surviving > 0}
-          <span class="font-mono text-xs text-fg-secondary">
+          <span class="font-mono text-xs text-fg-secondary tabular-nums">
             {clustered.actionableCount} actionable · {clustered.cosmeticCount} likely cosmetic
           </span>
         {/if}
       </div>
       {#if details.previousRunId !== undefined}
         <a
-          class="text-fg-primary underline underline-offset-2 hover:decoration-2"
+          class="inline-flex min-h-11 items-center text-fg-primary underline underline-offset-2
+                 tabular-nums hover:decoration-2 sm:min-h-0"
           href={`/runs/${details.previousRunId}`}
         >
           {details.newlyMissed} new since run #{details.previousRunId}
@@ -449,7 +481,7 @@
             </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2.5">
-            <span class="font-mono text-xs text-fg-secondary" aria-live="polite">
+            <span class="font-mono text-xs text-fg-secondary tabular-nums" aria-live="polite">
               Showing {filtered.visibleClusterCount} of {filtered.totalClusterCount}
               {filtered.totalClusterCount === 1 ? "cluster" : "clusters"}
             </span>
@@ -536,10 +568,16 @@
         class="flex flex-wrap gap-4 text-fg-primary underline underline-offset-2"
       >
         {#if report.offset}
-          <a href={`?mutants=${report.jobId}#mutants-${report.jobId}`}>First page</a>
+          <a
+            class="inline-flex min-h-11 items-center hover:decoration-2 sm:min-h-0"
+            href={`?mutants=${report.jobId}#mutants-${report.jobId}`}>First page</a
+          >
         {/if}
         {#if details.nextOffset !== undefined}
-          <a href={`?mutants=${report.jobId}&offset=${details.nextOffset}#mutants-${report.jobId}`}>
+          <a
+            class="inline-flex min-h-11 items-center hover:decoration-2 sm:min-h-0"
+            href={`?mutants=${report.jobId}&offset=${details.nextOffset}#mutants-${report.jobId}`}
+          >
             Next survivors →
           </a>
         {/if}
@@ -547,7 +585,8 @@
     {/if}
   {:else if details === undefined}
     <a
-      class="text-fg-primary underline underline-offset-2 hover:decoration-2"
+      class="inline-flex min-h-11 items-center text-fg-primary underline underline-offset-2
+             hover:decoration-2 sm:min-h-0"
       href={`?mutants=${report.jobId}#mutants-${report.jobId}`}
     >
       Show report

@@ -687,6 +687,149 @@ describe("MutationReport and project mutants page SSR", () => {
     );
   });
 
+  it("renders focusable scroll regions, 44px mobile touch targets, and tabular-nums", () => {
+    const base = sampleReportView();
+    const report = {
+      ...base,
+      offset: 10,
+      details: {
+        ...base.details,
+        nextOffset: 20,
+        cosmeticClusters: [
+          {
+            ...base.details.cosmeticClusters[0],
+            functionName: "",
+          },
+        ],
+      },
+    };
+
+    const { body } = render(mutationReportComponent, {
+      props: { report, projectPage: true },
+    });
+
+    const preTags = [...body.matchAll(/<pre\b[^>]*>/g)].map((match) => match[0]);
+    assert.equal(
+      preTags.length,
+      6,
+      "expected 3 scrollable <pre> blocks per cluster (sample diff, mutant diff, exclusion)",
+    );
+    const ariaLabels = [];
+    for (const tag of preTags) {
+      assert.match(tag, /\btabindex="0"/);
+      assert.match(tag, /\brole="region"/);
+      assert.match(tag, /\bfocus-visible:-outline-offset-2\b/);
+      const labelMatch = tag.match(/\baria-label="([^"]+)"/);
+      assert.ok(
+        labelMatch && labelMatch[1].trim().length > 0,
+        `expected non-empty aria-label: ${tag}`,
+      );
+      ariaLabels.push(labelMatch[1]);
+    }
+    assert.equal(
+      new Set(ariaLabels).size,
+      ariaLabels.length,
+      `expected distinct aria-labels across all <pre> regions, got: ${ariaLabels.join(", ")}`,
+    );
+    assert.ok(ariaLabels.includes("Sample diff preview for auth/src/verify.rs::verify_token"));
+    assert.ok(ariaLabels.includes("Mutant diff for auth/src/verify.rs:42:8"));
+    assert.ok(
+      ariaLabels.includes(
+        ".cargo/mutants.toml exclusion preview for auth/src/verify.rs::verify_token",
+      ),
+    );
+    assert.ok(ariaLabels.includes("Sample diff preview for telemetry/src/fmt.rs"));
+    assert.ok(ariaLabels.includes("Mutant diff for telemetry/src/fmt.rs:12:5"));
+    assert.ok(
+      ariaLabels.includes(".cargo/mutants.toml exclusion preview for telemetry/src/fmt.rs"),
+    );
+
+    const summaryTags = [...body.matchAll(/<summary\b[^>]*>/g)].map((match) => match[0]);
+    assert.equal(summaryTags.length, 2);
+    for (const tag of summaryTags) {
+      assert.match(tag, /\bflex\b/);
+      assert.match(tag, /\bmin-h-11\b/);
+      assert.match(tag, /\bitems-center\b/);
+      assert.match(tag, /\bsm:min-h-9\b/);
+      assert.match(tag, /\bfocus-visible:outline-2\b/);
+      assert.match(tag, /\bfocus-visible:-outline-offset-2\b/);
+      assert.match(tag, /\bfocus-visible:outline-fg-primary\b/);
+    }
+
+    const touchLink =
+      '<a\\b[^>]*class="[^"]*\\binline-flex\\b[^"]*\\bmin-h-11\\b[^"]*' +
+      '\\bitems-center\\b[^"]*\\bsm:min-h-0\\b[^"]*"';
+    assert.match(
+      body,
+      new RegExp(
+        `${touchLink}[^>]*href="/runs/99\\?mutants=42#mutants-42"[^>]*>\\s*Run #99\\s*</a>`,
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<a\\b[^>]*class="[^"]*\\binline-flex\\b[^"]*\\bmin-h-11\\b[^"]*\\bitems-center\\b[^"]*' +
+          '\\btabular-nums\\b[^"]*\\bsm:min-h-0\\b[^"]*"[^>]*href="/runs/98"[^>]*>' +
+          "\\s*1 new since run #98\\s*</a>",
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(`${touchLink}[^>]*href="\\?mutants=42#mutants-42"[^>]*>\\s*First page\\s*</a>`),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        `${touchLink}[^>]*href="\\?mutants=42&amp;offset=20#mutants-42"[^>]*>` +
+          "\\s*Next survivors →\\s*</a>",
+      ),
+    );
+
+    const collapsedBody = render(mutationReportComponent, {
+      props: {
+        report: { ...sampleReportView(), details: undefined },
+        projectPage: true,
+      },
+    }).body;
+    assert.match(
+      collapsedBody,
+      new RegExp(`${touchLink}[^>]*href="\\?mutants=42#mutants-42"[^>]*>\\s*Show report\\s*</a>`),
+    );
+
+    assert.match(body, /<p\b[^>]*class="[^"]*\btabular-nums\b[^"]*"[^>]*>127 \/ 127 tested<\/p>/);
+    const kpiDds = [...body.matchAll(/<dd\b[^>]*class="([^"]*)"[^>]*>/g)];
+    assert.equal(kpiDds.length, 4);
+    for (const match of kpiDds) {
+      assert.match(match[1], /\btabular-nums\b/);
+    }
+    assert.match(
+      body,
+      new RegExp(
+        '<span\\b[^>]*class="[^"]*\\btabular-nums\\b[^"]*"[^>]*>' +
+          "\\s*2 actionable · 1 likely cosmetic\\s*</span>",
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<span\\b[^>]*class="[^"]*\\btabular-nums\\b[^"]*"[^>]*aria-live="polite"[^>]*>' +
+          "\\s*Showing 2 of 2\\s+clusters\\s*</span>",
+      ),
+    );
+    assert.match(
+      body,
+      /<span\b[^>]*class="[^"]*\btabular-nums\b[^"]*"[^>]*>\s*2\s+survivors\s*<\/span>/,
+    );
+    assert.match(body, /<span\b[^>]*class="[^"]*\btabular-nums\b[^"]*"[^>]*>\s*1 new\s*<\/span>/);
+    assert.match(
+      body,
+      new RegExp(
+        '<p\\b[^>]*class="[^"]*\\btabular-nums\\b[^"]*"[^>]*>' +
+          "\\s*Showing 1 of 2 survivors in this cluster\\.\\s*</p>",
+      ),
+    );
+  });
+
   it("pre-fills /schedule links with project and kind=mutation on project mutants page", () => {
     const project = {
       id: "1",
