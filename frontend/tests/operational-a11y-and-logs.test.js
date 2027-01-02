@@ -217,7 +217,7 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
   });
 
-  it("renders /runs with accessible table headers and min-h-7 run links", () => {
+  it("renders /runs with accessible table headers and responsive run link targets", () => {
     const { body } = render(runsPage, {
       props: {
         data: {
@@ -237,7 +237,7 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /<thead[^>]*text-fg-muted/);
     assertSingleControl(body, "a", "#142", {
       attrs: { href: "/runs/142" },
-      classes: ["min-h-7", "min-w-7"],
+      classes: ["min-h-11", "min-w-11", "sm:min-h-7", "sm:min-w-7"],
     });
   });
 

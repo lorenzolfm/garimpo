@@ -1219,6 +1219,167 @@ export function runRowLinkId(runId: string): string {
   return `run-link-${runId}`;
 }
 
+export const RUN_HINT_KINDS = Object.freeze(["failure-cause", "shadow", "bot-prs-held"] as const);
+
+export type RunHintKind = (typeof RUN_HINT_KINDS)[number];
+
+export type RunHintState =
+  | { readonly kind: "closed" }
+  | { readonly kind: "open"; readonly runId: string; readonly hintKind: RunHintKind };
+
+export const CLOSED_RUN_HINT_STATE: RunHintState = Object.freeze({ kind: "closed" });
+
+export interface RunHintEscapeKeyEvent {
+  readonly key: string;
+  readonly altKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly shiftKey: boolean;
+  readonly isComposing: boolean;
+  readonly defaultPrevented: boolean;
+}
+
+export type RunHintRowContext = Pick<RunView, "id" | "projectId" | "state" | "failureCause">;
+
+export type RunHintProjectContext = {
+  readonly mode?: string | null;
+  readonly holdBotPullRequests?: boolean;
+};
+
+export function isRunHintKind(value: unknown): value is RunHintKind {
+  return value === "failure-cause" || value === "shadow" || value === "bot-prs-held";
+}
+
+function assertValidRunHintId(runId: string): void {
+  assertInvariant(
+    typeof runId === "string" && runId.length > 0 && !/\s/.test(runId),
+    `runId must be a non-empty string without whitespace, got ${JSON.stringify(runId)}`,
+  );
+}
+
+function assertValidRunHintKind(hintKind: RunHintKind): void {
+  assertInvariant(isRunHintKind(hintKind), `unknown RunHintKind: ${String(hintKind)}`);
+}
+
+function assertValidRunHintState(state: RunHintState): void {
+  assertInvariant(state !== null && typeof state === "object", "RunHintState must be an object");
+  if (state.kind === "closed") {
+    return;
+  }
+  assertInvariant(
+    state.kind === "open",
+    `unknown RunHintState kind: ${String((state as { kind?: unknown }).kind)}`,
+  );
+  assertValidRunHintId(state.runId);
+  assertValidRunHintKind(state.hintKind);
+}
+
+export function runHintNoteId(runId: string, hintKind: RunHintKind): string {
+  assertValidRunHintId(runId);
+  assertValidRunHintKind(hintKind);
+  const noteId = `run-${hintKind}-hint-${runId}`;
+  assertInvariant(!/\s/.test(noteId), `run hint note id must not contain whitespace: ${noteId}`);
+  return noteId;
+}
+
+export function isRunHintOpen(state: RunHintState, runId: string, hintKind: RunHintKind): boolean {
+  assertValidRunHintState(state);
+  assertValidRunHintId(runId);
+  assertValidRunHintKind(hintKind);
+  return state.kind === "open" && state.runId === runId && state.hintKind === hintKind;
+}
+
+export function toggleRunHintState(
+  state: RunHintState,
+  runId: string,
+  hintKind: RunHintKind,
+): RunHintState {
+  assertValidRunHintState(state);
+  assertValidRunHintId(runId);
+  assertValidRunHintKind(hintKind);
+  const next: RunHintState = isRunHintOpen(state, runId, hintKind)
+    ? CLOSED_RUN_HINT_STATE
+    : { kind: "open", runId, hintKind };
+  assertValidRunHintState(next);
+  return next;
+}
+
+function runHasHint(
+  run: RunHintRowContext,
+  project: RunHintProjectContext | undefined,
+  hintKind: RunHintKind,
+): boolean {
+  assertValidRunHintId(run.id);
+  assertValidRunHintKind(hintKind);
+  switch (hintKind) {
+    case "failure-cause":
+      return run.failureCause !== null && run.failureCause !== undefined;
+    case "shadow":
+      return project?.mode === "shadow";
+    case "bot-prs-held":
+      return run.state === "held" && project?.holdBotPullRequests === true;
+    default:
+      return assertNever(hintKind, "RunHintKind");
+  }
+}
+
+export function resolveRunHintState(
+  state: RunHintState,
+  runs: readonly RunHintRowContext[],
+  projectSummaries: Readonly<Record<string, RunHintProjectContext>>,
+): RunHintState {
+  assertValidRunHintState(state);
+  assertInvariant(Array.isArray(runs), "runs must be an array");
+  assertInvariant(
+    runs.length <= RUNS_SHOW_MAX,
+    `runs length ${runs.length} exceeds RUNS_SHOW_MAX (${RUNS_SHOW_MAX})`,
+  );
+  assertInvariant(
+    projectSummaries !== null && typeof projectSummaries === "object",
+    "projectSummaries must be an object",
+  );
+  if (state.kind === "closed") {
+    return CLOSED_RUN_HINT_STATE;
+  }
+  for (let index = 0; index < runs.length; index += 1) {
+    const run = runs[index];
+    if (run.id !== state.runId) {
+      continue;
+    }
+    const project = Object.hasOwn(projectSummaries, run.projectId)
+      ? projectSummaries[run.projectId]
+      : undefined;
+    return runHasHint(run, project, state.hintKind) ? state : CLOSED_RUN_HINT_STATE;
+  }
+  return CLOSED_RUN_HINT_STATE;
+}
+
+export function shouldDismissRunHintOnKeydown(
+  event: RunHintEscapeKeyEvent,
+  state: RunHintState,
+  hasExternalOpenDialog: boolean,
+): boolean {
+  assertValidRunHintState(state);
+  assertInvariant(typeof event.key === "string", "keydown event.key must be a string");
+  assertInvariant(
+    typeof hasExternalOpenDialog === "boolean",
+    "hasExternalOpenDialog must be a boolean",
+  );
+  if (state.kind === "closed" || hasExternalOpenDialog) {
+    return false;
+  }
+  if (event.key !== "Escape") {
+    return false;
+  }
+  if (event.defaultPrevented || event.isComposing) {
+    return false;
+  }
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return false;
+  }
+  return true;
+}
+
 export function captureHeldRunFocusNeighbors(
   heldRunIds: readonly string[],
   releasingRunId: string,

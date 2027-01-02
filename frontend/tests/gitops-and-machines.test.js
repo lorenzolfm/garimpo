@@ -358,7 +358,11 @@ describe("shadow mode on runs and projectSummaries", () => {
       },
     });
     assert.match(body, /nix-infra/);
-    assert.match(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.match(body, /aria-controls="run-shadow-hint-102"/);
+    assert.match(
+      body,
+      /id="run-shadow-hint-102"[^>]*>[\s\S]*?Shadow mode: posts neutral GitHub checks immediately/,
+    );
     assert.match(body, />shadow</);
   });
 
