@@ -16,6 +16,18 @@
     }
     return !rootElement.contains(relatedTarget);
   }
+
+  export interface OverflowKeydownEvent {
+    readonly key: string;
+    readonly isComposing?: boolean;
+  }
+
+  export function shouldCloseOverflowOnKeydown(
+    isOpen: boolean,
+    event: OverflowKeydownEvent,
+  ): boolean {
+    return isOpen && event.key === "Escape" && !event.isComposing;
+  }
 </script>
 
 <script lang="ts">
@@ -103,8 +115,9 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (open && event.key === "Escape") {
+    if (shouldCloseOverflowOnKeydown(open, event)) {
       event.preventDefault();
+      event.stopPropagation();
       closeAndRestoreFocus();
     }
   }
@@ -133,9 +146,9 @@
     aria-haspopup="dialog"
     aria-label={`+${group.hiddenCount} more overlapping ${slotNoun} on ${header.fullLabel}`}
     onclick={() => void toggleOpen()}
-    class="inline-flex min-h-7 items-center rounded-control border border-border-control
+    class="inline-flex min-h-11 items-center rounded-control border border-border-control
            bg-surface-elevated px-2.5 py-1 font-mono text-[11px] font-medium text-fg-primary
-           shadow-sm hover:border-fg-secondary"
+           shadow-sm hover:border-fg-secondary sm:min-h-9"
   >
     +{group.hiddenCount} more
   </Button>
@@ -147,7 +160,8 @@
       tabindex="-1"
       aria-label={`Overlapping slots on ${header.fullLabel}`}
       class={[
-        "absolute w-72 rounded-lg border border-border-strong bg-surface-elevated p-2.5 shadow-lg",
+        "absolute max-h-[min(24rem,70vh)] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto",
+        "rounded-lg border border-border-strong bg-surface-elevated p-2.5 shadow-lg",
         opens === "up" ? "bottom-full mb-1.5" : "top-full mt-1.5",
         align === "right" ? "right-0" : "left-0",
       ]}
@@ -164,8 +178,8 @@
           variant="plain"
           aria-label="Close overlapping slots"
           onclick={closeAndRestoreFocus}
-          class="inline-flex min-h-7 items-center rounded px-2 py-1 text-xs text-fg-secondary
-                 hover:text-fg-primary"
+          class="inline-flex min-h-11 items-center rounded px-2 py-1 text-xs text-fg-secondary
+                 hover:text-fg-primary sm:min-h-9"
         >
           Close
         </Button>

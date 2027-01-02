@@ -176,7 +176,12 @@
     if (surface === "drawer" || onClose !== undefined) {
       return;
     }
-    if (event.key === "Escape" && confirmingCancel && pendingAction !== "cancel") {
+    if (
+      event.key === "Escape" &&
+      !event.isComposing &&
+      confirmingCancel &&
+      pendingAction !== "cancel"
+    ) {
       event.preventDefault();
       event.stopPropagation();
       void dismissCancelConfirmation();
@@ -264,9 +269,9 @@
             onClose();
           }
         }}
-        class="inline-flex min-h-9 items-center rounded-control border border-border-control
+        class="inline-flex min-h-11 items-center rounded-control border border-border-control
                bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
-               hover:border-fg-secondary hover:text-fg-primary"
+               hover:border-fg-secondary hover:text-fg-primary sm:min-h-9"
       >
         Close
       </a>
@@ -336,7 +341,7 @@
     {/if}
   </nav>
 
-  <div class="flex flex-wrap items-center gap-2.5">
+  <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2.5">
     {#if canStartNow}
       <form
         method="POST"
@@ -371,7 +376,7 @@
           aria-label={!batchLaneCheck.ok
             ? `Start now unavailable: ${batchLaneCheck.message}`
             : undefined}
-          class="min-h-10"
+          class="min-h-11 w-full sm:min-h-10 sm:w-auto"
         >
           {pendingAction === "start" ? "Starting…" : "Start now"}
         </Button>
@@ -379,65 +384,25 @@
     {/if}
 
     {#if canCancel}
-      {#if confirmingCancel}
-        <div
-          role="group"
-          aria-label={`Confirm cancelling ${slot.projectSlug} ${slot.kind} slot`}
-          class="flex flex-wrap items-center gap-2"
-        >
-          <form
-            method="POST"
-            action="?/cancelSlot"
-            use:enhance={() => {
-              pendingAction = "cancel";
-              return async ({ result, update }) => {
-                try {
-                  await update();
-                  confirmingCancel = false;
-                  if (result.type !== "success") {
-                    onActionCompleted();
-                  }
-                } finally {
-                  pendingAction = null;
-                }
-              };
-            }}
-          >
-            <HiddenInput name="slotPublicId" value={slot.publicId} />
-            <Button
-              type="submit"
-              variant="destructive"
-              size="sm"
-              disabled={pendingAction !== null}
-              class="min-h-10"
-            >
-              {pendingAction === "cancel" ? "Cancelling…" : "Confirm cancel"}
-            </Button>
-          </form>
-          <Button
-            bind:element={keepSlotButton}
-            variant="secondary"
-            size="sm"
-            disabled={pendingAction !== null}
-            onclick={() => void dismissCancelConfirmation()}
-            class="min-h-10 bg-surface-elevated"
-          >
-            Keep slot
-          </Button>
-        </div>
-      {:else}
-        <Button
-          bind:element={cancelTriggerButton}
-          variant="secondary"
-          size="sm"
-          disabled={pendingAction !== null}
-          onclick={() => void openCancelConfirmation()}
-          class="min-h-10 bg-surface-elevated hover:border-status-error-dot
-                 hover:text-status-error-text"
-        >
-          {cancelLabel}
-        </Button>
-      {/if}
+      <Button
+        bind:element={cancelTriggerButton}
+        variant="secondary"
+        size="sm"
+        aria-expanded={confirmingCancel}
+        aria-controls="slot-cancel-confirmation"
+        disabled={pendingAction !== null}
+        onclick={() =>
+          void (confirmingCancel ? dismissCancelConfirmation() : openCancelConfirmation())}
+        class={[
+          "min-h-11 w-full sm:min-h-10 sm:w-auto",
+          confirmingCancel
+            ? "border-status-error-dot bg-status-error-bg text-status-error-text " +
+              "hover:border-status-error-text"
+            : "bg-surface-elevated hover:border-status-error-dot hover:text-status-error-text",
+        ]}
+      >
+        {cancelLabel}
+      </Button>
     {/if}
 
     {#if schedule && scheduleToggle}
@@ -447,7 +412,7 @@
           size="sm"
           disabled={isBusy}
           onclick={() => onEditSchedule(schedule)}
-          class="min-h-10 bg-surface-elevated"
+          class="min-h-11 w-full bg-surface-elevated sm:min-h-10 sm:w-auto"
         >
           Edit schedule
         </Button>
@@ -479,7 +444,7 @@
           disabled={isBusy || scheduleToggle.blocked}
           title={scheduleToggle.title}
           aria-label={scheduleToggle.ariaLabel}
-          class="min-h-10 bg-surface-elevated"
+          class="min-h-11 w-full bg-surface-elevated sm:min-h-10 sm:w-auto"
         >
           {#if pendingAction === "toggle"}
             {schedule.enabled ? "Pausing…" : "Resuming…"}
@@ -494,12 +459,68 @@
         size="sm"
         disabled={isBusy}
         onclick={() => onEditSlot(slot)}
-        class="min-h-10 bg-surface-elevated"
+        class="min-h-11 w-full bg-surface-elevated sm:min-h-10 sm:w-auto"
       >
         Edit slot
       </Button>
     {/if}
   </div>
+
+  {#if canCancel && confirmingCancel}
+    <div
+      id="slot-cancel-confirmation"
+      role="group"
+      aria-labelledby="confirm-cancel-title"
+      class="space-y-2.5 rounded-lg border border-status-error-dot bg-status-error-bg p-3.5"
+    >
+      <p id="confirm-cancel-title" class="text-sm font-medium text-status-error-text">
+        {schedule !== null
+          ? `Cancel tonight's scheduled ${slot.projectSlug} ${slot.kind} slot?`
+          : `Cancel this ${slot.projectSlug} ${slot.kind} slot?`}
+      </p>
+      <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+        <form
+          method="POST"
+          action="?/cancelSlot"
+          use:enhance={() => {
+            pendingAction = "cancel";
+            return async ({ result, update }) => {
+              try {
+                await update();
+                confirmingCancel = false;
+                if (result.type !== "success") {
+                  onActionCompleted();
+                }
+              } finally {
+                pendingAction = null;
+              }
+            };
+          }}
+        >
+          <HiddenInput name="slotPublicId" value={slot.publicId} />
+          <Button
+            type="submit"
+            variant="destructive"
+            size="sm"
+            disabled={pendingAction !== null}
+            class="min-h-11 w-full sm:min-h-9 sm:w-auto"
+          >
+            {pendingAction === "cancel" ? "Cancelling…" : "Confirm cancel"}
+          </Button>
+        </form>
+        <Button
+          bind:element={keepSlotButton}
+          variant="secondary"
+          size="sm"
+          disabled={pendingAction !== null}
+          onclick={() => void dismissCancelConfirmation()}
+          class="min-h-11 w-full bg-surface-elevated sm:min-h-9 sm:w-auto"
+        >
+          Keep slot
+        </Button>
+      </div>
+    </div>
+  {/if}
 
   {#if jobs.length > 0}
     <div class="space-y-2">
@@ -544,8 +565,9 @@
                 <a
                   href={`/runs/${runIdForLinks}#job-${job.id}`}
                   aria-label={`${logLinkLabel} for ${job.targetName}`}
-                  class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
-                         hover:decoration-2"
+                  class="inline-flex min-h-11 items-center px-2 font-mono text-xs font-medium
+                         text-fg-primary underline underline-offset-2 hover:decoration-2
+                         sm:min-h-9"
                 >
                   {logLinkLabel}
                 </a>

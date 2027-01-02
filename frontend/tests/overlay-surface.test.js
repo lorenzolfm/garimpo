@@ -329,15 +329,20 @@ describe("Migrated console overlays and SlotOverflow targets", () => {
     assert.match(body, /Create insight/);
   });
 
-  it("renders SlotOverflow trigger and Close controls with min-h-7 (>= 28px)", () => {
+  it("renders SlotOverflow trigger and Close controls with min-h-11 sm:min-h-9", () => {
     const source = readFileSync(
       path.join(SRC_DIR, "lib", "components", "schedule", "SlotOverflow.svelte"),
       "utf8",
     );
-    const minH7Matches = source.match(/\bmin-h-7\b/g) ?? [];
+    const minH11Matches = source.match(/\bmin-h-11\b/g) ?? [];
     assert.ok(
-      minH7Matches.length >= 2,
-      `expected SlotOverflow trigger and Close to use min-h-7, found ${minH7Matches.length}`,
+      minH11Matches.length >= 2,
+      `expected SlotOverflow trigger and Close to use min-h-11, found ${minH11Matches.length}`,
+    );
+    const smMinH9Matches = source.match(/\bsm:min-h-9\b/g) ?? [];
+    assert.ok(
+      smMinH9Matches.length >= 2,
+      `expected SlotOverflow trigger and Close to use sm:min-h-9, found ${smMinH9Matches.length}`,
     );
 
     const { body } = render(SlotOverflow, {
@@ -359,7 +364,8 @@ describe("Migrated console overlays and SlotOverflow targets", () => {
       },
     });
 
-    assert.match(body, /\bmin-h-7\b/);
+    assert.match(body, /\bmin-h-11\b/);
+    assert.match(body, /\bsm:min-h-9\b/);
   });
 
   it("renders enabled SSR booking submit button with synchronized label in schedule drawer", () => {
