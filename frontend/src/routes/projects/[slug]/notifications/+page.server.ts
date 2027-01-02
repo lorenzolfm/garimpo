@@ -8,6 +8,7 @@ import {
   validateTelegramBotToken,
   validateTelegramChatId,
   validateWebhookUrl,
+  type NotificationFieldErrors,
   type NotificationsLoadState,
 } from "$lib/notifications";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
@@ -33,6 +34,18 @@ function readCheckbox(form: FormData, name: string): boolean {
 type NotificationDraftIdentity =
   | { intent: "create"; projectId: string }
   | { intent: "update"; projectId: string; channelId: string };
+
+function firstNotificationFieldError(fieldErrors: NotificationFieldErrors): string | undefined {
+  return (
+    fieldErrors.name ??
+    fieldErrors.telegramBotToken ??
+    fieldErrors.telegramChatId ??
+    fieldErrors.webhookUrl ??
+    fieldErrors.signingSecret ??
+    fieldErrors.events ??
+    fieldErrors.branchPattern
+  );
+}
 
 function parseNotificationChannelForm<TIdentity extends NotificationDraftIdentity>(
   form: FormData,
@@ -62,30 +75,42 @@ function parseNotificationChannelForm<TIdentity extends NotificationDraftIdentit
     ...subscription,
   };
 
+  const fieldErrors: NotificationFieldErrors = {};
   const nameCheck = validateChannelName(draft.name);
   if (!nameCheck.ok) {
-    return { ok: false as const, failure: fail(400, { ...draft, problem: nameCheck.error }) };
+    fieldErrors.name = nameCheck.error;
   }
   const branchCheck = validateOptionalBranchPattern(draft.branchPattern);
   if (!branchCheck.ok) {
-    return { ok: false as const, failure: fail(400, { ...draft, problem: branchCheck.error }) };
+    fieldErrors.branchPattern = branchCheck.error;
   }
-  if (
-    !subscription.notifyOnFailure &&
-    !subscription.notifyOnRecovery &&
-    !subscription.notifyOnFuzzCrash
-  ) {
-    return {
-      ok: false as const,
-      failure: fail(400, { ...draft, problem: "Select at least one notification event." }),
-    };
+  const hasEvents =
+    subscription.notifyOnFailure || subscription.notifyOnRecovery || subscription.notifyOnFuzzCrash;
+  if (!hasEvents) {
+    fieldErrors.events = "Select at least one notification event.";
   }
 
   return {
     ok: true as const,
     draft,
-    settings: { name: nameCheck.value, branchPattern: branchCheck.value, ...subscription },
+    fieldErrors,
+    settings:
+      nameCheck.ok && branchCheck.ok && hasEvents
+        ? { name: nameCheck.value, branchPattern: branchCheck.value, ...subscription }
+        : null,
   };
+}
+
+function notificationDraftFailure<TDraft extends { intent: "create" | "update" }>(
+  status: 400 | 409 | 502,
+  draft: TDraft,
+  problem: string,
+  fieldErrors?: NotificationFieldErrors,
+) {
+  const payload: TDraft & { problem: string; fieldErrors?: NotificationFieldErrors } = fieldErrors
+    ? { ...draft, problem, fieldErrors }
+    : { ...draft, problem };
+  return fail(status, payload);
 }
 
 function mapNotificationWriteError<TDraft extends { intent: "create" | "update" }>(
@@ -98,23 +123,23 @@ function mapNotificationWriteError<TDraft extends { intent: "create" | "update" 
       draft.intent === "create"
         ? "A channel with this name already exists."
         : "Another channel already uses that name.";
-    return fail(409, { ...draft, problem });
+    return notificationDraftFailure(409, draft, problem, { name: problem });
   }
   if (code === GrpcStatus.INVALID_ARGUMENT) {
-    return fail(400, { ...draft, problem: grpcProblem(caught) });
+    return notificationDraftFailure(400, draft, grpcProblem(caught));
   }
   if (draft.intent === "create" && code === GrpcStatus.RESOURCE_EXHAUSTED) {
-    return fail(409, {
-      ...draft,
-      problem:
-        `Project reached the maximum of ${NOTIFICATION_CHANNELS_PER_PROJECT_MAX} channels. ` +
+    return notificationDraftFailure(
+      409,
+      draft,
+      `Project reached the maximum of ${NOTIFICATION_CHANNELS_PER_PROJECT_MAX} channels. ` +
         "Delete an unused channel before adding another.",
-    });
+    );
   }
   if (draft.intent === "update" && code === GrpcStatus.NOT_FOUND) {
     return fail(404, { intent: "error" as const, problem: "Channel not found or deleted." });
   }
-  return fail(502, { ...draft, problem: grpcProblem(caught) });
+  return notificationDraftFailure(502, draft, grpcProblem(caught));
 }
 
 export const load: PageServerLoad = async ({ parent, locals, params }) => {
@@ -157,32 +182,47 @@ export const actions: Actions = {
     if (!parsed.ok) {
       return parsed.failure;
     }
-    const { draft, settings } = parsed;
+    const { draft, fieldErrors, settings } = parsed;
 
     let target:
       | { kind: "telegram"; botToken: string; chatId: string }
-      | { kind: "webhook"; url: string; signingSecret: Uint8Array | null };
+      | { kind: "webhook"; url: string; signingSecret: Uint8Array | null }
+      | null = null;
 
     if (draft.kind === "telegram") {
       const tokenCheck = validateTelegramBotToken(readFormString(form, "telegramBotToken"));
       if (!tokenCheck.ok) {
-        return fail(400, { ...draft, problem: tokenCheck.error });
+        fieldErrors.telegramBotToken = tokenCheck.error;
       }
       const chatCheck = validateTelegramChatId(draft.telegramChatId);
       if (!chatCheck.ok) {
-        return fail(400, { ...draft, problem: chatCheck.error });
+        fieldErrors.telegramChatId = chatCheck.error;
       }
-      target = { kind: "telegram", botToken: tokenCheck.value, chatId: chatCheck.value };
+      if (tokenCheck.ok && chatCheck.ok) {
+        target = { kind: "telegram", botToken: tokenCheck.value, chatId: chatCheck.value };
+      }
     } else {
       const urlCheck = validateWebhookUrl(readFormString(form, "webhookUrl"));
       if (!urlCheck.ok) {
-        return fail(400, { ...draft, problem: urlCheck.error });
+        fieldErrors.webhookUrl = urlCheck.error;
       }
       const secretCheck = validateOptionalSigningSecret(readFormString(form, "signingSecret"));
       if (!secretCheck.ok) {
-        return fail(400, { ...draft, problem: secretCheck.error });
+        fieldErrors.signingSecret = secretCheck.error;
       }
-      target = { kind: "webhook", url: urlCheck.value, signingSecret: secretCheck.value };
+      if (urlCheck.ok && secretCheck.ok) {
+        target = { kind: "webhook", url: urlCheck.value, signingSecret: secretCheck.value };
+      }
+    }
+
+    const firstProblem = firstNotificationFieldError(fieldErrors);
+    if (firstProblem !== undefined || settings === null || target === null) {
+      return notificationDraftFailure(
+        400,
+        draft,
+        firstProblem ?? "Invalid notification channel settings.",
+        fieldErrors,
+      );
     }
 
     const resolved = await resolveProjectIdBySlug(params.slug, projectId);
@@ -220,7 +260,7 @@ export const actions: Actions = {
     if (!parsed.ok) {
       return parsed.failure;
     }
-    const { draft, settings } = parsed;
+    const { draft, fieldErrors, settings } = parsed;
     const clearSigningSecret = readCheckbox(form, "clearSigningSecret");
 
     let rotateTarget: string | undefined;
@@ -232,34 +272,48 @@ export const actions: Actions = {
       if (rotateTokenRaw.trim().length > 0) {
         const tokenCheck = validateTelegramBotToken(rotateTokenRaw);
         if (!tokenCheck.ok) {
-          return fail(400, { ...draft, problem: tokenCheck.error });
+          fieldErrors.telegramBotToken = tokenCheck.error;
+        } else {
+          rotateTarget = tokenCheck.value;
         }
-        rotateTarget = tokenCheck.value;
       }
       if (draft.telegramChatId.trim().length > 0) {
         const chatCheck = validateTelegramChatId(draft.telegramChatId);
         if (!chatCheck.ok) {
-          return fail(400, { ...draft, problem: chatCheck.error });
+          fieldErrors.telegramChatId = chatCheck.error;
+        } else {
+          telegramChatId = chatCheck.value;
         }
-        telegramChatId = chatCheck.value;
       }
     } else {
       const rotateUrlRaw = readFormString(form, "rotateTarget");
       if (rotateUrlRaw.trim().length > 0) {
         const urlCheck = validateWebhookUrl(rotateUrlRaw);
         if (!urlCheck.ok) {
-          return fail(400, { ...draft, problem: urlCheck.error });
+          fieldErrors.webhookUrl = urlCheck.error;
+        } else {
+          rotateTarget = urlCheck.value;
         }
-        rotateTarget = urlCheck.value;
       }
       const secretRaw = readFormString(form, "signingSecret");
       if (secretRaw.length > 0) {
         const secretCheck = validateOptionalSigningSecret(secretRaw);
         if (!secretCheck.ok) {
-          return fail(400, { ...draft, problem: secretCheck.error });
+          fieldErrors.signingSecret = secretCheck.error;
+        } else {
+          replaceSigningSecret = secretCheck.value ?? undefined;
         }
-        replaceSigningSecret = secretCheck.value ?? undefined;
       }
+    }
+
+    const firstProblem = firstNotificationFieldError(fieldErrors);
+    if (firstProblem !== undefined || settings === null) {
+      return notificationDraftFailure(
+        400,
+        draft,
+        firstProblem ?? "Invalid notification channel settings.",
+        fieldErrors,
+      );
     }
 
     const resolved = await resolveProjectIdBySlug(params.slug, projectId);

@@ -6,6 +6,33 @@ export const PROJECT_SECRET_PLAINTEXT_BYTES_MAX = 65_536;
 export type SecretFormMode = "create" | "rotate";
 export type SecretPanelMode = "closed" | SecretFormMode | "delete";
 export type SecretPendingMutation = "save" | "delete" | null;
+export type SecretFieldName = "name" | "branchPattern" | "value";
+export type SecretFieldErrors = Partial<Record<SecretFieldName, string>>;
+
+export function firstInvalidSecretControlId(
+  fieldErrors: SecretFieldErrors | undefined,
+  mode: SecretFormMode,
+): string | null {
+  assertInvariant(
+    mode === "create" || mode === "rotate",
+    `unknown SecretFormMode: ${String(mode)}`,
+  );
+  if (!fieldErrors) {
+    return null;
+  }
+  if (mode === "create") {
+    if (fieldErrors.name) {
+      return "secret-name";
+    }
+    if (fieldErrors.branchPattern) {
+      return "secret-branch-pattern";
+    }
+  }
+  if (fieldErrors.value) {
+    return "secret-value";
+  }
+  return null;
+}
 
 export type ProjectSecretMetaView = {
   id: string;

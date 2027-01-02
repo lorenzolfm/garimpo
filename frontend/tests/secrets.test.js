@@ -435,6 +435,20 @@ describe("secrets validation parity", () => {
     assert.equal(secretsLib.parseSecretFormMode("delete"), null);
     assert.equal(secretsLib.parseSecretFormMode(""), null);
     assert.equal(secretsLib.parseSecretFormMode(null), null);
+
+    assert.equal(
+      secretsLib.firstInvalidSecretControlId({ value: "empty", name: "bad" }, "create"),
+      "secret-name",
+    );
+    assert.equal(
+      secretsLib.firstInvalidSecretControlId({ branchPattern: "bad", value: "empty" }, "create"),
+      "secret-branch-pattern",
+    );
+    assert.equal(
+      secretsLib.firstInvalidSecretControlId({ name: "bad", value: "empty" }, "rotate"),
+      "secret-value",
+    );
+    assert.equal(secretsLib.firstInvalidSecretControlId(undefined, "create"), null);
   });
 });
 
@@ -451,6 +465,10 @@ describe("/projects/[slug]/secrets route", () => {
       /<a[^>]*href="\/projects\/demo\/secrets"[^>]*aria-current="page"[^>]*>\s*Secrets\s*<\/a>/,
     );
     assert.match(html, /2 \/ 128 secrets/);
+    assert.equal(html.includes('role="status"'), false);
+    assert.match(html, /<details(?![^>]*\bopen\b)[^>]*>/);
+    assert.match(html, /<summary[^>]*\bmin-h-11\b[^>]*\bsm:min-h-9\b/);
+    assert.match(html, /Write-only secrets and branch matching/);
     assert.match(html, /DEPLOY_TOKEN/);
     assert.match(html, /refs\/heads\/main/);
     assert.match(html, /RELEASE_KEY/);
@@ -747,5 +765,102 @@ describe("/projects/[slug]/secrets route", () => {
     assert.match(html, /name="name" value="DEPLOY_TOKEN"/);
     assert.match(html, /name="branchPattern" value="refs\/heads\/main"/);
     assert.match(html, /Secret value must not be empty/);
+    assert.match(
+      html,
+      new RegExp(
+        '<textarea[^>]*id="secret-value"[^>]*aria-invalid="true"' +
+          '[^>]*aria-describedby="secret-value-error secret-value-hint secret-value-bytes"',
+      ),
+    );
+    assert.match(html, /<p id="secret-value-error"[^>]*>/);
+  });
+
+  it("renders per-field ARIA errors on invalid create and links Add secret at limit", async () => {
+    const invalidRes = await fetch(`${origin}/projects/${slug}/secrets?/save`, {
+      method: "POST",
+      headers: {
+        cookie: `garimpo_session=${token}`,
+        origin,
+        accept: "text/html",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        mode: "create",
+        projectId: "7",
+        name: "bad-name",
+        branchPattern: "main",
+        value: "",
+      }),
+      redirect: "manual",
+    });
+    assert.equal(invalidRes.status, 400);
+    const invalidHtml = await invalidRes.text();
+    assert.match(
+      invalidHtml,
+      new RegExp(
+        '<input[^>]*id="secret-name"[^>]*aria-invalid="true"' +
+          '[^>]*aria-describedby="secret-name-error secret-name-hint"',
+      ),
+    );
+    assert.match(invalidHtml, /<p id="secret-name-error"[^>]*>/);
+    assert.match(
+      invalidHtml,
+      new RegExp(
+        '<input[^>]*id="secret-branch-pattern"[^>]*aria-invalid="true"' +
+          '[^>]*aria-describedby="secret-branch-pattern-error secret-branch-pattern-hint"',
+      ),
+    );
+    assert.match(invalidHtml, /<p id="secret-branch-pattern-error"[^>]*>/);
+    assert.match(
+      invalidHtml,
+      new RegExp(
+        '<textarea[^>]*id="secret-value"[^>]*aria-invalid="true"' +
+          '[^>]*aria-describedby="secret-value-error secret-value-hint secret-value-bytes"',
+      ),
+    );
+
+    const dupRes = await fetch(`${origin}/projects/${slug}/secrets?/save`, {
+      method: "POST",
+      headers: {
+        cookie: `garimpo_session=${token}`,
+        origin,
+        accept: "text/html",
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        mode: "create",
+        projectId: "7",
+        name: "DEPLOY_TOKEN",
+        branchPattern: "refs/heads/main",
+        value: "non-empty-secret",
+      }),
+      redirect: "manual",
+    });
+    assert.equal(dupRes.status, 409);
+    const dupHtml = await dupRes.text();
+    assert.match(dupHtml, /<input[^>]*id="secret-name"[^>]*aria-invalid="true"/);
+    assert.match(dupHtml, /<p id="secret-name-error"[^>]*>[^<]*Use Rotate/);
+
+    listOverride = Array.from({ length: 128 }, (_, index) => ({
+      id: BigInt(index + 1),
+      projectId: 7n,
+      name: `SECRET_${index}`,
+      branchPattern: "refs/heads/main",
+      createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+      updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+    }));
+    const limitPage = await fetch(`${origin}/projects/${slug}/secrets`, {
+      headers: { cookie: `garimpo_session=${token}` },
+    });
+    assert.equal(limitPage.status, 200);
+    const limitHtml = await limitPage.text();
+    assert.match(limitHtml, /id="secrets-limit-banner"/);
+    assert.match(
+      limitHtml,
+      new RegExp(
+        '<button(?=\\s)(?=[^>]*\\bdisabled\\b)(?=[^>]*aria-describedby="secrets-limit-banner")' +
+          "[^>]*>[\\s\\S]*?Add secret[\\s\\S]*?</button>",
+      ),
+    );
   });
 });

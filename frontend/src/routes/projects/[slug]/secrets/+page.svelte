@@ -8,7 +8,9 @@
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import DisclosureCard from "$lib/components/ui/DisclosureCard.svelte";
   import FormField from "$lib/components/ui/FormField.svelte";
+  import { joinAriaIds } from "$lib/components/ui/form-control";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
@@ -19,9 +21,11 @@
     PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
     canSubmitSecretSave,
     defaultBranchPatternFor,
+    firstInvalidSecretControlId,
     secretByteLength,
     shouldDismissSecretPanelOnEscape,
     type ProjectSecretMetaView,
+    type SecretFieldErrors,
     type SecretPendingMutation,
   } from "$lib/secrets";
   import type { ActionData, PageData } from "./$types";
@@ -36,8 +40,16 @@
         name: string;
         branchPattern: string;
         problem?: string;
+        fieldErrors?: SecretFieldErrors;
       }
-    | { mode: "rotate"; secretId: string; name: string; branchPattern: string; problem?: string }
+    | {
+        mode: "rotate";
+        secretId: string;
+        name: string;
+        branchPattern: string;
+        problem?: string;
+        fieldErrors?: SecretFieldErrors;
+      }
     | { mode: "delete"; secretId: string };
 
   function panelFor(result: ActionData, projectId: string): Panel {
@@ -47,6 +59,7 @@
         name: result.name,
         branchPattern: result.branchPattern,
         problem: result.problem,
+        fieldErrors: result.fieldErrors,
       };
     }
     return { mode: "closed" };
@@ -88,6 +101,18 @@
     }
     button.focus();
     return true;
+  }
+
+  function focusElementById(elementId: string): boolean {
+    if (typeof document === "undefined") {
+      return false;
+    }
+    const target = document.getElementById(elementId);
+    if (target instanceof HTMLElement) {
+      target.focus();
+      return true;
+    }
+    return false;
   }
 
   function focusEnabledTriggerById(elementId: string): boolean {
@@ -255,6 +280,7 @@
             tone={atLimit ? "warning" : "neutral"}
             label={`${secretCount} / ${data.secretLimit} secrets`}
             size="sm"
+            live={false}
           />
         {/if}
       </div>
@@ -272,6 +298,7 @@
           variant="primary"
           size="sm"
           disabled={pending !== null || secretCount === null || atLimit}
+          aria-describedby={atLimit ? "secrets-limit-banner" : undefined}
           onclick={() => openCreateForm("header")}
         >
           Add secret
@@ -288,8 +315,10 @@
     </div>
   </div>
 
-  <SurfaceCard as="section" padding="sm" class="space-y-2 text-xs text-fg-secondary">
-    <p class="font-medium text-fg-primary">Write-only secrets and branch matching</p>
+  <DisclosureCard
+    title="Write-only secrets and branch matching"
+    summary="Encrypted at rest, branch-matched on deploy workers"
+  >
     <ul class="list-disc space-y-1 pl-4">
       <li>
         Secrets are encrypted at rest and write-only. Stored values can never be viewed again after
@@ -319,17 +348,17 @@
         on Machines.
       </li>
     </ul>
-  </SurfaceCard>
+  </DisclosureCard>
 
   {#if atLimit && panel.mode !== "rotate"}
-    <AlertBanner tone="warning">
+    <AlertBanner id="secrets-limit-banner" tone="warning">
       This project has reached the {data.secretLimit}-secret limit. Delete an obsolete secret before
       adding a new one, or rotate an existing secret below.
     </AlertBanner>
   {/if}
 
   {#if secretsProblem}
-    <AlertBanner tone="error">{secretsProblem}</AlertBanner>
+    <AlertBanner id="secrets-load-problem" tone="error">{secretsProblem}</AlertBanner>
   {/if}
 
   {#if form?.intent === "save" && form.saved && form.secret.projectId === data.project.id}
@@ -362,7 +391,9 @@
         </div>
 
         {#if panel.problem}
-          <AlertBanner tone="error">{panel.problem}</AlertBanner>
+          <AlertBanner id="secret-form-problem" tabindex={-1} tone="error">
+            {panel.problem}
+          </AlertBanner>
         {/if}
 
         <form
@@ -438,10 +469,19 @@
                   return;
                 }
                 focusFirstRowRotateTrigger();
-              } else if (panel.mode === "create") {
-                secretNameInput?.focus();
-              } else if (panel.mode === "rotate") {
-                secretValueInput?.focus();
+              } else if (panel.mode === "create" || panel.mode === "rotate") {
+                const invalidId = firstInvalidSecretControlId(panel.fieldErrors, panel.mode);
+                if (invalidId !== null && focusElementById(invalidId)) {
+                  return;
+                }
+                if (panel.problem && focusElementById("secret-form-problem")) {
+                  return;
+                }
+                if (panel.mode === "create") {
+                  secretNameInput?.focus();
+                } else {
+                  secretValueInput?.focus();
+                }
               }
             };
           }}
@@ -489,8 +529,18 @@
                   mono
                   autocomplete="off"
                   spellcheck={false}
+                  aria-invalid={panel.fieldErrors?.name ? "true" : undefined}
+                  aria-describedby={joinAriaIds(
+                    panel.fieldErrors?.name && "secret-name-error",
+                    "secret-name-hint",
+                  )}
                 />
-                <p class="text-xs text-fg-muted">
+                {#if panel.fieldErrors?.name}
+                  <p id="secret-name-error" class="text-xs text-status-error-text">
+                    {panel.fieldErrors.name}
+                  </p>
+                {/if}
+                <p id="secret-name-hint" class="text-xs text-fg-muted">
                   Uppercase letters, digits, and underscores (max 64 chars, starts with A-Z).
                 </p>
               </FormField>
@@ -506,8 +556,18 @@
                   mono
                   autocomplete="off"
                   spellcheck={false}
+                  aria-invalid={panel.fieldErrors?.branchPattern ? "true" : undefined}
+                  aria-describedby={joinAriaIds(
+                    panel.fieldErrors?.branchPattern && "secret-branch-pattern-error",
+                    "secret-branch-pattern-hint",
+                  )}
                 />
-                <p class="text-xs text-fg-muted">
+                {#if panel.fieldErrors?.branchPattern}
+                  <p id="secret-branch-pattern-error" class="text-xs text-status-error-text">
+                    {panel.fieldErrors.branchPattern}
+                  </p>
+                {/if}
+                <p id="secret-branch-pattern-hint" class="text-xs text-fg-muted">
                   Start with <code class="font-mono">refs/heads/</code> or
                   <code class="font-mono">refs/tags/</code> (e.g.
                   <code class="font-mono">refs/tags/v*</code>).
@@ -528,17 +588,29 @@
               required
               autocomplete="off"
               spellcheck={false}
+              aria-invalid={valueTooLarge || panel.fieldErrors?.value ? "true" : undefined}
+              aria-describedby={joinAriaIds(
+                panel.fieldErrors?.value && "secret-value-error",
+                "secret-value-hint",
+                "secret-value-bytes",
+              )}
               placeholder={panel.mode === "rotate"
                 ? "Paste the replacement secret value"
                 : "Paste the plaintext secret value"}
             />
+            {#if panel.fieldErrors?.value}
+              <p id="secret-value-error" class="text-xs text-status-error-text">
+                {panel.fieldErrors.value}
+              </p>
+            {/if}
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span class="text-fg-muted">
+              <span id="secret-value-hint" class="text-fg-muted">
                 Encrypted immediately on the server and never shown again.
               </span>
               <span
+                id="secret-value-bytes"
                 class={valueTooLarge
-                  ? "font-mono text-status-error-text"
+                  ? "font-mono font-semibold text-status-error-text"
                   : "font-mono text-fg-muted"}
               >
                 {#if valueBytes === null}
@@ -551,6 +623,11 @@
           </FormField>
 
           <div class="flex flex-wrap items-center justify-end gap-2">
+            {#if valueTooLarge}
+              <span id="secret-save-disabled-reason" class="text-xs text-fg-muted">
+                Shorten the secret value to enable saving.
+              </span>
+            {/if}
             <Button
               type="button"
               variant="secondary"
@@ -558,7 +635,17 @@
               disabled={pending !== null}
               onclick={closeForm}>Cancel</Button
             >
-            <Button type="submit" variant="primary" size="sm" disabled={!canSaveSecret}>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!canSaveSecret}
+              aria-describedby={joinAriaIds(
+                valueTooLarge && "secret-value-bytes",
+                valueTooLarge && "secret-save-disabled-reason",
+                secretsProblem && "secrets-load-problem",
+              )}
+            >
               {#if pending === "save"}
                 Saving...
               {:else if panel.mode === "rotate"}

@@ -9,6 +9,53 @@ export const SIGNING_SECRET_MAX_BYTES = 4096;
 export type NotificationChannelKindView = "telegram" | "webhook";
 export type NotificationEditorMode = "create" | "edit";
 export type NotificationPanelMode = "closed" | NotificationEditorMode | "delete";
+export type NotificationFieldName =
+  | "name"
+  | "branchPattern"
+  | "telegramBotToken"
+  | "telegramChatId"
+  | "webhookUrl"
+  | "signingSecret"
+  | "events";
+export type NotificationFieldErrors = Partial<Record<NotificationFieldName, string>>;
+
+export function firstInvalidNotificationControlId(
+  fieldErrors: NotificationFieldErrors | undefined,
+  kind: NotificationChannelKindView,
+): string | null {
+  assertInvariant(
+    kind === "telegram" || kind === "webhook",
+    `unknown NotificationChannelKindView: ${String(kind)}`,
+  );
+  if (!fieldErrors) {
+    return null;
+  }
+  if (fieldErrors.name) {
+    return "notify-name";
+  }
+  if (kind === "telegram") {
+    if (fieldErrors.telegramBotToken) {
+      return "notify-telegram-token";
+    }
+    if (fieldErrors.telegramChatId) {
+      return "notify-telegram-chat-id";
+    }
+  } else {
+    if (fieldErrors.webhookUrl) {
+      return "notify-webhook-url";
+    }
+    if (fieldErrors.signingSecret) {
+      return "notify-signing-secret";
+    }
+  }
+  if (fieldErrors.events) {
+    return "notify-event-failure";
+  }
+  if (fieldErrors.branchPattern) {
+    return "notify-branch-pattern";
+  }
+  return null;
+}
 export type NotificationPanelBase =
   | { readonly mode: "closed" }
   | { readonly mode: "create" }

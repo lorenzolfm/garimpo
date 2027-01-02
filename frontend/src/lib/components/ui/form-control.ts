@@ -39,7 +39,15 @@ export const TEXT_CONTROL_SIZE_CLASSES = {
 export const TEXT_CONTROL_BASE_CLASSES =
   "w-full rounded-control border border-border-control bg-canvas text-fg-primary " +
   "placeholder:text-fg-muted transition-colors focus:border-fg-primary " +
+  "aria-[invalid=true]:border-status-error-dot " +
   "disabled:cursor-not-allowed disabled:opacity-60";
+
+export function joinAriaIds(
+  ...ids: readonly (string | false | null | undefined)[]
+): string | undefined {
+  const joined = ids.filter((id): id is string => typeof id === "string" && id.length > 0);
+  return joined.length > 0 ? joined.join(" ") : undefined;
+}
 
 export type FormControlWrapperState =
   | { readonly hasWrapper: false }

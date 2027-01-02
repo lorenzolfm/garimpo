@@ -72,6 +72,41 @@ describe("AdminSubNav", () => {
   });
 });
 
+describe("DisclosureCard", () => {
+  it("renders collapsed native details with 44px mobile summary and chevron", async () => {
+    const { default: DisclosureCard } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/DisclosureCard.svelte",
+    );
+    const { createRawSnippet } = await vite.ssrLoadModule("svelte");
+    const children = createRawSnippet(() => ({ render: () => "<p>Guidance body</p>" }));
+
+    const collapsed = render(DisclosureCard, {
+      props: {
+        title: "Security guidance",
+        summary: "Encrypted at rest",
+        children,
+      },
+    });
+    assert.match(collapsed.body, /<details(?![^>]*\bopen\b)[^>]*>/);
+    assert.match(collapsed.body, /<summary[^>]*\bmin-h-11\b[^>]*\bsm:min-h-9\b/);
+    assert.match(collapsed.body, /Security guidance/);
+    assert.match(collapsed.body, /Encrypted at rest/);
+    assert.match(collapsed.body, /<svg\b[\s\S]*?aria-hidden="true"[^>]*>[\s\S]*?M6 9l6 6 6-6/);
+    assert.match(collapsed.body, /in-\[details\[open\]>summary\]:rotate-180/);
+    assert.match(collapsed.body, /Guidance body/);
+
+    const expanded = render(DisclosureCard, {
+      props: { title: "Expanded guidance", open: true, children },
+    });
+    assert.match(expanded.body, /<details[^>]*\bopen\b[^>]*>/);
+
+    assert.throws(
+      () => render(DisclosureCard, { props: { title: "   ", children } }).body,
+      /DisclosureCard title must be non-empty/,
+    );
+  });
+});
+
 describe("native control semantics", () => {
   it("forwards link attributes and preserves native button behavior", async () => {
     const { default: Button } = await vite.ssrLoadModule("/src/lib/components/ui/Button.svelte");

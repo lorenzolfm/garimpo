@@ -7,7 +7,9 @@
   import Button from "$lib/components/ui/Button.svelte";
   import CheckboxInput from "$lib/components/ui/CheckboxInput.svelte";
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
+  import DisclosureCard from "$lib/components/ui/DisclosureCard.svelte";
   import FormField from "$lib/components/ui/FormField.svelte";
+  import { joinAriaIds } from "$lib/components/ui/form-control";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
@@ -26,10 +28,12 @@
     CHANNEL_NAME_MAX_LENGTH,
     TRIGGER_EVENT_OPTIONS,
     editorSubmitLabel,
+    firstInvalidNotificationControlId,
     formatSubscribedEvents,
     resolveNotificationPanelState,
     shouldDismissNotificationPanelOnKeydown,
     type NotificationChannelKindView,
+    type NotificationFieldErrors,
     type NotificationPendingAction,
     type ProjectNotificationChannelView,
     type ScopedNotificationPanel,
@@ -54,6 +58,7 @@
         notifyOnFuzzCrash: boolean;
         triggerEvents: TriggerEventFilterView[];
         problem?: string;
+        fieldErrors?: NotificationFieldErrors;
       }
     | {
         mode: "edit";
@@ -70,6 +75,7 @@
         notifyOnFuzzCrash: boolean;
         triggerEvents: TriggerEventFilterView[];
         problem?: string;
+        fieldErrors?: NotificationFieldErrors;
       }
     | { mode: "delete"; channelId: string };
 
@@ -98,6 +104,7 @@
         notifyOnFuzzCrash: result.notifyOnFuzzCrash,
         triggerEvents: result.triggerEvents,
         problem: result.problem,
+        fieldErrors: result.fieldErrors,
       };
     }
     if (result?.intent === "update" && "problem" in result && result.projectId === projectId) {
@@ -117,6 +124,7 @@
         notifyOnFuzzCrash: result.notifyOnFuzzCrash,
         triggerEvents: result.triggerEvents,
         problem: result.problem,
+        fieldErrors: result.fieldErrors,
       };
     }
     return { mode: "closed" };
@@ -255,7 +263,12 @@
     if (pending !== null || panel.mode !== "create") {
       return;
     }
-    setLocalPanel(data.project.id, { ...panel, kind });
+    setLocalPanel(data.project.id, {
+      ...panel,
+      kind,
+      problem: undefined,
+      fieldErrors: undefined,
+    });
   }
 
   function scrollEditorIntoView() {
@@ -270,8 +283,34 @@
     });
   }
 
+  function focusElementById(elementId: string): boolean {
+    if (typeof document === "undefined") {
+      return false;
+    }
+    const target = document.getElementById(elementId);
+    if (target instanceof HTMLElement) {
+      target.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
+  }
+
   function focusChannelEditor() {
     scrollEditorIntoView();
+    if (channelNameInput && !channelNameInput.disabled) {
+      channelNameInput.focus({ preventScroll: true });
+    }
+  }
+
+  function focusChannelEditorFailure(activePanel: Extract<Panel, { mode: "create" | "edit" }>) {
+    scrollEditorIntoView();
+    const invalidId = firstInvalidNotificationControlId(activePanel.fieldErrors, activePanel.kind);
+    if (invalidId !== null && focusElementById(invalidId)) {
+      return;
+    }
+    if (activePanel.problem && focusElementById("channel-form-problem")) {
+      return;
+    }
     if (channelNameInput && !channelNameInput.disabled) {
       channelNameInput.focus({ preventScroll: true });
     }
@@ -453,6 +492,7 @@
           variant="primary"
           size="sm"
           disabled={pending !== null || channelCount === null || atLimit}
+          aria-describedby={atLimit ? "notifications-limit-banner" : undefined}
           onclick={() => openCreateForm("header")}
         >
           Add channel
@@ -471,16 +511,11 @@
     </div>
   </div>
 
-  <details
-    class="rounded-card border border-border-subtle bg-surface px-4 py-3 text-xs text-fg-secondary"
+  <DisclosureCard
+    title="Delivery security and retry behavior"
+    summary="Encrypted credentials, HTTPS webhooks, automatic retries"
   >
-    <summary class="cursor-pointer font-medium text-fg-primary">
-      <span>Delivery security and retry behavior</span>
-      <span class="ml-2 font-normal text-fg-secondary">
-        Encrypted credentials, HTTPS webhooks, automatic retries
-      </span>
-    </summary>
-    <ul class="mt-3 list-disc space-y-1 pl-4">
+    <ul class="list-disc space-y-1 pl-4">
       <li>
         Telegram bot tokens, webhook URLs, and optional HMAC-SHA256 signing secrets are encrypted at
         rest and write-only. Stored values are never returned after saving.
@@ -494,10 +529,10 @@
         is temporarily unreachable or returns a 5xx error.
       </li>
     </ul>
-  </details>
+  </DisclosureCard>
 
   {#if atLimit && panel.mode !== "edit"}
-    <AlertBanner tone="warning">
+    <AlertBanner id="notifications-limit-banner" tone="warning">
       This project has reached the {data.channelLimit}-channel limit. Delete an unused channel
       before adding a new one.
     </AlertBanner>
@@ -563,7 +598,9 @@
         </div>
 
         {#if panel.problem}
-          <AlertBanner tone="error">{panel.problem}</AlertBanner>
+          <AlertBanner id="channel-form-problem" tabindex={-1} tone="error">
+            {panel.problem}
+          </AlertBanner>
         {/if}
 
         <form
@@ -641,7 +678,7 @@
                 }
                 focusFirstRowEditTrigger();
               } else if (activePanel.mode === "create" || activePanel.mode === "edit") {
-                focusChannelEditor();
+                focusChannelEditorFailure(activePanel);
               }
             };
           }}
@@ -663,7 +700,14 @@
                 placeholder="release-alerts"
                 required
                 maxlength={CHANNEL_NAME_MAX_LENGTH}
+                aria-invalid={panel.fieldErrors?.name ? "true" : undefined}
+                aria-describedby={panel.fieldErrors?.name ? "notify-name-error" : undefined}
               />
+              {#if panel.fieldErrors?.name}
+                <p id="notify-name-error" class="text-xs text-status-error-text">
+                  {panel.fieldErrors.name}
+                </p>
+              {/if}
             </FormField>
 
             {#if panel.mode === "create"}
@@ -709,11 +753,20 @@
                   mono
                   disabled={pending !== null}
                   required={panel.mode === "create"}
-                  aria-describedby="notify-telegram-token-hint"
+                  aria-invalid={panel.fieldErrors?.telegramBotToken ? "true" : undefined}
+                  aria-describedby={joinAriaIds(
+                    panel.fieldErrors?.telegramBotToken && "notify-telegram-token-error",
+                    "notify-telegram-token-hint",
+                  )}
                   placeholder={panel.mode === "edit"
                     ? "Leave blank to keep existing bot token"
                     : "123456789:AAH..."}
                 />
+                {#if panel.fieldErrors?.telegramBotToken}
+                  <p id="notify-telegram-token-error" class="text-xs text-status-error-text">
+                    {panel.fieldErrors.telegramBotToken}
+                  </p>
+                {/if}
                 <p id="notify-telegram-token-hint" class="text-xs text-fg-muted">
                   From @BotFather, formatted as 123456:ABC-DEF...
                 </p>
@@ -727,9 +780,18 @@
                   mono
                   disabled={pending !== null}
                   required={panel.mode === "create"}
-                  aria-describedby="notify-telegram-chat-id-hint"
+                  aria-invalid={panel.fieldErrors?.telegramChatId ? "true" : undefined}
+                  aria-describedby={joinAriaIds(
+                    panel.fieldErrors?.telegramChatId && "notify-telegram-chat-id-error",
+                    "notify-telegram-chat-id-hint",
+                  )}
                   placeholder="-1001234567890"
                 />
+                {#if panel.fieldErrors?.telegramChatId}
+                  <p id="notify-telegram-chat-id-error" class="text-xs text-status-error-text">
+                    {panel.fieldErrors.telegramChatId}
+                  </p>
+                {/if}
                 <p id="notify-telegram-chat-id-hint" class="text-xs text-fg-muted">
                   Numeric group/chat ID (e.g. -1001234567890) or @channel
                 </p>
@@ -749,11 +811,20 @@
                   mono
                   disabled={pending !== null}
                   required={panel.mode === "create"}
-                  aria-describedby="notify-webhook-url-hint"
+                  aria-invalid={panel.fieldErrors?.webhookUrl ? "true" : undefined}
+                  aria-describedby={joinAriaIds(
+                    panel.fieldErrors?.webhookUrl && "notify-webhook-url-error",
+                    "notify-webhook-url-hint",
+                  )}
                   placeholder={panel.mode === "edit"
                     ? "Leave blank to keep existing URL"
                     : "https://hooks.example.com/garimpo"}
                 />
+                {#if panel.fieldErrors?.webhookUrl}
+                  <p id="notify-webhook-url-error" class="text-xs text-status-error-text">
+                    {panel.fieldErrors.webhookUrl}
+                  </p>
+                {/if}
                 <p id="notify-webhook-url-hint" class="text-xs text-fg-muted">
                   Must be HTTPS and resolve to a public IP
                 </p>
@@ -772,11 +843,20 @@
                   autocomplete="off"
                   mono
                   disabled={pending !== null}
-                  aria-describedby="notify-signing-secret-hint"
+                  aria-invalid={panel.fieldErrors?.signingSecret ? "true" : undefined}
+                  aria-describedby={joinAriaIds(
+                    panel.fieldErrors?.signingSecret && "notify-signing-secret-error",
+                    "notify-signing-secret-hint",
+                  )}
                   placeholder={panel.mode === "edit" && panel.hasSigningSecret
                     ? "Secret configured — enter new value to rotate"
                     : "Optional shared secret"}
                 />
+                {#if panel.fieldErrors?.signingSecret}
+                  <p id="notify-signing-secret-error" class="text-xs text-status-error-text">
+                    {panel.fieldErrors.signingSecret}
+                  </p>
+                {/if}
                 <p id="notify-signing-secret-hint" class="text-xs text-fg-muted">
                   Sent as X-Garimpo-Signature-256: sha256=&lt;hex&gt;
                 </p>
@@ -793,15 +873,23 @@
             {/if}
           {/if}
 
-          <fieldset class="space-y-2">
+          <!-- svelte-ignore a11y_role_supports_aria_props_implicit -->
+          <fieldset
+            id="notify-events"
+            class="space-y-2"
+            aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
+            aria-describedby={panel.fieldErrors?.events ? "notify-events-error" : undefined}
+          >
             <legend class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
               Event subscriptions
             </legend>
             <div class="grid gap-2.5 sm:grid-cols-3">
               <CheckboxInput
+                id="notify-event-failure"
                 name="notifyOnFailure"
                 checked={panel.notifyOnFailure}
                 disabled={pending !== null}
+                aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
                 label="Run failed"
                 description="CI, scheduled, or mutation run finishes failed."
               />
@@ -809,6 +897,7 @@
                 name="notifyOnRecovery"
                 checked={panel.notifyOnRecovery}
                 disabled={pending !== null}
+                aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
                 label="Run recovered"
                 description="Run succeeds after a prior failure on the same ref."
               />
@@ -816,10 +905,16 @@
                 name="notifyOnFuzzCrash"
                 checked={panel.notifyOnFuzzCrash}
                 disabled={pending !== null}
+                aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
                 label="Fuzz crash"
                 description="A fuzzing job records a crash."
               />
             </div>
+            {#if panel.fieldErrors?.events}
+              <p id="notify-events-error" class="text-xs text-status-error-text">
+                {panel.fieldErrors.events}
+              </p>
+            {/if}
           </fieldset>
 
           <div class="grid gap-4 sm:grid-cols-2">
@@ -830,9 +925,18 @@
                 value={panel.branchPattern}
                 mono
                 disabled={pending !== null}
-                aria-describedby="notify-branch-pattern-hint"
+                aria-invalid={panel.fieldErrors?.branchPattern ? "true" : undefined}
+                aria-describedby={joinAriaIds(
+                  panel.fieldErrors?.branchPattern && "notify-branch-pattern-error",
+                  "notify-branch-pattern-hint",
+                )}
                 placeholder="refs/heads/main"
               />
+              {#if panel.fieldErrors?.branchPattern}
+                <p id="notify-branch-pattern-error" class="text-xs text-status-error-text">
+                  {panel.fieldErrors.branchPattern}
+                </p>
+              {/if}
               <p id="notify-branch-pattern-hint" class="text-xs text-fg-muted">
                 Leave blank for all refs, or use refs/heads/main or refs/heads/release/*
               </p>
@@ -901,6 +1005,7 @@
             variant="primary"
             size="sm"
             disabled={pending !== null || atLimit}
+            aria-describedby={atLimit ? "notifications-limit-banner" : undefined}
             onclick={() => openCreateForm("empty")}
           >
             Add channel
