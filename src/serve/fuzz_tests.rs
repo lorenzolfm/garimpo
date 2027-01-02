@@ -2368,7 +2368,7 @@ esac
         Some(features::github::CheckRunConclusion::Neutral),
     );
     let (_, adv_summary) =
-        features::github::check_run_output_header("https://ci.example", &adv_ctx);
+        features::github::check_run_output_header(Some("https://ci.example"), &adv_ctx);
     assert!(adv_summary.contains("src/lib.rs:1:37"), "{adv_summary}");
     let project_mutations = runs
         .list_mutation_jobs(crate::proto::ListMutationJobsRequest {

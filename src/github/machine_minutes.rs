@@ -47,9 +47,10 @@ async fn send_report(
         report.render(&labels);
     let request = crate::github::client::UpdateCheckRunRequest {
         name: features::machine_minutes::CHECK_NAME.to_owned(),
-        details_url: features::github::details_url(
+        details_url: crate::github::check_run_details_url(
             github.details_base_url().as_str(),
-            report.run.id,
+            &report.project,
+            &report.run,
         ),
         state: crate::github::check_run_state_for_mode(
             report.project.mode,

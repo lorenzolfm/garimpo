@@ -256,6 +256,19 @@ pub(super) async fn configure(
     control: &mut crate::serve::github_tests::ControlClient,
     mode: crate::proto::ProjectMode,
 ) {
+    configure_with_visibility(
+        control,
+        mode,
+        crate::proto::upsert_project_request::Visibility::Private(()),
+    )
+    .await;
+}
+
+async fn configure_with_visibility(
+    control: &mut crate::serve::github_tests::ControlClient,
+    mode: crate::proto::ProjectMode,
+    visibility: crate::proto::upsert_project_request::Visibility,
+) {
     control
         .upsert_project(crate::proto::UpsertProjectRequest {
             slug: "garimpo".to_owned(),
@@ -263,7 +276,7 @@ pub(super) async fn configure(
             github_repo: "garimpo".to_owned(),
             github_repo_id: crate::serve::github_tests::REPO_ID,
             installation_id: crate::serve::github_tests::INSTALLATION_ID,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            visibility: Some(visibility),
             trust_policy: Some(
                 crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
                     crate::proto::TrustedAuthorsPolicyInput {
@@ -357,4 +370,35 @@ async fn a_pull_request_with_a_costly_new_check_fails_until_its_label_accepts_it
     assert_eq!((shadow.method.as_str(), shadow.conclusion.as_str()), ("PATCH", "neutral"));
     assert_ne!(shadow.path, accepted.path);
     assert_eq!(budget.requests().await.len(), 7);
+}
+
+#[tokio::test]
+async fn public_project_machine_minutes_check_run_links_to_github_pull_request() {
+    let mut budget = Budget::start().await;
+    configure_with_visibility(
+        &mut budget.control,
+        crate::proto::ProjectMode::Gate,
+        crate::proto::upsert_project_request::Visibility::Public(()),
+    )
+    .await;
+    let usual = [("test", Build::Took { wall_minutes: 4, cpu_minutes: 30 })];
+    budget.push(12, "opened", &sha('a'), &usual).await;
+
+    let check = budget.check(0).await;
+    assert_eq!(check.method, "POST");
+    let requests = budget.requests().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["details_url"], "https://github.com/lorenzolfm/garimpo/pull/12");
+
+    let recorded = budget.harness.mock_state.recorded().await;
+    let check_run_requests: Vec<_> =
+        recorded.iter().filter(|request| request.path.contains("/check-runs")).collect();
+    assert!(!check_run_requests.is_empty());
+    for request in check_run_requests {
+        let serialized = serde_json::to_string(&request.body).unwrap();
+        assert!(
+            !serialized.contains(crate::serve::github_tests::DETAILS_BASE),
+            "private console URL leaked: {serialized}",
+        );
+    }
 }
