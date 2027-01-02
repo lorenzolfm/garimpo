@@ -176,24 +176,28 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
       label: "Enabled",
       tone: "ok",
       canDispatch: true,
+      dispatchBlockedReason: null,
     });
     assert.deepEqual(projectHeaderStatus({ enabled: true, appVisible: false }), {
       kind: "app_access_needed",
       label: "App access needed",
       tone: "error",
       canDispatch: false,
+      dispatchBlockedReason: "Manual dispatch requires GitHub App access for this repository.",
     });
     assert.deepEqual(projectHeaderStatus({ enabled: false, appVisible: true }), {
       kind: "disabled",
       label: "Disabled",
       tone: "neutral",
       canDispatch: false,
+      dispatchBlockedReason: "Manual dispatch is unavailable while this project is disabled.",
     });
     assert.deepEqual(projectHeaderStatus({ enabled: false, appVisible: false }), {
       kind: "disabled",
       label: "Disabled",
       tone: "neutral",
       canDispatch: false,
+      dispatchBlockedReason: "Manual dispatch is unavailable while this project is disabled.",
     });
     assert.throws(
       () => projectHeaderStatus(/** @type {any} */ ({ enabled: true })),
@@ -1127,7 +1131,11 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(overviewResult.body, /250\+ held bot PR runs are waiting for manual release\./);
     assert.match(
       overviewResult.body,
-      /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?Review held runs/,
+      new RegExp(
+        '<a[^>]*href="/runs\\?project=garimpo&amp;state=held"[^>]*class="[^"]*' +
+          '\\brounded-control\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "[\\s\\S]*?Review held runs",
+      ),
     );
   });
 
@@ -1235,6 +1243,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       ),
     );
     assert.doesNotMatch(ready.body, /<button[^>]*disabled[^>]*aria-label="Run now for garimpo"/);
+    assert.doesNotMatch(ready.body, /aria-describedby="project-dispatch-blocked-reason"/);
+    assert.doesNotMatch(ready.body, /id="project-dispatch-blocked-reason"/);
     assert.match(ready.body, />Enabled</);
     assert.doesNotMatch(ready.body, />App access needed</);
     assert.doesNotMatch(ready.body, /GitHub App access needed/);
@@ -1267,7 +1277,17 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
     assert.match(
       disabledProject.body,
-      /<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for paused"/,
+      new RegExp(
+        '<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for paused"' +
+          '[^>]*aria-describedby="project-dispatch-blocked-reason"',
+      ),
+    );
+    assert.match(
+      disabledProject.body,
+      new RegExp(
+        '<p[^>]*id="project-dispatch-blocked-reason"[^>]*>' +
+          "Manual dispatch is unavailable while this project is disabled\\.</p>",
+      ),
     );
     assert.match(disabledProject.body, />Disabled</);
     assert.doesNotMatch(disabledProject.body, />App access needed</);
@@ -1338,7 +1358,17 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
     assert.match(
       invisibleProject.body,
-      /<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for invisible"/,
+      new RegExp(
+        '<button[^>]*disabled[^>]*aria-haspopup="dialog"[^>]*aria-label="Run now for invisible"' +
+          '[^>]*aria-describedby="project-dispatch-blocked-reason"',
+      ),
+    );
+    assert.match(
+      invisibleProject.body,
+      new RegExp(
+        '<p[^>]*id="project-dispatch-blocked-reason"[^>]*>' +
+          "Manual dispatch requires GitHub App access for this repository\\.</p>",
+      ),
     );
     assert.match(invisibleProject.body, />App access needed</);
     assert.doesNotMatch(invisibleProject.body, />Enabled</);
@@ -1348,8 +1378,10 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       invisibleProject.body,
       new RegExp(
         `<a[^>]*href="${escapedSettingsUrl}"` +
-          `[^>]*rel="noreferrer"[^>]*target="_blank"[^>]*>` +
-          `(?:<!--.*?-->|\\s)*Open GitHub App settings`,
+          `[^>]*rel="noreferrer"[^>]*target="_blank"[^>]*class="[^"]*\\brounded-control\\b` +
+          `[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>` +
+          `(?:<!--.*?-->|\\s)*Open GitHub App settings` +
+          `<span class="sr-only"> \\(opens in new tab\\)<\\/span>`,
       ),
     );
     assert.match(invisibleProject.body, /garimpo\.toml sync failed/);
@@ -1411,9 +1443,41 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       withCrashes.body,
       new RegExp(
         '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
-          '[^"]*\\bbg-status-warning-bg\\b[^"]*\\bmin-h-9\\b[^"]*"[^>]*>' +
+          '[^"]*\\bbg-surface-subtle\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
           "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
       ),
+    );
+    assert.match(
+      withCrashes.body,
+      new RegExp(
+        '<a[^>]*href="/projects/garimpo/fuzzing"[^>]*class="[^"]*\\brounded-control\\b' +
+          '[^"]*\\bbg-status-warning-bg\\b[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Open Fuzzing tab(?:<!--.*?-->|\\s)*</a>",
+      ),
+    );
+
+    const withBadge = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo", defaultBranch: "main", visibility: "public" },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedules: [],
+          ciSchedulesProblem: null,
+          badge: {
+            src: "https://garimpo-hooks.lorenzo.sh/badges/garimpo.svg",
+            markdown:
+              "[![Garimpo CI](https://garimpo-hooks.lorenzo.sh/badges/garimpo.svg)]" +
+              "(https://garimpo.lorenzo.sh)",
+          },
+        },
+      },
+    });
+    assert.match(
+      withBadge.body,
+      /<pre[^>]*tabindex="0"[^>]*aria-label="Status badge Markdown snippet"[^>]*overflow-x-auto/,
     );
   });
 });

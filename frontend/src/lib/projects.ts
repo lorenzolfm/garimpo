@@ -158,16 +158,19 @@ const PROJECT_HEADER_STATUSES = {
   disabled: {
     ...PROJECT_STATUSES.disabled,
     canDispatch: false,
+    dispatchBlockedReason: "Manual dispatch is unavailable while this project is disabled.",
   },
   app_access_needed: {
     ...PROJECT_STATUSES.app_access_needed,
     canDispatch: false,
+    dispatchBlockedReason: "Manual dispatch requires GitHub App access for this repository.",
   },
   enabled: {
     kind: "enabled",
     label: "Enabled",
     tone: "ok",
     canDispatch: true,
+    dispatchBlockedReason: null,
   },
 } as const satisfies {
   [Kind in ProjectHeaderStatusKind]: {
@@ -175,6 +178,7 @@ const PROJECT_HEADER_STATUSES = {
     label: string;
     tone: StatusTone;
     canDispatch: boolean;
+    dispatchBlockedReason: string | null;
   };
 };
 

@@ -114,6 +114,14 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
     );
     assert.doesNotMatch(body, /<nav[^>]*flex-wrap/);
 
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/projects"[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "\\s*← Projects\\s*</a>",
+      ),
+    );
+
     for (const [href, label] of [
       ["/projects/garimpo", "Overview"],
       ["/projects/garimpo/fuzzing", "Fuzzing"],
@@ -126,15 +134,22 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
       assert.match(
         body,
         new RegExp(
-          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\bmin-h-10\\b[^"]*\\bshrink-0\\b` +
-            `[^"]*\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>[\\s\\S]*?${label}`,
+          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-10\\b` +
+            `[^"]*\\bshrink-0\\b[^"]*\\bfocus-visible:-outline-offset-2\\b[^"]*"[^>]*>` +
+            `[\\s\\S]*?${label}`,
         ),
       );
     }
 
     assert.match(body, /href="\/projects\/garimpo\/fuzzing"[^>]*aria-current="page"/);
     assert.equal(body.match(/aria-current="page"/g)?.length, 1);
-    assert.match(body, /href="\/projects\/garimpo\/fuzzing"[\s\S]*?>2<\/span>/);
+    assert.match(
+      body,
+      new RegExp(
+        'href="/projects/garimpo/fuzzing"[\\s\\S]*?>2</span>[\\s\\S]*?' +
+          '<span class="sr-only">\\s*unacknowledged fuzz crashes\\s*</span>',
+      ),
+    );
 
     assert.match(body, /data-scroll-fade="start"[^>]*data-visible="false"/);
     assert.match(body, /data-scroll-fade="end"[^>]*data-visible="false"/);
@@ -148,8 +163,9 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
       assert.match(
         body,
         new RegExp(
-          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\brounded-control\\b[^"]*\\bmin-h-9\\b` +
-            `[^"]*"[^>]*>(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
+          `<a[^>]*href="${escapedHref}"[^>]*class="[^"]*\\brounded-control\\b` +
+            `[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>` +
+            `(?:<!--.*?-->|\\s)*${label}(?:<!--.*?-->|\\s)*<\\/a>`,
         ),
       );
     }

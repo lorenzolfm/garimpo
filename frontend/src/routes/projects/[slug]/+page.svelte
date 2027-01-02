@@ -42,17 +42,16 @@
 <div class="space-y-6">
   {#if unackedCount > 0}
     <AlertBanner tone="error">
-      <span>
+      {#snippet action()}
+        <Button href={`/projects/${slug}/fuzzing`} variant="secondary" size="sm">
+          Open Fuzzing tab
+        </Button>
+      {/snippet}
+      <p>
         {unackedCount === 1
           ? "1 unacknowledged fuzz crash needs triage."
           : `${unackedCount} unacknowledged fuzz crashes need triage.`}
-      </span>
-      <a
-        href={`/projects/${slug}/fuzzing`}
-        class="ml-2 font-mono font-semibold underline underline-offset-2"
-      >
-        Open Fuzzing tab
-      </a>
+      </p>
     </AlertBanner>
   {/if}
 
@@ -61,17 +60,20 @@
   {:else if data.heldRuns && data.heldRuns.count > 0}
     {@const heldCount = heldRunCountLabel(data.heldRuns)}
     <AlertBanner tone="warning">
-      <span>
+      {#snippet action()}
+        <Button
+          href={`/runs?project=${encodeURIComponent(slug)}&state=held`}
+          variant="secondary"
+          size="sm"
+        >
+          Review held runs
+        </Button>
+      {/snippet}
+      <p>
         {heldCount === "1"
           ? "1 held bot PR run is waiting for manual release."
           : `${heldCount} held bot PR runs are waiting for manual release.`}
-      </span>
-      <a
-        href={`/runs?project=${encodeURIComponent(slug)}&state=held`}
-        class="ml-2 font-mono font-semibold underline underline-offset-2"
-      >
-        Review held runs
-      </a>
+      </p>
     </AlertBanner>
   {/if}
 
@@ -98,7 +100,6 @@
         href={`/projects/${slug}/fuzzing`}
         variant={unackedCount > 0 ? "warning" : "secondary"}
         size="sm"
-        class="min-h-9"
       >
         Open Fuzzing tab
       </Button>
@@ -130,7 +131,6 @@
           href={`/runs?project=${encodeURIComponent(slug)}&trigger=schedule`}
           variant="secondary"
           size="sm"
-          class="min-h-9"
         >
           Scheduled runs
         </Button>
@@ -138,7 +138,6 @@
           href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
           variant="secondary"
           size="sm"
-          class="min-h-9"
         >
           View schedule
         </Button>
@@ -239,7 +238,10 @@
             class="font-mono"
           />
         </div>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
+          tabindex="0"
+          aria-label="Status badge Markdown snippet"
           class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
                font-mono text-xs text-fg-primary"><code>{data.badge.markdown}</code></pre>
       </div>

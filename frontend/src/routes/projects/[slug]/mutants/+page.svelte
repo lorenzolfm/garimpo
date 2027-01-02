@@ -78,22 +78,10 @@
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-mono text-sm font-semibold text-fg-primary">{target.name}</span>
               {#if !target.enabled}
-                <span
-                  class="rounded-control border border-status-neutral-border
-                         bg-status-neutral-bg px-1.5 py-0.5 font-mono text-[11px]
-                         text-status-neutral-text"
-                >
-                  disabled
-                </span>
+                <StatusBadge tone="neutral" label="disabled" size="sm" live={false} />
               {/if}
               {#if target.admissibility?.status === "inadmissible"}
-                <StatusBadge
-                  tone="warning"
-                  label="not admissible"
-                  size="sm"
-                  live={false}
-                  title={target.admissibility.reason}
-                />
+                <StatusBadge tone="warning" label="not admissible" size="sm" live={false} />
               {/if}
             </div>
             <p class="mt-0.5 font-mono text-[11px] text-fg-muted">
@@ -113,14 +101,11 @@
   <div class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <h2 class="text-lg font-semibold">Latest mutation results by target</h2>
-      <div class="flex flex-wrap items-center gap-3">
-        <a
-          href={kindHref("insight", data.project.slug)}
-          class="font-mono text-xs text-fg-primary underline underline-offset-2 hover:decoration-2"
-        >
+      <div class="flex flex-wrap items-center gap-2">
+        <Button href={kindHref("insight", data.project.slug)} variant="secondary" size="sm">
           CI insights in the inbox →
-        </a>
-        <Button href={bookMutationSlotHref} variant="primary" size="sm" class="min-h-9 gap-1.5">
+        </Button>
+        <Button href={bookMutationSlotHref} variant="primary" size="sm" class="gap-1.5">
           <span aria-hidden="true">+</span>
           <span>Book a mutation slot</span>
         </Button>
