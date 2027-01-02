@@ -23,6 +23,7 @@
     buildFuzzingHref,
     collectCrashKinds,
     collectCrashTargets,
+    crashAckElementId,
     crashKindStatusTone,
     deltaToneClass,
     filterCrashGroups,
@@ -128,14 +129,6 @@
     }
   });
 
-  function ackTriggerId(artifactPublicId: string): string {
-    return `acknowledge-${artifactPublicId}`;
-  }
-
-  function ackCancelId(artifactPublicId: string): string {
-    return `cancel-acknowledge-${artifactPublicId}`;
-  }
-
   async function syncFilterUrl(target: string, kind: string): Promise<void> {
     const nextUrl = buildFuzzingFilterUrl(filterUrl, { target, kind });
     if (nextUrl.href === filterUrl.href) {
@@ -165,7 +158,7 @@
     ) {
       return;
     }
-    document.getElementById(ackCancelId(artifactPublicId))?.focus();
+    document.getElementById(crashAckElementId("cancel", artifactPublicId))?.focus();
   }
 
   async function cancelConfirm(artifactPublicId: string) {
@@ -184,7 +177,7 @@
     ) {
       return;
     }
-    document.getElementById(ackTriggerId(artifactPublicId))?.focus();
+    document.getElementById(crashAckElementId("trigger", artifactPublicId))?.focus();
   }
 
   function resetFilters() {
@@ -251,7 +244,7 @@
           {targets.length}
           {targets.length === 1 ? "target" : "targets"}
         </span>
-        <Button href={bookFuzzSlotHref} variant="primary" size="sm" class="min-h-9 gap-1.5">
+        <Button href={bookFuzzSlotHref} variant="primary" size="sm" class="gap-1.5">
           <span aria-hidden="true">+</span>
           <span>Book fuzz slot</span>
         </Button>
@@ -293,13 +286,7 @@
                   <StatusBadge tone="neutral" label="disabled" size="sm" live={false} />
                 {/if}
                 {#if target.admissibility?.status === "inadmissible"}
-                  <StatusBadge
-                    tone="warning"
-                    label="not admissible"
-                    size="sm"
-                    live={false}
-                    title={target.admissibility.reason}
-                  />
+                  <StatusBadge tone="warning" label="not admissible" size="sm" live={false} />
                 {/if}
               </div>
               <p class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-muted">
@@ -435,7 +422,7 @@
           name="target"
           aria-label="Filter by target"
           size="sm"
-          class="w-auto! min-h-9 max-w-full"
+          class="w-auto! max-w-full"
           value={selectedTarget}
           onchange={(event) => syncFilterUrl(event.currentTarget.value, selectedKind)}
         >
@@ -452,7 +439,7 @@
           name="kind"
           aria-label="Filter by kind"
           size="sm"
-          class="w-auto! min-h-9 max-w-full"
+          class="w-auto! max-w-full"
           value={selectedKind}
           onchange={(event) => syncFilterUrl(selectedTarget, event.currentTarget.value)}
         >
@@ -469,7 +456,6 @@
           type="button"
           variant="secondary"
           size="sm"
-          class="min-h-9"
           disabled={!hasActiveFilters}
           onclick={resetFilters}
         >
@@ -534,15 +520,12 @@
                border-border-subtle bg-surface px-5 py-6 text-sm text-fg-secondary"
       >
         <p>No crashes match the active filters.</p>
-        <Button type="button" variant="secondary" size="sm" class="min-h-9" onclick={resetFilters}>
+        <Button type="button" variant="secondary" size="sm" onclick={resetFilters}>
           Reset filters
         </Button>
       </div>
     {:else}
-      <ul
-        class="divide-y divide-border-subtle overflow-hidden rounded-card border
-               border-border-subtle bg-surface"
-      >
+      <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle bg-surface">
         {#each visibleCrashes as crash (crash.signature)}
           {@const isConfirming =
             !showingAcked &&
@@ -552,7 +535,7 @@
           {@const isSubmittingRow =
             ackState.kind === "submitting" &&
             ackState.artifactPublicId === crash.latestArtifactPublicId}
-          <li>
+          <li class="group">
             <div class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
               <div class="min-w-0 grow basis-64 space-y-1.5 wrap-anywhere">
                 <div class="flex flex-wrap items-center gap-2">
@@ -631,19 +614,20 @@
                   href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
                   variant="secondary"
                   size="sm"
-                  class="min-h-9"
                   aria-label={`Inspect and reproduce ${crash.targetName} ${crash.kind} crash`}
                 >
                   Inspect &amp; reproduce
                 </Button>
                 {#if !showingAcked}
                   <Button
-                    id={ackTriggerId(crash.latestArtifactPublicId)}
+                    id={crashAckElementId("trigger", crash.latestArtifactPublicId)}
                     type="button"
                     variant="secondary"
                     size="sm"
-                    class="min-h-9"
                     aria-expanded={isConfirming}
+                    aria-controls={isConfirming
+                      ? crashAckElementId("confirm", crash.latestArtifactPublicId)
+                      : undefined}
                     disabled={isSubmittingAny || isConfirming}
                     aria-label={`Acknowledge ${crash.targetName} ${crash.kind} crash`}
                     onclick={() => openConfirm(crash.latestArtifactPublicId)}
@@ -656,12 +640,17 @@
 
             {#if isConfirming}
               <div
+                id={crashAckElementId("confirm", crash.latestArtifactPublicId)}
                 role="group"
-                aria-labelledby="acknowledge-prompt"
+                aria-labelledby={crashAckElementId("prompt", crash.latestArtifactPublicId)}
                 class="flex flex-wrap items-center justify-between gap-3 border-t
-                       border-border-subtle bg-surface-subtle px-5 py-3"
+                       border-border-subtle bg-surface-subtle px-5 py-3
+                       group-last:rounded-b-card"
               >
-                <span id="acknowledge-prompt" class="text-xs font-medium text-fg-primary">
+                <span
+                  id={crashAckElementId("prompt", crash.latestArtifactPublicId)}
+                  class="text-xs font-medium text-fg-primary"
+                >
                   {acknowledgeConfirmPrompt(crash.occurrenceCount)}
                 </span>
                 <div class="flex flex-wrap items-center gap-2">
@@ -706,7 +695,9 @@
                           visibleCrashes[0]?.latestArtifactPublicId ?? null,
                         );
                         for (const candidateId of candidateIds) {
-                          const trigger = document.getElementById(ackTriggerId(candidateId));
+                          const trigger = document.getElementById(
+                            crashAckElementId("trigger", candidateId),
+                          );
                           if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
                             trigger.focus();
                             return;
@@ -721,7 +712,6 @@
                       type="submit"
                       variant="primary"
                       size="sm"
-                      class="min-h-9"
                       disabled={isSubmittingAny}
                       aria-label={`Confirm acknowledge ${crash.targetName} ${crash.kind} crash`}
                     >
@@ -729,11 +719,10 @@
                     </Button>
                   </form>
                   <Button
-                    id={ackCancelId(crash.latestArtifactPublicId)}
+                    id={crashAckElementId("cancel", crash.latestArtifactPublicId)}
                     type="button"
                     variant="secondary"
                     size="sm"
-                    class="min-h-9"
                     disabled={isSubmittingAny}
                     onclick={() => cancelConfirm(crash.latestArtifactPublicId)}
                   >

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import MarkdownScrollRegion from "$lib/components/MarkdownScrollRegion.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { afterNavigate, refreshAll } from "$app/navigation";
@@ -31,6 +32,8 @@
   let activeMutationToken = 0;
 
   const ackTriggerId = "acknowledge-crash";
+  const ackConfirmId = "acknowledge-crash-confirm";
+  const ackPromptId = "acknowledge-crash-prompt";
   const ackCancelId = "cancel-acknowledge-crash";
   const ackBannerLinkId = "crash-acknowledged-link";
   const backLinkId = "crash-back-to-fuzzing";
@@ -43,6 +46,7 @@
   const downloadHref = $derived(`/projects/${slug}/crashes/${report.artifactPublicId}/download`);
   const downloadFilename = $derived(sanitizeDownloadFilename(report.filename));
   const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
+  const isAckOpen = $derived(!groupAcknowledged && ackState !== "idle");
   const hasPayload = $derived(report.payloadPreview !== null);
   const shareableSummary = $derived(
     formatCrashShareSummary({
@@ -144,9 +148,9 @@
       href={groupAcknowledged
         ? `/projects/${slug}/fuzzing?crashes=acknowledged`
         : `/projects/${slug}/fuzzing`}
-      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 text-xs
+      class="-ml-2 inline-flex min-h-11 items-center gap-1.5 rounded-control px-2 text-xs
              font-medium text-fg-secondary transition-colors hover:bg-surface-elevated
-             hover:text-fg-primary"
+             hover:text-fg-primary sm:min-h-9"
     >
       ← Back to {slug} fuzzing
     </a>
@@ -167,12 +171,7 @@
     </AlertBanner>
   {/if}
 
-  <SurfaceCard
-    as="section"
-    ariaLabelledby="crash-title"
-    padding="none"
-    class="overflow-hidden wrap-anywhere"
-  >
+  <SurfaceCard as="section" ariaLabelledby="crash-title" padding="none" class="wrap-anywhere">
     <div class="flex flex-wrap items-start justify-between gap-4 p-6 pb-4 sm:px-7 sm:pt-7 sm:pb-4">
       <div class="space-y-2">
         <div class="flex flex-wrap items-center gap-2.5">
@@ -212,13 +211,7 @@
           />
         {/if}
         {#if hasPayload}
-          <Button
-            href={downloadHref}
-            download={downloadFilename}
-            variant="primary"
-            size="sm"
-            class="min-h-9"
-          >
+          <Button href={downloadHref} download={downloadFilename} variant="primary" size="sm">
             Download input ({formatBytes(report.sizeBytes)})
           </Button>
         {/if}
@@ -229,9 +222,9 @@
             type="button"
             variant="success"
             size="sm"
-            class="min-h-9"
-            aria-expanded={ackState !== "idle"}
-            disabled={ackState !== "idle"}
+            aria-expanded={isAckOpen}
+            aria-controls={isAckOpen ? ackConfirmId : undefined}
+            disabled={isAckOpen}
             onclick={openConfirm}
           >
             Acknowledge
@@ -240,14 +233,15 @@
       </div>
     </div>
 
-    {#if !groupAcknowledged && ackState !== "idle"}
+    {#if isAckOpen}
       <div
+        id={ackConfirmId}
         role="group"
-        aria-labelledby="acknowledge-prompt"
+        aria-labelledby={ackPromptId}
         class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle
                bg-surface-subtle px-6 py-3 sm:px-7"
       >
-        <span id="acknowledge-prompt" class="text-xs font-medium text-fg-primary">
+        <span id={ackPromptId} class="text-xs font-medium text-fg-primary">
           {acknowledgeConfirmPrompt(occurrenceCount)}
         </span>
         <div class="flex flex-wrap items-center gap-2">
@@ -300,13 +294,7 @@
               };
             }}
           >
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              class="min-h-9"
-              disabled={ackState === "submitting"}
-            >
+            <Button type="submit" variant="primary" size="sm" disabled={ackState === "submitting"}>
               {ackState === "submitting" ? "Acknowledging…" : "Confirm acknowledge"}
             </Button>
           </form>
@@ -315,7 +303,6 @@
             type="button"
             variant="secondary"
             size="sm"
-            class="min-h-9"
             disabled={ackState === "submitting"}
             onclick={cancelConfirm}
           >
@@ -409,7 +396,7 @@
           download={downloadFilename}
           variant="secondary"
           size="sm"
-          class="min-h-9 font-mono"
+          class="font-mono"
         >
           Download {report.filename}
         </Button>
@@ -430,9 +417,11 @@
           class="font-mono"
         />
       </div>
-      <pre
-        class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-               font-mono text-xs text-fg-primary"><code>{report.reproducerCommand}</code></pre>
+      <MarkdownScrollRegion label="Reproducer command">
+        <pre class="bg-canvas px-3.5 py-3 font-mono text-xs text-fg-primary"><code
+            >{report.reproducerCommand}</code
+          ></pre>
+      </MarkdownScrollRegion>
     </div>
 
     {#if report.inlineReproducerScript}
@@ -448,11 +437,11 @@
             class="font-mono"
           />
         </div>
-        <pre
-          class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-                 font-mono text-xs text-fg-primary whitespace-pre-wrap break-all"><code
-            >{report.inlineReproducerScript}</code
-          ></pre>
+        <MarkdownScrollRegion label="Self-contained inline reproducer script">
+          <pre
+            class="bg-canvas px-3.5 py-3 font-mono text-xs text-fg-primary whitespace-pre-wrap
+                   break-all"><code>{report.inlineReproducerScript}</code></pre>
+        </MarkdownScrollRegion>
       </div>
     {/if}
   </SurfaceCard>
@@ -472,9 +461,11 @@
       {/if}
     </div>
     {#if stackText.length > 0}
-      <pre
-        class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-               font-mono text-xs leading-relaxed text-fg-primary"><code>{stackText}</code></pre>
+      <MarkdownScrollRegion label="Crash stack trace">
+        <pre class="bg-canvas px-3.5 py-3 font-mono text-xs leading-relaxed text-fg-primary"><code
+            >{stackText}</code
+          ></pre>
+      </MarkdownScrollRegion>
     {:else}
       <p class="text-xs text-fg-muted">
         No stack trace was captured for this crash. Check the
@@ -505,22 +496,43 @@
         class="font-mono"
       />
     </div>
-    <pre
-      class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-             font-mono text-xs leading-relaxed text-fg-primary"><code>{report.regressionTest}</code
-      ></pre>
+    <MarkdownScrollRegion label="Rust regression test">
+      <pre class="bg-canvas px-3.5 py-3 font-mono text-xs leading-relaxed text-fg-primary"><code
+          >{report.regressionTest}</code
+        ></pre>
+    </MarkdownScrollRegion>
   </SurfaceCard>
 
   {#if report.payloadPreview && report.payloadPreview.hexDump}
-    <details class="rounded-card border border-border-subtle bg-surface px-5 py-4">
-      <summary class="cursor-pointer font-mono text-xs font-semibold text-fg-primary">
-        Payload preview ({report.payloadPreview.shownBytes} of {report.sizeBytes} bytes)
+    <details class="group rounded-card border border-border-subtle bg-surface">
+      <summary
+        class="flex min-h-11 cursor-pointer list-none items-center justify-between gap-3
+               rounded-card px-5 py-2 font-mono text-xs font-semibold text-fg-primary
+               transition-colors select-none hover:bg-surface-subtle group-open:rounded-b-none
+               sm:min-h-9 [&::-webkit-details-marker]:hidden"
+      >
+        <span class="flex items-center gap-1.5">
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            class="h-3.5 w-3.5 shrink-0 text-fg-muted transition-transform group-open:rotate-90"
+          >
+            <path d="M6 3.5L10.5 8L6 12.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span class="tabular-nums">
+            Payload preview ({report.payloadPreview.shownBytes} of {report.sizeBytes} bytes)
+          </span>
+        </span>
       </summary>
-      <div class="mt-3 space-y-3">
-        <pre
-          class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-                 font-mono text-xs text-fg-primary"><code>{report.payloadPreview.hexDump}</code
-          ></pre>
+      <div class="space-y-3 border-t border-border-subtle px-5 py-4">
+        <MarkdownScrollRegion label="Crash payload hex dump">
+          <pre class="bg-canvas px-3.5 py-3 font-mono text-xs text-fg-primary"><code
+              >{report.payloadPreview.hexDump}</code
+            ></pre>
+        </MarkdownScrollRegion>
         {#if report.payloadPreview.base64}
           <div class="space-y-1.5">
             <div class="flex items-center justify-between gap-2">
@@ -536,11 +548,12 @@
                 class="font-mono"
               />
             </div>
-            <pre
-              class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5
-                     py-2.5 font-mono text-xs text-fg-secondary break-all"><code
-                >{report.payloadPreview.base64}</code
-              ></pre>
+            <MarkdownScrollRegion label="Crash payload base64">
+              <pre
+                class="bg-canvas px-3.5 py-2.5 font-mono text-xs text-fg-secondary break-all"><code
+                  >{report.payloadPreview.base64}</code
+                ></pre>
+            </MarkdownScrollRegion>
           </div>
         {/if}
       </div>
@@ -580,8 +593,9 @@
               <a
                 href={`/projects/${slug}/crashes/${occurrence.artifactPublicId}`}
                 aria-label={`Inspect crash occurrence from run #${occurrence.runId}`}
-                class="ml-2 text-[11px] text-fg-secondary underline underline-offset-2
-                       hover:text-fg-primary"
+                class="ml-1 inline-flex min-h-11 items-center rounded-control px-2 text-xs
+                       text-fg-secondary underline underline-offset-2 hover:text-fg-primary
+                       sm:min-h-7"
               >
                 inspect
               </a>

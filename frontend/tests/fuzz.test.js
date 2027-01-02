@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
@@ -1121,6 +1122,32 @@ describe("mutation results UI", () => {
     assert.equal(resolved.actionable[0].newlyMissedCount, 1);
     assert.equal(resolved.cosmetic.length, 0);
   });
+
+  it("builds validated crash acknowledgement element IDs and rejects invalid inputs", () => {
+    assert.equal(fuzzLib.crashAckElementId("trigger", artifactId), `acknowledge-${artifactId}`);
+    assert.equal(
+      fuzzLib.crashAckElementId("confirm", artifactId),
+      `acknowledge-confirm-${artifactId}`,
+    );
+    assert.equal(
+      fuzzLib.crashAckElementId("prompt", artifactId),
+      `acknowledge-prompt-${artifactId}`,
+    );
+    assert.equal(
+      fuzzLib.crashAckElementId("cancel", artifactId),
+      `cancel-acknowledge-${artifactId}`,
+    );
+    for (const invalidId of ["", "not-a-uuid", `${artifactId} extra`]) {
+      assert.throws(
+        () => fuzzLib.crashAckElementId("confirm", invalidId),
+        /invalid artifactPublicId for crash ack ID/,
+      );
+    }
+    assert.throws(
+      () => fuzzLib.crashAckElementId("bogus", artifactId),
+      /unknown crash ack element part/,
+    );
+  });
 });
 
 describe("fuzzing results UI", () => {
@@ -1485,5 +1512,122 @@ describe("fuzzing results UI", () => {
     } finally {
       failListSchedules = false;
     }
+  });
+
+  it("enforces focus, touch-target, scroll-region, and disclosure a11y", async () => {
+    const fuzzingRes = await visit(`/projects/${slug}/fuzzing`);
+    assert.equal(fuzzingRes.status, 200);
+    const fuzzingHtml = await fuzzingRes.text();
+
+    assert.match(
+      fuzzingHtml,
+      /<ul[^>]*class="[^"]*divide-y divide-border-subtle rounded-card[^"]*"/,
+    );
+    assert.doesNotMatch(
+      fuzzingHtml,
+      /<ul[^>]*class="[^"]*divide-y divide-border-subtle[^"]*overflow-hidden[^"]*"/,
+    );
+    const fuzzingAckButton = fuzzingHtml.match(
+      new RegExp(`<button\\b[^>]*id="acknowledge-${artifactId}"[^>]*>`),
+    );
+    assert.ok(fuzzingAckButton !== null, "expected fuzzing acknowledge trigger button");
+    assert.match(fuzzingAckButton[0], /\baria-expanded="false"/);
+    assert.doesNotMatch(
+      fuzzingAckButton[0],
+      /\baria-controls=/,
+      "collapsed fuzzing acknowledge button must omit aria-controls when panel is unmounted",
+    );
+    assert.match(fuzzingAckButton[0], /class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+    for (const selectName of ["target", "kind"]) {
+      const selectTag = fuzzingHtml.match(new RegExp(`<select\\b[^>]*name="${selectName}"[^>]*>`));
+      assert.ok(selectTag !== null, `expected ${selectName} filter select`);
+      assert.match(selectTag[0], /class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+    }
+    assert.match(fuzzingHtml, /Fuzz exceeds the 1536 MiB limit/);
+    assert.doesNotMatch(fuzzingHtml, /title="Fuzz exceeds the 1536 MiB limit"/);
+
+    const crashRes = await visit(`/projects/${slug}/crashes/${artifactId}`);
+    assert.equal(crashRes.status, 200);
+    const crashHtml = await crashRes.text();
+
+    assert.doesNotMatch(
+      crashHtml,
+      /<section[^>]*aria-labelledby="crash-title"[^>]*overflow-hidden/,
+    );
+    assert.match(
+      crashHtml,
+      /id="crash-back-to-fuzzing"[^>]*class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/,
+    );
+    const crashAckButton = crashHtml.match(/<button\b[^>]*id="acknowledge-crash"[^>]*>/);
+    assert.ok(crashAckButton !== null, "expected crash detail acknowledge trigger button");
+    assert.match(crashAckButton[0], /\baria-expanded="false"/);
+    assert.doesNotMatch(
+      crashAckButton[0],
+      /\baria-controls=/,
+      "collapsed crash acknowledge button must omit aria-controls when panel is unmounted",
+    );
+    assert.match(crashAckButton[0], /class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+    assert.match(
+      crashHtml,
+      new RegExp(
+        '<summary[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "[\\s\\S]*?group-open:rotate-90[\\s\\S]*?Payload preview",
+      ),
+    );
+    assert.match(
+      crashHtml,
+      new RegExp(
+        'aria-label="Inspect crash occurrence from run #41"[^>]*' +
+          'class="[^"]*\\binline-flex\\b[^"]*\\bmin-h-11\\b[^"]*\\bpx-2\\b[^"]*' +
+          '\\btext-xs\\b[^"]*\\bsm:min-h-7\\b[^"]*"',
+      ),
+    );
+
+    for (const label of [
+      "Reproducer command",
+      "Self-contained inline reproducer script",
+      "Crash stack trace",
+      "Rust regression test",
+      "Crash payload hex dump",
+      "Crash payload base64",
+    ]) {
+      assert.match(
+        crashHtml,
+        new RegExp(`role="region"[^>]*aria-label="${label}"`),
+        `expected MarkdownScrollRegion with aria-label="${label}"`,
+      );
+    }
+
+    const fuzzingSrc = readFileSync(
+      new URL("../src/routes/projects/[slug]/fuzzing/+page.svelte", import.meta.url),
+      "utf8",
+    );
+    const crashSrc = readFileSync(
+      new URL("../src/routes/projects/[slug]/crashes/[artifactId]/+page.svelte", import.meta.url),
+      "utf8",
+    );
+
+    assert.doesNotMatch(fuzzingSrc, /(?<![:\w-])min-h-9\b/);
+    assert.doesNotMatch(crashSrc, /(?<![:\w-])min-h-9\b/);
+    assert.doesNotMatch(fuzzingSrc, /id="acknowledge-prompt"/);
+    assert.match(
+      fuzzingSrc,
+      new RegExp(
+        "aria-controls=\\{isConfirming[\\s\\S]*?" +
+          'crashAckElementId\\("confirm", crash\\.latestArtifactPublicId\\)' +
+          "[\\s\\S]*?: undefined\\}",
+      ),
+    );
+    assert.match(
+      fuzzingSrc,
+      /id=\{crashAckElementId\("confirm", crash\.latestArtifactPublicId\)\}/,
+    );
+    assert.match(
+      fuzzingSrc,
+      /aria-labelledby=\{crashAckElementId\("prompt", crash\.latestArtifactPublicId\)\}/,
+    );
+    assert.match(crashSrc, /aria-controls=\{isAckOpen \? ackConfirmId : undefined\}/);
+    assert.match(crashSrc, /id=\{ackConfirmId\}/);
+    assert.match(crashSrc, /aria-labelledby=\{ackPromptId\}/);
   });
 });
