@@ -563,6 +563,7 @@ describe("design system token and primitive guard", () => {
   it("blocks raw <table> elements outside src/lib/components/ui/", async () => {
     const sample = [
       '<table class="w-full">',
+      "<table></table>",
       "<table",
       '  class="border-collapse"',
       "></table>",
@@ -573,6 +574,7 @@ describe("design system token and primitive guard", () => {
     assert.deepEqual(findMatchesByLine("sample.svelte", sample, RAW_TABLE_PATTERN), [
       "sample.svelte:1: table",
       "sample.svelte:2: table",
+      "sample.svelte:3: table",
     ]);
 
     const files = await listSourceFiles(SRC_DIR);

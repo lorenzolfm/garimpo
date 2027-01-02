@@ -621,6 +621,25 @@ describe("DataTable semantics", () => {
       ),
       { left: 8, top: 144, placement: "bottom" },
     );
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 120, right: 1276, bottom: 144, left: 1252 },
+        size,
+        viewport,
+        "center",
+      ),
+      { left: 1048, top: 144, placement: "bottom" },
+    );
+    assert.throws(
+      () =>
+        computeTableTooltipPosition(
+          { top: 120, right: 244, bottom: 144, left: 220 },
+          size,
+          viewport,
+          /** @type {any} */ ("justify"),
+        ),
+      /unexpected DataTableAlign: justify/,
+    );
 
     // Right-aligned trigger near right edge aligns right edge and stays within viewport margin.
     assert.deepEqual(

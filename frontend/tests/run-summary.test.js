@@ -191,12 +191,23 @@ describe("markdown GFM tables and safe links", () => {
 
     const edgeCaseBody = render(MarkdownSummary, {
       props: {
-        content: "| | Now | After |\n| --- | :---: | ---: |\n| short |",
+        content: "| | ` ` | After |\n| --- | :---: | ---: |\n| short |",
         embedded: true,
       },
-    }).body;
+    }).body.replace(/<!--[\s\S]*?-->/g, "");
     assert.equal((edgeCaseBody.match(/<th\b/g) ?? []).length, 3);
     assert.equal((edgeCaseBody.match(/<td\b/g) ?? []).length, 3);
+    assert.match(
+      edgeCaseBody,
+      /<th[^>]*scope="col"[^>]*><span class="sr-only">Column 1<\/span><\/th>/,
+    );
+    assert.match(
+      edgeCaseBody,
+      new RegExp(
+        '<th[^>]*scope="col"[^>]*class="[^"]*\\btext-center\\b[^"]*"[^>]*>' +
+          '<code[^>]*> <\\/code><span class="sr-only">Column 2<\\/span><\\/th>',
+      ),
+    );
   });
 
   it("gives each table and code block a distinct label", () => {

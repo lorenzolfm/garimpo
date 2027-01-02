@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import { assertInvariant } from "$lib/invariant";
+  import { assertInvariant, assertNever } from "$lib/invariant";
   import { horizontalScrollFades, SCROLL_FADE_EPSILON_PX } from "$lib/scroll-fades";
 
   export type TableScrollState =
@@ -207,12 +207,20 @@
     assertInvariant(Number.isFinite(size.height) && size.height > 0, "invalid tooltip height");
 
     const margin = TOOLTIP_VIEWPORT_MARGIN_PX;
-    const preferredLeft =
-      align === "right"
-        ? trigger.right - size.width
-        : align === "center"
-          ? (trigger.left + trigger.right - size.width) / 2
-          : trigger.left;
+    let preferredLeft: number;
+    switch (align) {
+      case "left":
+        preferredLeft = trigger.left;
+        break;
+      case "center":
+        preferredLeft = (trigger.left + trigger.right - size.width) / 2;
+        break;
+      case "right":
+        preferredLeft = trigger.right - size.width;
+        break;
+      default:
+        assertNever(align, "DataTableAlign");
+    }
     const left = Math.max(
       viewport.left + margin,
       Math.min(preferredLeft, viewport.right - margin - size.width),
@@ -316,10 +324,15 @@
     },
   };
 
-  const alignClasses: Record<DataTableAlign, string> = {
-    left: "",
-    center: "text-center",
-    right: "text-right",
+  interface DataTableAlignStyle {
+    readonly text: string;
+    readonly justify: string;
+  }
+
+  const alignStyles: Record<DataTableAlign, DataTableAlignStyle> = {
+    left: { text: "", justify: "" },
+    center: { text: "text-center", justify: "justify-center" },
+    right: { text: "text-right", justify: "justify-end" },
   };
 
   const maxHeightClasses: Record<DataTableMaxHeight, string> = {
@@ -361,13 +374,17 @@
     }
   }
 
-  function resolveAlignClass(align: DataTableAlign | undefined): string {
+  function resolveAlignStyle(align: DataTableAlign | undefined): DataTableAlignStyle {
     const resolved = align ?? "left";
-    const alignClass = alignClasses[resolved];
-    if (alignClass === undefined) {
+    const style = alignStyles[resolved];
+    if (style === undefined) {
       throw new Error(`Invariant violation: unknown DataTableAlign ${String(align)}`);
     }
-    return alignClass;
+    return style;
+  }
+
+  function resolveAlignClass(align: DataTableAlign | undefined): string {
+    return resolveAlignStyle(align).text;
   }
 
   function validateTableProps(
@@ -599,7 +616,7 @@
       role="region"
       aria-label={caption}
       class={[
-        "overflow-x-auto scroll-p-1 rounded-[inherit] focus-visible:-outline-offset-2",
+        "peer overflow-x-auto scroll-p-1 rounded-[inherit] focus-visible:-outline-offset-2",
         resolved.maxHeightClass,
       ]}
     >
@@ -635,8 +652,7 @@
                     data-col-tooltip={index}
                     class={[
                       "relative -my-1.5 inline-flex items-center gap-1.5 sm:pointer-fine:-my-1",
-                      column.align === "center" && "justify-center",
-                      column.align === "right" && "justify-end",
+                      resolveAlignStyle(column.align).justify,
                     ]}
                     onmouseenter={() =>
                       dispatchTooltip({ kind: "mouse_enter", columnIndex: index })}
@@ -739,7 +755,8 @@
         aria-hidden="true"
         data-table-scroll-fade="start"
         class="pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-linear-to-r from-surface
-               to-transparent"
+               to-transparent peer-focus-visible:inset-y-0.5 peer-focus-visible:left-0.5
+               peer-focus-visible:rounded-l-sm"
       ></div>
     {/if}
     {#if !stickyLastColumn && scrollState.showEndFade}
@@ -747,7 +764,8 @@
         aria-hidden="true"
         data-table-scroll-fade="end"
         class="pointer-events-none absolute inset-y-0 right-0 z-10 w-8 bg-linear-to-l from-surface
-               to-transparent"
+               to-transparent peer-focus-visible:inset-y-0.5 peer-focus-visible:right-0.5
+               peer-focus-visible:rounded-r-sm"
       ></div>
     {/if}
   </div>

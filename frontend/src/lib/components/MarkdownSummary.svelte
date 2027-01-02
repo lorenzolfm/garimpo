@@ -4,7 +4,7 @@
     type DataTableColumn,
     type DataTableColumns,
   } from "$lib/components/ui/DataTable.svelte";
-  import { assertInvariant } from "$lib/invariant";
+  import { assertInvariant, assertNever } from "$lib/invariant";
   import {
     inlineText,
     labelRegions,
@@ -26,27 +26,57 @@
     labelRegions(parseMarkdown(content), tableCaption?.trim() || "Summary table"),
   );
 
-  function alignClass(alignment: TableAlignment | undefined): string {
-    if (alignment === "right") {
-      return "text-right tabular-nums";
+  function alignClass(alignment: TableAlignment): string {
+    switch (alignment) {
+      case "right":
+        return "text-right tabular-nums";
+      case "center":
+        return "text-center";
+      case "left":
+      case null:
+        return "text-left";
+      default:
+        return assertNever(alignment, "TableAlignment");
     }
-    if (alignment === "center") {
-      return "text-center";
-    }
-    return "text-left";
   }
 
   function tableColumns(
-    headers: MarkdownInline[][],
-    alignments: TableAlignment[],
+    headers: readonly [MarkdownInline[], ...MarkdownInline[][]],
+    alignments: readonly [TableAlignment, ...TableAlignment[]],
   ): DataTableColumns {
+    assertInvariant(
+      headers.length === alignments.length,
+      "markdown table headers and alignments must have equal length",
+    );
     const [firstHeader, ...restHeaders] = headers;
-    assertInvariant(firstHeader !== undefined, "markdown table must have at least one column");
-    const toColumn = (header: MarkdownInline[], index: number): DataTableColumn => ({
-      label: inlineText(header) || `Column ${index + 1}`,
-      align: alignments[index] ?? "left",
-    });
-    return [toColumn(firstHeader, 0), ...restHeaders.map((header, i) => toColumn(header, i + 1))];
+    const toColumn = (header: MarkdownInline[], index: number): DataTableColumn => {
+      const alignment = alignments[index];
+      assertInvariant(alignment !== undefined, "markdown table alignment index out of bounds");
+      return {
+        label: inlineText(header) || `Column ${index + 1}`,
+        align: alignment ?? "left",
+      };
+    };
+    const columns: DataTableColumns = [
+      toColumn(firstHeader, 0),
+      ...restHeaders.map((header, i) => toColumn(header, i + 1)),
+    ];
+    assertInvariant(
+      columns.length === headers.length,
+      "DataTable columns count must match markdown table headers",
+    );
+    return columns;
+  }
+
+  function tableHeaderAt(
+    headers: readonly [MarkdownInline[], ...MarkdownInline[][]],
+    index: number,
+  ): MarkdownInline[] {
+    assertInvariant(
+      Number.isInteger(index) && index >= 0 && index < headers.length,
+      "markdown table header index out of bounds",
+    );
+    return headers[index];
   }
 </script>
 
@@ -132,8 +162,11 @@
         columns={tableColumns(block.headers, block.alignments)}
         class="rounded-md border border-border-subtle bg-canvas/70"
       >
-        {#snippet headerCell(_column, colIdx)}
-          {@render renderInline(block.headers[colIdx])}
+        {#snippet headerCell(column, colIdx)}
+          {@const header = tableHeaderAt(block.headers, colIdx)}
+          {@render renderInline(header)}{#if inlineText(header) === ""}<span class="sr-only"
+              >{column.label}</span
+            >{/if}
         {/snippet}
         {#each block.rows as row, rowIdx (rowIdx)}
           <tr class="hover:bg-surface-elevated/50">
