@@ -50,8 +50,8 @@
               class={[link, "inline-flex min-h-11 items-center text-sm sm:min-h-7"]}
               href={event.url}
               aria-label={external
-                ? `Open: ${event.title} (opens in new tab)`
-                : `Open: ${event.title}`}
+                ? `Open it: ${event.title} (opens in new tab)`
+                : `Open it: ${event.title}`}
               target={external ? "_blank" : undefined}
               rel={external ? "noopener noreferrer" : undefined}>Open it</a
             >

@@ -1,3 +1,5 @@
+import { assertInvariant, assertNever } from "$lib/invariant";
+
 export const INBOX_TRAYS = [
   { id: "needs-you", label: "Needs you" },
   { id: "in-flight", label: "In flight" },
@@ -60,6 +62,13 @@ export const INBOX_GROUPINGS = [
   { id: "project", label: "Project" },
 ] as const;
 export type InboxGroupingName = (typeof INBOX_GROUPINGS)[number]["id"];
+
+export type GroupingSubmitState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "queued"; readonly target: InboxGroupingName }
+  | { readonly kind: "submitting"; readonly target: InboxGroupingName };
+
+export const IDLE_GROUPING_SUBMIT: GroupingSubmitState = Object.freeze({ kind: "idle" });
 
 export const CHECKED_SOURCES = [{ id: "insights", label: "CI insights" }] as const;
 export type CheckedSourceName = (typeof CHECKED_SOURCES)[number]["id"];
@@ -181,6 +190,91 @@ export function parseInboxQuery(params: URLSearchParams): InboxQuery {
 
 export function parseGrouping(raw: string | null | undefined): InboxGroupingName | null {
   return pick(INBOX_GROUPINGS, raw ?? null);
+}
+
+function assertGroupingName(value: InboxGroupingName, label: string): void {
+  assertInvariant(parseGrouping(value) !== null, `${label} must be a valid inbox grouping`);
+}
+
+function assertGroupingSubmitState(state: GroupingSubmitState): void {
+  switch (state.kind) {
+    case "idle":
+      return;
+    case "queued":
+    case "submitting":
+      assertGroupingName(state.target, "grouping submit target");
+      return;
+    default:
+      assertNever(state, "GroupingSubmitState");
+  }
+}
+
+export function activeGrouping(
+  committed: InboxGroupingName,
+  state: GroupingSubmitState,
+): InboxGroupingName {
+  assertGroupingName(committed, "committed grouping");
+  assertGroupingSubmitState(state);
+  switch (state.kind) {
+    case "idle":
+      return committed;
+    case "queued":
+    case "submitting":
+      return state.target;
+    default:
+      return assertNever(state, "GroupingSubmitState");
+  }
+}
+
+export function queueGroupingSubmit(
+  state: GroupingSubmitState,
+  committed: InboxGroupingName,
+  next: InboxGroupingName,
+): GroupingSubmitState {
+  assertGroupingSubmitState(state);
+  assertGroupingName(committed, "committed grouping");
+  assertGroupingName(next, "next grouping");
+  if (state.kind !== "idle" || next === committed) {
+    return state;
+  }
+  return { kind: "queued", target: next };
+}
+
+export function beginGroupingSubmit(
+  state: GroupingSubmitState,
+  committed: InboxGroupingName,
+  requested: InboxGroupingName | null,
+): { readonly accept: boolean; readonly state: GroupingSubmitState } {
+  assertGroupingSubmitState(state);
+  assertGroupingName(committed, "committed grouping");
+  if (requested !== null) {
+    assertGroupingName(requested, "requested grouping");
+  }
+  switch (state.kind) {
+    case "submitting":
+      return { accept: false, state };
+    case "queued":
+      if (requested === null || requested === committed || requested !== state.target) {
+        return { accept: false, state: IDLE_GROUPING_SUBMIT };
+      }
+      return { accept: true, state: { kind: "submitting", target: requested } };
+    case "idle":
+      if (requested === null || requested === committed) {
+        return { accept: false, state: IDLE_GROUPING_SUBMIT };
+      }
+      return { accept: true, state: { kind: "submitting", target: requested } };
+    default:
+      return assertNever(state, "GroupingSubmitState");
+  }
+}
+
+export function settleGroupingSubmit(state: GroupingSubmitState): GroupingSubmitState {
+  assertGroupingSubmitState(state);
+  assertInvariant(
+    state.kind === "submitting",
+    "settleGroupingSubmit requires an in-flight grouping submission",
+  );
+  return IDLE_GROUPING_SUBMIT;
 }
 
 export function parseKind(raw: string): InboxKindName | null {

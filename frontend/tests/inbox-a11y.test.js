@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { after, before, describe, it } from "node:test";
 import { createTestViteServer } from "./vite-server.js";
 
@@ -24,6 +25,8 @@ let ItemEvidence;
  * @type {typeof import("../src/lib/components/ui/SegmentedToggle.svelte").nextEnabledOptionIndex}
  */
 let nextEnabledOptionIndex;
+/** @type {typeof import("../src/lib/inbox")} */
+let inboxLib;
 
 const NOW = Date.parse("2026-12-28T12:00:00.000Z");
 
@@ -43,6 +46,7 @@ before(async () => {
   ({ nextEnabledOptionIndex } = await vite.ssrLoadModule(
     "/src/lib/components/ui/SegmentedToggle.svelte",
   ));
+  inboxLib = /** @type {typeof inboxLib} */ (await vite.ssrLoadModule("/src/lib/inbox.ts"));
 });
 
 after(async () => {
@@ -158,6 +162,11 @@ function stripComments(html) {
   return html.replaceAll(/<!--[^>]*-->/g, "");
 }
 
+/** @param {string} value */
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 describe("inbox accessibility regressions", () => {
   it("renders Group by with SegmentedToggle roving tabindex and hidden by input", () => {
     const body = stripComments(
@@ -192,6 +201,69 @@ describe("inbox accessibility regressions", () => {
     assert.equal(nextEnabledOptionIndex(options, 1, "ArrowLeft"), 0);
     assert.equal(nextEnabledOptionIndex(options, 1, "Home"), 0);
     assert.equal(nextEnabledOptionIndex(options, 0, "End"), 1);
+  });
+
+  it("guards grouping submit transitions, rejects races, and rolls back on failure", async () => {
+    const {
+      IDLE_GROUPING_SUBMIT,
+      activeGrouping,
+      beginGroupingSubmit,
+      queueGroupingSubmit,
+      settleGroupingSubmit,
+    } = inboxLib;
+
+    assert.equal(activeGrouping("goal", IDLE_GROUPING_SUBMIT), "goal");
+    assert.equal(queueGroupingSubmit(IDLE_GROUPING_SUBMIT, "goal", "goal"), IDLE_GROUPING_SUBMIT);
+
+    const queued = queueGroupingSubmit(IDLE_GROUPING_SUBMIT, "goal", "project");
+    assert.deepEqual(queued, { kind: "queued", target: "project" });
+    assert.equal(activeGrouping("goal", queued), "project");
+
+    assert.equal(queueGroupingSubmit(queued, "goal", "goal"), queued);
+
+    const mismatched = beginGroupingSubmit(queued, "goal", "goal");
+    assert.deepEqual(mismatched, { accept: false, state: IDLE_GROUPING_SUBMIT });
+
+    const started = beginGroupingSubmit(queued, "goal", "project");
+    assert.deepEqual(started, {
+      accept: true,
+      state: { kind: "submitting", target: "project" },
+    });
+    assert.equal(activeGrouping("goal", started.state), "project");
+
+    const duplicate = beginGroupingSubmit(started.state, "goal", "project");
+    assert.deepEqual(duplicate, { accept: false, state: started.state });
+
+    const directNoop = beginGroupingSubmit(IDLE_GROUPING_SUBMIT, "goal", "goal");
+    assert.deepEqual(directNoop, { accept: false, state: IDLE_GROUPING_SUBMIT });
+
+    const directInvalid = beginGroupingSubmit(IDLE_GROUPING_SUBMIT, "goal", null);
+    assert.deepEqual(directInvalid, { accept: false, state: IDLE_GROUPING_SUBMIT });
+
+    const directStart = beginGroupingSubmit(IDLE_GROUPING_SUBMIT, "goal", "project");
+    assert.deepEqual(directStart, {
+      accept: true,
+      state: { kind: "submitting", target: "project" },
+    });
+
+    const settled = settleGroupingSubmit(started.state);
+    assert.equal(settled, IDLE_GROUPING_SUBMIT);
+    assert.equal(activeGrouping("goal", settled), "goal");
+    assert.equal(activeGrouping("project", settled), "project");
+
+    assert.throws(() => settleGroupingSubmit(IDLE_GROUPING_SUBMIT), /in-flight grouping/);
+    assert.throws(() => settleGroupingSubmit(queued), /in-flight grouping/);
+    assert.throws(
+      () => queueGroupingSubmit(IDLE_GROUPING_SUBMIT, "goal", /** @type {any} */ ("invalid")),
+      /valid inbox grouping/,
+    );
+
+    const pageSource = await readFile(
+      new URL("../src/routes/inbox/+page.svelte", import.meta.url),
+      "utf8",
+    );
+    assert.match(pageSource, /use:enhance=\{submittingGrouping\}/);
+    assert.match(pageSource, /disabled=\{isChangingGrouping\}/);
   });
 
   it("gives Every group, Previous, and Next links 44px mobile targets", () => {
@@ -254,7 +326,7 @@ describe("inbox accessibility regressions", () => {
         'class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-10\\b[^"]*"',
     ).exec(body);
     assert.ok(controlsMatch !== null, "expected h2 wrapping disclosure button with min-h-11");
-    assert.match(body, new RegExp(`<div[^>]*id="${controlsMatch[1]}"[^>]*hidden`));
+    assert.match(body, new RegExp(`<div[^>]*id="${escapeRegExp(controlsMatch[1])}"[^>]*hidden`));
     assert.match(body, /class="[^"]*\btabular-nums\b[^"]*"[^>]*>3<\/span>/);
     assert.match(
       body,
@@ -294,7 +366,7 @@ describe("inbox accessibility regressions", () => {
     assert.match(body, /In progress <b class="[^"]*\btabular-nums\b[^"]*">1<\/b>/);
   });
 
-  it("sizes SignalChart Values summary to min-h-11 on mobile with flex centering", () => {
+  it("sizes SignalChart Values summary to min-h-11 on mobile without hiding its marker", () => {
     const body = stripComments(
       render(SignalChart, {
         props: {
@@ -310,10 +382,11 @@ describe("inbox accessibility regressions", () => {
     assert.match(
       body,
       new RegExp(
-        '<summary[^>]*class="[^"]*\\bflex\\b[^"]*\\bmin-h-11\\b[^"]*\\bitems-center\\b[^"]*' +
-          '\\bsm:min-h-7\\b[^"]*"[^>]*>\\s*Values \\(2\\)\\s*</summary>',
+        '<summary[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bpy-3\\.5\\b[^"]*' +
+          '\\bsm:min-h-7\\b[^"]*\\bsm:py-1\\.5\\b[^"]*"[^>]*>\\s*Values \\(2\\)\\s*</summary>',
       ),
     );
+    assert.doesNotMatch(body, /<summary[^>]*class="[^"]*\bflex\b/);
   });
 
   it("updates InboxRow Open the issue link and removes hover-only title on primaryChip", () => {
@@ -382,7 +455,7 @@ describe("inbox accessibility regressions", () => {
       new RegExp(
         '<a[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-7\\b[^"]*"[^>]*' +
           'href="https://github\\.com/lorenzolfm/garimpo/issues/42"[^>]*' +
-          'aria-label="Open: Issue filed on GitHub \\(opens in new tab\\)"[^>]*' +
+          'aria-label="Open it: Issue filed on GitHub \\(opens in new tab\\)"[^>]*' +
           'target="_blank"[^>]*rel="noopener noreferrer"[^>]*>Open it</a>',
       ),
     );
@@ -390,7 +463,7 @@ describe("inbox accessibility regressions", () => {
       activityBody,
       new RegExp(
         '<a[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-7\\b[^"]*"[^>]*' +
-          'href="/runs/99"[^>]*aria-label="Open: Failed workflow run"[^>]*>Open it</a>',
+          'href="/runs/99"[^>]*aria-label="Open it: Failed workflow run"[^>]*>Open it</a>',
       ),
     );
     assert.doesNotMatch(activityBody, /href="\/runs\/99"[^>]*target="_blank"/);
