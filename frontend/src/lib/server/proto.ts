@@ -1,6 +1,7 @@
 import type { WorkerBatchLaneView, WorkerGateKindName, WorkerStatusName } from "$lib/machines";
 import {
   ProjectMode,
+  ProjectVisibility,
   WorkerGateKind,
   WorkerStatus,
   type Worker,
@@ -9,6 +10,7 @@ import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import { InvalidResponseError } from "$lib/server/grpc";
 
 export type ProjectModeName = "gate" | "shadow";
+export type ProjectVisibilityName = "public" | "private";
 
 export function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
@@ -121,5 +123,22 @@ export function requireProjectMode(mode: ProjectMode): ProjectModeName {
       return "gate";
     default:
       throw new InvalidResponseError(`Unexpected ProjectMode value: ${String(mode)}`);
+  }
+}
+
+export function projectVisibility(
+  visibility: ProjectVisibility | undefined,
+): ProjectVisibilityName {
+  return visibility === ProjectVisibility.PUBLIC ? "public" : "private";
+}
+
+export function requireProjectVisibility(visibility: ProjectVisibility): ProjectVisibilityName {
+  switch (visibility) {
+    case ProjectVisibility.PUBLIC:
+      return "public";
+    case ProjectVisibility.PRIVATE:
+      return "private";
+    default:
+      throw new InvalidResponseError(`Unexpected ProjectVisibility value: ${String(visibility)}`);
   }
 }

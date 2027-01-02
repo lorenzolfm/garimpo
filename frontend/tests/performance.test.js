@@ -381,6 +381,57 @@ describe("performance helpers", () => {
       /missing lifecycle/,
     );
   });
+
+  it("maps project visibility in projectPerformanceView and fails closed to private", async () => {
+    const { ProjectVisibility } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const baseResponse = {
+      runDurationDaily: [],
+      pushToResult: [],
+      checkDurationSeries: [],
+      queueWaitDaily: [],
+      workerUtilisation: [],
+      failureRateDaily: [],
+      flakyRateDaily: [],
+      flakyChecks: [],
+      insights: [],
+    };
+    const publicView = ciServer.projectPerformanceView(
+      /** @type {any} */ ({
+        ...baseResponse,
+        project: {
+          id: 1n,
+          slug: "garimpo",
+          githubOwner: "lorenzolfm",
+          githubRepo: "garimpo",
+          visibility: ProjectVisibility.PUBLIC,
+        },
+      }),
+    );
+    assert.equal(publicView.project.visibility, "public");
+
+    for (const project of [
+      undefined,
+      {
+        id: 2n,
+        slug: "secret",
+        githubOwner: "lorenzolfm",
+        githubRepo: "secret",
+        visibility: ProjectVisibility.PRIVATE,
+      },
+      {
+        id: 3n,
+        slug: "unspecified",
+        githubOwner: "lorenzolfm",
+        githubRepo: "unspecified",
+        visibility: ProjectVisibility.UNSPECIFIED,
+      },
+    ]) {
+      const view = ciServer.projectPerformanceView(
+        /** @type {any} */ ({ ...baseResponse, project }),
+      );
+      assert.equal(view.project.visibility, "private");
+    }
+  });
 });
 
 describe("insight creation", () => {
@@ -472,9 +523,16 @@ describe("performance page", () => {
             kind: "ready",
             selectedSlug: "garimpo",
             selectedCheck: null,
-            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            projects: [
+              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo", visibility: "public" },
+            ],
             performance: {
-              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              project: {
+                id: "1",
+                slug: "garimpo",
+                repository: "lorenzolfm/garimpo",
+                visibility: "public",
+              },
               windowStart: "2026-11-14T00:00:00.000Z",
               windowEnd: "2026-12-14T00:00:00.000Z",
               summary: {
@@ -662,6 +720,8 @@ describe("performance page", () => {
     assert.match(body, /href="\/runs\?project=garimpo"/);
     assert.match(body, /href="\/projects"/);
     assert.match(body, /href="\/machines"/);
+    assert.match(body, /Copy shareable summary/);
+    assert.match(body, /aria-label="Copy shareable summary for lorenzolfm\/garimpo performance"/);
     assert.match(body, /New insight/);
     assert.doesNotMatch(body, /garimpo admin insight create/);
     assert.doesNotMatch(body, /role="img"/);
@@ -771,9 +831,16 @@ describe("performance page", () => {
             selectedSlug: "garimpo",
             unknownRequestedSlug: "nonexistent",
             selectedCheck: null,
-            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            projects: [
+              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo", visibility: "public" },
+            ],
             performance: {
-              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              project: {
+                id: "1",
+                slug: "garimpo",
+                repository: "lorenzolfm/garimpo",
+                visibility: "public",
+              },
               windowStart: "2026-11-14T00:00:00.000Z",
               windowEnd: "2026-12-14T00:00:00.000Z",
               summary: {
@@ -834,9 +901,16 @@ describe("performance page", () => {
             kind: "ready",
             selectedSlug: "garimpo",
             selectedCheck: "check-10",
-            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            projects: [
+              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo", visibility: "public" },
+            ],
             performance: {
-              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              project: {
+                id: "1",
+                slug: "garimpo",
+                repository: "lorenzolfm/garimpo",
+                visibility: "public",
+              },
               windowStart: "2026-11-14T00:00:00.000Z",
               windowEnd: "2026-12-14T00:00:00.000Z",
               summary: {
@@ -887,8 +961,8 @@ describe("performance page", () => {
             selectedSlug: "42",
             selectedCheck: "clippy",
             projects: [
-              { id: "1", slug: "42", repository: "lorenzolfm/garimpo" },
-              { id: "2", slug: "lune", repository: "lorenzolfm/lune" },
+              { id: "1", slug: "42", repository: "lorenzolfm/garimpo", visibility: "public" },
+              { id: "2", slug: "lune", repository: "lorenzolfm/lune", visibility: "private" },
             ],
             problem: "garimpo is unreachable",
           },
@@ -993,9 +1067,16 @@ describe("performance page", () => {
             kind: "ready",
             selectedSlug: "garimpo",
             selectedCheck: "workerImage",
-            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            projects: [
+              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo", visibility: "public" },
+            ],
             performance: {
-              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              project: {
+                id: "1",
+                slug: "garimpo",
+                repository: "lorenzolfm/garimpo",
+                visibility: "public",
+              },
               windowStart: "2026-11-14T00:00:00.000Z",
               windowEnd: "2026-12-14T00:00:00.000Z",
               summary: {
@@ -1202,9 +1283,16 @@ describe("Performance dashboard", () => {
             kind: "ready",
             selectedSlug: "garimpo",
             selectedCheck: null,
-            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            projects: [
+              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo", visibility: "private" },
+            ],
             performance: {
-              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              project: {
+                id: "1",
+                slug: "garimpo",
+                repository: "lorenzolfm/garimpo",
+                visibility: "private",
+              },
               windowStart: "2026-11-14T00:00:00.000Z",
               windowEnd: "2026-12-14T00:00:00.000Z",
               summary: {
@@ -1237,6 +1325,7 @@ describe("Performance dashboard", () => {
     });
     const emptySectionsHtml = stripComments(emptySectionsBody);
     assert.doesNotMatch(emptySectionsHtml, /surface-card[^"]*border-border-default/);
+    assert.doesNotMatch(emptySectionsHtml, /Copy shareable summary/);
     assert.match(emptySectionsHtml, /<div[^>]*surface-card[^>]*>\s*<p[^>]*>\s*No completed checks/);
     assert.match(
       emptySectionsHtml,
@@ -1253,9 +1342,16 @@ describe("Performance dashboard", () => {
             kind: "ready",
             selectedSlug: "garimpo",
             selectedCheck: "clippy",
-            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            projects: [
+              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo", visibility: "public" },
+            ],
             performance: {
-              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              project: {
+                id: "1",
+                slug: "garimpo",
+                repository: "lorenzolfm/garimpo",
+                visibility: "public",
+              },
               windowStart: "2026-11-14T00:00:00.000Z",
               windowEnd: "2026-12-14T00:00:00.000Z",
               summary: {
