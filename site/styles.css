@@ -349,8 +349,8 @@ footer .brand { font-size: 25px; }
 .chapters h3 { margin-top: 28px; }
 .chapters p, .chapters li + li { margin-top: 14px; }
 .chapters ul { padding-left: 1.2em; }
-.chapters a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
-.chapters a:hover { color: #855405; }
+.intro a, .chapters a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.intro a:hover, .chapters a:hover { color: #855405; }
 .chapters .example, .chapters section > pre { margin-block: 22px; }
 .chapters section > pre {
   background: #f4f2ea;

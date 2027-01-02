@@ -35,6 +35,7 @@
         <nav aria-label="Primary">
           <a href="/">Home</a>
           <a href="/#config">Configuration</a>
+          <a href="/llms.txt">llms.txt</a>
           <a href="https://github.com/lorenzolfm/garimpo"
             aria-label="Garimpo on GitHub">GitHub</a>
         </nav>
@@ -44,14 +45,18 @@
       <div class="intro">
         <div class="kicker">Developer guide</div>
         <h1>Your first <em>passing check.</em></h1>
-        <p>Start with a running Garimpo instance and a GitHub repository called
-          <code>your-org/parser</code>. You’ll run a Rust test on a pull request, then
-          schedule deeper tests after merge. Replace <code>your-org</code> and
-          <code>your-login</code> with your GitHub owner and username.</p>
+        <p>Want to try Garimpo without a server? <a href="#local">Run checks locally</a>
+          first. To deploy a full self-hosted instance, follow the
+          <a href="https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md">quick
+            start</a> or hand <a href="/llms.txt">llms.txt</a> to your coding agent.
+          The walkthrough below starts from a running Garimpo instance and a GitHub
+          repository called <code>your-org/parser</code>—replace <code>your-org</code>
+          and <code>your-login</code> with your GitHub owner and username.</p>
       </div>
       <nav class="contents" aria-label="On this page">
         <div class="kicker">On this page</div>
         <ol>
+          <li><a href="#local">Try locally without a server</a></li>
           <li><a href="#registration">Register the project</a></li>
           <li><a href="#ci">Define the check</a></li>
           <li><a href="#pull-request">Open a pull request</a></li>
@@ -61,6 +66,34 @@
         </ol>
       </nav>
       <div class="chapters">
+        <section id="local">
+          <h2>Try locally without a server</h2>
+          <p>Run CI steps from a repository’s <code>ci.toml</code> (or Nix flake
+            <code>checks</code> from a <code>flake.nix</code>) locally without a server,
+            database or GitHub App. Create a minimal <code>ci.toml</code> at the
+            repository root, or scaffold one with
+            <code>nix run github:lorenzolfm/garimpo#garimpo-worker -- init</code>.</p>
+          <div class="example">
+            <div class="file">ci.toml <span>Repository root</span></div>
+            <pre translate="no"><code>[[steps]]
+name = "check"
+command = ["/bin/sh", "-c", "test -s README.md"]</code></pre>
+          </div>
+          <p>Validate the file and run <code>ci.toml</code> steps plus any Nix flake
+            <code>checks</code> if a <code>flake.nix</code> is present:</p>
+          <pre translate="no"><code>nix run github:lorenzolfm/garimpo#garimpo-worker -- validate-config ci.toml
+nix shell nixpkgs#nix-eval-jobs github:lorenzolfm/garimpo#garimpo-worker \
+  -c garimpo-worker run-local .</code></pre>
+          <p>If <code>garimpo-worker</code> is already installed on your
+            <code>PATH</code>, run <code>garimpo-worker init</code>,
+            <code>garimpo-worker validate-config ci.toml</code> and
+            <code>garimpo-worker run-local .</code> directly. To download a prebuilt
+            <code>garimpo-worker</code> on <code>x86_64</code> Linux from
+            <code>garimpo.cachix.org</code> or deploy a full instance, see the
+            <a href="https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md">quick
+              start</a>. Coding agents can read the compact overview at
+            <a href="/llms.txt">/llms.txt</a>.</p>
+        </section>
         <section id="registration">
           <h2>Register the project</h2>
           <p>The server receives GitHub events, queues jobs and posts check results.
@@ -124,8 +157,11 @@ command = ["cargo", "test", "--locked"]</code></pre>
             <code>linux-rust</code> and add <code>labels = ["linux-rust"]</code> to
             the test step.</p>
           <p>Run <code>cargo test --locked</code> locally. Expect one passing unit test
-            in the new library. If you have the worker CLI on x86-64 Linux, you can also
-            check the file and run the step locally from the same directory.</p>
+            in the new library. To scaffold a starter file with
+            <code>garimpo-worker init</code> or run via Nix without installing the CLI,
+            see <a href="#local">Try locally without a server</a>. If you have the worker
+            CLI on x86-64 Linux, you can also check the file and run the step locally
+            from the same directory.</p>
           <pre translate="no"><code>garimpo-worker validate-config ci.toml
 garimpo-worker run-local . --event pull_request</code></pre>
           <h3>How Garimpo finds work</h3>
