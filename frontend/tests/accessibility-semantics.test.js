@@ -206,6 +206,55 @@ describe("DataTable semantics", () => {
     assert.match(body, /<th[^>]*scope="col"[^>]*class="[^"]*\btext-right\b[^"]*"[^>]*>\s*Count/);
   });
 
+  it("supports center alignment, custom headerCell snippets, and preserveHeaderCase", () => {
+    const rows = createRawSnippet(() => ({
+      render: () => "<tr><td>alpha</td><td class='text-center'>ok</td><td>1</td></tr>",
+    }));
+    const headerCell = createRawSnippet(
+      /** @param {() => { label: string }} getColumn */
+      (getColumn, /** @type {() => number} */ getIndex) => ({
+        render: () => `<code>${getColumn().label}</code><span data-col-idx="${getIndex()}"></span>`,
+      }),
+    );
+    const { body } = render(dataTable, {
+      props: {
+        caption: "Centered Metrics",
+        variant: "embedded",
+        density: "compact",
+        preserveHeaderCase: true,
+        columns: [
+          { label: "Crate" },
+          {
+            label: "Status",
+            align: "center",
+            title: "Latest verification status",
+          },
+          { label: "Delta", align: "center" },
+        ],
+        headerCell,
+        children: rows,
+      },
+    });
+
+    assert.doesNotMatch(body, /<thead[^>]*class="[^"]*\buppercase\b[^"]*"/);
+    assert.match(
+      body,
+      /<th[^>]*scope="col"[^>]*class="[^"]*\btext-center\b[^"]*"[^>]*>[\s\S]*<code>Status<\/code>/,
+    );
+    assert.match(
+      body,
+      /<span[^>]*data-col-tooltip="1"[^>]*class="[^"]*\bjustify-center\b[^"]*"[^>]*>/,
+    );
+    assert.match(body, /<button[^>]*aria-label="Status info"/);
+    assert.match(
+      body.replace(/<!--[\s\S]*?-->/g, ""),
+      new RegExp(
+        '<th[^>]*scope="col"[^>]*class="[^"]*\\btext-center\\b[^"]*"[^>]*>' +
+          '\\s*<code>Delta<\\/code><span data-col-idx="2"><\\/span>\\s*<\\/th>',
+      ),
+    );
+  });
+
   it("holds a column for each machine that the server reports, and no more", () => {
     const machinesMax = 256;
     const machines = Array.from({ length: machinesMax }, (_, index) => ({
@@ -551,6 +600,45 @@ describe("DataTable semantics", () => {
         "left",
       ),
       { left: 220, top: 144, placement: "bottom" },
+    );
+
+    // Center-aligned trigger centers tooltip horizontally on the trigger and clamps to margins.
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 120, right: 652, bottom: 144, left: 628 },
+        size,
+        viewport,
+        "center",
+      ),
+      { left: 528, top: 144, placement: "bottom" },
+    );
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 120, right: 52, bottom: 144, left: 28 },
+        size,
+        viewport,
+        "center",
+      ),
+      { left: 8, top: 144, placement: "bottom" },
+    );
+    assert.deepEqual(
+      computeTableTooltipPosition(
+        { top: 120, right: 1276, bottom: 144, left: 1252 },
+        size,
+        viewport,
+        "center",
+      ),
+      { left: 1048, top: 144, placement: "bottom" },
+    );
+    assert.throws(
+      () =>
+        computeTableTooltipPosition(
+          { top: 120, right: 244, bottom: 144, left: 220 },
+          size,
+          viewport,
+          /** @type {any} */ ("justify"),
+        ),
+      /unexpected DataTableAlign: justify/,
     );
 
     // Right-aligned trigger near right edge aligns right edge and stays within viewport margin.

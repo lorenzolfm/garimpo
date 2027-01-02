@@ -18,8 +18,8 @@ export type MarkdownBlock =
   | { type: "code_block"; language: string; code: string }
   | {
       type: "table";
-      headers: MarkdownInline[][];
-      alignments: TableAlignment[];
+      headers: [MarkdownInline[], ...MarkdownInline[][]];
+      alignments: [TableAlignment, ...TableAlignment[]];
       rows: MarkdownInline[][][];
     };
 
@@ -377,12 +377,28 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
 
     if (isTableStart(lines, i)) {
       const headerCells = splitTableCells(lines[i]);
-      const alignments = parseTableAlignments(lines[i + 1]);
+      const rawAlignments = parseTableAlignments(lines[i + 1]);
+      assertInvariant(headerCells !== null, "parseMarkdown table header cells missing");
+      assertInvariant(rawAlignments !== null, "parseMarkdown table alignments missing");
       assertInvariant(
-        headerCells !== null && alignments !== null && headerCells.length === alignments.length,
-        "parseMarkdown table invariant violated",
+        headerCells.length === rawAlignments.length,
+        "parseMarkdown table header and alignment counts must match",
       );
-      const headers = headerCells!.map((cell) => parseInline(cell));
+      const [firstHeaderCell, ...restHeaderCells] = headerCells;
+      const [firstAlignment, ...restAlignments] = rawAlignments;
+      assertInvariant(
+        firstHeaderCell !== undefined,
+        "parseMarkdown table must have at least one header",
+      );
+      assertInvariant(
+        firstAlignment !== undefined,
+        "parseMarkdown table must have at least one alignment",
+      );
+      const headers: [MarkdownInline[], ...MarkdownInline[][]] = [
+        parseInline(firstHeaderCell),
+        ...restHeaderCells.map((cell) => parseInline(cell)),
+      ];
+      const alignments: [TableAlignment, ...TableAlignment[]] = [firstAlignment, ...restAlignments];
       const colCount = headers.length;
       i += 2;
       const rows: MarkdownInline[][][] = [];
@@ -404,7 +420,7 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
         i += 1;
       }
       assertInvariant(i > start, "parseMarkdown table loop failed to advance");
-      blocks.push({ type: "table", headers, alignments: alignments!, rows });
+      blocks.push({ type: "table", headers, alignments, rows });
       continue;
     }
 
@@ -433,7 +449,7 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
   return blocks;
 }
 
-function inlineText(nodes: MarkdownInline[]): string {
+export function inlineText(nodes: MarkdownInline[]): string {
   return nodes
     .flatMap((node) => (node.type === "strong" || node.type === "link" ? node.children : [node]))
     .map((leaf) => leaf.text)
