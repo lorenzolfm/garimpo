@@ -23,6 +23,7 @@
     buildFuzzingHref,
     collectCrashKinds,
     collectCrashTargets,
+    crashAckElementId,
     crashKindStatusTone,
     deltaToneClass,
     filterCrashGroups,
@@ -128,22 +129,6 @@
     }
   });
 
-  function ackTriggerId(artifactPublicId: string): string {
-    return `acknowledge-${artifactPublicId}`;
-  }
-
-  function ackConfirmId(artifactPublicId: string): string {
-    return `acknowledge-confirm-${artifactPublicId}`;
-  }
-
-  function ackPromptId(artifactPublicId: string): string {
-    return `acknowledge-prompt-${artifactPublicId}`;
-  }
-
-  function ackCancelId(artifactPublicId: string): string {
-    return `cancel-acknowledge-${artifactPublicId}`;
-  }
-
   async function syncFilterUrl(target: string, kind: string): Promise<void> {
     const nextUrl = buildFuzzingFilterUrl(filterUrl, { target, kind });
     if (nextUrl.href === filterUrl.href) {
@@ -173,7 +158,7 @@
     ) {
       return;
     }
-    document.getElementById(ackCancelId(artifactPublicId))?.focus();
+    document.getElementById(crashAckElementId("cancel", artifactPublicId))?.focus();
   }
 
   async function cancelConfirm(artifactPublicId: string) {
@@ -192,7 +177,7 @@
     ) {
       return;
     }
-    document.getElementById(ackTriggerId(artifactPublicId))?.focus();
+    document.getElementById(crashAckElementId("trigger", artifactPublicId))?.focus();
   }
 
   function resetFilters() {
@@ -635,12 +620,14 @@
                 </Button>
                 {#if !showingAcked}
                   <Button
-                    id={ackTriggerId(crash.latestArtifactPublicId)}
+                    id={crashAckElementId("trigger", crash.latestArtifactPublicId)}
                     type="button"
                     variant="secondary"
                     size="sm"
                     aria-expanded={isConfirming}
-                    aria-controls={ackConfirmId(crash.latestArtifactPublicId)}
+                    aria-controls={isConfirming
+                      ? crashAckElementId("confirm", crash.latestArtifactPublicId)
+                      : undefined}
                     disabled={isSubmittingAny || isConfirming}
                     aria-label={`Acknowledge ${crash.targetName} ${crash.kind} crash`}
                     onclick={() => openConfirm(crash.latestArtifactPublicId)}
@@ -653,15 +640,15 @@
 
             {#if isConfirming}
               <div
-                id={ackConfirmId(crash.latestArtifactPublicId)}
+                id={crashAckElementId("confirm", crash.latestArtifactPublicId)}
                 role="group"
-                aria-labelledby={ackPromptId(crash.latestArtifactPublicId)}
+                aria-labelledby={crashAckElementId("prompt", crash.latestArtifactPublicId)}
                 class="flex flex-wrap items-center justify-between gap-3 border-t
                        border-border-subtle bg-surface-subtle px-5 py-3
                        group-last:rounded-b-card"
               >
                 <span
-                  id={ackPromptId(crash.latestArtifactPublicId)}
+                  id={crashAckElementId("prompt", crash.latestArtifactPublicId)}
                   class="text-xs font-medium text-fg-primary"
                 >
                   {acknowledgeConfirmPrompt(crash.occurrenceCount)}
@@ -708,7 +695,9 @@
                           visibleCrashes[0]?.latestArtifactPublicId ?? null,
                         );
                         for (const candidateId of candidateIds) {
-                          const trigger = document.getElementById(ackTriggerId(candidateId));
+                          const trigger = document.getElementById(
+                            crashAckElementId("trigger", candidateId),
+                          );
                           if (trigger instanceof HTMLButtonElement && !trigger.disabled) {
                             trigger.focus();
                             return;
@@ -730,7 +719,7 @@
                     </Button>
                   </form>
                   <Button
-                    id={ackCancelId(crash.latestArtifactPublicId)}
+                    id={crashAckElementId("cancel", crash.latestArtifactPublicId)}
                     type="button"
                     variant="secondary"
                     size="sm"

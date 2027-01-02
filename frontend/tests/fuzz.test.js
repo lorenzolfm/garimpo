@@ -1122,6 +1122,32 @@ describe("mutation results UI", () => {
     assert.equal(resolved.actionable[0].newlyMissedCount, 1);
     assert.equal(resolved.cosmetic.length, 0);
   });
+
+  it("builds validated crash acknowledgement element IDs and rejects invalid inputs", () => {
+    assert.equal(fuzzLib.crashAckElementId("trigger", artifactId), `acknowledge-${artifactId}`);
+    assert.equal(
+      fuzzLib.crashAckElementId("confirm", artifactId),
+      `acknowledge-confirm-${artifactId}`,
+    );
+    assert.equal(
+      fuzzLib.crashAckElementId("prompt", artifactId),
+      `acknowledge-prompt-${artifactId}`,
+    );
+    assert.equal(
+      fuzzLib.crashAckElementId("cancel", artifactId),
+      `cancel-acknowledge-${artifactId}`,
+    );
+    for (const invalidId of ["", "not-a-uuid", `${artifactId} extra`]) {
+      assert.throws(
+        () => fuzzLib.crashAckElementId("confirm", invalidId),
+        /invalid artifactPublicId for crash ack ID/,
+      );
+    }
+    assert.throws(
+      () => fuzzLib.crashAckElementId("bogus", artifactId),
+      /unknown crash ack element part/,
+    );
+  });
 });
 
 describe("fuzzing results UI", () => {
@@ -1501,7 +1527,23 @@ describe("fuzzing results UI", () => {
       fuzzingHtml,
       /<ul[^>]*class="[^"]*divide-y divide-border-subtle[^"]*overflow-hidden[^"]*"/,
     );
-    assert.match(fuzzingHtml, new RegExp(`aria-controls="acknowledge-confirm-${artifactId}"`));
+    const fuzzingAckButton = fuzzingHtml.match(
+      new RegExp(`<button\\b[^>]*id="acknowledge-${artifactId}"[^>]*>`),
+    );
+    assert.ok(fuzzingAckButton !== null, "expected fuzzing acknowledge trigger button");
+    assert.match(fuzzingAckButton[0], /\baria-expanded="false"/);
+    assert.doesNotMatch(
+      fuzzingAckButton[0],
+      /\baria-controls=/,
+      "collapsed fuzzing acknowledge button must omit aria-controls when panel is unmounted",
+    );
+    assert.match(fuzzingAckButton[0], /class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+    for (const selectName of ["target", "kind"]) {
+      const selectTag = fuzzingHtml.match(new RegExp(`<select\\b[^>]*name="${selectName}"[^>]*>`));
+      assert.ok(selectTag !== null, `expected ${selectName} filter select`);
+      assert.match(selectTag[0], /class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
+    }
+    assert.match(fuzzingHtml, /Fuzz exceeds the 1536 MiB limit/);
     assert.doesNotMatch(fuzzingHtml, /title="Fuzz exceeds the 1536 MiB limit"/);
 
     const crashRes = await visit(`/projects/${slug}/crashes/${artifactId}`);
@@ -1516,7 +1558,15 @@ describe("fuzzing results UI", () => {
       crashHtml,
       /id="crash-back-to-fuzzing"[^>]*class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/,
     );
-    assert.match(crashHtml, /id="acknowledge-crash"[^>]*aria-controls="acknowledge-crash-confirm"/);
+    const crashAckButton = crashHtml.match(/<button\b[^>]*id="acknowledge-crash"[^>]*>/);
+    assert.ok(crashAckButton !== null, "expected crash detail acknowledge trigger button");
+    assert.match(crashAckButton[0], /\baria-expanded="false"/);
+    assert.doesNotMatch(
+      crashAckButton[0],
+      /\baria-controls=/,
+      "collapsed crash acknowledge button must omit aria-controls when panel is unmounted",
+    );
+    assert.match(crashAckButton[0], /class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/);
     assert.match(
       crashHtml,
       new RegExp(
@@ -1560,8 +1610,23 @@ describe("fuzzing results UI", () => {
     assert.doesNotMatch(fuzzingSrc, /(?<![:\w-])min-h-9\b/);
     assert.doesNotMatch(crashSrc, /(?<![:\w-])min-h-9\b/);
     assert.doesNotMatch(fuzzingSrc, /id="acknowledge-prompt"/);
-    assert.match(fuzzingSrc, /id=\{ackConfirmId\(crash\.latestArtifactPublicId\)\}/);
-    assert.match(fuzzingSrc, /aria-labelledby=\{ackPromptId\(crash\.latestArtifactPublicId\)\}/);
+    assert.match(
+      fuzzingSrc,
+      new RegExp(
+        "aria-controls=\\{isConfirming[\\s\\S]*?" +
+          'crashAckElementId\\("confirm", crash\\.latestArtifactPublicId\\)' +
+          "[\\s\\S]*?: undefined\\}",
+      ),
+    );
+    assert.match(
+      fuzzingSrc,
+      /id=\{crashAckElementId\("confirm", crash\.latestArtifactPublicId\)\}/,
+    );
+    assert.match(
+      fuzzingSrc,
+      /aria-labelledby=\{crashAckElementId\("prompt", crash\.latestArtifactPublicId\)\}/,
+    );
+    assert.match(crashSrc, /aria-controls=\{isAckOpen \? ackConfirmId : undefined\}/);
     assert.match(crashSrc, /id=\{ackConfirmId\}/);
     assert.match(crashSrc, /aria-labelledby=\{ackPromptId\}/);
   });

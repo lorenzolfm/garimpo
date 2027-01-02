@@ -10,6 +10,7 @@ export { isValidUuid };
 export type CrashFilterTab = "unacknowledged" | "acknowledged";
 export type CrashKindName = "panic" | "asan" | "oom" | "timeout" | "leak" | "slow_unit" | "crash";
 export type AcknowledgeStateKind = "idle" | "confirming" | "submitting";
+export type CrashAckElementPart = "trigger" | "confirm" | "prompt" | "cancel";
 export type CrashListFilters = {
   readonly target: string;
   readonly kind: string;
@@ -562,6 +563,27 @@ export function filterCrashGroups(
     }
     return true;
   });
+}
+
+const CRASH_ACK_ID_PREFIXES: Readonly<Record<CrashAckElementPart, string>> = {
+  trigger: "acknowledge",
+  confirm: "acknowledge-confirm",
+  prompt: "acknowledge-prompt",
+  cancel: "cancel-acknowledge",
+};
+
+export function crashAckElementId(part: CrashAckElementPart, artifactPublicId: string): string {
+  assertInvariant(
+    Object.hasOwn(CRASH_ACK_ID_PREFIXES, part),
+    `unknown crash ack element part: ${String(part)}`,
+  );
+  assertInvariant(
+    isValidUuid(artifactPublicId),
+    `invalid artifactPublicId for crash ack ID: ${artifactPublicId}`,
+  );
+  const id = `${CRASH_ACK_ID_PREFIXES[part]}-${artifactPublicId}`;
+  assertInvariant(!/\s/.test(id), `crash ack element ID must not contain whitespace: ${id}`);
+  return id;
 }
 
 export function acknowledgeConfirmPrompt(occurrenceCount: number): string {

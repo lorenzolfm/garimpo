@@ -46,6 +46,7 @@
   const downloadHref = $derived(`/projects/${slug}/crashes/${report.artifactPublicId}/download`);
   const downloadFilename = $derived(sanitizeDownloadFilename(report.filename));
   const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
+  const isAckOpen = $derived(!groupAcknowledged && ackState !== "idle");
   const hasPayload = $derived(report.payloadPreview !== null);
   const shareableSummary = $derived(
     formatCrashShareSummary({
@@ -221,9 +222,9 @@
             type="button"
             variant="success"
             size="sm"
-            aria-expanded={ackState !== "idle"}
-            aria-controls={ackConfirmId}
-            disabled={ackState !== "idle"}
+            aria-expanded={isAckOpen}
+            aria-controls={isAckOpen ? ackConfirmId : undefined}
+            disabled={isAckOpen}
             onclick={openConfirm}
           >
             Acknowledge
@@ -232,7 +233,7 @@
       </div>
     </div>
 
-    {#if !groupAcknowledged && ackState !== "idle"}
+    {#if isAckOpen}
       <div
         id={ackConfirmId}
         role="group"
