@@ -53,6 +53,11 @@
     "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
     "projects.";
   const BOT_PRS_HELD_HINT = "Bot pull requests are held until an operator releases them manually.";
+  const CELL_FILTER_LINK_CLASS =
+    "inline-flex min-h-11 items-center rounded-sm underline decoration-dotted underline-offset-2 " +
+    "transition-colors hover:text-fg-primary hover:decoration-solid sm:min-h-7";
+
+  type RunHintKind = "failure-cause" | "shadow" | "bot-prs-held";
 
   const runColumns: DataTableColumns = [
     { label: "run" },
@@ -87,6 +92,7 @@
   let loadOlderError = $state<string | null>(null);
   let filterError = $state<string | null>(null);
   let applyingFilters = $state(false);
+  let openHintKey = $state<string | null>(null);
   const releasingRunIds = new SvelteSet<string>();
   let dismissedForm = $state.raw<ActionData>(null);
   let navigationToken = 0;
@@ -236,10 +242,39 @@
     return () => observer.disconnect();
   });
 
+  function runHintKey(runId: string, kind: RunHintKind): string {
+    return `${runId}:${kind}`;
+  }
+
+  function runHintNoteId(runId: string, kind: RunHintKind): string {
+    return `run-${kind}-hint-${runId}`;
+  }
+
+  function toggleRunHint(runId: string, kind: RunHintKind): void {
+    const key = runHintKey(runId, kind);
+    openHintKey = openHintKey === key ? null : key;
+  }
+
+  $effect(() => {
+    if (openHintKey === null) {
+      return;
+    }
+    const handleWindowKeydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        openHintKey = null;
+      }
+    };
+    window.addEventListener("keydown", handleWindowKeydown);
+    return () => {
+      window.removeEventListener("keydown", handleWindowKeydown);
+    };
+  });
+
   afterNavigate(() => {
     navigationToken += 1;
     loadOlderError = null;
     filterError = null;
+    openHintKey = null;
   });
 
   onDestroy(() => {
@@ -383,12 +418,11 @@
             href={`/performance?project=${encodeURIComponent(activeProjectSlug)}`}
             variant="secondary"
             size="sm"
-            class="min-h-9"
           >
             Performance
           </Button>
         {/if}
-        <Button href="/projects" variant="primary" size="sm" class="min-h-9">Run a project</Button>
+        <Button href="/projects" variant="primary" size="sm">Run a project</Button>
       </div>
     {/snippet}
   </PageHeader>
@@ -402,8 +436,8 @@
         variant="plain"
         aria-current={active ? "page" : undefined}
         class={[
-          "inline-flex min-h-9 items-center rounded-control border px-3 font-mono text-xs " +
-            "font-medium",
+          "inline-flex min-h-11 items-center rounded-control border px-3 font-mono text-xs " +
+            "font-medium sm:min-h-9",
           active
             ? "border-fg-primary bg-surface-elevated text-fg-primary"
             : "border-border-control bg-surface-subtle text-fg-secondary " +
@@ -432,7 +466,6 @@
         label="Project"
         aria-label="Filter by project"
         size="sm"
-        class="min-h-9"
         bind:value={projectInput}
         disabled={applyingFilters}
         onchange={(event) => void applyFilters({ projectId: event.currentTarget.value || null })}
@@ -452,7 +485,6 @@
         label="Trigger"
         aria-label="Filter by trigger"
         size="sm"
-        class="min-h-9"
         bind:value={triggerInput}
         disabled={applyingFilters}
         onchange={(event) =>
@@ -470,7 +502,7 @@
         size="sm"
         mono
         wrapperClass="w-44"
-        class={pendingText.branch ? "min-h-9 border-fg-primary!" : "min-h-9"}
+        class={pendingText.branch ? "border-fg-primary!" : undefined}
         aria-describedby={pendingText.branch ? "branch-draft" : undefined}
         bind:value={branchInput}
       >
@@ -492,7 +524,7 @@
         size="sm"
         mono
         wrapperClass="w-36"
-        class={pendingText.actor ? "min-h-9 border-fg-primary!" : "min-h-9"}
+        class={pendingText.actor ? "border-fg-primary!" : undefined}
         aria-describedby={pendingText.actor ? "actor-draft" : undefined}
         bind:value={actorInput}
       >
@@ -514,7 +546,7 @@
         size="sm"
         mono
         wrapperClass="w-32"
-        class={pendingText.sha ? "min-h-9 border-fg-primary!" : "min-h-9"}
+        class={pendingText.sha ? "border-fg-primary!" : undefined}
         aria-describedby={pendingText.sha ? "sha-draft" : undefined}
         bind:value={shaInput}
       >
@@ -535,7 +567,7 @@
         type="submit"
         variant={pendingText.any ? "primary" : "secondary"}
         size="sm"
-        class="min-h-9 gap-1.5"
+        class="gap-1.5"
         data-pending={pendingText.any ? "true" : "false"}
         disabled={applyingFilters}
       >
@@ -548,7 +580,6 @@
         type="button"
         variant="secondary"
         size="sm"
-        class="min-h-9"
         onclick={clearAllFilters}
         disabled={applyingFilters || !hasActiveFilters}
       >
@@ -628,13 +659,20 @@
         {@const commitFilter = commitShort.toLowerCase()}
         {@const times = runTimes(run, now)}
         {@const parsedTrigger = parseRunTriggerFilter(run.trigger)}
+        {@const failureHintOpen = openHintKey === runHintKey(run.id, "failure-cause")}
+        {@const failureHintId = runHintNoteId(run.id, "failure-cause")}
+        {@const shadowHintOpen = openHintKey === runHintKey(run.id, "shadow")}
+        {@const shadowHintId = runHintNoteId(run.id, "shadow")}
+        {@const botPrsHeldHintOpen = openHintKey === runHintKey(run.id, "bot-prs-held")}
+        {@const botPrsHeldHintId = runHintNoteId(run.id, "bot-prs-held")}
         <tr class="transition-colors hover:bg-surface-subtle">
-          <td class="px-4 py-3 font-mono text-xs">
+          <td class="px-4 py-3 font-mono text-xs tabular-nums">
             <a
               id={runRowLinkId(run.id)}
               href={`/runs/${run.id}`}
-              class="inline-flex min-h-7 min-w-7 items-center rounded-sm py-1 font-semibold
-                     text-fg-primary underline-offset-2 hover:underline"
+              class="inline-flex min-h-11 min-w-11 items-center rounded-sm py-1 font-semibold
+                     text-fg-primary underline underline-offset-2 hover:decoration-2 sm:min-h-7
+                     sm:min-w-7"
             >
               #{run.id}
             </a>
@@ -647,12 +685,30 @@
               live={false}
             />
             {#if run.failureCause}
-              <span
-                class="mt-1 block text-xs text-fg-secondary"
-                title={failureCauseDescription(run.failureCause)}
+              <Button
+                type="button"
+                variant="plain"
+                aria-expanded={failureHintOpen}
+                aria-controls={failureHintId}
+                onclick={() => toggleRunHint(run.id, "failure-cause")}
+                class="mt-1 inline-flex min-h-11 items-center rounded-sm text-left text-xs
+                       text-fg-secondary underline decoration-dotted underline-offset-2
+                       hover:text-fg-primary hover:decoration-solid sm:min-h-7"
               >
                 {failureCauseLabel(run.failureCause)}
-              </span>
+              </Button>
+              <p
+                id={failureHintId}
+                hidden={!failureHintOpen}
+                class={[
+                  !failureHintOpen && "hidden",
+                  "mt-1 min-w-44 max-w-56 rounded-control border border-border-subtle " +
+                    "bg-surface-subtle px-2 py-1 text-xs leading-snug text-fg-secondary " +
+                    "whitespace-normal",
+                ]}
+              >
+                {failureCauseDescription(run.failureCause)}
+              </p>
             {/if}
           </td>
           <td class="px-4 py-3">
@@ -665,42 +721,86 @@
             {/if}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
-            <span class="inline-flex items-center gap-1.5">
+            <span class="inline-flex flex-wrap items-center gap-1.5 sm:flex-nowrap">
               <a
                 href={filterLinkUrl({ projectId: run.projectId })}
                 title={`Filter by project ${project?.slug ?? run.projectId}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
-                       hover:underline"
+                class={CELL_FILTER_LINK_CLASS}
               >
                 {project?.slug ?? run.projectId}
               </a>
               {#if project?.mode === "shadow"}
-                <span
-                  title={SHADOW_MODE_HINT}
-                  class="rounded-control border border-status-info-border bg-status-info-bg
-                         px-1.5 py-0.5 font-mono text-[10px] uppercase text-status-info-text"
+                <Button
+                  type="button"
+                  variant="plain"
+                  aria-expanded={shadowHintOpen}
+                  aria-controls={shadowHintId}
+                  onclick={() => toggleRunHint(run.id, "shadow")}
+                  class="inline-flex min-h-11 items-center rounded-sm sm:min-h-7"
                 >
-                  shadow
-                </span>
+                  <span
+                    class="rounded-control border border-status-info-border bg-status-info-bg
+                           px-1.5 py-0.5 font-mono text-[10px] uppercase text-status-info-text
+                           transition-colors hover:border-status-info-text"
+                  >
+                    shadow
+                  </span>
+                </Button>
               {/if}
               {#if run.state === "held" && project?.holdBotPullRequests}
-                <span
-                  title={BOT_PRS_HELD_HINT}
-                  class="rounded-control border border-border-default bg-surface-elevated
-                         px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary"
+                <Button
+                  type="button"
+                  variant="plain"
+                  aria-expanded={botPrsHeldHintOpen}
+                  aria-controls={botPrsHeldHintId}
+                  onclick={() => toggleRunHint(run.id, "bot-prs-held")}
+                  class="inline-flex min-h-11 items-center rounded-sm sm:min-h-7"
                 >
-                  Bot PRs held
-                </span>
+                  <span
+                    class="rounded-control border border-border-default bg-surface-elevated
+                           px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary transition-colors
+                           hover:border-fg-secondary hover:text-fg-primary whitespace-nowrap"
+                  >
+                    Bot PRs held
+                  </span>
+                </Button>
               {/if}
             </span>
+            {#if project?.mode === "shadow"}
+              <p
+                id={shadowHintId}
+                hidden={!shadowHintOpen}
+                class={[
+                  !shadowHintOpen && "hidden",
+                  "mt-1 min-w-48 max-w-64 rounded-control border border-status-info-border " +
+                    "bg-status-info-bg px-2 py-1 font-sans text-xs leading-snug " +
+                    "text-status-info-text whitespace-normal",
+                ]}
+              >
+                {SHADOW_MODE_HINT}
+              </p>
+            {/if}
+            {#if run.state === "held" && project?.holdBotPullRequests}
+              <p
+                id={botPrsHeldHintId}
+                hidden={!botPrsHeldHintOpen}
+                class={[
+                  !botPrsHeldHintOpen && "hidden",
+                  "mt-1 min-w-48 max-w-64 rounded-control border border-border-subtle " +
+                    "bg-surface-subtle px-2 py-1 font-sans text-xs leading-snug " +
+                    "text-fg-secondary whitespace-normal",
+                ]}
+              >
+                {BOT_PRS_HELD_HINT}
+              </p>
+            {/if}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
             {#if isValidBranchFilter(refLabel)}
               <a
                 href={filterLinkUrl({ branch: refLabel })}
                 title={`Filter by ref ${refLabel}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
-                       hover:underline"
+                class={CELL_FILTER_LINK_CLASS}
               >
                 {refLabel}
               </a>
@@ -713,8 +813,7 @@
               <a
                 href={filterLinkUrl({ sha: commitFilter })}
                 title={`Filter by commit ${commitShort}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
-                       hover:underline"
+                class={CELL_FILTER_LINK_CLASS}
               >
                 {commitShort}
               </a>
@@ -727,8 +826,7 @@
               <a
                 href={filterLinkUrl({ trigger: parsedTrigger })}
                 title={`Filter by trigger ${runTriggerLabel(run.trigger)}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
-                       hover:underline"
+                class={CELL_FILTER_LINK_CLASS}
               >
                 {runTriggerLabel(run.trigger)}
               </a>
@@ -740,8 +838,7 @@
               <a
                 href={filterLinkUrl({ actor: run.actor })}
                 title={`Filter by actor ${run.actor}`}
-                class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
-                       hover:underline"
+                class={CELL_FILTER_LINK_CLASS}
               >
                 {run.actor}
               </a>
