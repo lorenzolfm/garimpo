@@ -64,6 +64,7 @@ after(async () => {
  * @returns {string}
  */
 function stripComments(html) {
+  assert.equal(typeof html, "string", "stripComments expects HTML string");
   return html.replace(/<!--[\s\S]*?-->/g, "");
 }
 
@@ -72,6 +73,7 @@ function stripComments(html) {
  * @returns {string}
  */
 function extractClassAttr(tag) {
+  assert.equal(typeof tag, "string", "extractClassAttr expects tag string");
   const match = /\bclass="([^"]*)"/.exec(tag);
   assert.ok(match, `expected class attribute on ${tag}`);
   return match[1];
@@ -100,6 +102,9 @@ function assertResponsiveTouchTarget(classAttr, context) {
  * @returns {import("../src/lib/runs").JobView}
  */
 function makeJob(overrides) {
+  assert.ok(overrides.id.trim().length > 0, "makeJob id must be non-empty");
+  assert.ok(overrides.name.trim().length > 0, "makeJob name must be non-empty");
+  assert.ok(overrides.state.trim().length > 0, "makeJob state must be non-empty");
   return {
     kind: "step",
     attempt: 1,
@@ -149,7 +154,7 @@ describe("run detail primitives, unclipped cards, and inline metadata", () => {
     ]) {
       assert.doesNotMatch(
         source,
-        /(?:^|["'\s])min-h-(?:8|9|10)(?=["'\s])/,
+        /(?:^|["'`\s])min-h-(?:8|9|10)(?=["'`\s])/,
         `${name} must not override mobile height below min-h-11`,
       );
       assert.doesNotMatch(
@@ -229,6 +234,26 @@ describe("run detail primitives, unclipped cards, and inline metadata", () => {
       /<button\b[^>]*aria-label="Rerun cargo-test-linux with downstream"[^>]*>/.exec(body);
     assert.ok(rerunDownstreamBtn, "expected Rerun with downstream button");
     assertResponsiveTouchTarget(extractClassAttr(rerunDownstreamBtn[0]), "Rerun with downstream");
+
+    const unselectedBody = stripComments(
+      render(RunPipelineSplitView, {
+        props: {
+          run: baseRun,
+          jobs,
+          waterfallStatic,
+          liveTimings,
+          waterfallOverlay,
+          failedJob: jobs[1],
+          selectedJobId: null,
+          rerunning: null,
+          submitRerun: () => () => {},
+          onSelectJob: () => {},
+          onJumpToJob: () => {},
+        },
+      }).body,
+    );
+    assert.doesNotMatch(unselectedBody, /data-split-view-action-bar/);
+    assert.match(unselectedBody, /<div\b[^>]*class="[^"]*\bgrid\b[^"]*\brounded-b-card\b[^"]*"/);
   });
 
   it("renders responsive 44px mobile touch targets in JobRerunActions", () => {
@@ -421,7 +446,7 @@ describe("run detail primitives, unclipped cards, and inline metadata", () => {
     assert.match(extractClassAttr(matrixToggle[0]), /\bfocus-visible:-outline-offset-2\b/);
 
     const jobRowButtons = [...body.matchAll(/<button\b[^>]*data-job-item="true"[^>]*>/g)];
-    assert.ok(jobRowButtons.length >= 2, "expected job row buttons");
+    assert.equal(jobRowButtons.length, 3, "expected 1 matrix toggle and 2 job row buttons");
     for (const [btn] of jobRowButtons) {
       assert.match(extractClassAttr(btn), /\bmin-h-11\b/);
       assert.match(extractClassAttr(btn), /\bfocus-visible:-outline-offset-2\b/);
@@ -446,6 +471,9 @@ describe("run detail primitives, unclipped cards, and inline metadata", () => {
     );
     assert.ok(mobileDrawerCard, "expected mobile drawer SurfaceCard");
     assert.doesNotMatch(mobileDrawerCard[0], /\boverflow-hidden\b/);
+    const mobileTrigger = /<button\b[^>]*aria-controls="mobile-job-drawer"[^>]*>/.exec(body);
+    assert.ok(mobileTrigger, "expected collapsed mobile drawer trigger");
+    assert.match(extractClassAttr(mobileTrigger[0]), /\brounded-card\b/);
 
     const desktopSidebarCard =
       /<aside\b[^>]*aria-label="Run jobs"[^>]*>\s*<article\b[^>]*surface-card[^>]*>/.exec(body);
@@ -455,5 +483,37 @@ describe("run detail primitives, unclipped cards, and inline metadata", () => {
     const selectedJobCard = /<article\b[^>]*id="job-1"[^>]*>/.exec(body);
     assert.ok(selectedJobCard, "expected selected job SurfaceCard");
     assert.doesNotMatch(extractClassAttr(selectedJobCard[0]), /\boverflow-hidden\b/);
+    assert.match(body, /<article\b[^>]*id="job-1"[^>]*>\s*<header\b[^>]*\brounded-t-card\b/);
+    assert.match(body, /class="\[&amp;_pre\]:rounded-b-card"|class="\[&_pre\]:rounded-b-card"/);
+  });
+
+  it("avoids duplicate or blank schedule cron text for null or whitespace schedule names", () => {
+    const jobs = [makeJob({ id: "1", name: "lint-fmt", state: "succeeded", exitCode: 0 })];
+
+    for (const scheduleName of [null, "", "   "]) {
+      const body = stripComments(
+        render(RunDetailPage, {
+          props: {
+            data: {
+              pageTitle: "Run #1842",
+              run: {
+                ...baseRun,
+                ciSchedule: { name: scheduleName, cronExpression: "0 4 * * *" },
+              },
+              jobs,
+              project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+              workerNames: { 7: "worker-07" },
+              mcpActions: [],
+              mutations: [],
+              fuzzSummaries: {},
+            },
+            form: null,
+          },
+        }).body,
+      );
+
+      assert.match(body, />0 4 \* \* \*<\/span>/);
+      assert.doesNotMatch(body, /\(0 4 \* \* \*\)/);
+    }
   });
 });

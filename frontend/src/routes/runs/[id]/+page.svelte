@@ -150,6 +150,28 @@
   let liveAnnotations = $state<RunAnnotationView[] | null>(null);
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
+  type CiScheduleDisplay =
+    | { readonly kind: "named"; readonly name: string; readonly cronExpression: string }
+    | { readonly kind: "cron_only"; readonly cronExpression: string }
+    | { readonly kind: "name_only"; readonly name: string };
+  const ciScheduleDisplay = $derived.by<CiScheduleDisplay | null>(() => {
+    const schedule = run.ciSchedule;
+    if (!schedule) {
+      return null;
+    }
+    const name = schedule.name?.trim() ?? "";
+    const cronExpression = schedule.cronExpression.trim();
+    if (name.length > 0 && cronExpression.length > 0) {
+      return { kind: "named", name, cronExpression };
+    }
+    if (cronExpression.length > 0) {
+      return { kind: "cron_only", cronExpression };
+    }
+    if (name.length > 0) {
+      return { kind: "name_only", name };
+    }
+    return null;
+  });
   const runInputs = $derived(
     Object.entries(run.inputs ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   );
@@ -1259,13 +1281,15 @@
       {:else}
         {shortSha(run.headSha)}
       {/if}
-      · {runTriggerLabel(run.trigger)}{#if run.ciSchedule}
+      · {runTriggerLabel(run.trigger)}{#if ciScheduleDisplay !== null}
         {" "}<span class="font-medium text-fg-primary"
-          >{run.ciSchedule.name ?? run.ciSchedule.cronExpression}</span
-        >{/if} by {run.actor}{#if run.ciSchedule?.name && run.ciSchedule.cronExpression}
+          >{ciScheduleDisplay.kind === "cron_only"
+            ? ciScheduleDisplay.cronExpression
+            : ciScheduleDisplay.name}</span
+        >{/if} by {run.actor}{#if ciScheduleDisplay?.kind === "named"}
         {" "}·
         <span class="rounded-sm bg-surface-subtle px-1.5 py-0.5 text-fg-primary"
-          >({run.ciSchedule.cronExpression})</span
+          >({ciScheduleDisplay.cronExpression})</span
         >{/if}{#if run.priority}
         · {runPriorityLabel(run)}{/if}
     </span>
