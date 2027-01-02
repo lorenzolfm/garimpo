@@ -7,6 +7,7 @@ import { createTestViteServer } from "./vite-server.js";
 import {
   editorSubmitLabel,
   firstInvalidNotificationControlId,
+  firstNotificationFieldError,
   formatSubscribedEvents,
   parseChannelKind,
   parseTriggerEvents,
@@ -301,39 +302,79 @@ test("editorSubmitLabel maps editor mode and typed pending action exhaustively",
   );
 });
 
-test("firstInvalidNotificationControlId orders invalid controls by channel kind", () => {
+test("firstInvalidNotificationControlId and firstNotificationFieldError stay aligned", () => {
   assert.equal(
     firstInvalidNotificationControlId({ branchPattern: "bad", name: "req" }, "telegram"),
     "notify-name",
   );
   assert.equal(
+    firstNotificationFieldError({ branchPattern: "bad", name: "req" }, "telegram"),
+    "req",
+  );
+  assert.equal(
     firstInvalidNotificationControlId(
-      { telegramChatId: "bad", telegramBotToken: "bad" },
+      { telegramChatId: "bad", telegramBotToken: "bad token" },
       "telegram",
     ),
     "notify-telegram-token",
+  );
+  assert.equal(
+    firstNotificationFieldError(
+      { telegramChatId: "bad", telegramBotToken: "bad token" },
+      "telegram",
+    ),
+    "bad token",
   );
   assert.equal(
     firstInvalidNotificationControlId({ events: "pick one", telegramChatId: "bad" }, "telegram"),
     "notify-telegram-chat-id",
   );
   assert.equal(
+    firstNotificationFieldError({ events: "pick one", telegramChatId: "bad" }, "telegram"),
+    "bad",
+  );
+  assert.equal(
     firstInvalidNotificationControlId({ signingSecret: "too long", webhookUrl: "bad" }, "webhook"),
     "notify-webhook-url",
+  );
+  assert.equal(
+    firstNotificationFieldError({ signingSecret: "too long", webhookUrl: "bad" }, "webhook"),
+    "bad",
   );
   assert.equal(
     firstInvalidNotificationControlId({ events: "pick one", signingSecret: "too long" }, "webhook"),
     "notify-signing-secret",
   );
   assert.equal(
+    firstNotificationFieldError({ events: "pick one", signingSecret: "too long" }, "webhook"),
+    "too long",
+  );
+  assert.equal(
     firstInvalidNotificationControlId({ branchPattern: "bad", events: "pick one" }, "webhook"),
     "notify-event-failure",
+  );
+  assert.equal(
+    firstNotificationFieldError({ branchPattern: "bad", events: "pick one" }, "webhook"),
+    "pick one",
   );
   assert.equal(
     firstInvalidNotificationControlId({ branchPattern: "bad" }, "webhook"),
     "notify-branch-pattern",
   );
+  assert.equal(firstNotificationFieldError({ branchPattern: "bad" }, "webhook"), "bad");
   assert.equal(firstInvalidNotificationControlId(undefined, "telegram"), null);
+  assert.equal(firstNotificationFieldError(undefined, "telegram"), undefined);
+  assert.equal(firstInvalidNotificationControlId({}, "webhook"), null);
+  assert.equal(firstNotificationFieldError({}, "webhook"), undefined);
+
+  assert.throws(
+    () => firstInvalidNotificationControlId({ name: "   " }, "telegram"),
+    /fieldErrors\.name must be a non-empty string/,
+  );
+  assert.throws(
+    () => firstNotificationFieldError(/** @type {any} */ ({ unknownField: "bad" }), "webhook"),
+    /unknown NotificationFieldName: unknownField/,
+  );
 });
 
 describe("/projects/[slug]/notifications route", () => {
@@ -1096,8 +1137,13 @@ describe("/projects/[slug]/notifications route", () => {
     const missingEventsHtml = await missingEventsRes.text();
     assert.match(
       missingEventsHtml,
+      /<fieldset[^>]*id="notify-events"[^>]*aria-describedby="notify-events-error"/,
+    );
+    assert.doesNotMatch(missingEventsHtml, /<fieldset[^>]*id="notify-events"[^>]*aria-invalid=/);
+    assert.match(
+      missingEventsHtml,
       new RegExp(
-        '<fieldset[^>]*id="notify-events"[^>]*aria-invalid="true"' +
+        '<input[^>]*id="notify-event-failure"[^>]*aria-invalid="true"' +
           '[^>]*aria-describedby="notify-events-error"',
       ),
     );

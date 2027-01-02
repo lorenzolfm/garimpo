@@ -1,5 +1,7 @@
+import { assertInvariant } from "$lib/invariant";
 import {
   SECRETS_PER_PROJECT_MAX,
+  firstSecretFieldError,
   parseSecretFormMode,
   validateBranchPattern,
   validateSecretName,
@@ -89,6 +91,15 @@ export const actions: Actions = {
       problem: string,
       fieldErrors?: SecretFieldErrors,
     ) => {
+      assertInvariant(problem.trim().length > 0, "secret failure problem must be non-empty");
+      if (fieldErrors !== undefined) {
+        assertInvariant(
+          Object.values(fieldErrors).some(
+            (value) => typeof value === "string" && value.trim().length > 0,
+          ),
+          "secret failure fieldErrors must contain at least one error when provided",
+        );
+      }
       const payload: SaveFailure = fieldErrors
         ? { ...draft, problem, fieldErrors }
         : { ...draft, problem };
@@ -107,10 +118,14 @@ export const actions: Actions = {
     if (!valueCheck.ok) {
       fieldErrors.value = valueCheck.error;
     }
-    const firstProblem = fieldErrors.name ?? fieldErrors.branchPattern ?? fieldErrors.value;
-    if (firstProblem !== undefined || !nameCheck.ok || !branchCheck.ok || !valueCheck.ok) {
-      return saveFail(400, firstProblem ?? "Invalid secret input.", fieldErrors);
+    const firstProblem = firstSecretFieldError(fieldErrors, mode);
+    if (firstProblem !== undefined) {
+      return saveFail(400, firstProblem, fieldErrors);
     }
+    assertInvariant(
+      nameCheck.ok && branchCheck.ok && valueCheck.ok,
+      "validated secret input must pass name, branchPattern, and value checks",
+    );
     const resolved = await resolveProjectIdBySlug(params.slug, projectId);
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
@@ -128,7 +143,7 @@ export const actions: Actions = {
       const code = grpcCode(caught);
       if (code === GrpcStatus.ALREADY_EXISTS) {
         const problem = "This name and pattern already exist. Use Rotate to replace the value.";
-        return saveFail(409, problem, { name: problem });
+        return saveFail(409, problem, mode === "create" ? { name: problem } : undefined);
       }
       if (code === GrpcStatus.INVALID_ARGUMENT) {
         return saveFail(400, "Invalid secret input.");

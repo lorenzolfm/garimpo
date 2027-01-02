@@ -1010,5 +1010,98 @@ describe("accessible form controls", () => {
       () => render(CheckboxInput, { props: { label: "Dry run", class: null } }).body,
       /CheckboxInput class must be a string/,
     );
+
+    const invalidCheckbox = render(CheckboxInput, {
+      props: { id: "chk-err", label: "Run failed", "aria-invalid": "true" },
+    });
+    assert.match(
+      invalidCheckbox.body,
+      /has-\[input\[aria-invalid=true\]\]:border-status-error-dot/,
+    );
+    assert.match(findControl(invalidCheckbox.body, "input", "chk-err"), /aria-invalid="true"/);
+
+    const invalidText = render(TextInput, {
+      props: { id: "txt-err", "aria-invalid": "true" },
+    });
+    const invalidTextTag = findControl(invalidText.body, "input", "txt-err");
+    assert.match(invalidTextTag, /aria-\[invalid=true\]:border-status-error-dot/);
+    assert.match(invalidTextTag, /aria-\[invalid=true\]:focus:border-status-error-dot/);
+  });
+
+  it("joins ARIA IDs with bounds and rejects malformed or duplicate tokens", async () => {
+    const { focusElementById, joinAriaIds } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/form-control.ts",
+    );
+
+    assert.equal(joinAriaIds(), undefined);
+    assert.equal(joinAriaIds(false, null, undefined, ""), undefined);
+    assert.equal(joinAriaIds("field-error", false, "field-hint"), "field-error field-hint");
+
+    assert.throws(() => joinAriaIds("   "), /must not contain whitespace/);
+    assert.throws(() => joinAriaIds("a b"), /must not contain whitespace/);
+    assert.throws(() => joinAriaIds("dup", "dup"), /received duplicate id dup/);
+    assert.throws(
+      () => joinAriaIds(/** @type {any} */ (true)),
+      /must be a string, false, null, or undefined/,
+    );
+    assert.throws(
+      () => joinAriaIds(...Array.from({ length: 17 }, (_, i) => `id-${i}`)),
+      /exceeding 16/,
+    );
+
+    assert.equal(focusElementById("nonexistent-id"), false);
+    assert.throws(
+      () => focusElementById("bad id"),
+      /elementId must be non-empty without whitespace/,
+    );
+
+    const originalDocument = globalThis.document;
+    const originalHTMLElement = globalThis.HTMLElement;
+    try {
+      class FakeElement {
+        /** @param {boolean} disabled @param {boolean} matchesDisabled */
+        constructor(disabled, matchesDisabled = false) {
+          this.disabled = disabled;
+          this.matchesDisabled = matchesDisabled;
+          /** @type {Array<FocusOptions | undefined>} */
+          this.focusCalls = [];
+        }
+        /** @param {string} selector */
+        matches(selector) {
+          return selector === ":disabled" && this.matchesDisabled;
+        }
+        /** @param {FocusOptions} [options] */
+        focus(options) {
+          this.focusCalls.push(options);
+        }
+      }
+      const enabledEl = new FakeElement(false);
+      const disabledPropEl = new FakeElement(true);
+      const disabledFieldsetEl = new FakeElement(false, true);
+      /** @type {Record<string, FakeElement>} */
+      const elements = {
+        enabled: enabledEl,
+        "disabled-prop": disabledPropEl,
+        "disabled-fieldset": disabledFieldsetEl,
+      };
+      globalThis.HTMLElement = /** @type {any} */ (FakeElement);
+      globalThis.document = /** @type {any} */ ({
+        /** @param {string} id */
+        getElementById: (id) => elements[id] ?? null,
+      });
+
+      assert.equal(focusElementById("enabled"), true);
+      assert.deepEqual(enabledEl.focusCalls, [undefined]);
+      assert.equal(focusElementById("enabled", { preventScroll: true }), true);
+      assert.deepEqual(enabledEl.focusCalls, [undefined, { preventScroll: true }]);
+      assert.equal(focusElementById("disabled-prop"), false);
+      assert.deepEqual(disabledPropEl.focusCalls, []);
+      assert.equal(focusElementById("disabled-fieldset"), false);
+      assert.deepEqual(disabledFieldsetEl.focusCalls, []);
+      assert.equal(focusElementById("missing"), false);
+    } finally {
+      globalThis.document = originalDocument;
+      globalThis.HTMLElement = originalHTMLElement;
+    }
   });
 });

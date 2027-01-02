@@ -10,7 +10,7 @@
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import DisclosureCard from "$lib/components/ui/DisclosureCard.svelte";
   import FormField from "$lib/components/ui/FormField.svelte";
-  import { joinAriaIds } from "$lib/components/ui/form-control";
+  import { focusElementById, joinAriaIds } from "$lib/components/ui/form-control";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
@@ -101,18 +101,6 @@
     }
     button.focus();
     return true;
-  }
-
-  function focusElementById(elementId: string): boolean {
-    if (typeof document === "undefined") {
-      return false;
-    }
-    const target = document.getElementById(elementId);
-    if (target instanceof HTMLElement) {
-      target.focus();
-      return true;
-    }
-    return false;
   }
 
   function focusEnabledTriggerById(elementId: string): boolean {

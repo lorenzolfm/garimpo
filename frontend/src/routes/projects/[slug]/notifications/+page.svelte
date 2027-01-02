@@ -9,7 +9,7 @@
   import DataTable, { type DataTableColumns } from "$lib/components/ui/DataTable.svelte";
   import DisclosureCard from "$lib/components/ui/DisclosureCard.svelte";
   import FormField from "$lib/components/ui/FormField.svelte";
-  import { joinAriaIds } from "$lib/components/ui/form-control";
+  import { focusElementById, joinAriaIds } from "$lib/components/ui/form-control";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import SectionHeading from "$lib/components/ui/SectionHeading.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
@@ -271,28 +271,26 @@
     });
   }
 
-  function scrollEditorIntoView() {
-    if (typeof document === "undefined" || typeof window === "undefined") {
+  function scrollElementIntoView(element: HTMLElement, block: ScrollLogicalPosition) {
+    if (typeof window === "undefined") {
       return;
     }
     const prefersReducedMotion =
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-    document.getElementById("channel-editor")?.scrollIntoView({
+    element.scrollIntoView({
       behavior: prefersReducedMotion ? "auto" : "smooth",
-      block: "start",
+      block,
     });
   }
 
-  function focusElementById(elementId: string): boolean {
+  function scrollEditorIntoView() {
     if (typeof document === "undefined") {
-      return false;
+      return;
     }
-    const target = document.getElementById(elementId);
-    if (target instanceof HTMLElement) {
-      target.focus({ preventScroll: true });
-      return true;
+    const editor = document.getElementById("channel-editor");
+    if (editor instanceof HTMLElement) {
+      scrollElementIntoView(editor, "start");
     }
-    return false;
   }
 
   function focusChannelEditor() {
@@ -303,12 +301,16 @@
   }
 
   function focusChannelEditorFailure(activePanel: Extract<Panel, { mode: "create" | "edit" }>) {
-    scrollEditorIntoView();
     const invalidId = firstInvalidNotificationControlId(activePanel.fieldErrors, activePanel.kind);
-    if (invalidId !== null && focusElementById(invalidId)) {
+    if (invalidId !== null && focusElementById(invalidId, { preventScroll: true })) {
+      const invalidTarget = document.getElementById(invalidId);
+      if (invalidTarget instanceof HTMLElement) {
+        scrollElementIntoView(invalidTarget, "nearest");
+      }
       return;
     }
-    if (activePanel.problem && focusElementById("channel-form-problem")) {
+    scrollEditorIntoView();
+    if (activePanel.problem && focusElementById("channel-form-problem", { preventScroll: true })) {
       return;
     }
     if (channelNameInput && !channelNameInput.disabled) {
@@ -873,11 +875,9 @@
             {/if}
           {/if}
 
-          <!-- svelte-ignore a11y_role_supports_aria_props_implicit -->
           <fieldset
             id="notify-events"
             class="space-y-2"
-            aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
             aria-describedby={panel.fieldErrors?.events ? "notify-events-error" : undefined}
           >
             <legend class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
@@ -890,6 +890,7 @@
                 checked={panel.notifyOnFailure}
                 disabled={pending !== null}
                 aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
+                aria-describedby={panel.fieldErrors?.events ? "notify-events-error" : undefined}
                 label="Run failed"
                 description="CI, scheduled, or mutation run finishes failed."
               />
@@ -898,6 +899,7 @@
                 checked={panel.notifyOnRecovery}
                 disabled={pending !== null}
                 aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
+                aria-describedby={panel.fieldErrors?.events ? "notify-events-error" : undefined}
                 label="Run recovered"
                 description="Run succeeds after a prior failure on the same ref."
               />
@@ -906,6 +908,7 @@
                 checked={panel.notifyOnFuzzCrash}
                 disabled={pending !== null}
                 aria-invalid={panel.fieldErrors?.events ? "true" : undefined}
+                aria-describedby={panel.fieldErrors?.events ? "notify-events-error" : undefined}
                 label="Fuzz crash"
                 description="A fuzzing job records a crash."
               />

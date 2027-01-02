@@ -441,14 +441,36 @@ describe("secrets validation parity", () => {
       "secret-name",
     );
     assert.equal(
+      secretsLib.firstSecretFieldError({ value: "empty", name: "bad" }, "create"),
+      "bad",
+    );
+    assert.equal(
       secretsLib.firstInvalidSecretControlId({ branchPattern: "bad", value: "empty" }, "create"),
       "secret-branch-pattern",
+    );
+    assert.equal(
+      secretsLib.firstSecretFieldError({ branchPattern: "bad", value: "empty" }, "create"),
+      "bad",
     );
     assert.equal(
       secretsLib.firstInvalidSecretControlId({ name: "bad", value: "empty" }, "rotate"),
       "secret-value",
     );
+    assert.equal(
+      secretsLib.firstSecretFieldError({ name: "bad", value: "empty" }, "rotate"),
+      "empty",
+    );
+    assert.equal(secretsLib.firstSecretFieldError({ name: "bad" }, "rotate"), "bad");
     assert.equal(secretsLib.firstInvalidSecretControlId(undefined, "create"), null);
+    assert.equal(secretsLib.firstSecretFieldError(undefined, "create"), undefined);
+    assert.throws(
+      () => secretsLib.firstInvalidSecretControlId({ value: "   " }, "create"),
+      /fieldErrors\.value must be a non-empty string/,
+    );
+    assert.throws(
+      () => secretsLib.firstSecretFieldError(/** @type {any} */ ({ extra: "bad" }), "create"),
+      /unknown SecretFieldName: extra/,
+    );
   });
 });
 

@@ -1,5 +1,7 @@
+import { assertInvariant } from "$lib/invariant";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
+  firstNotificationFieldError,
   parseChannelKind,
   parseTriggerEvents,
   validateChannelName,
@@ -34,18 +36,6 @@ function readCheckbox(form: FormData, name: string): boolean {
 type NotificationDraftIdentity =
   | { intent: "create"; projectId: string }
   | { intent: "update"; projectId: string; channelId: string };
-
-function firstNotificationFieldError(fieldErrors: NotificationFieldErrors): string | undefined {
-  return (
-    fieldErrors.name ??
-    fieldErrors.telegramBotToken ??
-    fieldErrors.telegramChatId ??
-    fieldErrors.webhookUrl ??
-    fieldErrors.signingSecret ??
-    fieldErrors.events ??
-    fieldErrors.branchPattern
-  );
-}
 
 function parseNotificationChannelForm<TIdentity extends NotificationDraftIdentity>(
   form: FormData,
@@ -90,14 +80,18 @@ function parseNotificationChannelForm<TIdentity extends NotificationDraftIdentit
     fieldErrors.events = "Select at least one notification event.";
   }
 
+  const shared =
+    nameCheck.ok && branchCheck.ok && hasEvents
+      ? {
+          ok: true as const,
+          settings: { name: nameCheck.value, branchPattern: branchCheck.value, ...subscription },
+        }
+      : { ok: false as const, fieldErrors };
+
   return {
     ok: true as const,
     draft,
-    fieldErrors,
-    settings:
-      nameCheck.ok && branchCheck.ok && hasEvents
-        ? { name: nameCheck.value, branchPattern: branchCheck.value, ...subscription }
-        : null,
+    shared,
   };
 }
 
@@ -107,6 +101,15 @@ function notificationDraftFailure<TDraft extends { intent: "create" | "update" }
   problem: string,
   fieldErrors?: NotificationFieldErrors,
 ) {
+  assertInvariant(problem.trim().length > 0, "notification failure problem must be non-empty");
+  if (fieldErrors !== undefined) {
+    assertInvariant(
+      Object.values(fieldErrors).some(
+        (value) => typeof value === "string" && value.trim().length > 0,
+      ),
+      "notification failure fieldErrors must contain at least one error when provided",
+    );
+  }
   const payload: TDraft & { problem: string; fieldErrors?: NotificationFieldErrors } = fieldErrors
     ? { ...draft, problem, fieldErrors }
     : { ...draft, problem };
@@ -182,7 +185,8 @@ export const actions: Actions = {
     if (!parsed.ok) {
       return parsed.failure;
     }
-    const { draft, fieldErrors, settings } = parsed;
+    const { draft, shared } = parsed;
+    const fieldErrors: NotificationFieldErrors = shared.ok ? {} : { ...shared.fieldErrors };
 
     let target:
       | { kind: "telegram"; botToken: string; chatId: string }
@@ -215,15 +219,14 @@ export const actions: Actions = {
       }
     }
 
-    const firstProblem = firstNotificationFieldError(fieldErrors);
-    if (firstProblem !== undefined || settings === null || target === null) {
-      return notificationDraftFailure(
-        400,
-        draft,
-        firstProblem ?? "Invalid notification channel settings.",
-        fieldErrors,
-      );
+    const firstProblem = firstNotificationFieldError(fieldErrors, draft.kind);
+    if (firstProblem !== undefined) {
+      return notificationDraftFailure(400, draft, firstProblem, fieldErrors);
     }
+    assertInvariant(
+      shared.ok && target !== null,
+      "validated notification create payload must have settings and target",
+    );
 
     const resolved = await resolveProjectIdBySlug(params.slug, projectId);
     if (!resolved.ok) {
@@ -232,7 +235,7 @@ export const actions: Actions = {
 
     try {
       const channel = await createProjectNotificationChannel(session.token, {
-        ...settings,
+        ...shared.settings,
         projectId: resolved.projectId,
         target,
       });
@@ -260,7 +263,8 @@ export const actions: Actions = {
     if (!parsed.ok) {
       return parsed.failure;
     }
-    const { draft, fieldErrors, settings } = parsed;
+    const { draft, shared } = parsed;
+    const fieldErrors: NotificationFieldErrors = shared.ok ? {} : { ...shared.fieldErrors };
     const clearSigningSecret = readCheckbox(form, "clearSigningSecret");
 
     let rotateTarget: string | undefined;
@@ -306,15 +310,11 @@ export const actions: Actions = {
       }
     }
 
-    const firstProblem = firstNotificationFieldError(fieldErrors);
-    if (firstProblem !== undefined || settings === null) {
-      return notificationDraftFailure(
-        400,
-        draft,
-        firstProblem ?? "Invalid notification channel settings.",
-        fieldErrors,
-      );
+    const firstProblem = firstNotificationFieldError(fieldErrors, draft.kind);
+    if (firstProblem !== undefined) {
+      return notificationDraftFailure(400, draft, firstProblem, fieldErrors);
     }
+    assertInvariant(shared.ok, "validated notification update payload must have settings");
 
     const resolved = await resolveProjectIdBySlug(params.slug, projectId);
     if (!resolved.ok) {
@@ -323,7 +323,7 @@ export const actions: Actions = {
 
     try {
       const channel = await updateProjectNotificationChannel(session.token, {
-        ...settings,
+        ...shared.settings,
         projectId: resolved.projectId,
         channelId,
         rotateTarget,

@@ -36,17 +36,69 @@ export const TEXT_CONTROL_SIZE_CLASSES = {
   md: "px-3.5 py-2.5 text-sm",
 } as const satisfies Record<FormControlSize, string>;
 
+const ARIA_IDS_MAX = 16;
+
 export const TEXT_CONTROL_BASE_CLASSES =
   "w-full rounded-control border border-border-control bg-canvas text-fg-primary " +
   "placeholder:text-fg-muted transition-colors focus:border-fg-primary " +
   "aria-[invalid=true]:border-status-error-dot " +
+  "aria-[invalid=true]:focus:border-status-error-dot " +
   "disabled:cursor-not-allowed disabled:opacity-60";
 
 export function joinAriaIds(
   ...ids: readonly (string | false | null | undefined)[]
 ): string | undefined {
-  const joined = ids.filter((id): id is string => typeof id === "string" && id.length > 0);
+  assertInvariant(
+    ids.length <= ARIA_IDS_MAX,
+    `joinAriaIds received ${ids.length} ids, exceeding ${ARIA_IDS_MAX}`,
+  );
+  const joined: string[] = [];
+  for (let index = 0; index < ids.length; index += 1) {
+    const id = ids[index];
+    if (id === false || id === null || id === undefined || id === "") {
+      continue;
+    }
+    assertInvariant(
+      typeof id === "string",
+      `joinAriaIds argument ${index} must be a string, false, null, or undefined`,
+    );
+    assertInvariant(
+      !/\s/.test(id),
+      `joinAriaIds id ${JSON.stringify(id)} must not contain whitespace`,
+    );
+    assertInvariant(!joined.includes(id), `joinAriaIds received duplicate id ${id}`);
+    joined.push(id);
+  }
   return joined.length > 0 ? joined.join(" ") : undefined;
+}
+
+function isDisabledElement(element: HTMLElement): boolean {
+  return (
+    ("disabled" in element && element.disabled === true) || element.matches?.(":disabled") === true
+  );
+}
+
+export function focusElementById(
+  elementId: string,
+  options?: { readonly preventScroll?: boolean },
+): boolean {
+  assertInvariant(
+    typeof elementId === "string" && elementId.length > 0 && !/\s/.test(elementId),
+    "focusElementById elementId must be non-empty without whitespace",
+  );
+  if (typeof document === "undefined") {
+    return false;
+  }
+  const target = document.getElementById(elementId);
+  if (!(target instanceof HTMLElement) || isDisabledElement(target)) {
+    return false;
+  }
+  if (options?.preventScroll) {
+    target.focus({ preventScroll: true });
+  } else {
+    target.focus();
+  }
+  return true;
 }
 
 export type FormControlWrapperState =

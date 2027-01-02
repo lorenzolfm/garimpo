@@ -26,13 +26,18 @@
       "DisclosureCard title must be non-empty",
     );
     assertInvariant(
-      summary === undefined || typeof summary === "string",
-      "DisclosureCard summary must be a string when provided",
+      summary === undefined || (typeof summary === "string" && summary.trim().length > 0),
+      "DisclosureCard summary must be non-empty when provided",
+    );
+    assertInvariant(typeof open === "boolean", "DisclosureCard open must be a boolean");
+    assertInvariant(
+      id === undefined || (typeof id === "string" && id.length > 0 && !/\s/.test(id)),
+      "DisclosureCard id must be non-empty without whitespace",
     );
     assertInvariant(typeof className === "string", "DisclosureCard class must be a string");
     return {
       title: title.trim(),
-      summary: summary && summary.trim().length > 0 ? summary.trim() : null,
+      summary: summary === undefined ? null : summary.trim(),
       className: className.trim(),
     };
   });
@@ -48,7 +53,7 @@
 >
   <summary
     class="flex min-h-11 sm:min-h-9 cursor-pointer list-none items-center justify-between gap-3
-           px-4 py-2 text-left [&::-webkit-details-marker]:hidden"
+           rounded-card px-4 py-2 text-left [&::-webkit-details-marker]:hidden"
   >
     <span
       class="flex min-w-0 flex-col gap-0.5 sm:flex-row sm:flex-wrap sm:items-baseline sm:gap-x-2"
