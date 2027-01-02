@@ -1,4 +1,6 @@
 <script module lang="ts">
+  import { assertInvariant } from "$lib/invariant";
+
   export interface FocusContainmentTarget<TNode> {
     contains(node: TNode): boolean;
   }
@@ -16,12 +18,43 @@
     }
     return !rootElement.contains(relatedTarget);
   }
+
+  export interface OverflowKeydownEvent {
+    readonly key: string;
+    readonly defaultPrevented?: boolean;
+    readonly isComposing?: boolean;
+    readonly altKey?: boolean;
+    readonly ctrlKey?: boolean;
+    readonly metaKey?: boolean;
+    readonly shiftKey?: boolean;
+  }
+
+  export function shouldCloseOverflowOnKeydown(
+    isOpen: boolean,
+    event: OverflowKeydownEvent,
+    externalDialogOpen = false,
+  ): boolean {
+    assertInvariant(typeof isOpen === "boolean", "overflow open flag must be a boolean");
+    assertInvariant(typeof event.key === "string", "keydown event key must be a string");
+    assertInvariant(
+      typeof externalDialogOpen === "boolean",
+      "externalDialogOpen flag must be a boolean",
+    );
+    if (!isOpen || externalDialogOpen || event.defaultPrevented || event.isComposing) {
+      return false;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return false;
+    }
+    return event.key === "Escape";
+  }
 </script>
 
 <script lang="ts">
   import { tick } from "svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
     SLOT_STATE_VISUALS,
     batchKindLabel,
@@ -103,8 +136,11 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (open && event.key === "Escape") {
+    const externalDialogOpen =
+      typeof document !== "undefined" && hasExternalOpenDialog(document, root);
+    if (shouldCloseOverflowOnKeydown(open, event, externalDialogOpen)) {
       event.preventDefault();
+      event.stopPropagation();
       closeAndRestoreFocus();
     }
   }
@@ -133,9 +169,9 @@
     aria-haspopup="dialog"
     aria-label={`+${group.hiddenCount} more overlapping ${slotNoun} on ${header.fullLabel}`}
     onclick={() => void toggleOpen()}
-    class="inline-flex min-h-7 items-center rounded-control border border-border-control
+    class="inline-flex min-h-11 items-center rounded-control border border-border-control
            bg-surface-elevated px-2.5 py-1 font-mono text-[11px] font-medium text-fg-primary
-           shadow-sm hover:border-fg-secondary"
+           shadow-sm hover:border-fg-secondary sm:min-h-9"
   >
     +{group.hiddenCount} more
   </Button>
@@ -147,7 +183,8 @@
       tabindex="-1"
       aria-label={`Overlapping slots on ${header.fullLabel}`}
       class={[
-        "absolute w-72 rounded-lg border border-border-strong bg-surface-elevated p-2.5 shadow-lg",
+        "absolute max-h-[min(24rem,70vh)] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto",
+        "rounded-lg border border-border-strong bg-surface-elevated p-2.5 shadow-lg",
         opens === "up" ? "bottom-full mb-1.5" : "top-full mt-1.5",
         align === "right" ? "right-0" : "left-0",
       ]}
@@ -164,8 +201,8 @@
           variant="plain"
           aria-label="Close overlapping slots"
           onclick={closeAndRestoreFocus}
-          class="inline-flex min-h-7 items-center rounded px-2 py-1 text-xs text-fg-secondary
-                 hover:text-fg-primary"
+          class="inline-flex min-h-11 items-center rounded px-2 py-1 text-xs text-fg-secondary
+                 hover:text-fg-primary sm:min-h-9"
         >
           Close
         </Button>

@@ -497,7 +497,8 @@
                   }
                   customMachineMode = !customMachineMode;
                 }}
-                class="text-[11px] text-fg-primary underline underline-offset-2 hover:decoration-2"
+                class="inline-flex min-h-11 items-center text-[11px] text-fg-primary underline
+                       underline-offset-2 hover:decoration-2 sm:min-h-9"
               >
                 {customMachineMode ? "Pick paired" : "Type custom"}
               </Button>
@@ -640,8 +641,8 @@
           />
         </label>
 
-        <div class="grid gap-1.5 text-xs font-medium text-fg-secondary">
-          <span>Duration</span>
+        <fieldset class="space-y-1.5">
+          <legend class="text-xs font-medium text-fg-secondary">Duration</legend>
           <div class="flex items-center gap-2">
             <label class="flex flex-1 items-center gap-1.5">
               <span class="sr-only">Duration hours</span>
@@ -675,9 +676,11 @@
             {#each DURATION_PRESETS_MINUTES as preset (preset)}
               <Button
                 variant="plain"
+                aria-pressed={durationMinutes === preset}
                 onclick={() => (durationMinutes = preset)}
                 class={[
-                  "rounded border px-2 py-0.5 font-mono text-[11px]",
+                  "inline-flex min-h-11 min-w-11 items-center justify-center rounded border",
+                  "px-2.5 py-1 font-mono text-[11px] sm:min-h-9 sm:min-w-0",
                   durationMinutes === preset
                     ? "border-fg-primary bg-surface-elevated text-fg-primary"
                     : "border-border-control bg-surface-subtle text-fg-secondary " +
@@ -688,7 +691,7 @@
               </Button>
             {/each}
           </div>
-        </div>
+        </fieldset>
 
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Time zone</span>
@@ -726,9 +729,11 @@
               {#each MUTATION_SHARD_PRESETS as preset (preset)}
                 <Button
                   variant="plain"
+                  aria-pressed={shardCount === preset}
                   onclick={() => (shardCount = preset)}
                   class={[
-                    "rounded border px-2 py-0.5 font-mono text-[11px]",
+                    "inline-flex min-h-11 items-center rounded border px-2.5 py-1 font-mono",
+                    "text-[11px] sm:min-h-9",
                     shardCount === preset
                       ? "border-fg-primary bg-surface-elevated text-fg-primary"
                       : "border-border-control bg-surface-subtle text-fg-secondary " +
@@ -823,7 +828,7 @@
       {#if !conflictCheck.ok}
         <AlertBanner tone="error">{conflictCheck.message}</AlertBanner>
       {:else if conflictCheck.occurrenceCount > 0}
-        <p class="font-mono text-xs text-status-ok-text">
+        <p role="status" class="font-mono text-xs text-status-ok-text">
           No conflicts found across
           {conflictCheck.occurrenceCount === 1
             ? "this slot"

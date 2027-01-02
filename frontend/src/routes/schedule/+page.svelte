@@ -904,7 +904,8 @@
               >
                 <span
                   aria-hidden="true"
-                  class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-status-info-dot"
+                  class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-status-info-dot
+                         motion-reduce:animate-none"
                 ></span>
                 Running now
               </span>
@@ -913,12 +914,7 @@
             <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
               <span>{activeSlot.projectSlug} · {batchKindLabel(activeSlot.kind)}</span>
               {#if activeShardLabel}
-                <span
-                  class="rounded-full border border-category-border bg-category-bg px-2 py-0.5
-                         font-mono text-[11px] font-medium text-category-text"
-                >
-                  {activeShardLabel}
-                </span>
+                <StatusBadge tone="neutral" label={activeShardLabel} size="sm" live={false} />
               {/if}
             </p>
             <p class="font-mono text-xs text-fg-secondary">
@@ -976,12 +972,7 @@
             <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
               <span>{upcoming.projectSlug} · {batchKindLabel(upcoming.kind)}</span>
               {#if upcomingShardLabel}
-                <span
-                  class="rounded-full border border-category-border bg-category-bg px-2 py-0.5
-                         font-mono text-[11px] font-medium text-category-text"
-                >
-                  {upcomingShardLabel}
-                </span>
+                <StatusBadge tone="neutral" label={upcomingShardLabel} size="sm" live={false} />
               {/if}
             </p>
             <p class="font-mono text-xs text-fg-secondary">
@@ -1348,12 +1339,9 @@
   </section>
 
   <section aria-labelledby="recurring-schedules-heading" class="space-y-3">
-    <div
-      id="recurring-schedules-heading"
-      class="flex flex-wrap items-baseline justify-between gap-2"
-    >
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
       <div class="flex flex-wrap items-baseline gap-3">
-        <SectionHeading title="Recurring schedules" />
+        <SectionHeading id="recurring-schedules-heading" title="Recurring schedules" />
         {#if hasActiveFilters}
           <span class="font-mono text-xs text-fg-secondary">
             Filtered: {activeFilterSummary}
@@ -1482,8 +1470,9 @@
                           ? `Show less for ${schedule.projectSlug} ${schedule.kind} failure`
                           : `Show full reason for ${schedule.projectSlug} ${schedule.kind} failure`}
                         onclick={() => toggleFailureReason(schedule.publicId)}
-                        class="rounded-sm font-mono text-[11px] text-fg-primary underline
-                               underline-offset-2 hover:decoration-2"
+                        class="inline-flex min-h-11 items-center rounded-sm font-mono text-[11px]
+                               text-fg-primary underline underline-offset-2 hover:decoration-2
+                               sm:min-h-9"
                       >
                         {isFailureExpanded ? "Show less" : "Show full reason"}
                       </Button>
@@ -1599,8 +1588,8 @@
         {/if}
         <a
           href="/runs?trigger=idle"
-          class="font-mono text-xs font-medium text-fg-primary underline underline-offset-2
-                 hover:decoration-2"
+          class="inline-flex min-h-11 items-center font-mono text-xs font-medium text-fg-primary
+                 underline underline-offset-2 hover:decoration-2 sm:min-h-9"
         >
           View all idle runs
         </a>
