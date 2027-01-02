@@ -145,7 +145,7 @@
                 <pre><span># garimpo.toml</span>
 <span>target       garimpo-mutants (cargo_mutants)</span>
 <span>crates       17 crates (scheduler, merge_queue, seal)</span>
-<span>budget       7200s per run, 4 parallel jobs</span></pre>
+<span>budget       7200s per run, 2 parallel jobs</span></pre>
               </div>
             </div>
             <p class="note">Public <code>garimpo</code> repository (<code>garimpo.toml</code> and live telemetry on 2026-12-30): 18 libFuzzer targets, 17 mutated crates, 74.2% Nix build cache hit rate (30-day window), and 0.70s median cached run (24-hour window).</p>
@@ -184,6 +184,15 @@
             <a class="button" href="https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md"><span>Open the quick start</span></a>
             <a href="/llms.txt">llms.txt</a>
           </p>
+          <h3>Try locally in 60 seconds</h3>
+          <p>Run <code>ci.toml</code> steps and Nix flake checks on your own machine with no server,
+            database, or GitHub App. See the
+            <a href="https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md#try-locally-in-60-seconds">quick start</a>
+            for details.</p>
+          <div class="prompt">
+            <p id="try-local">nix shell nixpkgs#nix-eval-jobs github:lorenzolfm/garimpo#garimpo-worker -c garimpo-worker run-local .</p>
+            <button class="button" type="button" data-copy="try-local"><span>Copy</span></button>
+          </div>
           <h3>Or hand it to your AI agent</h3>
           <div class="prompt">
             <p id="prompt">Set up garimpo for me. Follow
