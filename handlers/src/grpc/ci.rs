@@ -101,7 +101,6 @@ impl Drop for LeaseDropGuard {
     }
 }
 
-#[derive(Default)]
 struct WorkerLocks {
     locks: std::sync::Mutex<
         std::collections::BTreeMap<
@@ -114,28 +113,26 @@ struct WorkerLocks {
 struct WorkerLockEntry<'a> {
     locks: &'a WorkerLocks,
     worker_id: database::types::WorkerId,
-    mutex: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    weak: std::sync::Weak<tokio::sync::Mutex<()>>,
 }
 
 impl Drop for WorkerLockEntry<'_> {
     fn drop(&mut self) {
-        let Some(mutex) = self.mutex.take() else {
+        if self.weak.strong_count() != 0 {
             return;
-        };
-        let weak = std::sync::Arc::downgrade(&mutex);
-        drop(mutex);
-        if weak.strong_count() == 0 {
-            let mut guard =
-                self.locks.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.get(&self.worker_id).is_some_and(|entry| {
-                entry.strong_count() == 0 && std::sync::Weak::ptr_eq(entry, &weak)
-            }) {
-                guard.remove(&self.worker_id);
-            }
+        }
+        let mut guard = self.locks.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&self.worker_id)
+            .is_some_and(|entry| std::sync::Weak::ptr_eq(entry, &self.weak))
+        {
+            let removed = guard.remove(&self.worker_id);
+            assert!(removed.as_ref().is_some_and(|entry| entry.strong_count() == 0));
         }
     }
 }
 
+#[must_use = "dropping the guard releases the per-worker lock"]
 struct WorkerLockGuard<'a> {
     _guard: tokio::sync::OwnedMutexGuard<()>,
     _entry: WorkerLockEntry<'a>,
@@ -146,31 +143,49 @@ impl WorkerLocks {
         Self { locks: std::sync::Mutex::new(std::collections::BTreeMap::new()) }
     }
 
-    fn for_worker(
+    fn acquire_entry(
         &self,
         worker_id: database::types::WorkerId,
-    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    ) -> (std::sync::Arc<tokio::sync::Mutex<()>>, WorkerLockEntry<'_>) {
         let mut guard = self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = guard.get(&worker_id).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
-        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        guard.insert(worker_id, std::sync::Arc::downgrade(&lock));
-        lock
+        let mutex = if let Some(existing) = guard.get(&worker_id).and_then(std::sync::Weak::upgrade)
+        {
+            existing
+        } else {
+            let created = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            if let Some(previous) = guard.insert(worker_id, std::sync::Arc::downgrade(&created)) {
+                assert_eq!(previous.strong_count(), 0);
+            }
+            created
+        };
+        let weak = std::sync::Arc::downgrade(&mutex);
+        assert!(guard.get(&worker_id).is_some_and(|entry| std::sync::Weak::ptr_eq(entry, &weak)));
+        assert!(std::sync::Arc::strong_count(&mutex) >= 1);
+        drop(guard);
+        (mutex, WorkerLockEntry { locks: self, worker_id, weak })
     }
 
     async fn lock(&self, worker_id: database::types::WorkerId) -> WorkerLockGuard<'_> {
-        let mutex = self.for_worker(worker_id);
-        let entry =
-            WorkerLockEntry { locks: self, worker_id, mutex: Some(std::sync::Arc::clone(&mutex)) };
-        let guard = mutex.lock_owned().await;
+        let (mutex, entry) = self.acquire_entry(worker_id);
+        let acquire = mutex.lock_owned();
+        assert!(entry.weak.strong_count() >= 1);
+        let guard = acquire.await;
+        assert!(entry.weak.strong_count() >= 1);
         WorkerLockGuard { _guard: guard, _entry: entry }
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    #[cfg(test)]
+    fn active_count(&self, worker_id: database::types::WorkerId) -> usize {
+        self.locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&worker_id)
+            .map_or(0, std::sync::Weak::strong_count)
     }
 }
 
@@ -2301,25 +2316,25 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     .map_err(|_| tonic::Status::invalid_argument("invalid rooted run id"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (outcome, release) = {
-            let _worker_lock = self.worker_locks.lock(worker.id).await;
-            features::ci_workers::heartbeat_with_budget(
-                &self.state.database,
-                worker.id,
-                hardware,
-                capabilities,
-                request.accepting_work,
-                blocked_ci_slots,
-                rooted_runs,
-                gate,
-                headroom,
-                budget_report,
-                nix_daemon_memory,
-                build,
-            )
-            .await
-        }
-        .map_err(|error| crate::grpc::retried_database_status(&error))?;
+        let worker_lock = self.worker_locks.lock(worker.id).await;
+        let result = features::ci_workers::heartbeat_with_budget(
+            &self.state.database,
+            worker.id,
+            hardware,
+            capabilities,
+            request.accepting_work,
+            blocked_ci_slots,
+            rooted_runs,
+            gate,
+            headroom,
+            budget_report,
+            nix_daemon_memory,
+            build,
+        )
+        .await;
+        drop(worker_lock);
+        let (outcome, release) =
+            result.map_err(|error| crate::grpc::retried_database_status(&error))?;
         match outcome {
             database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) => {
                 if leased_by_budget
@@ -2396,18 +2411,19 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     database::queries::ci_runs::LeaseRequestLane::CachedBuild
                 },
             };
-            let outcome = {
-                let _worker_lock = self.worker_locks.lock(worker.id).await;
-                features::ci_runs::lease_job_in_lane(
-                    &self.state.database,
-                    std::sync::Arc::clone(&self.state.cipher),
-                    worker.id,
-                    lease_ttl,
-                    lane,
-                )
-                .await
-            }
-            .map_err(|error| secret_feature_status(&error, crate::grpc::retried_database_status))?;
+            let worker_lock = self.worker_locks.lock(worker.id).await;
+            let result = features::ci_runs::lease_job_in_lane(
+                &self.state.database,
+                std::sync::Arc::clone(&self.state.cipher),
+                worker.id,
+                lease_ttl,
+                lane,
+            )
+            .await;
+            drop(worker_lock);
+            let outcome = result.map_err(|error| {
+                secret_feature_status(&error, crate::grpc::retried_database_status)
+            })?;
             let assignment = match outcome {
                 features::ci_runs::LeaseAssignmentOutcome::Assigned {
                     leased,
@@ -7788,29 +7804,36 @@ mod tests {
 
     #[tokio::test]
     async fn worker_locks_cancel_waiter_does_not_block_or_leak() {
-        let locks = std::sync::Arc::new(super::WorkerLocks::new());
+        use std::future::Future as _;
+
+        let locks = super::WorkerLocks::new();
         let worker_id = database::types::WorkerId::try_from(301).unwrap();
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
 
         let holder = locks.lock(worker_id).await;
-        let waiter_started = std::sync::Arc::new(tokio::sync::Notify::new());
-        let waiter = tokio::spawn({
-            let locks = std::sync::Arc::clone(&locks);
-            let waiter_started = std::sync::Arc::clone(&waiter_started);
-            async move {
-                waiter_started.notify_one();
-                let _guard = locks.lock(worker_id).await;
-            }
-        });
-        waiter_started.notified().await;
-        tokio::task::yield_now().await;
+        assert_eq!(locks.active_count(worker_id), 1);
 
-        waiter.abort();
-        let Err(join_error) = waiter.await else {
-            panic!("expected waiter cancellation");
-        };
-        assert!(join_error.is_cancelled());
+        let mut waiter = Box::pin(locks.lock(worker_id));
+        assert!(waiter.as_mut().poll(&mut context).is_pending());
+        assert_eq!(locks.active_count(worker_id), 2);
+        drop(waiter);
+        assert_eq!(locks.active_count(worker_id), 1);
+        assert_eq!(locks.len(), 1);
 
         drop(holder);
+        assert_eq!(locks.len(), 0);
+
+        let holder_handoff = locks.lock(worker_id).await;
+        let mut handoff_waiter = Box::pin(locks.lock(worker_id));
+        assert!(handoff_waiter.as_mut().poll(&mut context).is_pending());
+        assert_eq!(locks.active_count(worker_id), 2);
+
+        drop(holder_handoff);
+        assert_eq!(locks.active_count(worker_id), 1);
+        assert_eq!(locks.len(), 1);
+
+        drop(handoff_waiter);
         assert_eq!(locks.len(), 0);
 
         let next = tokio::time::timeout(std::time::Duration::from_secs(2), locks.lock(worker_id))
@@ -7974,7 +7997,6 @@ mod tests {
     async fn concurrent_lease_job_and_heartbeat_for_same_worker_serialize_without_conflicts() {
         use crate::grpc::whole::public::ControlService as _;
         use crate::grpc::whole::public::WorkerService as _;
-        use tracing::Instrument as _;
         use tracing::instrument::WithSubscriber as _;
         use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -8104,7 +8126,7 @@ mod tests {
                         .unwrap();
                     }
                 };
-                fut.instrument(tracing::info_span!("rpc")).with_subscriber(dispatch).await;
+                fut.with_subscriber(dispatch).await;
             });
         }
 
@@ -8260,7 +8282,13 @@ mod tests {
             }
         });
 
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while worker_grpc.worker_locks.active_count(worker_id) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         waiting_lease.abort();
         let Err(join_error) = waiting_lease.await else {
             panic!("expected waiting lease_job cancellation");
