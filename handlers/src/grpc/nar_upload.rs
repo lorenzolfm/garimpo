@@ -1,5 +1,5 @@
 const CHANNEL_BUFFER: usize = 16;
-const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 const _: () = assert!(CHANNEL_BUFFER > 0);
 const _: () = assert!(!CLEANUP_WAIT.is_zero());
@@ -124,6 +124,23 @@ impl ReceivedNar {
     }
 }
 
+async fn wait_writer_abort(
+    mut writer_task: tokio::task::JoinHandle<
+        Result<features::nix_cache::StagedNar, features::nix_cache::NarWriteError>,
+    >,
+) {
+    match tokio::time::timeout(CLEANUP_WAIT, &mut writer_task).await {
+        Ok(Ok(_)) => {},
+        Ok(Err(error)) => {
+            tracing::error!(%error, "NAR upload writer task failed during abort");
+        },
+        Err(_) => {
+            writer_task.abort();
+            tracing::warn!("timed out waiting for NAR upload writer task to abort");
+        },
+    }
+}
+
 async fn abort_writer(
     chunk_tx: tokio::sync::mpsc::Sender<features::nix_cache::NarUploadChunk>,
     writer_task: tokio::task::JoinHandle<
@@ -131,13 +148,14 @@ async fn abort_writer(
     >,
 ) {
     drop(chunk_tx);
-    drop(tokio::time::timeout(CLEANUP_WAIT, writer_task).await);
+    wait_writer_abort(writer_task).await;
 }
 
 pub(super) async fn receive(
     stream: &mut impl NarChunks,
     nar_writer: std::sync::Arc<dyn features::nix_cache::NarWriter>,
     declared: &DeclaredNar,
+    stop: &stop::Stop,
 ) -> Result<ReceivedNar, tonic::Status> {
     let nar = declared.nar;
     let file_bytes = declared.file_bytes;
@@ -161,6 +179,7 @@ pub(super) async fn receive(
     let mut receive = std::time::Duration::ZERO;
     let mut backpressure = std::time::Duration::ZERO;
     let transfer_start = std::time::Instant::now();
+    let mut stopped = std::pin::pin!(stop.closed());
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -171,11 +190,21 @@ pub(super) async fn receive(
             .saturating_duration_since(now)
             .min(features::nix_cache::UPLOAD_NAR_CHUNK_TIMEOUT);
         let read = std::time::Instant::now();
-        let Ok(result) = tokio::time::timeout(wait, stream.next_chunk()).await else {
-            abort_writer(chunk_tx, writer_task).await;
-            return Err(tonic::Status::deadline_exceeded(
-                "timed out waiting for next NAR upload chunk",
-            ));
+        let result = tokio::select! {
+            biased;
+            () = &mut stopped => {
+                abort_writer(chunk_tx, writer_task).await;
+                return Err(tonic::Status::unavailable("server is shutting down"));
+            },
+            timed = tokio::time::timeout(wait, stream.next_chunk()) => {
+                let Ok(result) = timed else {
+                    abort_writer(chunk_tx, writer_task).await;
+                    return Err(tonic::Status::deadline_exceeded(
+                        "timed out waiting for next NAR upload chunk",
+                    ));
+                };
+                result
+            },
         };
         receive += read.elapsed();
         let next = match result {
@@ -211,12 +240,18 @@ pub(super) async fn receive(
         }
         chunks_received += 1;
         let send_start = std::time::Instant::now();
-        match tokio::time::timeout_at(
-            deadline,
-            chunk_tx.send(features::nix_cache::NarUploadChunk::Data(chunk)),
-        )
-        .await
-        {
+        let sent = tokio::select! {
+            biased;
+            () = &mut stopped => {
+                abort_writer(chunk_tx, writer_task).await;
+                return Err(tonic::Status::unavailable("server is shutting down"));
+            },
+            sent = tokio::time::timeout_at(
+                deadline,
+                chunk_tx.send(features::nix_cache::NarUploadChunk::Data(chunk)),
+            ) => sent,
+        };
+        match sent {
             Ok(Ok(())) => backpressure += send_start.elapsed(),
             Ok(Err(_)) => {
                 writer_closed_early = true;
@@ -237,12 +272,18 @@ pub(super) async fn receive(
             )));
         }
         let send_start = std::time::Instant::now();
-        let Ok(sent) = tokio::time::timeout_at(
-            deadline,
-            chunk_tx.send(features::nix_cache::NarUploadChunk::Finish),
-        )
-        .await
-        else {
+        let sent = tokio::select! {
+            biased;
+            () = &mut stopped => {
+                abort_writer(chunk_tx, writer_task).await;
+                return Err(tonic::Status::unavailable("server is shutting down"));
+            },
+            sent = tokio::time::timeout_at(
+                deadline,
+                chunk_tx.send(features::nix_cache::NarUploadChunk::Finish),
+            ) => sent,
+        };
+        let Ok(sent) = sent else {
             abort_writer(chunk_tx, writer_task).await;
             return Err(tonic::Status::deadline_exceeded("NAR upload transfer timed out"));
         };
@@ -252,7 +293,16 @@ pub(super) async fn receive(
     let transfer = transfer_start.elapsed();
     drop(chunk_tx);
 
-    let staged = match tokio::time::timeout_at(deadline, writer_task).await {
+    let mut writer_task = writer_task;
+    let finalized = tokio::select! {
+        biased;
+        () = &mut stopped => {
+            wait_writer_abort(writer_task).await;
+            return Err(tonic::Status::unavailable("server is shutting down"));
+        },
+        result = tokio::time::timeout_at(deadline, &mut writer_task) => result,
+    };
+    let staged = match finalized {
         Ok(Ok(Ok(staged))) => staged,
         Ok(Ok(Err(features::nix_cache::NarWriteError::InvalidData(message)))) => {
             return Err(tonic::Status::invalid_argument(message));
@@ -269,6 +319,7 @@ pub(super) async fn receive(
             return Err(tonic::Status::internal("failed to store uploaded NAR"));
         },
         Err(_) => {
+            writer_task.abort();
             return Err(tonic::Status::deadline_exceeded("NAR upload finalization timed out"));
         },
     };

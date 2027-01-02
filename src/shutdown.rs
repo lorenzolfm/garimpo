@@ -22,6 +22,11 @@ const _: () = assert!(LEADER_WAIT.as_secs() < WAIT_MIN.as_secs());
 const _: () =
     assert!(handlers::grpc::admin::floor::ERROR_FLOOR_MAX.as_millis() < WAIT_MIN.as_millis());
 
+const _: () =
+    assert!(handlers::grpc::STREAM_LOGS_SHUTDOWN_FLUSH_MAX.as_nanos() < WAIT_MIN.as_nanos());
+
+const _: () = assert!(handlers::grpc::NAR_UPLOAD_CLEANUP_WAIT.as_nanos() < WAIT_MIN.as_nanos());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DrainWindow(std::time::Duration);
 
