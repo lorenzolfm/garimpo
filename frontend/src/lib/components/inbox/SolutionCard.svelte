@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
+  import { tick } from "svelte";
   import InlineCode from "$lib/components/InlineCode.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import Button from "$lib/components/ui/Button.svelte";
@@ -62,7 +63,11 @@
   const TAG_NAMES = ["impact", "scope", "risk"] satisfies TagName[];
 
   const uid = $props.id();
+  const editorId = `${uid}-editor`;
   let isEditing = $state(false);
+  let editButton = $state<HTMLButtonElement>();
+  let titleInput = $state<HTMLInputElement>();
+  let bodyInput = $state<HTMLTextAreaElement>();
   const sentPlan = $derived(plan === null ? null : JSON.stringify(plan));
   const letter = $derived(solutionLetter(index));
   const isRated = $derived(isRecommended);
@@ -77,6 +82,51 @@
     })),
   );
   const notes = $derived(tags.filter(({ note }) => note !== ""));
+
+  function focusEditor(): boolean {
+    const firstField = withTitle ? titleInput : bodyInput;
+    if (firstField?.isConnected) {
+      firstField.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function focusEditButton(): void {
+    if (editButton?.isConnected) {
+      editButton.focus();
+    }
+  }
+
+  async function toggleEditing(): Promise<void> {
+    const next = !isEditing;
+    isEditing = next;
+    await tick();
+    if (isEditing !== next) {
+      return;
+    }
+    if (next) {
+      focusEditor();
+    } else {
+      focusEditButton();
+    }
+  }
+
+  async function resetEdits(): Promise<void> {
+    onreset();
+    await tick();
+    if (
+      typeof document !== "undefined" &&
+      document.activeElement !== null &&
+      document.activeElement !== document.body
+    ) {
+      return;
+    }
+    if (isEditing && focusEditor()) {
+      return;
+    }
+    focusEditButton();
+  }
 </script>
 
 <article
@@ -125,25 +175,29 @@
     <HiddenInput name="solution" value={solution.title} />
     {#if sentPlan !== null}<HiddenInput name="plan" value={sentPlan} />{/if}
     {#if isEditing}
-      {#if withTitle}
-        <TextInput
-          name="title"
-          label="Issue title"
+      <div id={editorId} class="space-y-3">
+        {#if withTitle}
+          <TextInput
+            bind:element={titleInput}
+            name="title"
+            label="Issue title"
+            required
+            maxlength={ISSUE_TITLE_MAX_LENGTH}
+            bind:value={() => draft.title, (title) => onedit({ title })}
+          />
+        {:else}
+          <HiddenInput name="title" value={draft.title} />
+        {/if}
+        <TextareaInput
+          bind:element={bodyInput}
+          name="body"
+          label="Prompt"
           required
-          maxlength={ISSUE_TITLE_MAX_LENGTH}
-          bind:value={() => draft.title, (title) => onedit({ title })}
+          rows={18}
+          mono
+          bind:value={() => draft.body, (next) => onedit({ body: next })}
         />
-      {:else}
-        <HiddenInput name="title" value={draft.title} />
-      {/if}
-      <TextareaInput
-        name="body"
-        label="Prompt"
-        required
-        rows={18}
-        mono
-        bind:value={() => draft.body, (next) => onedit({ body: next })}
-      />
+      </div>
     {:else}
       <HiddenInput name="title" value={draft.title} />
       <HiddenInput name="body" value={draft.body} />
@@ -174,11 +228,14 @@
     {/if}
     <div class="flex flex-wrap items-center gap-2">
       <Button
+        bind:element={editButton}
         variant="secondary"
         size="sm"
         class="min-h-11 sm:min-h-9"
+        aria-expanded={isEditing}
+        aria-controls={isEditing ? editorId : undefined}
         aria-label={`${isEditing ? "Close the editor" : "Edit the prompt"} of solution ${letter}`}
-        onclick={() => (isEditing = !isEditing)}
+        onclick={toggleEditing}
       >
         {isEditing ? "Done" : "Edit"}
       </Button>
@@ -193,7 +250,7 @@
         }}
       />
       {#if isEdited}
-        <Button variant="secondary" size="sm" class="min-h-11 sm:min-h-9" onclick={onreset}>
+        <Button variant="secondary" size="sm" class="min-h-11 sm:min-h-9" onclick={resetEdits}>
           Undo my edits
         </Button>
       {/if}

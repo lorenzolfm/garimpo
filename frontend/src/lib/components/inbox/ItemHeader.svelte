@@ -25,6 +25,7 @@
   } from "$lib/inbox-item";
   import { assertInvariant } from "$lib/invariant";
   import { SNOOZE_LENGTHS } from "$lib/inbox-item";
+  import { lifecycleVisual } from "$lib/visual-system";
   import GradeLabel from "./GradeLabel.svelte";
   import ItemAnswers from "./ItemAnswers.svelte";
 
@@ -174,7 +175,13 @@
   <div class="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-fg-secondary">
     <GradeLabel grade={member.grade} reason={member.reason} />
     <span class="rounded-full border border-border-default px-2.5 py-0.5">{item.goal}</span>
-    <StatusBadge tone="neutral" label={stateText(member)} size="sm" live={false} />
+    <StatusBadge
+      tone={lifecycleVisual(member.state).tone}
+      state={member.state}
+      label={stateText(member)}
+      size="sm"
+      live={false}
+    />
     {#if place}<span class="font-mono wrap-anywhere">{place}</span>{/if}
     {#if member.startedAt}
       <span>found <RelativeTime iso={member.startedAt} {now} /></span>
