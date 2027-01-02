@@ -38,7 +38,7 @@
       size="sm"
       disabled={rerunning !== null}
       aria-label={includeDownstream ? `Rerun ${job.name} with downstream` : `Rerun job ${job.name}`}
-      class="min-h-9 whitespace-nowrap"
+      class="whitespace-nowrap"
     >
       {#if rerunningJob?.includeDownstream === includeDownstream}
         Rerunning…

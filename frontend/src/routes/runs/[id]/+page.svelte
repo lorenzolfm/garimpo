@@ -36,6 +36,7 @@
   import LiveRefreshControl from "$lib/components/ui/LiveRefreshControl.svelte";
   import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SegmentedToggle from "$lib/components/ui/SegmentedToggle.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
   import TextInput from "$lib/components/ui/TextInput.svelte";
@@ -1225,15 +1226,15 @@
     {#snippet eyebrow()}
       <a
         href="/runs"
-        class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 font-mono
+        class="-ml-2 inline-flex min-h-11 items-center gap-1.5 rounded-control px-2 font-mono
                text-xs font-medium text-fg-secondary transition-colors hover:bg-surface-elevated
-               hover:text-fg-primary"
+               hover:text-fg-primary sm:min-h-9"
       >
         ← Runs
       </a>
     {/snippet}
 
-    <span class="block font-mono text-xs text-fg-secondary">
+    <span class="block font-mono text-xs wrap-anywhere text-fg-secondary">
       {#if data.project}
         <a
           href={`/projects/${data.project.slug}`}
@@ -1249,16 +1250,23 @@
         <a
           href={`https://github.com/${data.project.repository}/commit/${run.headSha}`}
           class="rounded-sm text-fg-primary underline underline-offset-2 hover:decoration-2"
-          rel="noreferrer"
-          target="_blank">{shortSha(run.headSha)}</a
+          rel="noopener noreferrer"
+          target="_blank"
+          >{shortSha(run.headSha)}<span aria-hidden="true"> ↗</span><span class="sr-only">
+            (opens in a new tab)</span
+          ></a
         >
       {:else}
         {shortSha(run.headSha)}
       {/if}
       · {runTriggerLabel(run.trigger)}{#if run.ciSchedule}
-        {" "}<span class="font-medium text-fg-primary" title={run.ciSchedule.cronExpression}
+        {" "}<span class="font-medium text-fg-primary"
           >{run.ciSchedule.name ?? run.ciSchedule.cronExpression}</span
-        >{/if} by {run.actor}{#if run.priority}
+        >{/if} by {run.actor}{#if run.ciSchedule?.name && run.ciSchedule.cronExpression}
+        {" "}·
+        <span class="rounded-sm bg-surface-subtle px-1.5 py-0.5 text-fg-primary"
+          >({run.ciSchedule.cronExpression})</span
+        >{/if}{#if run.priority}
         · {runPriorityLabel(run)}{/if}
     </span>
     {#if runInputs.length > 0}
@@ -1342,8 +1350,11 @@
           size="sm"
         />
         {#if run.failureCause}
-          <span class="text-xs text-fg-secondary" title={failureCauseDescription(run.failureCause)}>
-            Cause: {failureCauseLabel(run.failureCause)}
+          <span class="min-w-0 text-xs wrap-anywhere text-fg-secondary">
+            <span class="font-medium text-fg-primary">
+              Cause: {failureCauseLabel(run.failureCause)}
+            </span>
+            — {failureCauseDescription(run.failureCause)}
           </span>
         {/if}
         {#if data.project?.mode === "shadow"}
@@ -1360,7 +1371,6 @@
               href={`/login?next=${encodeURIComponent(`/runs/${data.run.id}`)}`}
               variant="secondary"
               size="sm"
-              class="min-h-9"
             >
               Sign in again
             </Button>
@@ -1368,7 +1378,6 @@
               type="button"
               variant="secondary"
               size="sm"
-              class="min-h-9"
               onclick={() => {
                 statusAnnouncement = "Reloading stream.";
                 streamGeneration += 1;
@@ -1400,7 +1409,7 @@
               };
             }}
           >
-            <Button type="submit" variant="primary" size="sm" class="min-h-9" disabled={releasing}>
+            <Button type="submit" variant="primary" size="sm" disabled={releasing}>
               {releasing ? "Starting…" : "Run now"}
             </Button>
           </form>
@@ -1430,13 +1439,7 @@
                   };
                 }}
               >
-                <Button
-                  type="submit"
-                  variant="danger"
-                  size="sm"
-                  class="min-h-9"
-                  disabled={submittingCancel}
-                >
+                <Button type="submit" variant="danger" size="sm" disabled={submittingCancel}>
                   {submittingCancel ? "Cancelling…" : "Confirm cancel"}
                 </Button>
               </form>
@@ -1447,7 +1450,6 @@
                 size="sm"
                 disabled={submittingCancel}
                 onclick={() => void dismissCancelConfirmation()}
-                class="min-h-9"
               >
                 Keep running
               </Button>
@@ -1459,7 +1461,7 @@
               variant="secondary"
               size="sm"
               onclick={() => void openCancelConfirmation()}
-              class="min-h-9 hover:border-status-error-dot hover:text-status-error-text"
+              class="hover:border-status-error-dot hover:text-status-error-text"
             >
               Cancel run
             </Button>
@@ -1473,13 +1475,7 @@
                 use:enhance={submitRerun(() => ({ kind: "failed_only" }))}
               >
                 <HiddenInput name="mode" value="failed_only" />
-                <Button
-                  type="submit"
-                  variant="warning"
-                  size="sm"
-                  disabled={rerunning !== null}
-                  class="min-h-9"
-                >
+                <Button type="submit" variant="warning" size="sm" disabled={rerunning !== null}>
                   {rerunning?.kind === "failed_only" ? "Rerunning failed…" : "Rerun failed jobs"}
                 </Button>
               </form>
@@ -1490,13 +1486,7 @@
               use:enhance={submitRerun(() => ({ kind: "all" }))}
             >
               <HiddenInput name="mode" value="all" />
-              <Button
-                type="submit"
-                variant="secondary"
-                size="sm"
-                disabled={rerunning !== null}
-                class="min-h-9"
-              >
+              <Button type="submit" variant="secondary" size="sm" disabled={rerunning !== null}>
                 {rerunning?.kind === "all" ? "Rerunning all…" : "Rerun all jobs"}
               </Button>
             </form>
@@ -1507,7 +1497,6 @@
             type="button"
             variant="secondary"
             size="sm"
-            class="min-h-9"
             disabled={data.project?.enabled === false || dispatchSubmitting}
             onclick={() => (dispatchModalOpen = true)}
           >
@@ -1546,14 +1535,14 @@
     <AlertBanner tone="status" title={deployWait} class="wrap-anywhere">
       <p>A step with secrets runs only on a deploy worker. It stays queued until one is free.</p>
       {#snippet action()}
-        <Button href="/machines?pair=1&preset=deploy" variant="secondary" size="sm" class="min-h-9">
+        <Button href="/machines?pair=1&preset=deploy" variant="secondary" size="sm">
           Pair deploy worker
         </Button>
       {/snippet}
     </AlertBanner>
   {/if}
   {#snippet manageMachinesAction()}
-    <Button href="/machines" variant="secondary" size="sm" class="min-h-9">Manage machines</Button>
+    <Button href="/machines" variant="secondary" size="sm">Manage machines</Button>
   {/snippet}
   {#if waitingJobs.length > 0}
     <AlertBanner
@@ -1612,7 +1601,6 @@
           type="button"
           variant="secondary"
           size="sm"
-          class="min-h-9"
           aria-label={`Jump to ${firstCacheJob.name}`}
           onclick={() => void jumpToJob(firstCacheJob, "cache")}
         >
@@ -1727,8 +1715,8 @@
                       title={item.job.name}
                       onclick={() => selectJob(item.job)}
                       class={[
-                        "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control " +
-                          "border px-2.5 font-mono text-xs font-medium",
+                        "inline-flex min-h-11 sm:min-h-9 max-w-full items-center gap-2 " +
+                          "rounded-control border px-2.5 font-mono text-xs font-medium",
                         active
                           ? "border-fg-primary bg-surface-elevated text-fg-primary"
                           : "border-status-error-dot bg-surface/80 text-status-error-text " +
@@ -1760,8 +1748,8 @@
                 aria-current={active ? "true" : undefined}
                 onclick={() => selectJob(entry.job)}
                 class={[
-                  "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
-                    "font-mono text-xs font-medium",
+                  "inline-flex min-h-11 sm:min-h-9 max-w-full items-center gap-2 rounded-control " +
+                    "border px-3 font-mono text-xs font-medium",
                   active
                     ? "border-fg-primary bg-surface-elevated text-fg-primary"
                     : "border-status-error-dot bg-surface/80 text-status-error-text " +
@@ -1792,8 +1780,8 @@
               aria-current={active ? "true" : undefined}
               onclick={() => selectJob(job)}
               class={[
-                "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
-                  "font-mono text-xs font-medium",
+                "inline-flex min-h-11 sm:min-h-9 max-w-full items-center gap-2 rounded-control " +
+                  "border px-3 font-mono text-xs font-medium",
                 active
                   ? "border-fg-primary bg-surface-elevated text-fg-primary"
                   : "border-status-error-dot bg-surface/80 text-status-error-text " +
@@ -1826,7 +1814,7 @@
   {/if}
 
   {#snippet jobFilterToggle()}
-    <div class="space-y-2">
+    <div role="search" aria-label="Filter jobs" class="space-y-2">
       <div class="flex items-center gap-1.5">
         <TextInput
           type="search"
@@ -1836,7 +1824,7 @@
           maxlength={256}
           placeholder="Filter jobs…"
           aria-label="Search jobs by name or matrix axis"
-          class="min-h-9 flex-1"
+          class="flex-1"
           onkeydown={(event: KeyboardEvent) => {
             if (event.key === "Escape" && jobSearchQuery.length > 0) {
               event.preventDefault();
@@ -1852,49 +1840,24 @@
             size="sm"
             aria-label="Clear job search"
             onclick={clearJobSearch}
-            class="min-h-9 shrink-0 px-2.5 font-mono"
+            class="shrink-0 px-2.5 font-mono"
           >
             Clear
           </Button>
         {/if}
       </div>
-      <div
-        role="group"
-        aria-label="Filter jobs"
-        class="grid w-full grid-cols-2 rounded-control border border-border-control bg-surface
-               p-0.5"
-      >
-        <Button
-          type="button"
-          variant="plain"
-          aria-pressed={jobFilter === "all"}
-          onclick={() => setJobFilter("all")}
-          class={[
-            "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
-              "text-xs font-medium",
-            jobFilter === "all"
-              ? "border-fg-primary bg-surface-elevated text-fg-primary"
-              : "border-transparent text-fg-secondary hover:text-fg-primary",
-          ]}
-        >
-          All ({jobs.length})
-        </Button>
-        <Button
-          type="button"
-          variant="plain"
-          aria-pressed={jobFilter === "failed"}
-          onclick={() => setJobFilter("failed")}
-          class={[
-            "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
-              "text-xs font-medium",
-            jobFilter === "failed"
-              ? "border-fg-primary bg-surface-elevated text-fg-primary"
-              : "border-transparent text-fg-secondary hover:text-fg-primary",
-          ]}
-        >
-          Failed ({failingJobs.length})
-        </Button>
-      </div>
+      <SegmentedToggle
+        label="Filter jobs by status"
+        hideLabel
+        layout="grid"
+        class="w-full"
+        value={jobFilter}
+        options={[
+          { value: "all", label: `All (${jobs.length})` },
+          { value: "failed", label: `Failed (${failingJobs.length})` },
+        ]}
+        onchange={(next) => setJobFilter(next)}
+      />
     </div>
   {/snippet}
 
@@ -1919,7 +1882,8 @@
       onclick={() => selectJob(job, { closeMobile: closeOnSelect })}
       onkeydown={handleJobListKeydown}
       class={[
-        "flex min-h-11 flex-col gap-1.5 border-l-2 py-2.5 pr-3.5 text-left",
+        "flex min-h-11 flex-col gap-1.5 border-l-2 py-2.5 pr-3.5 text-left " +
+          "focus-visible:-outline-offset-2",
         indented ? "pl-7" : "pl-3.5",
         active
           ? "border-l-fg-primary bg-surface-elevated text-fg-primary"
@@ -1981,17 +1945,17 @@
         {/if}
       </div>
       {#if sidebarWait?.kind === "backoff"}
-        <p class="truncate font-mono text-[11px] text-status-warning-text tabular-nums">
+        <p
+          class="font-mono text-[11px] leading-snug wrap-anywhere text-status-warning-text
+                 tabular-nums"
+        >
           Retry in {sidebarWait.countdown}
           {#if sidebarLost.length > 0}
             · lost lease on {sidebarLost.join(", ")}
           {/if}
         </p>
       {:else if sidebarWait?.kind === "lost_lease"}
-        <p
-          class="truncate font-mono text-[11px] text-fg-secondary"
-          title={`Lost lease on ${sidebarLost.join(", ")} · fallback preferred`}
-        >
+        <p class="font-mono text-[11px] leading-snug wrap-anywhere text-fg-secondary">
           Lost lease on {sidebarLost.join(", ")} · fallback preferred
         </p>
       {:else if sidebarWait?.kind === "worker"}
@@ -2019,7 +1983,7 @@
           variant="secondary"
           size="sm"
           onclick={resetJobFilters}
-          class="mt-2.5 min-h-9 font-mono"
+          class="mt-2.5 font-mono"
         >
           {#if hasActiveJobSearch && jobFilter === "failed"}
             Clear filters
@@ -2049,8 +2013,9 @@
                 onkeydown={handleJobListKeydown}
                 disabled={hasActiveJobSearch}
                 onclick={() => toggleSidebarGroup(entry)}
-                class="flex min-h-10 items-center justify-between gap-2 bg-surface-header/40
-                       px-3.5 py-2 text-left hover:bg-surface-elevated"
+                class="flex min-h-11 items-center justify-between gap-2 bg-surface-header/40
+                       px-3.5 py-2 text-left hover:bg-surface-elevated
+                       focus-visible:-outline-offset-2 sm:min-h-9"
               >
                 <span class="flex min-w-0 items-center gap-1.5">
                   <svg
@@ -2117,7 +2082,7 @@
     {@const selectedCanRerun = run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
 
     <div class="lg:hidden">
-      <SurfaceCard padding="none" class="overflow-hidden">
+      <SurfaceCard padding="none">
         <Button
           bind:element={mobileSelectorTrigger}
           type="button"
@@ -2126,8 +2091,11 @@
           aria-expanded={mobileJobsOpen}
           aria-controls="mobile-job-drawer"
           onclick={() => (mobileJobsOpen = !mobileJobsOpen)}
-          class="flex min-h-11 items-center justify-between gap-3 bg-surface-header/60 px-4 py-2.5
-                 text-left hover:bg-surface-elevated"
+          class={[
+            "flex min-h-11 items-center justify-between gap-3 bg-surface-header/60 px-4 py-2.5 " +
+              "text-left hover:bg-surface-elevated",
+            mobileJobsOpen ? "rounded-t-card" : "rounded-card",
+          ]}
         >
           <div class="min-w-0 flex-1">
             <span class="block font-mono text-xs text-fg-muted">
@@ -2150,11 +2118,11 @@
           </div>
         </Button>
         {#if mobileJobsOpen}
-          <div id="mobile-job-drawer" class="border-t border-border-subtle">
+          <div id="mobile-job-drawer" class="rounded-b-card border-t border-border-subtle">
             <div class="border-b border-border-subtle bg-surface-header/40 px-3.5 py-2.5">
               {@render jobFilterToggle()}
             </div>
-            <nav aria-label="Mobile job list" class="max-h-72 overflow-y-auto">
+            <nav aria-label="Mobile job list" class="max-h-72 overflow-y-auto rounded-b-card">
               {@render jobListItems(true, "mobile")}
             </nav>
           </div>
@@ -2164,9 +2132,10 @@
 
     <div class="grid grid-cols-1 gap-6 lg:grid-cols-[17.5rem_minmax(0,1fr)] lg:items-start">
       <aside aria-label="Run jobs" class="hidden lg:sticky lg:top-20 lg:block">
-        <SurfaceCard padding="none" class="flex max-h-[calc(100vh-6rem)] flex-col overflow-hidden">
+        <SurfaceCard padding="none" class="flex max-h-[calc(100vh-6rem)] flex-col">
           <div
-            class="shrink-0 space-y-2.5 border-b border-border-subtle bg-surface-header/60 p-3.5"
+            class="shrink-0 space-y-2.5 rounded-t-card border-b border-border-subtle
+                   bg-surface-header/60 p-3.5"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="font-mono text-xs font-semibold tracking-wide text-fg-primary uppercase">
@@ -2177,22 +2146,17 @@
             </div>
             {@render jobFilterToggle()}
           </div>
-          <nav aria-label="Job list" class="min-h-0 flex-1 overflow-y-auto">
+          <nav aria-label="Job list" class="min-h-0 flex-1 overflow-y-auto rounded-b-card">
             {@render jobListItems(false, "desktop")}
           </nav>
         </SurfaceCard>
       </aside>
 
       <div class="min-w-0">
-        <SurfaceCard
-          as="article"
-          id={`job-${selectedJob.id}`}
-          padding="none"
-          class="scroll-mt-20 overflow-hidden"
-        >
+        <SurfaceCard as="article" id={`job-${selectedJob.id}`} padding="none" class="scroll-mt-20">
           <header
-            class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle
-                   bg-surface-header/60 px-5 py-3"
+            class="flex flex-wrap items-center justify-between gap-3 rounded-t-card border-b
+                   border-border-subtle bg-surface-header/60 px-5 py-3"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-2.5">
               <h2
@@ -2248,7 +2212,7 @@
                   size="sm"
                   aria-label={`Jump to ${artifactCountLabel} for ${selectedJob.name}`}
                   onclick={() => void jumpToJobArtifacts(selectedJob)}
-                  class="min-h-9 font-mono"
+                  class="font-mono"
                 >
                   {artifactCountLabel} <span aria-hidden="true">↑</span>
                 </Button>
@@ -2328,12 +2292,13 @@
               <ol aria-labelledby="earlier-attempts-heading" class="mt-1 space-y-1.5">
                 {#each selectedJob.earlierAttempts as earlier (earlier.attempt)}
                   <li>
-                    <p>
+                    <p class="wrap-anywhere">
                       Attempt {earlier.attempt} on
                       <span class="font-mono text-fg-primary">{earlier.workerName}</span>:
-                      <span title={failureCauseDescription(earlier.cause)}>
+                      <span class="font-medium text-fg-primary">
                         {failureCauseLabel(earlier.cause).toLowerCase()}.
                       </span>
+                      {failureCauseDescription(earlier.cause)}
                       {jobRetryLabel(earlier.retry)}, <Timestamp iso={earlier.retriedAt} />
                     </p>
                     {#if earlier.line}
@@ -2558,34 +2523,36 @@
               {@render lazyViewerPlaceholder("Loading cargo timings…")}
             {/if}
           {/if}
-          {#key selectedJob.id}
-            <JobLogViewer
-              bind:this={logViewer}
-              runId={run.id}
-              job={selectedJob}
-              {log}
-              {connection}
-              {now}
-              pinnedPage={pinnedPages[selectedJob.id] ?? null}
-              bind:showTimes
-              selectedLines={lineTarget?.jobId === selectedJob.id
-                ? {
-                    jobId: lineTarget.jobId,
-                    startLine: lineTarget.startLine,
-                    endLine: lineTarget.endLine,
-                  }
-                : null}
-              pendingScrollLine={lineTarget?.jobId === selectedJob.id && lineTarget.pending
-                ? lineTarget.startLine
-                : null}
-              onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
-              onSelectLines={selectLines}
-              onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
-              onAnnounce={(message) => {
-                statusAnnouncement = message;
-              }}
-            />
-          {/key}
+          <div class="[&_pre]:rounded-b-card">
+            {#key selectedJob.id}
+              <JobLogViewer
+                bind:this={logViewer}
+                runId={run.id}
+                job={selectedJob}
+                {log}
+                {connection}
+                {now}
+                pinnedPage={pinnedPages[selectedJob.id] ?? null}
+                bind:showTimes
+                selectedLines={lineTarget?.jobId === selectedJob.id
+                  ? {
+                      jobId: lineTarget.jobId,
+                      startLine: lineTarget.startLine,
+                      endLine: lineTarget.endLine,
+                    }
+                  : null}
+                pendingScrollLine={lineTarget?.jobId === selectedJob.id && lineTarget.pending
+                  ? lineTarget.startLine
+                  : null}
+                onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
+                onSelectLines={selectLines}
+                onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
+                onAnnounce={(message) => {
+                  statusAnnouncement = message;
+                }}
+              />
+            {/key}
+          </div>
         </SurfaceCard>
       </div>
     </div>

@@ -80,15 +80,10 @@
   }
 </script>
 
-<SurfaceCard
-  as="section"
-  padding="none"
-  ariaLabelledby="run-pipeline-heading"
-  class="overflow-hidden"
->
+<SurfaceCard as="section" padding="none" ariaLabelledby="run-pipeline-heading">
   <div
-    class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle
-           bg-surface-header/60 px-4 py-2.5"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-t-card border-b
+           border-border-subtle bg-surface-header/60 px-4 py-2.5"
   >
     <div class="flex flex-wrap items-center gap-3">
       <SectionHeading id="run-pipeline-heading" title={`Pipeline and timeline (${jobs.length})`} />
@@ -99,8 +94,8 @@
         aria-pressed={criticalPathActive}
         onclick={toggleCriticalPath}
         class={[
-          "inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono " +
-            "text-xs tabular-nums transition-colors",
+          "inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-full border px-2.5 py-1 " +
+            "font-mono text-xs tabular-nums transition-colors",
           criticalPathActive
             ? "border-fg-primary bg-surface-elevated font-semibold text-fg-primary"
             : "border-border-control bg-surface text-fg-secondary hover:border-fg-secondary " +
@@ -130,7 +125,7 @@
           type="button"
           variant="danger"
           size="sm"
-          class="min-h-8 gap-2"
+          class="gap-2"
           aria-keyshortcuts="f"
           onclick={() => onJumpToJob(failedJob, "failure")}
         >
@@ -164,7 +159,12 @@
     />
   </div>
 
-  <div class="grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-border-subtle">
+  <div
+    class={[
+      "grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-border-subtle",
+      selectedNode === null && "rounded-b-card",
+    ]}
+  >
     <div class={mobileTab === "dag" ? "block" : "hidden lg:block"}>
       {#key run.id}
         <RunDag
@@ -203,8 +203,8 @@
     {@const selectedJobBadge = jobStatusBadge(selectedJob)}
     <div
       data-split-view-action-bar
-      class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle
-             bg-surface-header/60 px-4 py-2.5"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-b-card border-t
+             border-border-subtle bg-surface-header/60 px-4 py-2.5"
     >
       <div class="flex min-w-0 flex-wrap items-center gap-2.5">
         <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
@@ -233,7 +233,7 @@
           type="button"
           variant="secondary"
           size="sm"
-          class="min-h-9 whitespace-nowrap"
+          class="whitespace-nowrap"
           onclick={() => onJumpToJob(selectedJob, "waterfall")}
         >
           Jump to logs
