@@ -1,6 +1,87 @@
+<script module lang="ts">
+  import { assertInvariant } from "$lib/invariant";
+  import type { BatchKindName, SlotStatusName } from "$lib/schedule";
+
+  export type SlotActionKind = "start" | "cancel" | "toggle";
+
+  export type SlotActionState =
+    | { readonly kind: "idle" }
+    | { readonly kind: "confirming-cancel" }
+    | { readonly kind: "submitting"; readonly action: SlotActionKind };
+
+  export interface SlotDetailEscapeEvent {
+    readonly key: string;
+    readonly defaultPrevented?: boolean;
+    readonly isComposing?: boolean;
+    readonly altKey?: boolean;
+    readonly ctrlKey?: boolean;
+    readonly metaKey?: boolean;
+    readonly shiftKey?: boolean;
+  }
+
+  export function shouldDismissCancelConfirmationOnEscape(input: {
+    readonly surface: "card" | "drawer";
+    readonly hasCloseHandler: boolean;
+    readonly canDismiss: boolean;
+    readonly externalDialogOpen: boolean;
+    readonly event: SlotDetailEscapeEvent;
+  }): boolean {
+    assertInvariant(
+      input.surface === "card" || input.surface === "drawer",
+      `unexpected SlotDetailPanel surface: ${String(input.surface)}`,
+    );
+    assertInvariant(
+      typeof input.hasCloseHandler === "boolean",
+      "hasCloseHandler must be a boolean",
+    );
+    assertInvariant(typeof input.canDismiss === "boolean", "canDismiss must be a boolean");
+    assertInvariant(
+      typeof input.externalDialogOpen === "boolean",
+      "externalDialogOpen must be a boolean",
+    );
+    assertInvariant(typeof input.event.key === "string", "keydown event key must be a string");
+    if (input.surface === "drawer" || input.hasCloseHandler) {
+      return false;
+    }
+    if (!input.canDismiss || input.externalDialogOpen) {
+      return false;
+    }
+    if (input.event.defaultPrevented || input.event.isComposing) {
+      return false;
+    }
+    if (input.event.altKey || input.event.ctrlKey || input.event.metaKey || input.event.shiftKey) {
+      return false;
+    }
+    return input.event.key === "Escape";
+  }
+
+  export function cancelConfirmationPrompt(
+    slot: {
+      readonly status: SlotStatusName;
+      readonly projectSlug: string;
+      readonly kind: BatchKindName;
+    },
+    hasSchedule: boolean,
+  ): string {
+    assertInvariant(
+      slot.status === "active" || slot.status === "scheduled",
+      `cancelConfirmationPrompt requires cancellable slot status, got ${String(slot.status)}`,
+    );
+    assertInvariant(slot.projectSlug.trim().length > 0, "slot projectSlug must be non-empty");
+    assertInvariant(typeof hasSchedule === "boolean", "hasSchedule must be a boolean");
+    if (slot.status === "active") {
+      return `Cancel this running ${slot.projectSlug} ${slot.kind} slot?`;
+    }
+    if (hasSchedule) {
+      return `Cancel this scheduled ${slot.projectSlug} ${slot.kind} slot?`;
+    }
+    return `Cancel this ${slot.projectSlug} ${slot.kind} slot?`;
+  }
+</script>
+
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
   import Button from "$lib/components/ui/Button.svelte";
@@ -9,6 +90,7 @@
   import OverlaySurface from "$lib/components/ui/OverlaySurface.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
   import SurfaceCard from "$lib/components/ui/SurfaceCard.svelte";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import { formatDuration as formatRunDuration } from "$lib/runs";
   import {
     SLOT_STATE_VISUALS,
@@ -132,36 +214,57 @@
   const kindLinkLabel = $derived(slot.kind === "mutation" ? "Mutant queue" : "Fuzzing");
   const logLinkLabel = $derived(slot.status === "active" ? "Live log" : "View log");
 
-  let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
-  let confirmingCancel = $state(false);
+  let actionState = $state<SlotActionState>({ kind: "idle" });
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepSlotButton = $state<HTMLButtonElement | undefined>(undefined);
 
   const drawerTitle = $derived(`${slot.projectSlug} · ${batchKindLabel(slot.kind)}`);
-  const isBusy = $derived(pendingAction !== null);
+  const pendingAction = $derived(actionState.kind === "submitting" ? actionState.action : null);
+  const isBusy = $derived(actionState.kind === "submitting");
+  const confirmingCancel = $derived(
+    canCancel &&
+      (actionState.kind === "confirming-cancel" ||
+        (actionState.kind === "submitting" && actionState.action === "cancel")),
+  );
+  const canDismissCancelConfirmation = $derived(
+    canCancel && actionState.kind === "confirming-cancel",
+  );
 
+  let activeSlotId = untrack(() => slot.publicId);
   $effect(() => {
-    void slot.publicId;
-    confirmingCancel = false;
+    const slotChanged = slot.publicId !== activeSlotId;
+    if (slotChanged) {
+      activeSlotId = slot.publicId;
+    }
+    if ((slotChanged || !canCancel) && actionState.kind === "confirming-cancel") {
+      actionState = { kind: "idle" };
+    }
   });
 
   async function openCancelConfirmation() {
-    confirmingCancel = true;
+    if (!canCancel || actionState.kind !== "idle") {
+      return;
+    }
+    actionState = { kind: "confirming-cancel" };
     await tick();
-    keepSlotButton?.focus();
+    if (canCancel && actionState.kind === "confirming-cancel") {
+      keepSlotButton?.focus();
+    }
   }
 
   async function dismissCancelConfirmation() {
-    if (!confirmingCancel || pendingAction === "cancel") {
+    if (actionState.kind !== "confirming-cancel") {
       return;
     }
-    confirmingCancel = false;
+    actionState = { kind: "idle" };
     await tick();
-    cancelTriggerButton?.focus();
+    if (canCancel && actionState.kind === "idle") {
+      cancelTriggerButton?.focus();
+    }
   }
 
   function handleDrawerEscape(): boolean {
-    if (confirmingCancel && pendingAction !== "cancel") {
+    if (canDismissCancelConfirmation) {
       void dismissCancelConfirmation();
       return true;
     }
@@ -173,14 +276,16 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (surface === "drawer" || onClose !== undefined) {
-      return;
-    }
+    const externalDialogOpen =
+      typeof document !== "undefined" && hasExternalOpenDialog(document, null);
     if (
-      event.key === "Escape" &&
-      !event.isComposing &&
-      confirmingCancel &&
-      pendingAction !== "cancel"
+      shouldDismissCancelConfirmationOnEscape({
+        surface,
+        hasCloseHandler: onClose !== undefined,
+        canDismiss: canDismissCancelConfirmation,
+        externalDialogOpen,
+        event,
+      })
     ) {
       event.preventDefault();
       event.stopPropagation();
@@ -346,8 +451,12 @@
       <form
         method="POST"
         action="?/startSlotNow"
-        use:enhance={() => {
-          pendingAction = "start";
+        use:enhance={({ cancel }) => {
+          if (actionState.kind === "submitting") {
+            cancel();
+            return;
+          }
+          actionState = { kind: "submitting", action: "start" };
           return async ({ result, update }) => {
             try {
               await update();
@@ -355,7 +464,7 @@
                 onActionCompleted();
               }
             } finally {
-              pendingAction = null;
+              actionState = { kind: "idle" };
             }
           };
         }}
@@ -386,19 +495,17 @@
     {#if canCancel}
       <Button
         bind:element={cancelTriggerButton}
-        variant="secondary"
+        variant={confirmingCancel ? "destructive" : "secondary"}
         size="sm"
         aria-expanded={confirmingCancel}
         aria-controls="slot-cancel-confirmation"
-        disabled={pendingAction !== null}
+        disabled={isBusy}
         onclick={() =>
           void (confirmingCancel ? dismissCancelConfirmation() : openCancelConfirmation())}
         class={[
           "min-h-11 w-full sm:min-h-10 sm:w-auto",
-          confirmingCancel
-            ? "border-status-error-dot bg-status-error-bg text-status-error-text " +
-              "hover:border-status-error-text"
-            : "bg-surface-elevated hover:border-status-error-dot hover:text-status-error-text",
+          !confirmingCancel &&
+            "bg-surface-elevated hover:border-status-error-dot hover:text-status-error-text",
         ]}
       >
         {cancelLabel}
@@ -421,8 +528,12 @@
       <form
         method="POST"
         action="?/setScheduleEnabled"
-        use:enhance={() => {
-          pendingAction = "toggle";
+        use:enhance={({ cancel }) => {
+          if (actionState.kind === "submitting") {
+            cancel();
+            return;
+          }
+          actionState = { kind: "submitting", action: "toggle" };
           return async ({ result, update }) => {
             try {
               await update();
@@ -430,7 +541,7 @@
                 onActionCompleted();
               }
             } finally {
-              pendingAction = null;
+              actionState = { kind: "idle" };
             }
           };
         }}
@@ -474,25 +585,26 @@
       class="space-y-2.5 rounded-lg border border-status-error-dot bg-status-error-bg p-3.5"
     >
       <p id="confirm-cancel-title" class="text-sm font-medium text-status-error-text">
-        {schedule !== null
-          ? `Cancel tonight's scheduled ${slot.projectSlug} ${slot.kind} slot?`
-          : `Cancel this ${slot.projectSlug} ${slot.kind} slot?`}
+        {cancelConfirmationPrompt(slot, schedule !== null)}
       </p>
       <div class="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
         <form
           method="POST"
           action="?/cancelSlot"
-          use:enhance={() => {
-            pendingAction = "cancel";
+          use:enhance={({ cancel }) => {
+            if (actionState.kind === "submitting") {
+              cancel();
+              return;
+            }
+            actionState = { kind: "submitting", action: "cancel" };
             return async ({ result, update }) => {
               try {
                 await update();
-                confirmingCancel = false;
                 if (result.type !== "success") {
                   onActionCompleted();
                 }
               } finally {
-                pendingAction = null;
+                actionState = { kind: "idle" };
               }
             };
           }}
@@ -502,7 +614,7 @@
             type="submit"
             variant="destructive"
             size="sm"
-            disabled={pendingAction !== null}
+            disabled={isBusy}
             class="min-h-11 w-full sm:min-h-9 sm:w-auto"
           >
             {pendingAction === "cancel" ? "Cancelling…" : "Confirm cancel"}
@@ -512,7 +624,7 @@
           bind:element={keepSlotButton}
           variant="secondary"
           size="sm"
-          disabled={pendingAction !== null}
+          disabled={isBusy}
           onclick={() => void dismissCancelConfirmation()}
           class="min-h-11 w-full bg-surface-elevated sm:min-h-9 sm:w-auto"
         >

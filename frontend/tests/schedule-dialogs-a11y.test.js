@@ -24,6 +24,14 @@ let shouldCloseOverflowOnKeydown;
 let SlotBookingForm;
 /** @type {import("svelte").Component<any>} */
 let SlotDetailPanel;
+/**
+ * @typedef {import("../src/lib/components/schedule/SlotDetailPanel.svelte")}
+ *   SlotDetailPanelModule
+ */
+/** @type {SlotDetailPanelModule["shouldDismissCancelConfirmationOnEscape"]} */
+let shouldDismissCancelConfirmationOnEscape;
+/** @type {SlotDetailPanelModule["cancelConfirmationPrompt"]} */
+let cancelConfirmationPrompt;
 /** @type {import("svelte").Component<any>} */
 let SchedulePage;
 
@@ -38,9 +46,13 @@ before(async () => {
   SlotBookingForm = (
     await vite.ssrLoadModule("/src/lib/components/schedule/SlotBookingForm.svelte")
   ).default;
-  SlotDetailPanel = (
-    await vite.ssrLoadModule("/src/lib/components/schedule/SlotDetailPanel.svelte")
-  ).default;
+  const detailPanelModule = await vite.ssrLoadModule(
+    "/src/lib/components/schedule/SlotDetailPanel.svelte",
+  );
+  SlotDetailPanel = detailPanelModule.default;
+  shouldDismissCancelConfirmationOnEscape =
+    detailPanelModule.shouldDismissCancelConfirmationOnEscape;
+  cancelConfirmationPrompt = detailPanelModule.cancelConfirmationPrompt;
   SchedulePage = (await vite.ssrLoadModule("/src/routes/schedule/+page.svelte")).default;
 });
 
@@ -62,6 +74,9 @@ function stripHtml(raw) {
     .trim();
 }
 
+/**
+ * @returns {import("../src/lib/schedule").ProjectScheduleOption}
+ */
 function makeProject() {
   return {
     publicId: PROJECT_ID,
@@ -77,6 +92,7 @@ function makeProject() {
           enabled: true,
           cpuMillicores: 2000,
           memoryMib: 2048,
+          defaultDurationSeconds: 3600,
         },
         {
           publicId: "01950000-0000-7000-8000-000000000502",
@@ -85,6 +101,7 @@ function makeProject() {
           enabled: true,
           cpuMillicores: 2000,
           memoryMib: 2048,
+          defaultDurationSeconds: 3600,
         },
       ],
     },
@@ -92,6 +109,9 @@ function makeProject() {
   };
 }
 
+/**
+ * @returns {import("../src/lib/schedule").WorkerOption}
+ */
 function makeWorker() {
   return {
     name: "homelab-2",
@@ -100,14 +120,15 @@ function makeWorker() {
     fuzzCapable: true,
     paused: false,
     batchLane: {
-      cpuMillicores: 4000,
-      memoryMib: 8192,
+      maxCpuMillicores: 4000,
+      maxMemoryMib: 8192,
     },
   };
 }
 
 /**
  * @param {Partial<import("../src/lib/schedule").ScheduleView>} overrides
+ * @returns {import("../src/lib/schedule").ScheduleView}
  */
 function makeSchedule(overrides = {}) {
   return {
@@ -120,16 +141,17 @@ function makeSchedule(overrides = {}) {
     startMinuteOfDay: 1320,
     durationSeconds: 7200,
     daysOfWeek: {
-      mon: true,
-      tue: true,
-      wed: true,
-      thu: true,
-      fri: true,
-      sat: true,
-      sun: true,
+      monday: true,
+      tuesday: true,
+      wednesday: true,
+      thursday: true,
+      friday: true,
+      saturday: true,
+      sunday: true,
     },
     enabled: true,
     shardCount: 4,
+    nextShard: 1,
     shardCoverage: null,
     lastRun: null,
     createdAt: "2026-12-20T00:00:00.000Z",
@@ -140,6 +162,7 @@ function makeSchedule(overrides = {}) {
 
 /**
  * @param {Partial<import("../src/lib/schedule").SlotView>} overrides
+ * @returns {import("../src/lib/schedule").SlotView}
  */
 function makeSlot(overrides = {}) {
   return {
@@ -168,12 +191,25 @@ function makeSlot(overrides = {}) {
 }
 
 describe("SlotOverflow viewport clamping, touch targets, and Escape handling", () => {
-  it("ignores Escape during IME composition and closes on non-composing Escape", () => {
+  it("guards IME, defaultPrevented, modifiers, and external modals on Escape", () => {
     assert.equal(shouldCloseOverflowOnKeydown(false, { key: "Escape", isComposing: false }), false);
     assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape", isComposing: true }), false);
+    assert.equal(
+      shouldCloseOverflowOnKeydown(true, { key: "Escape", defaultPrevented: true }),
+      false,
+    );
+    assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape", ctrlKey: true }), false);
+    assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape", altKey: true }), false);
+    assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape", metaKey: true }), false);
+    assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape", shiftKey: true }), false);
+    assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape" }, true), false);
     assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Enter", isComposing: false }), false);
     assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape", isComposing: false }), true);
     assert.equal(shouldCloseOverflowOnKeydown(true, { key: "Escape" }), true);
+    assert.throws(
+      () => shouldCloseOverflowOnKeydown(/** @type {any} */ ("yes"), { key: "Escape" }),
+      /overflow open flag must be a boolean/,
+    );
   });
 
   it("clamps dialog width, scrolls, stops Escape propagation, and sizes controls", () => {
@@ -189,7 +225,10 @@ describe("SlotOverflow viewport clamping, touch targets, and Escape handling", (
 
     const keydownBody = source.match(/function\s+handleWindowKeydown[\s\S]*?\n  \}/);
     assert.ok(keydownBody, "expected handleWindowKeydown function");
-    assert.match(keydownBody[0], /shouldCloseOverflowOnKeydown\(open,\s*event\)/);
+    assert.match(
+      keydownBody[0],
+      /shouldCloseOverflowOnKeydown\(open,\s*event,\s*externalDialogOpen\)/,
+    );
     assert.match(keydownBody[0], /event\.preventDefault\(\)/);
     assert.match(keydownBody[0], /event\.stopPropagation\(\)/);
     assert.match(keydownBody[0], /closeAndRestoreFocus\(\)/);
@@ -266,6 +305,7 @@ describe("SlotBookingForm ARIA semantics, presets, and touch targets", () => {
     for (const [html] of durationPresets) {
       assert.match(html, /\baria-pressed="(?:true|false)"/);
       assert.match(html, /\bmin-h-11\b/);
+      assert.match(html, /\bmin-w-11\b/);
       assert.match(html, /\bsm:min-h-9\b/);
     }
 
@@ -364,6 +404,7 @@ describe("SlotDetailPanel stationary action bar, docked cancel strip, and log li
     const dockedStrip = source.slice(actionBarEnd, source.indexOf("{#if jobs.length > 0}"));
 
     assert.match(beforeDockedStrip, /aria-controls="slot-cancel-confirmation"/);
+    assert.match(beforeDockedStrip, /variant=\{confirmingCancel \? "destructive" : "secondary"\}/);
     assert.match(beforeDockedStrip, /Edit schedule/);
     assert.match(beforeDockedStrip, /Pause schedule/);
     assert.doesNotMatch(beforeDockedStrip, /Confirm cancel/);
@@ -375,6 +416,119 @@ describe("SlotDetailPanel stationary action bar, docked cancel strip, and log li
     assert.match(
       source,
       /async function dismissCancelConfirmation[\s\S]*cancelTriggerButton\?\.focus\(\)/,
+    );
+  });
+
+  it("guards card-mode cancel Escape and formats status-accurate cancel prompts", () => {
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "card",
+        hasCloseHandler: false,
+        canDismiss: true,
+        externalDialogOpen: false,
+        event: { key: "Escape", isComposing: false },
+      }),
+      true,
+    );
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "drawer",
+        hasCloseHandler: false,
+        canDismiss: true,
+        externalDialogOpen: false,
+        event: { key: "Escape" },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "card",
+        hasCloseHandler: true,
+        canDismiss: true,
+        externalDialogOpen: false,
+        event: { key: "Escape" },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "card",
+        hasCloseHandler: false,
+        canDismiss: false,
+        externalDialogOpen: false,
+        event: { key: "Escape" },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "card",
+        hasCloseHandler: false,
+        canDismiss: true,
+        externalDialogOpen: true,
+        event: { key: "Escape" },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "card",
+        hasCloseHandler: false,
+        canDismiss: true,
+        externalDialogOpen: false,
+        event: { key: "Escape", defaultPrevented: true },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "card",
+        hasCloseHandler: false,
+        canDismiss: true,
+        externalDialogOpen: false,
+        event: { key: "Escape", isComposing: true },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldDismissCancelConfirmationOnEscape({
+        surface: "card",
+        hasCloseHandler: false,
+        canDismiss: true,
+        externalDialogOpen: false,
+        event: { key: "Escape", ctrlKey: true },
+      }),
+      false,
+    );
+
+    assert.equal(
+      cancelConfirmationPrompt(
+        { status: "active", projectSlug: "garimpo", kind: "mutation" },
+        true,
+      ),
+      "Cancel this running garimpo mutation slot?",
+    );
+    assert.equal(
+      cancelConfirmationPrompt(
+        { status: "scheduled", projectSlug: "garimpo", kind: "mutation" },
+        true,
+      ),
+      "Cancel this scheduled garimpo mutation slot?",
+    );
+    assert.equal(
+      cancelConfirmationPrompt(
+        { status: "scheduled", projectSlug: "garimpo", kind: "fuzz" },
+        false,
+      ),
+      "Cancel this garimpo fuzz slot?",
+    );
+    assert.throws(
+      () =>
+        cancelConfirmationPrompt(
+          { status: "completed", projectSlug: "garimpo", kind: "fuzz" },
+          false,
+        ),
+      /requires cancellable slot status/,
     );
   });
 });

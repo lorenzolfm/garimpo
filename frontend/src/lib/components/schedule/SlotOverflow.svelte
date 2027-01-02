@@ -1,4 +1,6 @@
 <script module lang="ts">
+  import { assertInvariant } from "$lib/invariant";
+
   export interface FocusContainmentTarget<TNode> {
     contains(node: TNode): boolean;
   }
@@ -19,14 +21,32 @@
 
   export interface OverflowKeydownEvent {
     readonly key: string;
+    readonly defaultPrevented?: boolean;
     readonly isComposing?: boolean;
+    readonly altKey?: boolean;
+    readonly ctrlKey?: boolean;
+    readonly metaKey?: boolean;
+    readonly shiftKey?: boolean;
   }
 
   export function shouldCloseOverflowOnKeydown(
     isOpen: boolean,
     event: OverflowKeydownEvent,
+    externalDialogOpen = false,
   ): boolean {
-    return isOpen && event.key === "Escape" && !event.isComposing;
+    assertInvariant(typeof isOpen === "boolean", "overflow open flag must be a boolean");
+    assertInvariant(typeof event.key === "string", "keydown event key must be a string");
+    assertInvariant(
+      typeof externalDialogOpen === "boolean",
+      "externalDialogOpen flag must be a boolean",
+    );
+    if (!isOpen || externalDialogOpen || event.defaultPrevented || event.isComposing) {
+      return false;
+    }
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return false;
+    }
+    return event.key === "Escape";
   }
 </script>
 
@@ -34,6 +54,7 @@
   import { tick } from "svelte";
   import Button from "$lib/components/ui/Button.svelte";
   import StatusBadge from "$lib/components/ui/StatusBadge.svelte";
+  import { hasExternalOpenDialog } from "$lib/keyboard-shortcuts";
   import {
     SLOT_STATE_VISUALS,
     batchKindLabel,
@@ -115,7 +136,9 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (shouldCloseOverflowOnKeydown(open, event)) {
+    const externalDialogOpen =
+      typeof document !== "undefined" && hasExternalOpenDialog(document, root);
+    if (shouldCloseOverflowOnKeydown(open, event, externalDialogOpen)) {
       event.preventDefault();
       event.stopPropagation();
       closeAndRestoreFocus();

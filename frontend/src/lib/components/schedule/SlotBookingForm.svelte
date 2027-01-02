@@ -679,8 +679,8 @@
                 aria-pressed={durationMinutes === preset}
                 onclick={() => (durationMinutes = preset)}
                 class={[
-                  "inline-flex min-h-11 items-center rounded border px-2.5 py-1 font-mono",
-                  "text-[11px] sm:min-h-9",
+                  "inline-flex min-h-11 min-w-11 items-center justify-center rounded border",
+                  "px-2.5 py-1 font-mono text-[11px] sm:min-h-9 sm:min-w-0",
                   durationMinutes === preset
                     ? "border-fg-primary bg-surface-elevated text-fg-primary"
                     : "border-border-control bg-surface-subtle text-fg-secondary " +
