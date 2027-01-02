@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { Server, ServerCredentials, status } from "@grpc/grpc-js";
@@ -1485,5 +1486,83 @@ describe("fuzzing results UI", () => {
     } finally {
       failListSchedules = false;
     }
+  });
+
+  it("enforces focus, touch-target, scroll-region, and disclosure a11y", async () => {
+    const fuzzingRes = await visit(`/projects/${slug}/fuzzing`);
+    assert.equal(fuzzingRes.status, 200);
+    const fuzzingHtml = await fuzzingRes.text();
+
+    assert.match(
+      fuzzingHtml,
+      /<ul[^>]*class="[^"]*divide-y divide-border-subtle rounded-card[^"]*"/,
+    );
+    assert.doesNotMatch(
+      fuzzingHtml,
+      /<ul[^>]*class="[^"]*divide-y divide-border-subtle[^"]*overflow-hidden[^"]*"/,
+    );
+    assert.match(fuzzingHtml, new RegExp(`aria-controls="acknowledge-confirm-${artifactId}"`));
+    assert.doesNotMatch(fuzzingHtml, /title="Fuzz exceeds the 1536 MiB limit"/);
+
+    const crashRes = await visit(`/projects/${slug}/crashes/${artifactId}`);
+    assert.equal(crashRes.status, 200);
+    const crashHtml = await crashRes.text();
+
+    assert.doesNotMatch(
+      crashHtml,
+      /<section[^>]*aria-labelledby="crash-title"[^>]*overflow-hidden/,
+    );
+    assert.match(
+      crashHtml,
+      /id="crash-back-to-fuzzing"[^>]*class="[^"]*\bmin-h-11\b[^"]*\bsm:min-h-9\b[^"]*"/,
+    );
+    assert.match(crashHtml, /id="acknowledge-crash"[^>]*aria-controls="acknowledge-crash-confirm"/);
+    assert.match(
+      crashHtml,
+      new RegExp(
+        '<summary[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>' +
+          "[\\s\\S]*?group-open:rotate-90[\\s\\S]*?Payload preview",
+      ),
+    );
+    assert.match(
+      crashHtml,
+      new RegExp(
+        'aria-label="Inspect crash occurrence from run #41"[^>]*' +
+          'class="[^"]*\\binline-flex\\b[^"]*\\bmin-h-11\\b[^"]*\\bpx-2\\b[^"]*' +
+          '\\btext-xs\\b[^"]*\\bsm:min-h-7\\b[^"]*"',
+      ),
+    );
+
+    for (const label of [
+      "Reproducer command",
+      "Self-contained inline reproducer script",
+      "Crash stack trace",
+      "Rust regression test",
+      "Crash payload hex dump",
+      "Crash payload base64",
+    ]) {
+      assert.match(
+        crashHtml,
+        new RegExp(`role="region"[^>]*aria-label="${label}"`),
+        `expected MarkdownScrollRegion with aria-label="${label}"`,
+      );
+    }
+
+    const fuzzingSrc = readFileSync(
+      new URL("../src/routes/projects/[slug]/fuzzing/+page.svelte", import.meta.url),
+      "utf8",
+    );
+    const crashSrc = readFileSync(
+      new URL("../src/routes/projects/[slug]/crashes/[artifactId]/+page.svelte", import.meta.url),
+      "utf8",
+    );
+
+    assert.doesNotMatch(fuzzingSrc, /(?<![:\w-])min-h-9\b/);
+    assert.doesNotMatch(crashSrc, /(?<![:\w-])min-h-9\b/);
+    assert.doesNotMatch(fuzzingSrc, /id="acknowledge-prompt"/);
+    assert.match(fuzzingSrc, /id=\{ackConfirmId\(crash\.latestArtifactPublicId\)\}/);
+    assert.match(fuzzingSrc, /aria-labelledby=\{ackPromptId\(crash\.latestArtifactPublicId\)\}/);
+    assert.match(crashSrc, /id=\{ackConfirmId\}/);
+    assert.match(crashSrc, /aria-labelledby=\{ackPromptId\}/);
   });
 });
