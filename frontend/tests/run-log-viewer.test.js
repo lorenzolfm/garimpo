@@ -663,7 +663,7 @@ cargo check -p worker -pshared
     assert.equal((body.match(/tabindex="0"/g) ?? []).length, 2);
   });
 
-  it("sets min-h-9 on group headers and disables satisfied bulk group controls", async () => {
+  it("uses responsive min-h-11 sm:min-h-9 heights, touch steppers, and F2 cues", async () => {
     assert.ok(vite);
     const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
 
@@ -677,6 +677,34 @@ cargo check -p worker -pshared
       return /\sdisabled(?:=""|\s|>)/.test(match[0]);
     };
 
+    /**
+     * @param {string} tag
+     * @returns {Set<string>}
+     */
+    const classTokens = (tag) => {
+      assert.ok(tag.length > 0, "expected non-empty element tag");
+      const match = /\bclass="([^"]*)"/.exec(tag);
+      assert.ok(match, `expected class attribute on ${tag}`);
+      const tokens = new Set(match[1].trim().split(/\s+/).filter(Boolean));
+      assert.ok(tokens.size > 0, `expected non-empty class tokens on ${tag}`);
+      return tokens;
+    };
+
+    /**
+     * @param {string} tag
+     * @param {readonly string[]} required
+     * @param {string} context
+     */
+    const assertHasClasses = (tag, required, context) => {
+      assert.ok(required.length > 0, "expected at least one required class token");
+      assert.ok(context.trim().length > 0, "expected non-empty assertion context");
+      const tokens = classTokens(tag);
+      for (const token of required) {
+        assert.ok(tokens.has(token), `${context} missing class "${token}" in ${tag}`);
+      }
+      assert.ok(!tokens.has("min-h-9"), `${context} must not set bare min-h-9 on mobile in ${tag}`);
+    };
+
     const allCollapsedText = [
       "::group::Alpha",
       "line a",
@@ -684,26 +712,110 @@ cargo check -p worker -pshared
       "::group::Beta",
       "line b",
       "::endgroup::",
+      "error: assertion failed",
     ].join("\n");
+    const t0 = "2026-12-13T19:05:04.000Z";
     const collapsedBody = render(viewer, {
       props: {
         runId: "42",
-        job: baseJob,
+        job: { ...baseJob, startedAt: t0 },
         log: {
-          segments: [{ stream: "stdout", text: `${allCollapsedText}\n` }],
+          segments: [{ stream: "stdout", text: `${allCollapsedText}\n`, receivedAt: t0 }],
           bytes: allCollapsedText.length + 1,
         },
-        connection: "ended",
-        pinnedPage: null,
+        connection: "live",
+        pinnedPage: 0,
+        showTimes: true,
         onPinnedPageChange: () => {},
       },
     }).body;
-    assert.match(collapsedBody, /data-group-header="true"[^>]*class="[^"]*\bmin-h-9\b/);
+
+    const classAttrs = [...collapsedBody.matchAll(/\bclass="([^"]*)"/g)].map((match) => match[1]);
+    assert.ok(classAttrs.length > 0, "expected rendered class attributes");
+    assert.ok(classAttrs.length <= 256, `unexpected class attribute count ${classAttrs.length}`);
+    for (const classAttr of classAttrs) {
+      const tokens = classAttr.trim().split(/\s+/).filter(Boolean);
+      assert.ok(!tokens.includes("min-h-9"), `unexpected bare min-h-9 in class="${classAttr}"`);
+    }
+
+    const interactiveTags = [...collapsedBody.matchAll(/<(?:button|input)\b[^>]*>/g)].map(
+      (match) => match[0],
+    );
+    assert.equal(interactiveTags.length, 12);
+    for (const tag of interactiveTags) {
+      assertHasClasses(tag, ["min-h-11", "sm:min-h-9"], "interactive log viewer control");
+      assert.doesNotMatch(tag, /\btitle=/);
+    }
+
+    const groupHeaderTags = interactiveTags.filter((tag) =>
+      tag.includes('data-group-header="true"'),
+    );
+    assert.equal(groupHeaderTags.length, 2);
+    for (const tag of groupHeaderTags) {
+      assertHasClasses(tag, ["group", "min-h-11", "sm:min-h-9"], "group header button");
+    }
+
+    const errorStepperMatch = /<div\b[^>]*\bdata-error-stepper\b[^>]*>/.exec(collapsedBody);
+    assert.ok(errorStepperMatch, "expected data-error-stepper container");
+    assertHasClasses(errorStepperMatch[0], ["min-h-11", "sm:min-h-9"], "error stepper container");
+    assert.match(collapsedBody, /data-error-stepper[\s\S]*?class="flex items-center gap-1\.5"/);
+
+    for (const labelPrefix of [
+      "Previous error in build-and-test",
+      "Next error in build-and-test",
+    ]) {
+      const tag = interactiveTags.find((candidate) =>
+        candidate.includes(`aria-label="${labelPrefix}`),
+      );
+      assert.ok(tag, `expected error stepper button "${labelPrefix}"`);
+      assertHasClasses(
+        tag,
+        ["min-h-11", "min-w-11", "sm:min-h-9", "sm:min-w-9", "px-2.5", "sm:px-2"],
+        labelPrefix,
+      );
+    }
+
+    assert.match(collapsedBody, /<time\b[^>]*title="2026-12-13 19:05:04\.000 UTC"/);
+    const f2Cues = [...collapsedBody.matchAll(/<kbd\b[^>]*>F2 line<\/kbd>/g)].map(
+      (match) => match[0],
+    );
+    assert.equal(f2Cues.length, 2);
+    for (const cue of f2Cues) {
+      assert.match(cue, /\baria-hidden="true"/);
+      assertHasClasses(
+        cue,
+        ["hidden", "whitespace-nowrap", "group-focus-visible:inline-flex"],
+        "F2 line shortcut cue",
+      );
+    }
     assert.equal(
       isButtonDisabled(collapsedBody, "Collapse all log groups in build-and-test"),
       true,
     );
     assert.equal(isButtonDisabled(collapsedBody, "Expand all log groups in build-and-test"), false);
+
+    const continuationSegments = [
+      { stream: "stdout", text: "::group::Long group\n" },
+      { stream: "stdout", text: "line\n".repeat(1001) },
+      { stream: "stdout", text: "::endgroup::\n" },
+    ];
+    const continuationBody = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: continuationSegments,
+          bytes: continuationSegments.reduce((total, segment) => total + segment.text.length, 0),
+        },
+        connection: "ended",
+        pinnedPage: 1,
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.match(continuationBody, /data-group-continuation="true"/);
+    assert.doesNotMatch(continuationBody, />F2 line<\/kbd>/);
+    assert.doesNotMatch(continuationBody, /aria-keyshortcuts="F2"/);
+    assert.doesNotMatch(continuationBody, /<(?:button|input)\b[^>]*\btitle=/);
 
     const allExpandedText = "+++ Alpha\nline a\n+++ Beta\nline b\n";
     const expandedBody = render(viewer, {
