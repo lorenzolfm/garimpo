@@ -10,7 +10,10 @@
   import TextInput from "$lib/components/ui/TextInput.svelte";
   import TextareaInput from "$lib/components/ui/TextareaInput.svelte";
   import {
+    focusConnectedElement,
+    focusSolutionEditor,
     hasTitle,
+    isDocumentFocusLost,
     promptText,
     solutionHeading,
     solutionLetter,
@@ -19,6 +22,7 @@
     type SolutionView,
     type TagName,
   } from "$lib/inbox-item";
+  import { assertInvariant } from "$lib/invariant";
   import { type PlanEdit } from "$lib/fix-check";
   import { ISSUE_TITLE_MAX_LENGTH } from "$lib/solutions";
   import InboxIcon from "./InboxIcon.svelte";
@@ -65,6 +69,7 @@
   const uid = $props.id();
   const editorId = `${uid}-editor`;
   let isEditing = $state(false);
+  let focusGeneration = 0;
   let editButton = $state<HTMLButtonElement>();
   let titleInput = $state<HTMLInputElement>();
   let bodyInput = $state<HTMLTextAreaElement>();
@@ -83,49 +88,39 @@
   );
   const notes = $derived(tags.filter(({ note }) => note !== ""));
 
-  function focusEditor(): boolean {
-    const firstField = withTitle ? titleInput : bodyInput;
-    if (firstField?.isConnected) {
-      firstField.focus();
-      return true;
-    }
-    return false;
-  }
-
-  function focusEditButton(): void {
-    if (editButton?.isConnected) {
-      editButton.focus();
-    }
-  }
-
   async function toggleEditing(): Promise<void> {
     const next = !isEditing;
+    focusGeneration += 1;
+    const generation = focusGeneration;
+    assertInvariant(generation > 0, "focus generation must stay positive");
     isEditing = next;
     await tick();
-    if (isEditing !== next) {
+    if (focusGeneration !== generation || isEditing !== next) {
       return;
     }
     if (next) {
-      focusEditor();
+      focusSolutionEditor(withTitle, titleInput, bodyInput);
     } else {
-      focusEditButton();
+      focusConnectedElement(editButton, "solution edit button");
     }
   }
 
   async function resetEdits(): Promise<void> {
+    focusGeneration += 1;
+    const generation = focusGeneration;
+    assertInvariant(generation > 0, "focus generation must stay positive");
     onreset();
     await tick();
-    if (
-      typeof document !== "undefined" &&
-      document.activeElement !== null &&
-      document.activeElement !== document.body
-    ) {
+    if (focusGeneration !== generation) {
       return;
     }
-    if (isEditing && focusEditor()) {
+    if (!isDocumentFocusLost(typeof document === "undefined" ? undefined : document)) {
       return;
     }
-    focusEditButton();
+    if (isEditing && focusSolutionEditor(withTitle, titleInput, bodyInput)) {
+      return;
+    }
+    focusConnectedElement(editButton, "solution edit button");
   }
 </script>
 
@@ -235,7 +230,7 @@
         aria-expanded={isEditing}
         aria-controls={isEditing ? editorId : undefined}
         aria-label={`${isEditing ? "Close the editor" : "Edit the prompt"} of solution ${letter}`}
-        onclick={toggleEditing}
+        onclick={() => void toggleEditing()}
       >
         {isEditing ? "Done" : "Edit"}
       </Button>
@@ -250,7 +245,12 @@
         }}
       />
       {#if isEdited}
-        <Button variant="secondary" size="sm" class="min-h-11 sm:min-h-9" onclick={resetEdits}>
+        <Button
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          onclick={() => void resetEdits()}
+        >
           Undo my edits
         </Button>
       {/if}

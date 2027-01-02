@@ -28,9 +28,9 @@
         variant="plain"
         aria-label={`Source: ${source.label}`}
         onclick={() => onsource(id)}
-        class="mr-1 mb-1 inline-flex min-h-11 items-center rounded-full border border-border-control
-               px-3 align-baseline text-xs text-fg-primary hover:border-fg-primary sm:mb-0
-               sm:min-h-6 sm:px-2"
+        class="mr-1 mb-1 inline-flex min-h-11 min-w-11 items-center justify-center rounded-full
+               border border-border-control px-3 align-baseline text-xs text-fg-primary
+               hover:border-fg-primary sm:mb-0 sm:min-h-6 sm:min-w-0 sm:px-2"
       >
         {source.label}
       </Button>
