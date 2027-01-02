@@ -748,7 +748,7 @@
         aria-label={`Search logs of ${job.name}`}
         aria-keyshortcuts="/"
         wrapperClass="w-56 sm:w-64"
-        class="min-h-9 pr-8"
+        class="pr-8"
       />
       {#if searchInput === ""}
         <kbd
@@ -765,12 +765,11 @@
       type="button"
       variant="secondary"
       size="sm"
-      class="min-h-9 gap-1.5"
+      class="gap-1.5"
       onclick={() => stepMatch(-1)}
       disabled={navigableCount === 0}
       aria-keyshortcuts="Shift+N"
       aria-label={`Previous match in ${job.name}`}
-      title="Previous match (N)"
     >
       <span aria-hidden="true">↑</span>
       <kbd
@@ -785,12 +784,11 @@
       type="button"
       variant="secondary"
       size="sm"
-      class="min-h-9 gap-1.5"
+      class="gap-1.5"
       onclick={() => stepMatch(1)}
       disabled={navigableCount === 0}
       aria-keyshortcuts="n"
       aria-label={`Next match in ${job.name}`}
-      title="Next match (n)"
     >
       <span aria-hidden="true">↓</span>
       <kbd
@@ -810,22 +808,21 @@
     {#if firstErrorLine !== null && navigableErrorCount > 0}
       <div
         data-error-stepper
-        class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
+        class="inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-control border
                border-status-error-border bg-status-error-bg px-2 font-mono text-xs
                text-status-error-text tabular-nums"
       >
         <span data-error-stepper-status>{errorStepperLabel}</span>
-        <div class="flex items-center gap-0.5">
+        <div class="flex items-center gap-1.5">
           <Button
             type="button"
             variant="plain"
-            class="inline-flex min-h-7 items-center gap-1 rounded-xs px-1.5 py-0.5
-                   text-status-error-text hover:bg-surface/40"
+            class="inline-flex min-h-11 min-w-11 sm:min-h-9 sm:min-w-9 items-center justify-center
+                   gap-1 rounded-xs px-2.5 sm:px-2 text-status-error-text hover:bg-surface/40"
             onclick={prevError}
             aria-keyshortcuts="Shift+E"
             aria-label={`Previous error in ${job.name} (${errorCount} total, ` +
               `first at line ${firstErrorLine})`}
-            title="Previous error (E)"
           >
             <span aria-hidden="true">↑</span>
             <kbd
@@ -839,13 +836,12 @@
           <Button
             type="button"
             variant="plain"
-            class="inline-flex min-h-7 items-center gap-1 rounded-xs px-1.5 py-0.5
-                   text-status-error-text hover:bg-surface/40"
+            class="inline-flex min-h-11 min-w-11 sm:min-h-9 sm:min-w-9 items-center justify-center
+                   gap-1 rounded-xs px-2.5 sm:px-2 text-status-error-text hover:bg-surface/40"
             onclick={nextError}
             aria-keyshortcuts="e"
             aria-label={`Next error in ${job.name} (${errorCount} total, ` +
               `first at line ${firstErrorLine})`}
-            title="Next error (e)"
           >
             <span aria-hidden="true">↓</span>
             <kbd
@@ -866,7 +862,7 @@
         type="button"
         variant="secondary"
         size="sm"
-        class="min-h-9 aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
+        class="aria-pressed:border-fg-primary aria-pressed:bg-surface-elevated
                aria-pressed:font-semibold"
         aria-pressed={showTimes}
         onclick={() => (showTimes = !showTimes)}
@@ -881,7 +877,6 @@
         type="button"
         variant="secondary"
         size="sm"
-        class="min-h-9"
         disabled={groupExpansion === "expanded"}
         onclick={() => setAllGroupsExpanded(true)}
         aria-label={`Expand all log groups in ${job.name}`}
@@ -892,7 +887,6 @@
         type="button"
         variant="secondary"
         size="sm"
-        class="min-h-9"
         disabled={groupExpansion === "collapsed"}
         onclick={() => setAllGroupsExpanded(false)}
         aria-label={`Collapse all log groups in ${job.name}`}
@@ -904,7 +898,6 @@
       type="button"
       variant="secondary"
       size="sm"
-      class="min-h-9"
       onclick={download}
       disabled={!hasJobLogOutput(log)}
       aria-label={`Download logs for ${job.name}`}
@@ -1032,7 +1025,6 @@
           data-log-nav="true"
           data-group-header="true"
           aria-keyshortcuts={node.headerIndex === null ? undefined : "F2"}
-          title={node.headerIndex === null ? undefined : "Press F2 to focus the line link"}
           data-group-id={group.id}
           data-group-continuation={node.headerIndex === null ? "true" : undefined}
           data-group-error={group.hasError ? "true" : undefined}
@@ -1043,8 +1035,8 @@
           onkeydown={onLineKeydown}
           class={[
             contentPlacementClass(hasHeaderTime),
-            "flex min-h-9 w-full cursor-pointer items-center justify-between gap-3 rounded-xs",
-            "text-left select-none focus-visible:-outline-offset-2",
+            "group flex min-h-11 sm:min-h-9 w-full cursor-pointer items-center justify-between",
+            "gap-3 rounded-xs text-left select-none focus-visible:-outline-offset-2",
           ]}
           ><span class="flex min-w-0 items-center gap-1.5"
             ><svg
@@ -1063,8 +1055,15 @@
             >{#if node.headerIndex === null}<span
                 class="shrink-0 text-[11px] font-normal text-fg-muted">(continued)</span
               >{/if}</span
-          ><span class="shrink-0 font-mono text-[11px] font-normal text-fg-muted tabular-nums"
-            >{formatGroupLineCount(group.lineCount)}</span
+          ><span class="flex shrink-0 items-center gap-2"
+            >{#if node.headerIndex !== null}<kbd
+                aria-hidden="true"
+                class="hidden rounded-xs border border-border-default bg-canvas px-1.5 py-0.5
+                       font-mono text-[10px] leading-none font-normal text-fg-muted
+                       group-focus-visible:inline-flex">F2 line</kbd
+              >{/if}<span class="font-mono text-[11px] font-normal text-fg-muted tabular-nums"
+              >{formatGroupLineCount(group.lineCount)}</span
+            ></span
           ></Button
         ></span
       >{#if expanded}<span id={contentId} data-group-content={group.id} class="block"
@@ -1113,7 +1112,7 @@
       size="sm"
       aria-label={`Follow live logs for ${job.name}`}
       onclick={follow}
-      class="absolute right-4 bottom-4 min-h-9 gap-1.5 rounded-full shadow-lg shadow-canvas/80"
+      class="absolute right-4 bottom-4 gap-1.5 rounded-full shadow-lg shadow-canvas/80"
     >
       <span aria-hidden="true">&darr;</span>
       <span>Follow live logs</span>
