@@ -113,9 +113,10 @@ run() {
   git checkout --quiet --detach "${commits[$name]}"
   touch "$FAKES/registry"
   status=0
+  : >"$FAKES/log"
   setsid --wait env "${given[@]}" IMAGES="$images" ROOTS="$roots" \
     REVISION="${commits[$name]}" "$@" \
-    bash -o errexit -o nounset -o pipefail "$script" >"$FAKES/log" 2>&1 || status=$?
+    bash -o errexit -o nounset -o pipefail "$script" >>"$FAKES/log" 2>&1 || status=$?
   if cat "$FAKES"/{log,arguments,environment} 2>/dev/null |
     grep --extended-regexp '(cachix|user|ghcr|infra|deploy-key)-secret|dXNlci1zZWNyZXQ'; then
     fail "a secret is in the log, an argument or skopeo's environment"

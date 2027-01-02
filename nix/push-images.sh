@@ -34,15 +34,18 @@ copy_image() {
 }
 
 tag_pushed_image() {
-  local name="$1" digest="$2" tag="$3" pause
+  local name="$1" digest="$2" tag="$3" pause refusal
   for pause in 1 2 4 8 16 0; do
     if copy_image --preserve-digests \
       "docker://$registry/$name@$digest" "docker://$registry/$name:$tag" \
       2>"$work/refusal-$name"; then
       return
     fi
-    cat "$work/refusal-$name" >&2
-    if [ "$pause" -eq 0 ] || ! grep --quiet 'manifest unknown' "$work/refusal-$name"; then
+    refusal="$(<"$work/refusal-$name")"
+    if [ -n "$refusal" ]; then
+      printf '%s\n' "$refusal" >&2
+    fi
+    if [ "$pause" -eq 0 ] || [[ "$refusal" != *"manifest unknown"* ]]; then
       return 1
     fi
     echo "ghcr.io doesn't show $name@$digest yet: trying again in ${pause}s" >&2
