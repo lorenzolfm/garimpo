@@ -317,9 +317,13 @@ describe("inbox page", () => {
     ];
     inbox.stoppedTotal = 1;
     const { body } = await visit("/inbox");
-    const [group = ""] = body.match(/<details[^>]*data-group="stopped"[^]*?<\/details>/) ?? [];
-    assert.doesNotMatch(group, /^<details[^>]*\sopen/, "it is closed");
-    assert.match(group, /<h2[^>]*>Stopped on its own<\/h2>\s*<span[^>]*>1</);
+    const [group = ""] = body.match(/<section[^>]*data-group="stopped"[^]*?<\/section>/) ?? [];
+    assert.match(
+      group,
+      /<h2[^>]*>\s*<button[^>]*aria-expanded="false"[^>]*aria-controls="[^"]+"/,
+      "it is closed",
+    );
+    assert.match(group, /Stopped on its own<\/span>\s*<span[^>]*>1</);
     assert.match(group, new RegExp(`href="/inbox/insight/${insightId}"[^>]*>\\s*Pool was empty`));
     assert.match(group, /started\s*<time datetime="2026-12-20T03:10:00[^>]*>Dec 20, 00:10</);
     assert.match(group, /stopped\s*<time[^>]*title="2026-12-20 01:25:00 GMT-3">Dec 20, 01:25</);

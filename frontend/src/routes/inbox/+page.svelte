@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
   import { goto } from "$app/navigation";
   import { navigating } from "$app/state";
   import RelativeTime from "$lib/components/RelativeTime.svelte";
@@ -13,6 +13,9 @@
   import Button from "$lib/components/ui/Button.svelte";
   import HiddenInput from "$lib/components/ui/HiddenInput.svelte";
   import PageHeader from "$lib/components/ui/PageHeader.svelte";
+  import SegmentedToggle, {
+    type SegmentedToggleOption,
+  } from "$lib/components/ui/SegmentedToggle.svelte";
   import SelectInput from "$lib/components/ui/SelectInput.svelte";
   import Skeleton from "$lib/components/ui/Skeleton.svelte";
   import StateIcon from "$lib/components/ui/StateIcon.svelte";
@@ -21,6 +24,7 @@
   import {
     CHECKED_SOURCES,
     CHECKS_HREF,
+    IDLE_GROUPING_SUBMIT,
     INBOX_GRADES,
     INBOX_GROUPINGS,
     INBOX_KINDS,
@@ -28,21 +32,29 @@
     INBOX_TRAYS,
     ROWS_PER_PAGE,
     SEARCH_MAX_LENGTH,
+    activeGrouping,
     activityText,
+    beginGroupingSubmit,
     inboxHref,
     isFiltered,
     labelIn,
     lastCheckedAt,
     neverChecked,
     nextRowIndex,
+    parseGrouping,
     parseInboxQuery,
     problemsIn,
+    queueGroupingSubmit,
     rowKey,
+    settleGroupingSubmit,
     type CheckResultView,
     type CheckedSourceName,
+    type GroupingSubmitState,
+    type InboxGroupingName,
   } from "$lib/inbox";
+  import { assertInvariant } from "$lib/invariant";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
@@ -60,8 +72,16 @@
 
   let main = $state<HTMLDivElement>();
   let filterForm = $state<HTMLFormElement>();
+  let groupForm = $state<HTMLFormElement>();
   let clock = $state(0);
   let collapsed = $state<string[]>([]);
+  let groupingSubmit = $state.raw<GroupingSubmitState>(IDLE_GROUPING_SUBMIT);
+
+  const groupingOptions: readonly SegmentedToggleOption<InboxGroupingName>[] = INBOX_GROUPINGS.map(
+    (grouping) => ({ value: grouping.id, label: grouping.label }),
+  );
+  const selectedGrouping = $derived(activeGrouping(data.grouping, groupingSubmit));
+  const isChangingGrouping = $derived(groupingSubmit.kind !== "idle");
 
   const now = $derived(Math.max(data.now, clock));
   const query = $derived(data.query);
@@ -128,6 +148,71 @@
     void goto(inboxHref(parseInboxQuery(params), { group: query.group }), {
       reset: false,
     });
+  }
+
+  function restoreGroupingFocus() {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const active = document.activeElement;
+    const isLost =
+      active === null || active === document.body || active === document.documentElement;
+    if (!isLost) {
+      return;
+    }
+    const pressed = groupForm?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+    if (pressed && pressed.isConnected && !pressed.disabled) {
+      pressed.focus();
+    }
+  }
+
+  const submittingGrouping: SubmitFunction = ({ cancel, formData }) => {
+    const rawBy = formData.get("by");
+    const requested = typeof rawBy === "string" ? parseGrouping(rawBy) : null;
+    const decision = beginGroupingSubmit(groupingSubmit, data.grouping, requested);
+    groupingSubmit = decision.state;
+    if (!decision.accept) {
+      cancel();
+      return;
+    }
+    return async ({ result, update }) => {
+      try {
+        await update({ reset: false });
+      } finally {
+        groupingSubmit = settleGroupingSubmit(groupingSubmit);
+      }
+      if (result.type !== "redirect") {
+        await tick();
+        restoreGroupingFocus();
+      }
+    };
+  };
+
+  async function changeGrouping(next: InboxGroupingName) {
+    const queued = queueGroupingSubmit(groupingSubmit, data.grouping, next);
+    if (queued === groupingSubmit) {
+      return;
+    }
+    assertInvariant(queued.kind === "queued", "queueGroupingSubmit must enter queued state");
+    assertInvariant(queued.target === next, "queued grouping target must match selection");
+    groupingSubmit = queued;
+    await tick();
+    if (groupingSubmit.kind !== "queued" || groupingSubmit.target !== next) {
+      return;
+    }
+    if (!groupForm || !groupForm.isConnected) {
+      groupingSubmit = IDLE_GROUPING_SUBMIT;
+      return;
+    }
+    try {
+      groupForm.requestSubmit();
+    } catch {
+      groupingSubmit = IDLE_GROUPING_SUBMIT;
+      return;
+    }
+    if (groupingSubmit.kind === "queued") {
+      groupingSubmit = IDLE_GROUPING_SUBMIT;
+    }
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -249,33 +334,22 @@
 
     <div class="flex flex-wrap items-center gap-3 text-xs text-fg-secondary">
       <form
+        bind:this={groupForm}
         method="POST"
         action={`?/group${actionQuery}`}
-        use:enhance
-        role="group"
-        aria-label="Group by"
+        use:enhance={submittingGrouping}
         class="flex items-center gap-1.5"
       >
+        <HiddenInput name="by" value={selectedGrouping} />
         <span aria-hidden="true" class="text-fg-muted">Group by:</span>
-        <div
-          class="inline-flex items-center rounded-control border border-border-default
-                 bg-surface-subtle p-0.5"
-        >
-          {#each INBOX_GROUPINGS as grouping (grouping.id)}
-            <Button
-              type="submit"
-              name="by"
-              value={grouping.id}
-              variant="plain"
-              aria-pressed={grouping.id === data.grouping}
-              class="min-h-11 rounded-control border border-transparent px-2.5 font-medium
-                     text-fg-secondary hover:text-fg-primary aria-pressed:border-border-control
-                     aria-pressed:bg-surface aria-pressed:text-fg-primary sm:min-h-6"
-            >
-              {grouping.label}
-            </Button>
-          {/each}
-        </div>
+        <SegmentedToggle
+          label="Group by"
+          hideLabel
+          options={groupingOptions}
+          value={selectedGrouping}
+          disabled={isChangingGrouping}
+          onchange={(next) => void changeGrouping(next)}
+        />
       </form>
     </div>
   </section>
@@ -340,7 +414,11 @@
   <div aria-busy={isLoading} class="space-y-4">
     <Skeleton active={isLoading} variant="inbox" count={4} label="Loading the inbox…">
       {#if query.group !== null}
-        <p class="text-sm"><a class={link} href={inboxHref(query)}>← Every group</a></p>
+        <p class="text-sm">
+          <a class={[link, "inline-flex min-h-11 items-center sm:min-h-8"]} href={inboxHref(query)}>
+            ← Every group
+          </a>
+        </p>
       {/if}
       {#if data.groups.length > 0}
         {#each data.groups as group (group.key)}
@@ -363,18 +441,21 @@
           <nav aria-label="Pages of the group" class="flex flex-wrap items-center gap-4 text-sm">
             {#if query.skip > 0}
               <a
-                class={link}
+                class={[link, "inline-flex min-h-11 items-center sm:min-h-8"]}
                 href={inboxHref(query, {
                   group: query.group,
                   skip: Math.max(0, query.skip - ROWS_PER_PAGE),
                 })}>Previous</a
               >
             {/if}
-            <span class="text-fg-secondary">
+            <span class="text-fg-secondary tabular-nums">
               {openGroup.rows.length > 0 ? `${first}–${last}` : "None"} of {openGroup.rowsTotal}
             </span>
             {#if last < openGroup.rowsTotal && openGroup.rows.length > 0}
-              <a class={link} href={inboxHref(query, { group: query.group, skip: last })}>Next</a>
+              <a
+                class={[link, "inline-flex min-h-11 items-center sm:min-h-8"]}
+                href={inboxHref(query, { group: query.group, skip: last })}>Next</a
+              >
             {/if}
           </nav>
         {/if}

@@ -95,11 +95,13 @@
       {/if}
       {#if item.issueUrl}
         <a
-          class="ml-1 text-fg-primary underline underline-offset-2 hover:decoration-2"
+          class="ml-1 inline-flex min-h-11 items-center text-fg-primary underline underline-offset-2
+                 hover:decoration-2 sm:min-h-7"
           href={item.issueUrl}
+          target="_blank"
           rel="noopener noreferrer"
         >
-          Open the issue
+          Open the issue<span class="sr-only">{" (opens in new tab)"}</span>
         </a>
       {/if}
     </dd>
@@ -166,16 +168,15 @@
       </a>
     </div>
     <span
-      class="order-last flex basis-full items-center gap-2 pb-2 pl-6 text-xs text-fg-secondary
-             sm:order-none sm:basis-auto sm:pb-0 sm:pl-0"
+      class="order-last flex basis-full flex-wrap items-center gap-2 pb-2 pl-6 text-xs
+             text-fg-secondary sm:order-none sm:basis-auto sm:flex-nowrap sm:pb-0 sm:pl-0"
     >
       {#if place}
         <span class="sr-only">{kindLabel}</span>
       {/if}
       <span
-        class="max-w-32 truncate rounded-control border border-border-subtle bg-surface-subtle
-               px-1.5 py-0.5 font-mono text-[11px] text-fg-secondary"
-        title={primaryChip}
+        class="rounded-control border border-border-subtle bg-surface-subtle px-1.5 py-0.5
+               font-mono text-[11px] wrap-anywhere text-fg-secondary sm:max-w-32 sm:truncate"
       >
         {primaryChip}
       </span>

@@ -44,11 +44,15 @@
         <span class="flex shrink-0 items-baseline gap-3 text-xs text-fg-secondary">
           {#if source.at}<RelativeTime iso={source.at} {now} />{/if}
           {#if source.url}
+            {@const external = !isInternal(source.url)}
             <a
-              class={link}
+              class={[link, "inline-flex min-h-11 items-center sm:min-h-7"]}
               href={source.url}
-              aria-label={`Open the source: ${source.label}`}
-              rel={isInternal(source.url) ? undefined : "noopener noreferrer"}>Open</a
+              aria-label={external
+                ? `Open the source: ${source.label} (opens in new tab)`
+                : `Open the source: ${source.label}`}
+              target={external ? "_blank" : undefined}
+              rel={external ? "noopener noreferrer" : undefined}>Open</a
             >
           {/if}
         </span>
