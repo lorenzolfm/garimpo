@@ -449,6 +449,36 @@ async fn the_latest_finished_deploy_of_the_default_branch_decides() -> TestResul
 }
 
 #[tokio::test]
+async fn a_scheduled_deploy_decides_like_a_pushed_one() -> TestResult {
+    let ci = Ci::new().await?;
+    let mutirao = ci.project("mutirao").await?;
+    let scaffold = ci.project("scaffold").await?;
+    for (project, event, state, ago) in [
+        (mutirao, "push", "failed", 90),
+        (mutirao, "schedule", "succeeded", 30),
+        (scaffold, "push", "succeeded", 90),
+        (scaffold, "schedule", "failed", 30),
+        (scaffold, "manual", "succeeded", 10),
+    ] {
+        let run = ci.run(project, (event, "main", "running"), ago).await?;
+        ci.job(run, "publish-mutants", ("step", SECRET_STEP, state), (ago, 1)).await?;
+    }
+    let deploys = ci
+        .read(async |connection| database::queries::delivery::list_latest_deploys(connection).await)
+        .await?;
+    let shown: Vec<(&str, database::types::JobState)> =
+        deploys.iter().map(|deploy| (&*deploy.project_slug, deploy.state)).collect();
+    assert_eq!(
+        shown,
+        [
+            ("mutirao", database::types::JobState::Succeeded),
+            ("scaffold", database::types::JobState::Failed),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn network_failures_count_for_a_day() -> TestResult {
     let ci = Ci::new().await?;
     let project = ci.project("serialmint").await?;
