@@ -788,9 +788,7 @@ impl WalkingHarness {
         let watch_db = public_db.clone();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, watch_db, watch_sessions, stop));
         tasks.spawn("outbox", |stop| garimpo::outbox::run(outbox, outbox_context, sessions, stop));
-        tasks.spawn("gRPC", |stop| {
-            crate::serve::grpc(grpc_listener, app_state, draining, stop.closed())
-        });
+        tasks.spawn("gRPC", |stop| crate::serve::grpc(grpc_listener, app_state, draining, stop));
         tasks.spawn("webhook", |stop| {
             crate::serve::webhook(webhook_listener, webhook_state, stop.closed())
         });

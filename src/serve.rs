@@ -6,7 +6,17 @@ const CLIENT_CONNECTIONS_MAX: usize = 512;
 
 const CLIENT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
+const HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+const HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const _: () = assert!(CLIENT_WAIT_MAX.as_nanos() < crate::shutdown::WAIT_MIN.as_nanos());
+const _: () = assert!(!HTTP2_KEEPALIVE_INTERVAL.is_zero());
+const _: () = assert!(!HTTP2_KEEPALIVE_TIMEOUT.is_zero());
+const _: () = assert!(
+    HTTP2_KEEPALIVE_INTERVAL.as_nanos() + HTTP2_KEEPALIVE_TIMEOUT.as_nanos()
+        < crate::shutdown::WAIT_MIN.as_nanos()
+);
 
 fn methods(reflected: &[&'static [u8]]) -> Vec<String> {
     let mut methods = Vec::new();
@@ -56,7 +66,7 @@ pub(crate) fn spawn_drained(
     let DrainedListeners { grpc, admin_grpc, rest } = listeners;
     let (draining, drain) = stop::Draining::within(tasks);
     let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-    tasks.spawn("gRPC", |stop| crate::serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
+    tasks.spawn("gRPC", |stop| crate::serve::grpc(grpc, grpc_state, grpc_draining, stop));
     let admin_draining = draining.clone();
     tasks.spawn("admin gRPC", |stop| {
         crate::serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
@@ -70,10 +80,10 @@ async fn grpc(
     listener: tokio::net::TcpListener,
     state: handlers::state::AppState,
     draining: stop::Draining,
-    shutdown: impl Future<Output = ()>,
+    stop: stop::Stop,
 ) -> Result<(), stop::Error> {
-    let routes = Port::Control(handlers::grpc::routes(state));
-    serve_routes(listener, routes, draining, shutdown).await
+    let routes = Port::Control(handlers::grpc::routes(state, stop.clone()));
+    serve_routes(listener, routes, draining, stop.closed()).await
 }
 
 pub(crate) async fn admin_grpc(
@@ -143,6 +153,8 @@ async fn serve_routes(
 
     tonic::transport::Server::builder()
         .http2_adaptive_window(Some(true))
+        .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
         .max_concurrent_streams(streams_per_connection_max.map(std::num::NonZeroU32::get))
         .layer(telemetry::Requests::grpc(&telemetry::meter(), methods(&reflected)))
         .layer(AttachPeerAddress)

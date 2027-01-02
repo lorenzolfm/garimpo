@@ -542,7 +542,7 @@ impl CacheGrpcHarness {
         let mut tasks = stop::Tasks::new();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
         let (draining, drain) = stop::Draining::within(&tasks);
-        tokio::spawn(crate::serve::grpc(listener, state, draining, std::future::pending()));
+        tasks.spawn("gRPC", |stop| crate::serve::grpc(listener, state, draining, stop));
 
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
             .unwrap()

@@ -626,7 +626,10 @@ async fn serve(
 
         let signal = tokio::select! {
             signal = signals.next() => signal,
-            failure = tasks.failure() => break 'ran failed(&failure),
+            failure = tasks.failure() => {
+                let signalled = tokio::time::Instant::now();
+                break 'ran fail_and_stop(signalled, &failure, drain, tasks, &mut signals).await;
+            },
         };
         let signalled = tokio::time::Instant::now();
         let drain_seconds = drain_window.get().as_secs();
@@ -692,7 +695,6 @@ async fn drain_and_stop(
     mut tasks: stop::Tasks,
     signals: &mut crate::shutdown::Signals,
 ) -> Ran {
-    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
     drop(drain);
     let window = tokio::select! {
         () = window => Window::RanItsCourse,
@@ -702,7 +704,28 @@ async fn drain_and_stop(
             Window::CutShort
         },
     };
+    stop_and_wait(signalled, window, tasks, signals).await
+}
 
+async fn fail_and_stop(
+    signalled: tokio::time::Instant,
+    failure: &stop::Failure,
+    drain: stop::Drain,
+    tasks: stop::Tasks,
+    signals: &mut crate::shutdown::Signals,
+) -> Ran {
+    stopped(failure);
+    drop(drain);
+    stop_and_wait(signalled, Window::CutShort, tasks, signals).await
+}
+
+async fn stop_and_wait(
+    signalled: tokio::time::Instant,
+    window: Window,
+    tasks: stop::Tasks,
+    signals: &mut crate::shutdown::Signals,
+) -> Ran {
+    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
     let stopping = tasks.stop();
 
     let waited = tokio::select! {
@@ -769,5 +792,33 @@ mod tests {
                 "{window:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_top_level_task_failure_stops_sibling_tasks_before_returning_failed() {
+        let mut tasks = stop::Tasks::new();
+        let (draining, drain) = stop::Draining::within(&tasks);
+        let sibling_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_flag = std::sync::Arc::clone(&sibling_stopped);
+        tasks.spawn("sibling", move |stop| async move {
+            stop.closed().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            sibling_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        tasks.spawn("leader", |_| async { Err("leader lock lost".into()) });
+
+        let mut signals = crate::shutdown::Signals::new().unwrap();
+        let failure = tasks.failure().await;
+        let signalled = tokio::time::Instant::now();
+        let ran = crate::fail_and_stop(signalled, &failure, drain, tasks, &mut signals).await;
+
+        assert!(draining.has_begun());
+        assert!(sibling_stopped.load(std::sync::atomic::Ordering::SeqCst));
+        let expected_flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+        assert!(
+            matches!(ran, crate::Ran::Failed { flush_by } if flush_by == expected_flush_by),
+            "{ran:?}"
+        );
     }
 }

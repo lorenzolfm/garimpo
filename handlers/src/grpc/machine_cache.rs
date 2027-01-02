@@ -5,11 +5,12 @@ const _: () = assert!(UPLOADS_MAX > 0);
 pub(crate) struct MachineCache {
     state: crate::state::AppState,
     uploads: tokio::sync::Semaphore,
+    stop: stop::Stop,
 }
 
 impl MachineCache {
-    pub(crate) const fn new(state: crate::state::AppState) -> Self {
-        Self { state, uploads: tokio::sync::Semaphore::const_new(UPLOADS_MAX) }
+    pub(crate) const fn new(state: crate::state::AppState, stop: stop::Stop) -> Self {
+        Self { state, uploads: tokio::sync::Semaphore::const_new(UPLOADS_MAX), stop }
     }
 
     fn nar_writer(
@@ -133,12 +134,20 @@ impl crate::grpc::whole::public::MachineCacheService for MachineCache {
     ) -> Result<tonic::Response<crate::proto::UploadMachineNarResponse>, tonic::Status> {
         let nar_writer = self.nar_writer()?;
         let mut stream = request.into_inner();
-        let first_message =
-            tokio::time::timeout(features::nix_cache::UPLOAD_NAR_CHUNK_TIMEOUT, stream.message())
-                .await
-                .map_err(|_| {
+        let first_message = tokio::select! {
+            biased;
+            () = self.stop.closed() => {
+                return Err(tonic::Status::unavailable("server is shutting down"));
+            },
+            timed = tokio::time::timeout(
+                features::nix_cache::UPLOAD_NAR_CHUNK_TIMEOUT,
+                stream.message(),
+            ) => {
+                timed.map_err(|_| {
                     tonic::Status::deadline_exceeded("timed out waiting for upload metadata")
-                })??;
+                })??
+            },
+        };
         let first = first_message.map(|message| message.payload);
         let Some(crate::grpc::whole::public::upload_machine_nar_request::Payload::Metadata(meta)) =
             first
@@ -188,7 +197,9 @@ impl crate::grpc::whole::public::MachineCacheService for MachineCache {
             .uploads
             .try_acquire()
             .map_err(|_| tonic::Status::unavailable("too many machine uploads at once"))?;
-        let received = crate::grpc::nar_upload::receive(&mut stream, nar_writer, &declared).await?;
+        let received =
+            crate::grpc::nar_upload::receive(&mut stream, nar_writer, &declared, &self.stop)
+                .await?;
         upload.nar.file_sha256 = received.staged.file_sha256;
         upload.nar.file_size = received.staged.file_size;
         let recorded =
