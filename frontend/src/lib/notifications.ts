@@ -9,6 +9,114 @@ export const SIGNING_SECRET_MAX_BYTES = 4096;
 export type NotificationChannelKindView = "telegram" | "webhook";
 export type NotificationEditorMode = "create" | "edit";
 export type NotificationPanelMode = "closed" | NotificationEditorMode | "delete";
+export type NotificationFieldName =
+  | "name"
+  | "branchPattern"
+  | "telegramBotToken"
+  | "telegramChatId"
+  | "webhookUrl"
+  | "signingSecret"
+  | "events";
+export type NotificationFieldErrors = Partial<Record<NotificationFieldName, string>>;
+
+const NOTIFICATION_FIELD_CONTROLS_BY_KIND = {
+  telegram: [
+    ["name", "notify-name"],
+    ["telegramBotToken", "notify-telegram-token"],
+    ["telegramChatId", "notify-telegram-chat-id"],
+    ["events", "notify-event-failure"],
+    ["branchPattern", "notify-branch-pattern"],
+  ],
+  webhook: [
+    ["name", "notify-name"],
+    ["webhookUrl", "notify-webhook-url"],
+    ["signingSecret", "notify-signing-secret"],
+    ["events", "notify-event-failure"],
+    ["branchPattern", "notify-branch-pattern"],
+  ],
+} as const satisfies Record<
+  NotificationChannelKindView,
+  readonly (readonly [NotificationFieldName, string])[]
+>;
+
+const NOTIFICATION_FIELD_NAMES = new Set<string>([
+  "name",
+  "branchPattern",
+  "telegramBotToken",
+  "telegramChatId",
+  "webhookUrl",
+  "signingSecret",
+  "events",
+]);
+
+function assertNotificationFieldErrors(fieldErrors: NotificationFieldErrors | undefined): void {
+  if (fieldErrors === undefined) {
+    return;
+  }
+  assertInvariant(
+    typeof fieldErrors === "object" && fieldErrors !== null && !Array.isArray(fieldErrors),
+    "fieldErrors must be an object when provided",
+  );
+  const entries = Object.entries(fieldErrors);
+  assertInvariant(
+    entries.length <= NOTIFICATION_FIELD_NAMES.size,
+    `fieldErrors has ${entries.length} entries, exceeding ${NOTIFICATION_FIELD_NAMES.size}`,
+  );
+  for (let index = 0; index < entries.length; index += 1) {
+    const [field, message] = entries[index];
+    assertInvariant(NOTIFICATION_FIELD_NAMES.has(field), `unknown NotificationFieldName: ${field}`);
+    if (message !== undefined) {
+      assertInvariant(
+        typeof message === "string" && message.trim().length > 0,
+        `fieldErrors.${field} must be a non-empty string`,
+      );
+    }
+  }
+}
+
+export function firstNotificationFieldError(
+  fieldErrors: NotificationFieldErrors | undefined,
+  kind: NotificationChannelKindView,
+): string | undefined {
+  assertInvariant(
+    kind === "telegram" || kind === "webhook",
+    `unknown NotificationChannelKindView: ${String(kind)}`,
+  );
+  assertNotificationFieldErrors(fieldErrors);
+  if (!fieldErrors) {
+    return undefined;
+  }
+  const controls = NOTIFICATION_FIELD_CONTROLS_BY_KIND[kind];
+  for (let index = 0; index < controls.length; index += 1) {
+    const message = fieldErrors[controls[index][0]];
+    if (message !== undefined) {
+      return message;
+    }
+  }
+  return undefined;
+}
+
+export function firstInvalidNotificationControlId(
+  fieldErrors: NotificationFieldErrors | undefined,
+  kind: NotificationChannelKindView,
+): string | null {
+  assertInvariant(
+    kind === "telegram" || kind === "webhook",
+    `unknown NotificationChannelKindView: ${String(kind)}`,
+  );
+  assertNotificationFieldErrors(fieldErrors);
+  if (!fieldErrors) {
+    return null;
+  }
+  const controls = NOTIFICATION_FIELD_CONTROLS_BY_KIND[kind];
+  for (let index = 0; index < controls.length; index += 1) {
+    const [field, controlId] = controls[index];
+    if (fieldErrors[field] !== undefined) {
+      return controlId;
+    }
+  }
+  return null;
+}
 export type NotificationPanelBase =
   | { readonly mode: "closed" }
   | { readonly mode: "create" }

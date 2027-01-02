@@ -6,6 +6,8 @@ import { Server, ServerCredentials, status } from "@grpc/grpc-js";
 import { createTestViteServer } from "./vite-server.js";
 import {
   editorSubmitLabel,
+  firstInvalidNotificationControlId,
+  firstNotificationFieldError,
   formatSubscribedEvents,
   parseChannelKind,
   parseTriggerEvents,
@@ -300,6 +302,81 @@ test("editorSubmitLabel maps editor mode and typed pending action exhaustively",
   );
 });
 
+test("firstInvalidNotificationControlId and firstNotificationFieldError stay aligned", () => {
+  assert.equal(
+    firstInvalidNotificationControlId({ branchPattern: "bad", name: "req" }, "telegram"),
+    "notify-name",
+  );
+  assert.equal(
+    firstNotificationFieldError({ branchPattern: "bad", name: "req" }, "telegram"),
+    "req",
+  );
+  assert.equal(
+    firstInvalidNotificationControlId(
+      { telegramChatId: "bad", telegramBotToken: "bad token" },
+      "telegram",
+    ),
+    "notify-telegram-token",
+  );
+  assert.equal(
+    firstNotificationFieldError(
+      { telegramChatId: "bad", telegramBotToken: "bad token" },
+      "telegram",
+    ),
+    "bad token",
+  );
+  assert.equal(
+    firstInvalidNotificationControlId({ events: "pick one", telegramChatId: "bad" }, "telegram"),
+    "notify-telegram-chat-id",
+  );
+  assert.equal(
+    firstNotificationFieldError({ events: "pick one", telegramChatId: "bad" }, "telegram"),
+    "bad",
+  );
+  assert.equal(
+    firstInvalidNotificationControlId({ signingSecret: "too long", webhookUrl: "bad" }, "webhook"),
+    "notify-webhook-url",
+  );
+  assert.equal(
+    firstNotificationFieldError({ signingSecret: "too long", webhookUrl: "bad" }, "webhook"),
+    "bad",
+  );
+  assert.equal(
+    firstInvalidNotificationControlId({ events: "pick one", signingSecret: "too long" }, "webhook"),
+    "notify-signing-secret",
+  );
+  assert.equal(
+    firstNotificationFieldError({ events: "pick one", signingSecret: "too long" }, "webhook"),
+    "too long",
+  );
+  assert.equal(
+    firstInvalidNotificationControlId({ branchPattern: "bad", events: "pick one" }, "webhook"),
+    "notify-event-failure",
+  );
+  assert.equal(
+    firstNotificationFieldError({ branchPattern: "bad", events: "pick one" }, "webhook"),
+    "pick one",
+  );
+  assert.equal(
+    firstInvalidNotificationControlId({ branchPattern: "bad" }, "webhook"),
+    "notify-branch-pattern",
+  );
+  assert.equal(firstNotificationFieldError({ branchPattern: "bad" }, "webhook"), "bad");
+  assert.equal(firstInvalidNotificationControlId(undefined, "telegram"), null);
+  assert.equal(firstNotificationFieldError(undefined, "telegram"), undefined);
+  assert.equal(firstInvalidNotificationControlId({}, "webhook"), null);
+  assert.equal(firstNotificationFieldError({}, "webhook"), undefined);
+
+  assert.throws(
+    () => firstInvalidNotificationControlId({ name: "   " }, "telegram"),
+    /fieldErrors\.name must be a non-empty string/,
+  );
+  assert.throws(
+    () => firstNotificationFieldError(/** @type {any} */ ({ unknownField: "bad" }), "webhook"),
+    /unknown NotificationFieldName: unknownField/,
+  );
+});
+
 describe("/projects/[slug]/notifications route", () => {
   const token = "test-admin-token";
   const slug = "demo";
@@ -538,6 +615,8 @@ describe("/projects/[slug]/notifications route", () => {
     const html = await response.text();
 
     assert.match(html, /<details(?![^>]*\bopen\b)[^>]*>/);
+    assert.match(html, /<summary[^>]*\bmin-h-11\b[^>]*\bsm:min-h-9\b/);
+    assert.match(html, /<svg[^>]*aria-hidden="true"[^>]*>[\s\S]*M6 9l6 6 6-6/);
     assert.match(html, /Delivery security and retry behavior/);
     assert.equal(html.toLowerCase().includes("transactional outbox"), false);
 
@@ -632,8 +711,12 @@ describe("/projects/[slug]/notifications route", () => {
     assert.match(html, /<p[^>]*id="notify-telegram-chat-id-hint"[^>]*>/);
     assert.match(
       html,
-      /<input[^>]*id="notify-branch-pattern"[^>]*aria-describedby="notify-branch-pattern-hint"/,
+      new RegExp(
+        '<input[^>]*id="notify-branch-pattern"[^>]*aria-invalid="true"' +
+          '[^>]*aria-describedby="notify-branch-pattern-error notify-branch-pattern-hint"',
+      ),
     );
+    assert.match(html, /<p id="notify-branch-pattern-error"[^>]*>/);
     assert.match(html, /<p[^>]*id="notify-branch-pattern-hint"[^>]*>/);
   });
 
@@ -702,8 +785,12 @@ describe("/projects/[slug]/notifications route", () => {
     assert.match(html, /<p[^>]*id="notify-signing-secret-hint"[^>]*>/);
     assert.match(
       html,
-      /<input[^>]*id="notify-branch-pattern"[^>]*aria-describedby="notify-branch-pattern-hint"/,
+      new RegExp(
+        '<input[^>]*id="notify-branch-pattern"[^>]*aria-invalid="true"' +
+          '[^>]*aria-describedby="notify-branch-pattern-error notify-branch-pattern-hint"',
+      ),
     );
+    assert.match(html, /<p id="notify-branch-pattern-error"[^>]*>/);
     assert.match(html, /<p[^>]*id="notify-branch-pattern-hint"[^>]*>/);
   });
 
@@ -784,6 +871,9 @@ describe("/projects/[slug]/notifications route", () => {
       /** @type {any} */ (noEventsCreate).data.problem,
       "Select at least one notification event.",
     );
+    assert.deepEqual(/** @type {any} */ (noEventsCreate).data.fieldErrors, {
+      events: "Select at least one notification event.",
+    });
     assert.equal(/** @type {any} */ (noEventsCreate).data.intent, "create");
     assert.equal("telegramBotToken" in /** @type {any} */ (noEventsCreate).data, false);
     assert.equal("signingSecret" in /** @type {any} */ (noEventsCreate).data, false);
@@ -806,6 +896,9 @@ describe("/projects/[slug]/notifications route", () => {
       /** @type {any} */ (noEventsUpdate).data.problem,
       "Select at least one notification event.",
     );
+    assert.deepEqual(/** @type {any} */ (noEventsUpdate).data.fieldErrors, {
+      events: "Select at least one notification event.",
+    });
     assert.equal(/** @type {any} */ (noEventsUpdate).data.intent, "update");
     assert.equal(/** @type {any} */ (noEventsUpdate).data.channelId, "21");
     assert.equal("telegramBotToken" in /** @type {any} */ (noEventsUpdate).data, false);
@@ -943,6 +1036,9 @@ describe("/projects/[slug]/notifications route", () => {
       /** @type {any} */ (createDup).data.problem,
       "A channel with this name already exists.",
     );
+    assert.deepEqual(/** @type {any} */ (createDup).data.fieldErrors, {
+      name: "A channel with this name already exists.",
+    });
 
     createError = Object.assign(new Error("limit"), { code: status.RESOURCE_EXHAUSTED });
     const createLimit = await notificationsRoute.actions.create(
@@ -950,6 +1046,7 @@ describe("/projects/[slug]/notifications route", () => {
     );
     assert.equal(/** @type {any} */ (createLimit).status, 409);
     assert.match(/** @type {any} */ (createLimit).data.problem, /maximum of/);
+    assert.equal("fieldErrors" in /** @type {any} */ (createLimit).data, false);
 
     createError = Object.assign(new Error("bad field"), { code: status.INVALID_ARGUMENT });
     const createInvalid = await notificationsRoute.actions.create(
@@ -972,6 +1069,9 @@ describe("/projects/[slug]/notifications route", () => {
       /** @type {any} */ (updateDup).data.problem,
       "Another channel already uses that name.",
     );
+    assert.deepEqual(/** @type {any} */ (updateDup).data.fieldErrors, {
+      name: "Another channel already uses that name.",
+    });
 
     updateError = Object.assign(new Error("missing"), { code: status.NOT_FOUND });
     const updateMissing = await notificationsRoute.actions.update(
@@ -1019,5 +1119,57 @@ describe("/projects/[slug]/notifications route", () => {
     assert.deepEqual(sole, { deletingId: "21", nextId: null, prevId: null });
     assert.deepEqual(deleteFocusCandidateIds(sole, "deleted", null), []);
     assert.deepEqual(deleteFocusCandidateIds(sole, "retained", "21"), ["21"]);
+  });
+
+  it("marks event fieldset invalid on missing events and links Add channel at limit", async () => {
+    const missingEventsRes = await fetch(`${origin}/projects/${slug}/notifications?/create`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+      body: new URLSearchParams({
+        projectId: "7",
+        kind: "telegram",
+        name: "draft-alerts",
+        telegramBotToken: "123456789:AAH1234567890_abcdef-12345",
+        telegramChatId: "-1001",
+      }),
+    });
+    assert.equal(missingEventsRes.status, 400);
+    const missingEventsHtml = await missingEventsRes.text();
+    assert.match(
+      missingEventsHtml,
+      /<fieldset[^>]*id="notify-events"[^>]*aria-describedby="notify-events-error"/,
+    );
+    assert.doesNotMatch(missingEventsHtml, /<fieldset[^>]*id="notify-events"[^>]*aria-invalid=/);
+    assert.match(
+      missingEventsHtml,
+      new RegExp(
+        '<input[^>]*id="notify-event-failure"[^>]*aria-invalid="true"' +
+          '[^>]*aria-describedby="notify-events-error"',
+      ),
+    );
+    assert.match(
+      missingEventsHtml,
+      /<p id="notify-events-error"[^>]*>Select at least one notification event\.<\/p>/,
+    );
+
+    storedChannels = Array.from({ length: 20 }, (_, index) => ({
+      ...storedChannels[0],
+      id: BigInt(100 + index),
+      name: `channel-${index}`,
+    }));
+    const limitRes = await fetch(`${origin}/projects/${slug}/notifications`, {
+      headers: { cookie: `garimpo_session=${token}` },
+    });
+    assert.equal(limitRes.status, 200);
+    const limitHtml = await limitRes.text();
+    assert.match(limitHtml, /id="notifications-limit-banner"/);
+    assert.match(
+      limitHtml,
+      new RegExp(
+        "<button(?=\\s)(?=[^>]*\\bdisabled\\b)" +
+          '(?=[^>]*aria-describedby="notifications-limit-banner")' +
+          "[^>]*>[\\s\\S]*?Add channel[\\s\\S]*?</button>",
+      ),
+    );
   });
 });

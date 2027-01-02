@@ -6,6 +6,88 @@ export const PROJECT_SECRET_PLAINTEXT_BYTES_MAX = 65_536;
 export type SecretFormMode = "create" | "rotate";
 export type SecretPanelMode = "closed" | SecretFormMode | "delete";
 export type SecretPendingMutation = "save" | "delete" | null;
+export type SecretFieldName = "name" | "branchPattern" | "value";
+export type SecretFieldErrors = Partial<Record<SecretFieldName, string>>;
+
+const SECRET_FIELD_CONTROLS_BY_MODE = {
+  create: [
+    ["name", "secret-name"],
+    ["branchPattern", "secret-branch-pattern"],
+    ["value", "secret-value"],
+  ],
+  rotate: [["value", "secret-value"]],
+} as const satisfies Record<SecretFormMode, readonly (readonly [SecretFieldName, string])[]>;
+
+const SECRET_FIELD_NAMES = new Set<string>(["name", "branchPattern", "value"]);
+
+function assertSecretFieldErrors(fieldErrors: SecretFieldErrors | undefined): void {
+  if (fieldErrors === undefined) {
+    return;
+  }
+  assertInvariant(
+    typeof fieldErrors === "object" && fieldErrors !== null && !Array.isArray(fieldErrors),
+    "fieldErrors must be an object when provided",
+  );
+  const entries = Object.entries(fieldErrors);
+  assertInvariant(
+    entries.length <= SECRET_FIELD_NAMES.size,
+    `fieldErrors has ${entries.length} entries, exceeding ${SECRET_FIELD_NAMES.size}`,
+  );
+  for (let index = 0; index < entries.length; index += 1) {
+    const [field, message] = entries[index];
+    assertInvariant(SECRET_FIELD_NAMES.has(field), `unknown SecretFieldName: ${field}`);
+    if (message !== undefined) {
+      assertInvariant(
+        typeof message === "string" && message.trim().length > 0,
+        `fieldErrors.${field} must be a non-empty string`,
+      );
+    }
+  }
+}
+
+export function firstSecretFieldError(
+  fieldErrors: SecretFieldErrors | undefined,
+  mode: SecretFormMode,
+): string | undefined {
+  assertInvariant(
+    mode === "create" || mode === "rotate",
+    `unknown SecretFormMode: ${String(mode)}`,
+  );
+  assertSecretFieldErrors(fieldErrors);
+  if (!fieldErrors) {
+    return undefined;
+  }
+  const controls = SECRET_FIELD_CONTROLS_BY_MODE[mode];
+  for (let index = 0; index < controls.length; index += 1) {
+    const message = fieldErrors[controls[index][0]];
+    if (message !== undefined) {
+      return message;
+    }
+  }
+  return fieldErrors.name ?? fieldErrors.branchPattern ?? fieldErrors.value;
+}
+
+export function firstInvalidSecretControlId(
+  fieldErrors: SecretFieldErrors | undefined,
+  mode: SecretFormMode,
+): string | null {
+  assertInvariant(
+    mode === "create" || mode === "rotate",
+    `unknown SecretFormMode: ${String(mode)}`,
+  );
+  assertSecretFieldErrors(fieldErrors);
+  if (!fieldErrors) {
+    return null;
+  }
+  const controls = SECRET_FIELD_CONTROLS_BY_MODE[mode];
+  for (let index = 0; index < controls.length; index += 1) {
+    const [field, controlId] = controls[index];
+    if (fieldErrors[field] !== undefined) {
+      return controlId;
+    }
+  }
+  return null;
+}
 
 export type ProjectSecretMetaView = {
   id: string;

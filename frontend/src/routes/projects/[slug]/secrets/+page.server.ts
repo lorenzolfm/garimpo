@@ -1,9 +1,12 @@
+import { assertInvariant } from "$lib/invariant";
 import {
   SECRETS_PER_PROJECT_MAX,
+  firstSecretFieldError,
   parseSecretFormMode,
   validateBranchPattern,
   validateSecretName,
   validateSecretValue,
+  type SecretFieldErrors,
   type SecretsLoadState,
 } from "$lib/secrets";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
@@ -79,18 +82,50 @@ export const actions: Actions = {
           ? target
           : { mode: target.mode, secretId: target.secretId.toString() },
     };
+    type SaveFailure = typeof draft & {
+      problem: string;
+      fieldErrors?: SecretFieldErrors;
+    };
+    const saveFail = (
+      status: 400 | 409 | 502,
+      problem: string,
+      fieldErrors?: SecretFieldErrors,
+    ) => {
+      assertInvariant(problem.trim().length > 0, "secret failure problem must be non-empty");
+      if (fieldErrors !== undefined) {
+        assertInvariant(
+          Object.values(fieldErrors).some(
+            (value) => typeof value === "string" && value.trim().length > 0,
+          ),
+          "secret failure fieldErrors must contain at least one error when provided",
+        );
+      }
+      const payload: SaveFailure = fieldErrors
+        ? { ...draft, problem, fieldErrors }
+        : { ...draft, problem };
+      return fail(status, payload);
+    };
     const nameCheck = validateSecretName(draft.name);
-    if (!nameCheck.ok) {
-      return fail(400, { ...draft, problem: nameCheck.error });
-    }
     const branchCheck = validateBranchPattern(draft.branchPattern);
-    if (!branchCheck.ok) {
-      return fail(400, { ...draft, problem: branchCheck.error });
-    }
     const valueCheck = validateSecretValue(readFormString(form, "value"));
-    if (!valueCheck.ok) {
-      return fail(400, { ...draft, problem: valueCheck.error });
+    const fieldErrors: SecretFieldErrors = {};
+    if (!nameCheck.ok) {
+      fieldErrors.name = nameCheck.error;
     }
+    if (!branchCheck.ok) {
+      fieldErrors.branchPattern = branchCheck.error;
+    }
+    if (!valueCheck.ok) {
+      fieldErrors.value = valueCheck.error;
+    }
+    const firstProblem = firstSecretFieldError(fieldErrors, mode);
+    if (firstProblem !== undefined) {
+      return saveFail(400, firstProblem, fieldErrors);
+    }
+    assertInvariant(
+      nameCheck.ok && branchCheck.ok && valueCheck.ok,
+      "validated secret input must pass name, branchPattern, and value checks",
+    );
     const resolved = await resolveProjectIdBySlug(params.slug, projectId);
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
@@ -107,13 +142,11 @@ export const actions: Actions = {
     } catch (caught) {
       const code = grpcCode(caught);
       if (code === GrpcStatus.ALREADY_EXISTS) {
-        return fail(409, {
-          ...draft,
-          problem: "This name and pattern already exist. Use Rotate to replace the value.",
-        });
+        const problem = "This name and pattern already exist. Use Rotate to replace the value.";
+        return saveFail(409, problem, mode === "create" ? { name: problem } : undefined);
       }
       if (code === GrpcStatus.INVALID_ARGUMENT) {
-        return fail(400, { ...draft, problem: "Invalid secret input." });
+        return saveFail(400, "Invalid secret input.");
       }
       if (code === GrpcStatus.NOT_FOUND) {
         return fail(404, {
@@ -125,15 +158,14 @@ export const actions: Actions = {
         });
       }
       if (code === GrpcStatus.RESOURCE_EXHAUSTED) {
-        return fail(409, {
-          ...draft,
-          problem:
-            `Project reached the maximum of ${SECRETS_PER_PROJECT_MAX} secrets. ` +
+        return saveFail(
+          409,
+          `Project reached the maximum of ${SECRETS_PER_PROJECT_MAX} secrets. ` +
             "Delete an obsolete secret before adding another.",
-        });
+        );
       }
       console.error("SaveProjectSecret failed with gRPC status", code);
-      return fail(502, { ...draft, problem: "Could not confirm the save. Reload to check." });
+      return saveFail(502, "Could not confirm the save. Reload to check.");
     }
   },
 
