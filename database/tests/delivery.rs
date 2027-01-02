@@ -449,6 +449,45 @@ async fn the_latest_finished_deploy_of_the_default_branch_decides() -> TestResul
 }
 
 #[tokio::test]
+async fn the_newest_push_or_schedule_decides_deploy_state_and_duration() -> TestResult {
+    let ci = Ci::new().await?;
+    let elo = ci.project("elo").await?;
+    let mutirao = ci.project("mutirao").await?;
+    let scaffold = ci.project("scaffold").await?;
+    let name = "publish-mutants";
+    let spec = serde_json::json!({"ci_toml_step": name, "secrets": ["DEPLOY_KEY"]}).to_string();
+    for (project, event, state, minutes_ago, duration_minutes) in [
+        (elo, "push", "succeeded", 30, 2),
+        (elo, "schedule", "failed", 90, 1),
+        (mutirao, "push", "failed", 90, 1),
+        (mutirao, "schedule", "succeeded", 30, 3),
+        (scaffold, "push", "succeeded", 90, 1),
+        (scaffold, "schedule", "failed", 30, 4),
+        (scaffold, "manual", "succeeded", 10, 1),
+    ] {
+        let run = ci.run(project, (event, "main", "running"), minutes_ago).await?;
+        ci.job(run, name, ("step", &spec, state), (minutes_ago, duration_minutes)).await?;
+    }
+    let deploys = ci
+        .read(async |connection| database::queries::delivery::list_latest_deploys(connection).await)
+        .await?;
+    let expected = [
+        ("elo", database::types::JobState::Succeeded, 2),
+        ("mutirao", database::types::JobState::Succeeded, 3),
+        ("scaffold", database::types::JobState::Failed, 4),
+    ];
+    assert_eq!(deploys.len(), expected.len());
+    for (deploy, (slug, state, minutes)) in deploys.iter().zip(expected) {
+        assert_eq!(deploy.project_slug.as_str(), slug);
+        assert_eq!(deploy.name.as_str(), name);
+        assert_eq!(deploy.state, state);
+        let started = deploy.started_at.ok_or("the publish step ran")?;
+        assert_eq!(deploy.finished_at - started, time::Duration::minutes(minutes));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn network_failures_count_for_a_day() -> TestResult {
     let ci = Ci::new().await?;
     let project = ci.project("serialmint").await?;

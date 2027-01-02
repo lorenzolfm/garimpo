@@ -265,7 +265,12 @@ pub async fn list_latest_deploys(
                 .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
         )
         .filter(crate::schema::runs::created_at.ge(since))
-        .filter(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Push))
+        .filter(
+            crate::schema::runs::trigger_event.eq_any([
+                crate::types::RunTriggerEvent::Push,
+                crate::types::RunTriggerEvent::Schedule,
+            ]),
+        )
         .filter(crate::schema::runs::ref_name.eq(database_schema::sql_functions::branch_ref_name(
             BRANCH_REF_PREFIX,
             crate::schema::projects::default_branch,
